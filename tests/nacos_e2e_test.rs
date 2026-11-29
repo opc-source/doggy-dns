@@ -31,6 +31,7 @@ use nacos_sdk::api::props::ClientProps;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -69,12 +70,13 @@ fn nacos_addr() -> String {
 ///
 /// The SDK scopes its on-disk naming cache by the configured server address, so
 /// "same configuration, registry unreachable" needs the address to stay put
-/// while the registry stops answering. Dropping this value closes both
-/// listeners; the configured address then refuses connections exactly as an
-/// outage would.
+/// while the registry stops answering. Stopping the forwarder closes its
+/// listeners and established streams; the configured address then refuses
+/// connections exactly as an outage would.
 struct Forwarder {
     addr: String,
     tasks: Vec<JoinHandle<()>>,
+    connections: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Forwarder {
@@ -99,18 +101,20 @@ impl Forwarder {
             let Ok(grpc) = TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1000)).await else {
                 continue;
             };
+            let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
             return Self {
                 addr: format!("127.0.0.1:{port}"),
                 tasks: vec![
-                    spawn_forward(http, target),
-                    spawn_forward(grpc, grpc_target),
+                    spawn_forward(http, target, Arc::clone(&connections)),
+                    spawn_forward(grpc, grpc_target, Arc::clone(&connections)),
                 ],
+                connections,
             };
         }
     }
 
-    /// Close both listeners and wait for the accept loops to end, so the
-    /// configured address is refused before the next process starts. `Drop`
+    /// Close both listeners and established streams, and wait for every task to
+    /// end, so the configured address is refused before the next query. `Drop`
     /// only aborts; it cannot await.
     async fn stop(mut self) {
         let tasks = std::mem::take(&mut self.tasks);
@@ -118,6 +122,16 @@ impl Forwarder {
             task.abort();
         }
         for task in tasks {
+            let _ = task.await;
+        }
+        // Accept loops are joined before this snapshot, so none can add another
+        // connection after it. Aborting the copy tasks drops the established gRPC
+        // stream as well as refusing new ones.
+        let connections = std::mem::take(&mut *self.connections.lock().expect("forwarder locks"));
+        for task in &connections {
+            task.abort();
+        }
+        for task in connections {
             let _ = task.await;
         }
     }
@@ -128,20 +142,77 @@ impl Drop for Forwarder {
         for task in &self.tasks {
             task.abort();
         }
+        if let Ok(connections) = self.connections.lock() {
+            for task in connections.iter() {
+                task.abort();
+            }
+        }
     }
 }
 
-fn spawn_forward(listener: TcpListener, target: SocketAddr) -> JoinHandle<()> {
+/// A local endpoint that accepts both Nacos ports but never speaks either protocol.
+/// Holding accepted streams open reproduces the issue #36 black hole; accepting and
+/// closing them would simulate connection failure instead.
+struct Blackhole {
+    addr: String,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Blackhole {
+    async fn start() -> Self {
+        loop {
+            let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind black-hole HTTP listener");
+            let port = http.local_addr().expect("black-hole address").port();
+            if port > u16::MAX - 1000 {
+                continue;
+            }
+            let Ok(grpc) = TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1000)).await else {
+                continue;
+            };
+            return Self {
+                addr: format!("127.0.0.1:{port}"),
+                tasks: vec![hold_open(http), hold_open(grpc)],
+            };
+        }
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn hold_open(listener: TcpListener) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    })
+}
+
+fn spawn_forward(
+    listener: TcpListener,
+    target: SocketAddr,
+    connections: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let Ok((mut inbound, _)) = listener.accept().await else {
                 break;
             };
-            tokio::spawn(async move {
+            let connections = Arc::clone(&connections);
+            let task = tokio::spawn(async move {
                 if let Ok(mut outbound) = TcpStream::connect(target).await {
                     let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
                 }
             });
+            connections.lock().expect("forwarder locks").push(task);
         }
     })
 }
@@ -662,6 +733,87 @@ async fn e2e_unreachable_nacos_answers_servfail() {
     );
 }
 
+/// An endpoint that accepts TCP but never answers must not hold startup before the
+/// DNS port binds (issue #36). Once bound, the first lookup still has to answer
+/// SERVFAIL within its own bound rather than hanging or claiming NXDOMAIN.
+#[tokio::test]
+#[ignore]
+async fn e2e_nacos_black_hole_does_not_block_startup() {
+    let blackhole = Blackhole::start().await;
+    let server = DoggyDns::start_with_addr(15424, &blackhole.addr).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect((Ipv4Addr::LOCALHOST, server.port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the black-hole Nacos endpoint prevented the DNS port from binding"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let qname = service_qname("black-hole");
+    let (message, _) = tokio::time::timeout(
+        NACOS_LOOKUP_TIMEOUT + Duration::from_secs(1),
+        server.await_first_reply(&qname, RecordType::A),
+    )
+    .await
+    .expect("a lookup against the black hole must answer within its bound");
+    assert_eq!(message.metadata.response_code, ResponseCode::ServFail);
+    assert!(message.answers.is_empty());
+}
+
+/// A ledger entry does not imply that the SDK has cached a snapshot yet. An
+/// unknown service is confirmed and subscribed successfully with no hosts, so it
+/// leaves exactly that state without a deletion push manufacturing an empty
+/// snapshot. If the registry then disappears, the subscribed read must preserve
+/// the SDK's error instead of turning the cache miss into authoritative NXDOMAIN,
+/// and those failures must open the backoff window for other names too.
+#[tokio::test]
+#[ignore]
+async fn e2e_ledgered_cache_miss_preserves_error_and_opens_backoff() {
+    let cache = DoggyDns::cache_dir(15423);
+    let _ = std::fs::remove_dir_all(&cache);
+    let target: SocketAddr = nacos_addr().parse().expect("nacos address");
+    let forwarder = Forwarder::start(target).await;
+    let addr = forwarder.addr.clone();
+    let server = DoggyDns::start_with(15423, &addr, &cache).await;
+    let qname = service_qname("e2e-ledgered-miss");
+
+    server
+        .await_code(&qname, RecordType::A, ResponseCode::NXDomain)
+        .await;
+    forwarder.stop().await;
+
+    for _ in 0..NACOS_FAILURE_THRESHOLD {
+        let message = server
+            .await_code(&qname, RecordType::A, ResponseCode::ServFail)
+            .await;
+        assert!(message.answers.is_empty());
+    }
+
+    // The third ledgered failure must open the window for other names too. An
+    // unledgered name then gets the short cache-only path, not a server-first
+    // confirmation that can wait out the full lookup bound.
+    let fresh = service_qname("e2e-ledgered-miss-fresh");
+    let started = tokio::time::Instant::now();
+    let message = server
+        .await_code(&fresh, RecordType::A, ResponseCode::ServFail)
+        .await;
+    assert!(
+        started.elapsed() < REFUSAL_BOUND,
+        "the ledgered failures must open the backoff window for a fresh name; \
+         the cache-only refusal took {:?}",
+        started.elapsed()
+    );
+    assert!(message.answers.is_empty());
+}
+
 /// What the client's cache holds answers the process at boot, and the server's own
 /// list takes it over as soon as the client refreshes.
 ///
@@ -720,19 +872,17 @@ async fn e2e_boot_cache_is_served_then_converges_on_the_server() {
 ///
 /// One run registers the service and writes the client's cache; the next starts
 /// with nothing listening at its configured address, and the name must answer
-/// from the entry on disk. Since nacos-sdk 0.8.4 an unsubscribed read is not
-/// local any more: the client asks the registry to subscribe and falls back to
-/// its cache only once that call fails, which takes as long as the connection
-/// needs to be marked unhealthy. The watcher's 50 ms cache-read bound cuts that
-/// short, so the first query can answer SERVFAIL; after the failed attempt the
-/// client's own redo task makes later reads local, and they answer from the
-/// loaded entry. That is what this case now pins: eventual cache answers without
-/// the registry, not a first-query latency.
+/// from the entry on disk. Since nacos-sdk's fail-fast naming subscribe change,
+/// the initial subscribe fails fast while the connection is not ready and falls
+/// back to the loaded entry, so the first query can answer without waiting for
+/// readiness. The client's redo task restores the subscription after reconnect.
+/// This case pins cache answers without the registry; it does not assert
+/// first-query latency.
 ///
-/// Attempts made before the DNS port binds get no reply at all: against a refused
-/// address the SDK's start-up health check keeps retrying, which is issue #36. Such
-/// an attempt never reaches the watcher, so it cannot change the state the measured
-/// query is taken in.
+/// Attempts made before the DNS port binds get no reply at all and never reach the
+/// watcher, so they cannot change the state the measured query is taken in. With
+/// `emergency_start`, startup itself does not wait for registry readiness, whether the
+/// address refuses connections or accepts TCP without answering.
 #[tokio::test]
 #[ignore]
 async fn e2e_boot_outage_answers_from_the_client_cache() {
@@ -763,8 +913,8 @@ async fn e2e_boot_outage_answers_from_the_client_cache() {
     forwarder.stop().await;
     let server = DoggyDns::start_with(15422, &addr, &cache).await;
 
-    // The first query may answer SERVFAIL while the client's subscribe attempt
-    // fails; keep asking until the loaded entry answers.
+    // Keep asking until the loaded entry answers; the SDK's fail-fast subscribe
+    // should make that possible on the first query, but this is not a timing test.
     server
         .poll_until(
             &qname,

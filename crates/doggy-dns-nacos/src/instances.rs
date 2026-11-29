@@ -50,15 +50,11 @@ pub fn usable_instances(instances: &[ServiceInstance]) -> Vec<CachedInstance> {
 
 /// What a list of instances can answer for `service`, if anything.
 ///
-/// Some only when the list holds an instance worth serving. An empty list is
-/// deliberately not an answer: `get_all_instances(subscribe = true)` reports a
-/// fetch that failed exactly as it reports a service with no instances
-/// (`naming/mod.rs:368-372`), so from this call shape empty proves nothing, and
-/// answering NXDOMAIN on it would negative-cache an outage. What a `None` means is
-/// the caller's decision - ask the server, or refuse. A caller that does answer
-/// from an empty list owes the same reasoning: the list carries no presence
-/// flag, so "unknown name" and "nothing healthy" both read as authoritative
-/// NXDOMAIN rather than NODATA.
+/// Some only when the list holds an instance worth serving. The list carries no
+/// presence flag, so an empty result cannot distinguish an unknown name from a
+/// known service with nothing healthy: both would read as authoritative NXDOMAIN
+/// rather than NODATA. A cache miss therefore stays a miss; the caller asks the
+/// server or refuses, instead of turning absence into a negative answer.
 pub fn cache_hit_of(service: &str, instances: &[ServiceInstance]) -> Option<CatalogAnswer> {
     let usable = usable_instances(instances);
     if usable.is_empty() {

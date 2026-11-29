@@ -26,13 +26,13 @@ pub const NACOS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the client's own view may take to answer.
 ///
 /// A name the cache holds answers in microseconds: it is a map read and a clone.
-/// So this bound only ever cuts off the round trip the SDK makes when the name is
-/// *not* held, and cutting that one off costs nothing. `subscribe_async` registers
-/// the listener, the refresh task and the redo task before it waits for the server
-/// (`naming/mod.rs:495-527`), so the name stays subscribed and the SDK fills the
-/// cache itself once the registry answers again. What it buys is the point: a
-/// start-up or outage probe of a name the client has never seen costs 50 ms instead
-/// of a full [`NACOS_LOOKUP_TIMEOUT`].
+/// When the name is *not* held and the connection is not ready, the SDK's initial
+/// subscribe now fails fast and falls back to its cache. A ready connection can
+/// still accept the request and never answer, so this bound cuts off that round
+/// trip. The SDK's cache-miss subscribe path registers its retry task, so the cache
+/// can be filled after reconnect. This watcher registers its own listener only
+/// after a cache hit or server confirmation; a timed-out first read can therefore
+/// remain outside the ledger.
 pub const NACOS_CACHE_READ_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Which source a query reads first, and what it may fall back to.
@@ -102,14 +102,11 @@ impl NamingEventListener for NoopListener {
 /// The first query for a name asks the server (`subscribe = false`) unless the
 /// registry has not answered this process yet. Neither an entry the client loaded
 /// from disk nor the absence of one is evidence about a name this process has
-/// never confirmed, and the SDK's `subscribe = true` path reports a failed fetch
-/// exactly as it reports a service with no usable instance, so an answer taken
-/// only from the cache can turn an outage into an authoritative NXDOMAIN. That is
-/// why the server is asked by default. But while no reply has ever arrived, the
-/// confirmation has nothing to give and the client's own view is what stands
-/// between a start-up outage and SERVFAIL for every name — so there the cache is
-/// read first, briefly, and an empty list is still not served. [`entry_of`] is
-/// the table of those rules.
+/// never confirmed. But while no reply has ever arrived, the confirmation has
+/// nothing to give and the client's own view is what stands between a start-up
+/// outage and SERVFAIL for every name — so there the cache is read first,
+/// briefly, and an empty list is still not served. [`entry_of`] is the table of
+/// those rules.
 ///
 /// A call that reaches the server and fails, or one that outlives the bound, is
 /// counted by [`FailureBackoff`]; the window it opens leaves the client's cache as
@@ -288,15 +285,17 @@ impl NacosServiceWatcher {
 
     /// What the client's own view answers for `service` right now, if anything.
     ///
-    /// [`NACOS_CACHE_READ_TIMEOUT`] is the whole budget, and this never counts a
-    /// failure: a cache that has nothing to say says nothing about the server. The
-    /// caller decides what a `None` means - ask the server, or refuse.
+    /// [`NACOS_CACHE_READ_TIMEOUT`] is the whole budget. A successful read never
+    /// counts a failure: a cache that has nothing to say says nothing about the
+    /// server. An SDK error is also only a miss here — the caller either confirms
+    /// through the server next or is already backing off. Counting it would keep
+    /// re-stamping an open window instead of letting it expire. The caller decides
+    /// what a `None` means - ask the server, or refuse.
     ///
-    /// A hit is what arms the subscription. `get_all_instances` returns the cached
-    /// entry before `subscribe_async` is reached (`naming/mod.rs:373-381`), so
-    /// without the call below a disk-loaded entry would never be refreshed by a
-    /// push or the polling updater, and the name would stay out of the ledger to be
-    /// probed again on every query.
+    /// A hit is what arms the subscription. `get_all_instances` returns a cached
+    /// entry before a new subscribe request is sent, so without the call below a
+    /// disk-loaded entry would never be refreshed by a push or the polling updater,
+    /// and the name would stay out of the ledger to be probed again on every query.
     async fn answer_from_cache(&self, service: &str) -> Option<CatalogAnswer> {
         let instances = match bounded_call(
             NACOS_CACHE_READ_TIMEOUT,
@@ -326,16 +325,18 @@ impl NacosServiceWatcher {
     /// Ask the SDK for `service`, reading its naming cache first when
     /// `subscribe` is set.
     ///
-    /// `subscribe = false` is the only shape nacos-sdk has that reports a
+    /// `subscribe = false` is the only shape nacos-sdk has that always reports a
     /// failed request: it forwards the error straight out of `request_to_server`,
     /// touching neither the cache nor the subscription registry, which is what
     /// makes the answer a confirmation.
     ///
-    /// With `subscribe = true` the SDK reads the naming cache when it holds the
-    /// name; when it does not, it subscribes the name and waits for its first
-    /// fetch, which is why every caller bounds this call rather than trusting it
-    /// to be local. A failed fetch is swallowed into an empty list, which is
-    /// indistinguishable from a name that does not exist.
+    /// With `subscribe = true` the SDK returns a usable cached snapshot when it
+    /// holds the name, including a valid empty snapshot (`Some(empty)`). When it
+    /// does not, it subscribes the name. The initial subscribe fails fast while
+    /// the connection is not ready and falls back to cache; with no usable cache
+    /// entry the original error is returned. A ready connection can still wait
+    /// for its first reply, which is why every caller bounds this call rather
+    /// than trusting it to be local.
     ///
     /// The list comes back as an `Arc`: the cache hands out the snapshot it
     /// already holds rather than a copy of it, so a cache hit costs a pointer
@@ -366,10 +367,11 @@ impl NacosServiceWatcher {
             Ok(instances) => instances,
             Err(CallFailure::Sdk(e)) => {
                 tracing::warn!(
-                    "failed to read the nacos client cache for service '{}': {}",
+                    "failed to read the nacos client cache for subscribed service '{}': {}; answering SERVFAIL",
                     service,
                     e
                 );
+                self.record_remote_failure();
                 return CatalogAnswer::Unavailable;
             }
             Err(CallFailure::Timeout) => {
@@ -419,9 +421,9 @@ impl NacosServiceWatcher {
             }
             // Defensive. The SDK's `subscribe` registers the listener and
             // its own retry task, then swallows the request error and returns
-            // `Ok(())`, so nothing reaches this arm live. If a version does hand a
-            // failure back, the name stays out of the ledger and the next query
-            // asks the server again.
+            // `Ok(())`. Its initial request now fails fast while disconnected, but
+            // the retry task remains armed. If a version does hand a failure back,
+            // the name stays out of the ledger and the next query asks again.
             Err(e) => {
                 tracing::warn!(
                     "nacos subscribe of service '{}' failed: {}; the next query asks again",

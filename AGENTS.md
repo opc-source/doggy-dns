@@ -93,26 +93,29 @@ checked against its own config — and calls
 handed). `entry_of(ledgered, ever_confirmed, window_open)` then picks the source:
 
 - a ledger name reads `get_all_instances(..., subscribe = true)`, which the SDK
-  answers from its naming cache, so the answer is the client's current view: a
-  last-instance removal push empties that cache and the next query answers
-  `NXDOMAIN`.
+  answers from its naming cache when it holds a usable snapshot, so the answer is
+  the client's current view: a last-instance removal push empties that cache and
+  the next query answers `NXDOMAIN`. A cache miss triggers an inline fetch; if it
+  fails without a usable snapshot, the SDK preserves the error and DNS answers
+  `SERVFAIL`. `hosts: None` is not a usable snapshot; a valid empty one is
+  `Some(Arc::new(vec![]))`.
 - an unledgered name in a process the registry has never answered (start-up) gets
   that same cache read first — the disk-loaded cache is what answers names during
-  a start-up outage. Since nacos-sdk 0.8.4 that read is not purely local: for a
-  name this process has not subscribed, the SDK asks the registry to subscribe
-  and falls back to its cache only after that call fails, so the 50 ms bound cuts
-  the fallback short and the first query can answer `SERVFAIL` (after the 3 s
-  server path) even though the entry is on disk. Once that attempt has failed the
-  SDK's redo task makes later reads local, and they answer from the cache.
+  a start-up outage. Since nacos-sdk's fail-fast naming subscribe change, the
+  initial subscribe fails fast while the connection is not ready and falls back
+  to the disk-loaded cache, so the first query can answer from that entry without
+  waiting for readiness. The 50 ms bound still cuts off a request on a connection
+  that is ready but does not answer; the SDK's redo task restores the
+  subscription after reconnect.
 - an unledgered name in a process the registry *has* answered is first confirmed
-  with `get_all_instances(..., subscribe = false)`, the only shape the SDK has that
-  reports a failed request; a failed confirmation tries the client's
-  cache before answering `SERVFAIL`.
+  with `get_all_instances(..., subscribe = false)`, which always reports a failed
+  request; a failed confirmation tries the client's cache before answering
+  `SERVFAIL`.
 - an unledgered name inside an open backoff window gets the cache read and nothing
   else; an empty read is `SERVFAIL`, refused without waiting on the registry.
 
-An empty list is never served from the cache — there it means "not held", not NODATA —
-so a name answers either with instances or with the server's own verdict. The ledger
+An empty list is never served from the cache — there it is a miss, not NODATA — so a
+name answers either with instances or with the server's own verdict. The ledger
 entry appears only after `subscribe` returns, so concurrent first queries can each take
 the unledgered path until it lands.
 
@@ -125,13 +128,14 @@ form the records are built from anyway.
 
 The SDK gives `subscribe` nothing to report back — it registers the
 listener and its own retry task, swallows the request error and returns `Ok` — so
-the arm that forgets a failed subscribe is defensive, not a live path. A call that
-fails, or one that takes longer than the watcher's three-second bound
-(`NACOS_LOOKUP_TIMEOUT`), answers `SERVFAIL` instead of `NXDOMAIN`, so a Nacos
-outage is not negative-cached downstream. The cache read taken *instead of* a call
-carries its own 50-millisecond bound (`NACOS_CACHE_READ_TIMEOUT`); the ledgered
-path keeps the three seconds, because there the SDK turns a cache miss into a fetch
-of its own. `FailureBackoff` counts only calls that reached Nacos:
+the arm that forgets a failed subscribe is defensive, not a live path. A confirmation
+or ledgered cache-miss fetch that fails, or one that takes longer than the
+watcher's three-second bound (`NACOS_LOOKUP_TIMEOUT`), answers `SERVFAIL` instead
+of `NXDOMAIN`, so a Nacos outage is not negative-cached downstream. The cache read
+taken *instead of* a call carries its own 50-millisecond bound
+(`NACOS_CACHE_READ_TIMEOUT`); the ledgered path keeps the three seconds, because
+there the SDK turns a cache miss into a fetch of its own. `FailureBackoff` counts
+only failures of calls that reached Nacos:
 `NACOS_FAILURE_THRESHOLD` in a row open a `NACOS_FAILURE_BACKOFF` window, which
 stays open only while the streak still reaches the threshold — a server-confirmed
 answer restarts it even when a concurrent failure had just stamped the window — and
@@ -140,14 +144,18 @@ it an unledgered name is served from the client's cache or refused with `SERVFAI
 never after a wait on the registry, while ledgered names keep reading that cache. A
 server-confirmed answer calls `record_success` — closing the window, restarting the
 streak, and setting once for the process the `ever_confirmed` flag that turns the
-start-up rule into confirm-first; a client-cache read calls neither, because it
-proves nothing about the server. All four are constants, not config.
+start-up rule into confirm-first; a successful client-cache read calls neither,
+because it proves nothing about the server. A failed short cache-first read is
+likewise not counted, so repeated queries cannot keep re-stamping an open window.
+All four are constants, not config. The separate `subscribe()` registration call is
+awaited without a timeout; the bounds above cover instance lookups, not that call.
 Known limit: the naming cache is written only by a push or the periodic refresh, so a
 ledgered name whose entry has not been written yet re-fetches inline on the
-`subscribe = true` path, where it waits out the same three-second bound even
-inside the window. Against a registry that hangs, that answers `SERVFAIL` and
-counts; against one that answers with an error, the SDK swallows it into an empty
-list, and the query reads `NXDOMAIN` uncounted.
+`subscribe = true` path even inside the window. Against a not-ready registry the
+initial subscribe now fails fast and the original error reaches DNS, which answers
+`SERVFAIL` and counts it. Against a ready registry that hangs it waits out the
+three-second bound, answers `SERVFAIL` and counts; a server response error is
+preserved the same way.
 
 `ServiceFilter` gates names before any Nacos call (`service_pattern`, a regex
 wrapped in whole-name anchors when configured; when omitted, a byte-wise
@@ -161,11 +169,9 @@ keep the key in the SDK's subscriber registry and silence its "not subscribed"
 warning; the control plane reports the subscribed-name count, no push timestamp.
 The client is built with `naming_load_cache_at_start(true)` (what a restart reads
 back is the previous run's data, and until the registry has answered this process it
-is also what a first query for a name reads; an address that *refuses* the connection
-is tolerated the same way, but one
-that accepts TCP and never answers blocks `NamingServiceWatcher::new` in the SDK's
-unbounded `build()` health check, before the DNS port binds — pre-existing, and
-unchanged here) and
+is also what a first query for a name reads; both a refused connection and an address
+that accepts TCP but never answers leave startup unblocked, because `emergency_start`
+makes the SDK connect in the background) and
 `naming_push_empty_protection(false)` (a last-instance disappearance must reach
 the cache). `NXDOMAIN` covers both an unknown name and a known service with no
 usable instance, because `get_all_instances` returns an empty list for both.
