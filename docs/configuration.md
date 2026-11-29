@@ -195,16 +195,15 @@ periodic refreshes keep current. One table (`entry_of`) picks the source: a name
 process has subscribed reads that cache, and a name it has *not* subscribed is first
 confirmed by the server (`subscribe = false`) — outside the backoff window described
 below. A cache entry loaded from a previous run, or the absence of one, says nothing
-about a name this process never asked the
-server about, and the SDK reports a failed fetch on the `subscribe = true`
-path as an empty list rather than an error. While the registry has never answered this
-process, though, that confirmation has nothing to give, so the cache is read first and
-the server is asked only when the cache has nothing to serve. The price of that
-start-up rule is an answer that can carry the previous run's address until the client
-refreshes; the gain is that an outage at boot resolves names instead of answering
-`SERVFAIL`. An empty list is never served from the cache. The confirmed path costs
-address parsing per query and one round trip per new name; the instance list itself
-is shared, not copied — the SDK hands out the snapshot its cache already holds.
+about a name this process never asked the server about. While the registry has
+never answered this process, though, that confirmation has nothing to give, so the
+cache is read first and the server is asked only when the cache has nothing to
+serve. The price of that start-up rule is an answer that can carry the previous
+run's address until the client refreshes; the gain is that an outage at boot
+resolves names instead of answering `SERVFAIL`. An empty list is never served from
+the cache: it is a miss, not a `NODATA`. The confirmed path costs address parsing per
+query and one round trip per new name; the instance list itself is shared, not
+copied — the SDK hands out the snapshot its cache already holds.
 
 `service_pattern` selects which names may reach Nacos at all. A configured
 pattern is a regex wrapped in whole-name anchors (`order-service` therefore
@@ -223,45 +222,51 @@ The query that first answers a name also subscribes it — once per name, becaus
 SDK keeps every listener it is handed. A service registered after doggy-dns started
 needs no scan: its first query confirms it and subscribes it, and thereafter the
 client's own push/refresh keeps the cache current. A name answered from the client's
-cache has to subscribe itself too: `get_all_instances` returns a cached entry before
-`subscribe_async` is reached, so without that call a disk-loaded entry would never be
+cache has to subscribe itself too: `get_all_instances` returns a cached entry before a
+new subscribe request is sent, so without that call a disk-loaded entry would never be
 refreshed and the name would stay out of the ledger. `subscribe` reports no failure to
-us: it registers the listener and its own retry task, swallows the
-request error and returns `Ok`.
+us: it registers the listener and its own retry task, swallows the request error and
+returns `Ok`. `get_all_instances` is the call that can fail: with nacos-sdk's
+fail-fast naming subscribe change, its initial subscribe request fails fast while the
+connection is not ready and falls back to a usable cache snapshot; without one it
+returns the original error. The retry task restores the subscription after reconnect.
 
 `naming_load_cache_at_start` makes the client load its naming cache from disk, which
-is what a start-up outage reads (see the entry rule above) and what lets the process
-start even when the server is down — down meaning it refuses the connection. One limit
-is the SDK's, not this design's: an address that accepts TCP and never answers blocks
-start-up before the DNS port is bound, because `NamingServiceBuilder::build()`
-awaits the SDK's health check with no overall bound. That await is also on `main`,
-unchanged here.
+is what a start-up outage reads (see the entry rule above). `emergency_start` lets the
+SDK connect in the background, so the process still starts and binds the DNS port when
+the registry refuses connections or accepts TCP but never answers. Without a usable
+cached snapshot, lookups against such an endpoint answer `SERVFAIL` within their bound.
 
-Every call that reaches Nacos is bounded to three seconds; the cache read taken
-*instead of* a call is bounded to 50 milliseconds, so a query that tries the cache and
-then the server waits 3.05 seconds at most. A call that fails or exceeds its bound
-answers `SERVFAIL` rather than `NXDOMAIN`, so the client retries instead of caching
-"this name does not exist" past the end of the outage. Three such failures in a row open
-a 30-second backoff window: while it is open, a name the client's cache does not hold is
-refused with `SERVFAIL` after that one 50-millisecond read and no wait on the registry,
-and any name the cache holds keeps being served from it. An answer
+Every instance lookup that reaches Nacos is bounded to three seconds; the cache read taken
+*instead of* a lookup is bounded to 50 milliseconds, so the instance-lookup part of a
+query that tries the cache and then the server waits 3.05 seconds at most. A disconnected
+initial subscribe now fails fast inside the SDK; the 50 ms bound still covers a ready
+connection whose request hangs. A confirmation or ledgered cache-miss fetch that fails or
+exceeds its bound answers `SERVFAIL` rather than `NXDOMAIN`, so the client retries instead
+of caching "this name does not exist" past the end of the outage. Three such failures in a
+row open a 30-second backoff window: while it is open, a name the client's cache does not
+hold is refused with `SERVFAIL` after that one 50-millisecond read and no wait on the
+registry, and any name the cache holds keeps being served from it. An answer
 that did come from the server closes the window, restarts the count, and is the reply
-that makes later queries ask the server first. A read of the client's cache counts as
-neither, because it says nothing about whether the server is up. A window whose count
-has restarted is closed, so a failure counted beside a confirmed answer cannot keep it
-open, and a clock stepping behind the window's start lifts it instead of extending it by
-the whole jump. One failure after a window expires reopens it — the outage is already
-proven. The bounds, the threshold and the window are constants, not config knobs:
+that makes later queries ask the server first. A successful read of the client's
+cache counts as neither, because it says nothing about whether the server is up. A
+failed short cache-first read is not counted either, so it cannot keep re-stamping an
+open window. A window whose count has restarted is closed, so a failure counted beside a
+confirmed answer cannot keep it open, and a clock stepping behind the window's start
+lifts it instead of extending it by the whole jump. One failure after a window expires
+reopens it — the outage is already proven. The separate `subscribe()` registration call
+is awaited without a timeout; the bounds above cover instance lookups, not that call.
+The bounds, the threshold and the window are constants, not config knobs:
 `NACOS_LOOKUP_TIMEOUT` and `NACOS_CACHE_READ_TIMEOUT` in
 `crates/doggy-dns-nacos/src/watcher.rs`, `NACOS_FAILURE_THRESHOLD` and
 `NACOS_FAILURE_BACKOFF` in `crates/doggy-dns-nacos/src/backoff.rs`.
 
 One limit follows from the SDK rather than this design: the naming cache is written
 only by a push or the periodic refresh, so a name subscribed moments ago can still miss
-and the SDK re-fetches it inline on the `subscribe = true` path, where it waits out the
-three-second bound even inside the window. A registry that hangs therefore answers
-`SERVFAIL` and counts as the failure it is; a registry that answers with an error is
-swallowed by the SDK into an empty list, and the name reads `NXDOMAIN` uncounted.
+and the SDK re-fetches it inline on the `subscribe = true` path even inside the window.
+A failed fetch falls back to a usable cached snapshot, or returns its original error
+when there is none; DNS answers `SERVFAIL` and counts that ledgered failure. A valid
+empty snapshot is distinct from `hosts: None`, which is never treated as cached data.
 
 Empty-push protection is disabled, so a service losing its last instance empties the
 client's cache instead of continuing to answer the old address.

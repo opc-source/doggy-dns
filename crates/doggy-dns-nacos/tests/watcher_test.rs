@@ -471,9 +471,8 @@ fn the_entry_table_picks_the_source_from_three_inputs() {
     }
 }
 
-/// What a cache read can serve: instances. An empty list is never served from
-/// this call shape - `subscribe = true` reports a failed fetch as empty, so an
-/// empty answer here cannot be read as "this name does not exist".
+/// What a cache read can serve: instances. The list carries no presence flag, so
+/// an empty answer cannot be read as "this name does not exist".
 #[test]
 fn a_cache_read_answers_only_with_instances() {
     let usable = vec![make_service_instance("10.0.0.1", 8080, true, true)];
@@ -498,10 +497,8 @@ fn a_cache_read_answers_only_with_instances() {
 }
 
 /// A cache hit is a map read and a clone, so it answers in microseconds. This
-/// bound therefore only ever cuts off the round trip the SDK makes when the name
-/// is not in the cache - and that call registers the listener, the refresh task
-/// and the redo task before it waits, so cutting the wait off loses no
-/// subscription.
+/// bound only cuts off the SDK's round trip on a cache miss; the SDK's retry task
+/// can still populate the cache after reconnect.
 #[test]
 fn the_cache_read_bound_is_far_shorter_than_a_round_trip() {
     assert!(
