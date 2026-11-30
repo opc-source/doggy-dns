@@ -13,6 +13,20 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 
 #[tokio::test]
+async fn forward_has_metrics_label() {
+    let authority = ForwardAuthority::new(
+        vec!["127.0.0.1:53".parse().expect("valid upstream")],
+        128,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    )
+    .await
+    .expect("failed to create ForwardAuthority");
+
+    assert_eq!(authority.metrics_label(), "forward");
+}
+
+#[tokio::test]
 async fn forward_resolves_known_domain() {
     let authority = ForwardAuthority::new(
         vec!["8.8.8.8:53".parse().expect("valid upstream")],

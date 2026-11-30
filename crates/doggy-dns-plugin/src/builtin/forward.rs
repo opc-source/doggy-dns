@@ -96,6 +96,10 @@ impl ZoneHandler for ForwardAuthority {
         ZoneType::External
     }
 
+    fn metrics_label(&self) -> &'static str {
+        "forward"
+    }
+
     fn axfr_policy(&self) -> AxfrPolicy {
         AxfrPolicy::Deny
     }

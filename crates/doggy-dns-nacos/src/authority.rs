@@ -134,6 +134,10 @@ impl<C: ServiceCatalog + 'static> ZoneHandler for NacosAuthority<C> {
         ZoneType::Primary
     }
 
+    fn metrics_label(&self) -> &'static str {
+        doggy_dns_basic::PluginKind::Nacos.as_str()
+    }
+
     fn axfr_policy(&self) -> AxfrPolicy {
         AxfrPolicy::Deny
     }

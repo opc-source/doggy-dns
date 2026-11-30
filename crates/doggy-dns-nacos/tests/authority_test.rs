@@ -32,6 +32,19 @@ fn make_test_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
     cache
 }
 
+#[test]
+fn nacos_has_metrics_label() {
+    let authority = NacosAuthority::new(
+        Arc::new(DashMap::new()),
+        "nacos.local",
+        "DEFAULT_GROUP",
+        "public",
+        6,
+    );
+
+    assert_eq!(authority.metrics_label(), "nacos");
+}
+
 #[tokio::test]
 async fn resolves_known_service() {
     let cache = make_test_cache();

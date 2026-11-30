@@ -164,6 +164,10 @@ impl ZoneHandler for MockZoneHandler {
         self.zone_type
     }
 
+    fn metrics_label(&self) -> &'static str {
+        "mock"
+    }
+
     fn axfr_policy(&self) -> AxfrPolicy {
         AxfrPolicy::Deny
     }

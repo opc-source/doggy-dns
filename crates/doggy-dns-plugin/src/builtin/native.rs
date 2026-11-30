@@ -44,6 +44,10 @@ impl ZoneHandler for NativeAuthority {
         ZoneType::External
     }
 
+    fn metrics_label(&self) -> &'static str {
+        "native"
+    }
+
     fn axfr_policy(&self) -> AxfrPolicy {
         AxfrPolicy::Deny
     }
