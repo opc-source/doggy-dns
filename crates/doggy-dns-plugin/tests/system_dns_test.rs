@@ -13,6 +13,15 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 
 #[tokio::test]
+async fn native_has_metrics_label() {
+    let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
+        .await
+        .expect("failed to create NativeAuthority");
+
+    assert_eq!(authority.metrics_label(), "native");
+}
+
+#[tokio::test]
 async fn native_resolves_known_domain() {
     let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
         .await

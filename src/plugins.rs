@@ -52,7 +52,10 @@ pub(crate) async fn build_authority_chain(
             DEFAULT_FORWARD_MAX_TTL,
         )
         .await?;
-        handlers.push(("forward[default]".to_string(), Arc::new(forward)));
+        handlers.push((
+            format!("{}[default]", PluginKind::Forward.as_str()),
+            Arc::new(forward),
+        ));
         return Ok((watchers, AuthorityChain::new(handlers)));
     }
 
@@ -79,7 +82,7 @@ pub(crate) async fn build_authority_chain(
 
                 let watcher = Arc::new(NacosServiceWatcher::new(addr, ns, grp, filter).await?);
 
-                let name = format!("nacos[{}]", zone);
+                let name = format!("{}[{}]", PluginKind::Nacos.as_str(), zone);
                 let authority = NacosAuthority::new(watcher.clone(), zone, grp, ns, plugin.ttl);
                 handlers.push((name.clone(), Arc::new(authority)));
                 watchers.push((zone.to_string(), watcher));
@@ -92,7 +95,7 @@ pub(crate) async fn build_authority_chain(
                     Duration::from_secs(plugin.max_ttl as u64),
                 )
                 .await?;
-                let name = "native".to_string();
+                let name = PluginKind::Native.as_str().to_string();
                 handlers.push((name.clone(), Arc::new(authority)));
                 tracing::info!(plugin = %name, "loaded plugin");
             }
@@ -113,7 +116,7 @@ pub(crate) async fn build_authority_chain(
                         DEFAULT_FORWARD_UPSTREAM.join(","),
                     ),
                 };
-                let name = format!("forward[{configured}]");
+                let name = format!("{}[{configured}]", PluginKind::Forward.as_str());
                 let authority = ForwardAuthority::new(
                     addrs,
                     plugin.cache_size as u64,

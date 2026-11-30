@@ -6,7 +6,7 @@ use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
 use hickory_server::zone_handler::{
-    AuthLookup, LookupControlFlow, LookupError, LookupRecords, ZoneType,
+    AuthLookup, LookupControlFlow, LookupError, LookupRecords, ZoneHandler, ZoneType,
 };
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -74,6 +74,13 @@ fn external_continue_answer() -> MockZoneHandler {
             None,
         )))
     })
+}
+
+#[test]
+fn mock_has_metrics_label() {
+    let handler = break_handler();
+
+    assert_eq!(handler.metrics_label(), "mock");
 }
 
 #[tokio::test]
