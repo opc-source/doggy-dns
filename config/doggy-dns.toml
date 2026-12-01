@@ -22,8 +22,8 @@ worker_threads = 1    # defaults to 1 (runs as DaemonSet, one per node)
 #                             # Linux/Windows/BSDs, only a hint on Apple platforms.
 #                             # Pairs with reuseport_listen_num on a dedicated node
 #                             # (docs/benchmarks/cpu-affinity-report-2026-11-02.md).
-#rotate_answers = true # cycle multi-record answers so clients spread across
-#                      # instances; false keeps the authority's own order
+#rotate_answers = true # cycle the trailing A/AAAA records so clients spread
+#                      # across instances; false keeps the authority's own order
 
 #[server.tls]
 #enabled = false

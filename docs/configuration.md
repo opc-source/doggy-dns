@@ -18,7 +18,7 @@ worker_threads = 1        # default 1 (suitable for DaemonSet, one per node)
                           # restart overlaps the previous process. Above 1 is
                           # Linux-only; recommended: physical core count.
 #cpu_affinity = [0, 2, 4, 6] # one core per worker thread; see "CPU affinity".
-rotate_answers = true     # default true: cycle multi-record answers per response
+rotate_answers = true     # default true: cycle the trailing A/AAAA records per response
 
 # Optional: DNS over TLS
 #[server.tls]
@@ -168,17 +168,26 @@ core, including a DNS worker's.
 
 ## Answer rotation
 
-`rotate_answers` (default `true`) cycles the answers of a response carrying
-more than one record: the *k*-th such query, counted across the whole process,
-starts at the *k*-th instance. A client that follows the usual convention of
-using the first record then spreads across the service instead of pinning to
-whatever the registry happened to report first. The cursor only advances on
-responses with more than one record, and it is shared by every name and query
+`rotate_answers` (default `true`) cycles a response's trailing address records —
+the last record and every `A`/`AAAA` record before it, with both families in one
+tail. The *k*-th such query, counted across the whole process, starts at the
+*k*-th address. A client that follows the usual convention of using the first
+record then spreads across the service instead of pinning to whatever the
+registry happened to report first. Everything ahead of the tail keeps its
+position: a `CNAME` stays ahead of the addresses it points at, and no other
+record type is reordered, because only address records form the interchangeable
+instance list rotation exists for; address order within and between the A/AAAA
+RRsets carries no meaning (RFC 4034 §6.3). The cursor only advances when a tail
+with more than one address rotates, and it is shared by every name and query
 type. One cursor for the whole process, rather than one per name, costs no
 memory and no eviction policy; concurrent traffic on other names only makes a
 name's step jump further ahead, which spreads no worse. Set it to `false` to
 get the authority's own order on every query — useful when a client or a test
 needs a stable answer set.
+
+Only a trailing run of address records rotates: an answer whose last record is
+something else — a trailing `RRSIG`, for example — is left in the authority's
+order.
 
 Rotation happens in the handler, so `nacos`, `native` and `forward` all get it,
 and it never touches a single-record answer, a `NODATA`, an `NXDOMAIN` or the
