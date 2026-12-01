@@ -183,7 +183,7 @@ Points worth knowing before reading a failure:
 | `crates/doggy-dns-basic/tests/net_test.rs` | 8 | IPv4/IPv6 listen-address parsing, bracketed literals, rejects hostnames; forward upstream parsing (bare IP defaults to port 53, explicit port kept) |
 | `crates/doggy-dns-basic/tests/observability_backend_test.rs` | 1 | Which observability backends support profiles: `Vector` is the only one that does not |
 | `crates/doggy-dns-basic/tests/otlp_endpoint_test.rs` | 5 | OTLP base URL guard: rejects `/v1` and `/v1/<signal>` (trailing slash included), query strings and fragments; accepts surrounding whitespace and a trailing slash; caller supplies the message prefix |
-| `crates/doggy-dns-core/tests/handler_test.rs` | 21 | Handler pipeline: NoError, NXDomain, NODATA, ServFail, Refused, middleware callbacks, EDNS cache admission, AA/RA flags, SOA on negatives, answer rotation |
+| `crates/doggy-dns-core/tests/handler_test.rs` | 29 | Handler pipeline: NoError, NXDomain, NODATA, ServFail, Refused, middleware callbacks, EDNS cache admission, AA/RA flags, SOA on negatives, answer rotation (CNAME kept first, mixed A/AAAA tail, non-address tail cursor-neutral, MX untouched) |
 | `crates/doggy-dns-core/tests/log_fields_test.rs` | 1 | The handler's rendered tracing fields: event authority keeps its quoted `&str` form, span authority/protocol/response-code keep their display forms |
 | `crates/doggy-dns-core/tests/middleware_test.rs` | 2 | Logging middleware: `before_request` continues, `after_request` completes |
 | `crates/doggy-dns-core/tests/server_test.rs` | 2 | UDP/TCP listener binding for bare and bracketed IPv6 addresses |

@@ -33,14 +33,17 @@ Part of [README](../README.md).
    (`ZoneType::Primary`) set `AA`, clear `RA`, and carry the zone apex `SOA`
    in negative responses so downstream resolvers can cache them (RFC 2308).
    External handlers (forward/native) clear `AA` and set `RA`.
-5. **Answer rotation** (`[server] rotate_answers`, default on) cycles the answer
-   records of any response with more than one record, one step per rotated
-   response, so clients that use the first record spread across instances. It
-   runs in the handler, after the authority chain and before both the response
-   and the XDP cache payload are built, so every authority gets it and
-   single-record and negative answers are untouched. It supplies a start
-   offset that the emit path reads as two borrowed slices: resolver-owned
-   answers are never cloned or moved.
+5. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
+   response's trailing address records — the last record and every `A`/`AAAA`
+   record before it, both families in one tail — one step per rotated response,
+   so clients that use the first record spread across instances. Everything
+   ahead of it keeps its place: a `CNAME` stays first, and no other record type
+   is reordered, because only address records form the interchangeable instance
+   list rotation exists for. It runs in the handler, after the authority chain
+   and before both the response and the XDP cache payload are built, so every
+   authority gets it and negative and non-address answers are untouched. It
+   supplies the tail's start and an offset that the emit path reads as three
+   borrowed slices: resolver-owned answers are never cloned or moved.
 6. Middleware chain runs `after_request()` with elapsed time and the final outcome (response code, authority, answer count).
 
 ## Plugin axes

@@ -193,26 +193,40 @@ through to later plugins.
 ### Answer Rotation
 
 `handler::AnswerRotation` (built from `[server] rotate_answers`, default `true`)
-cycles the answer records of any response with more than one record, one step
-per rotated response on one process-wide cursor — not one per name, so no table
-grows with the names seen. The cursor is shared by every name and query type and
-advances only when rotation actually happens. It is applied in `DoggyDnsHandler`
-right after `answer_records`, before the response and the XDP cache payload
-are built, so all three authorities share one behaviour and single-record or
-negative answers are untouched. Rotation returns a start offset that the emit
-path replays as two borrowed slices, so it moves and clones nothing — an
-`AuthLookup::Resolved` answer (native/forward) is read in place. `doggy-dns-nacos`'s
-`alloc_guard_test` budgets one `authority.lookup` call, which runs upstream of
-rotation and so cannot move. Every other handler test builds its handler with
+cycles the trailing address records of a response — the last record and every
+`A`/`AAAA` record before it, both families in one tail — one step per rotated
+response on one process-wide cursor, not one per name, so no table grows with
+the names seen. Everything ahead of that tail keeps its position: a `CNAME` at
+the head of a chain is answer structure and stays first, and no other record
+type is reordered, because only address records form the interchangeable
+instance list rotation exists for; address order within and between the A/AAAA
+RRsets carries no meaning (RFC 4034 §6.3). The scan compares record types only,
+not owner names: a compliant answer holds one address RRset at the question's
+final name, so an adjacent same-type run of another owner only appears in
+non-compliant upstream data. An answer whose last record is not an address — a
+trailing `RRSIG` in a signed response, for example — does not rotate at all.
+A tail shorter than two records does not rotate and does not advance the cursor.
+The cursor is shared by every name and query type. Rotation is applied in
+`DoggyDnsHandler` right after `answer_records`, before the response and the XDP
+cache payload are built, so all three authorities share one behaviour and
+negative answers are untouched. Rotation returns the tail's start and an offset
+into it, and the emit path replays that as three borrowed slices, so it moves and
+clones nothing — an `AuthLookup::Resolved` answer (native/forward) is read in
+place. `doggy-dns-nacos`'s `alloc_guard_test` budgets one `authority.lookup`
+call, which runs upstream of rotation and so cannot move. Every non-rotation
+handler test builds its handler with
 `AnswerRotation::new(false)`, so order-sensitive assertions — including the
 `wire_golden_test` bytes — stay pinned to the authority's own order; if a
 rotation change moves those bytes, it changed the response, not the expectation.
 The rotation itself is proven by tests that share one handler across several
 queries and assert the whole answer sequence: on (the `nacos` move path, the
-record-set clone path, and the borrowed `AuthLookup::Resolved` path), off, and
-reaching the XDP cache payload rather than only the sent response. With XDP
-enabled a cache hit replays the order captured when the entry was written until
-its TTL expires (rotation then only spreads misses).
+record-set clone path, and the borrowed `AuthLookup::Resolved` path), off,
+reaching the XDP cache payload rather than only the sent response (including a
+tail that starts after a `CNAME`), a `CNAME` staying first while only its target
+addresses rotate, a mixed `A`/`AAAA` tail rotating as one, a non-address tail
+that neither rotates nor advances the cursor, and `MX` order left alone. With
+XDP enabled a cache hit replays the order captured when the entry was written
+until its TTL expires (rotation then only spreads misses).
 
 ### Server (`core/server.rs`)
 

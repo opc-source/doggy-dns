@@ -16,19 +16,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::Instant;
 use tracing::Instrument;
 
-/// Cycles the answer records of a multi-record response, one step per rotated
-/// response.
+/// Cycles the address records of a multi-record response, one step per rotated response.
 ///
-/// A DNS client that takes the first record — which is what most resolvers and
-/// every `getaddrinfo` caller effectively do — otherwise keeps landing on the
-/// same instance, because the authority emits them in registration order.
-/// The cursor is one counter for the whole handler, not one per name: every
-/// rotated response moves it by one, whereas a per-name cursor would need a
-/// table that grows with the names seen and an eviction policy to go with it.
-/// Traffic on other names only makes a given name's step jump further ahead,
-/// which spreads no worse.
-/// Rotation returns an offset into the answer slice, so the emit path replays
-/// the records from there without moving or cloning them.
+/// A DNS client that takes the first record — which is what most resolvers and every
+/// `getaddrinfo` caller effectively do — otherwise keeps landing on the same instance, because
+/// the authority emits them in registration order.
+/// Only the answer's trailing A/AAAA records rotate: records ahead of them stay put, because a
+/// CNAME at the head of a chain is answer structure, and no other record type carries a set of
+/// interchangeable instances to spread across. Address order is free to move — RFC 4034 §6.3
+/// sorts an RRset canonically before signing — so rotating anything else would only reorder an
+/// authority's output for no benefit.
+/// The cursor is one counter for the whole handler, not one per name: every rotated response
+/// moves it by one, whereas a per-name cursor would need a table that grows with the names seen
+/// and an eviction policy to go with it. Traffic on other names only makes a given name's step
+/// jump further ahead, which spreads no worse.
+/// Rotation returns the start of the trailing address records and an offset into them, so the
+/// emit path replays the records from there without moving or cloning them.
 #[derive(Debug)]
 pub struct AnswerRotation {
     enabled: bool,
@@ -43,16 +46,55 @@ impl AnswerRotation {
         }
     }
 
-    /// Advances the cursor and returns the offset the answer should start at,
-    /// so its first entry walks the instance list. Single-record and empty
-    /// answers are left alone, which is the common case: one instance, or a
-    /// negative answer.
-    pub fn offset(&self, len: usize) -> usize {
-        if !self.enabled || len < 2 {
-            return 0;
+    /// Advances the cursor and returns the start of the rotating tail and the offset into it, so
+    /// its first entry walks the instance list. Tails of one record and empty answers are left
+    /// alone; one instance is the common case.
+    pub fn turn(&self, answers: &[Record]) -> (usize, usize) {
+        if !self.enabled {
+            return (0, 0);
         }
-        self.cursor.fetch_add(1, Ordering::Relaxed) % len
+        let start = rotating_tail(answers);
+        let tail_len = answers.len() - start;
+        if tail_len < 2 {
+            return (start, 0);
+        }
+        (
+            start,
+            self.cursor.fetch_add(1, Ordering::Relaxed) % tail_len,
+        )
     }
+}
+
+/// Where the rotating tail begins: the last answer and every A/AAAA record before it. The scan
+/// compares record types only, not owner names: a compliant answer holds one address RRset at
+/// the question's final name, so an adjacent same-type run of another owner only appears in
+/// non-compliant upstream data. A and AAAA are separate RRsets whose order carries no meaning
+/// either way (RFC 4034 §6.3), so one RRset can end up split across the wrap point.
+fn rotating_tail(answers: &[Record]) -> usize {
+    let Some(last) = answers.last() else {
+        return 0;
+    };
+    if !is_address(last.record_type()) {
+        return answers.len();
+    }
+    let mut start = answers.len() - 1;
+    while start > 0 && is_address(answers[start - 1].record_type()) {
+        start -= 1;
+    }
+    start
+}
+
+fn is_address(record_type: RecordType) -> bool {
+    matches!(record_type, RecordType::A | RecordType::AAAA)
+}
+
+/// The answer records with the tail starting at `tail_start` rotated to begin at `offset`;
+/// everything ahead of the tail keeps its place.
+fn rotated(records: &[Record], tail_start: usize, offset: usize) -> impl Iterator<Item = &Record> {
+    let (head, tail) = records.split_at(tail_start);
+    head.iter()
+        .chain(tail[offset..].iter())
+        .chain(tail[..offset].iter())
 }
 
 /// The per-query facts every response path logs and reports, fixed once the
@@ -131,7 +173,7 @@ impl DoggyDnsHandler {
     ) -> (ResponseInfo, RequestOutcome) {
         let records = answer_records(lookup);
         let answers = records.as_slice();
-        let offset = self.rotation.offset(answers.len());
+        let (tail_start, offset) = self.rotation.turn(answers);
         let answer_count = answers.len();
 
         // AA marks data the server owns; RA only when the answer
@@ -141,7 +183,8 @@ impl DoggyDnsHandler {
         let resp_bytes = if self.xdp_enabled {
             serialize_for_xdp(request, |probe| {
                 let b = MessageResponseBuilder::from_message_request(request);
-                b.build(metadata, rotated(answers, offset), &[], &[], &[])
+                let rotated_answers = rotated(answers, tail_start, offset);
+                b.build(metadata, rotated_answers, &[], &[], &[])
                     .destructive_emit(probe)
                     .is_ok()
             })
@@ -156,7 +199,8 @@ impl DoggyDnsHandler {
         };
 
         let send_builder = MessageResponseBuilder::from_message_request(request);
-        let response = send_builder.build(metadata, rotated(answers, offset), &[], &[], &[]);
+        let rotated_answers = rotated(answers, tail_start, offset);
+        let response = send_builder.build(metadata, rotated_answers, &[], &[], &[]);
 
         match response_handle.send_response(response).await {
             Ok(info) => {
@@ -620,11 +664,6 @@ fn answer_records(lookup: AuthLookup) -> AnswerRecords {
         AuthLookup::Resolved(lookup) => AnswerRecords::Resolved(lookup),
         lookup => AnswerRecords::Owned(lookup.iter().cloned().collect()),
     }
-}
-
-/// The answer records in rotated order, starting at `offset`.
-fn rotated(records: &[Record], offset: usize) -> impl Iterator<Item = &Record> {
-    records[offset..].iter().chain(records[..offset].iter())
 }
 
 /// Extract the minimum TTL from a slice of DNS records.
