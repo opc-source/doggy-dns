@@ -80,7 +80,7 @@ kind = "native"
 enabled = true
 cache_size = 4096         # default 4096
 min_ttl = 10              # seconds, default 10
-max_ttl = 300             # seconds, default 300
+max_ttl = 300             # seconds, default 300; also caps the negative (NXDOMAIN/NODATA) cache
 
 [[plugins]]
 kind = "forward"
@@ -88,7 +88,7 @@ enabled = true
 upstream = ["8.8.8.8:53", "1.1.1.1:53"]   # IP or IP:port; port defaults to 53
 cache_size = 1024
 min_ttl = 30
-max_ttl = 600
+max_ttl = 600             # also caps the negative cache entry TTL and the emitted SOA's TTL
 
 # Optional: hot-reload config from Nacos config service
 [remote_config]

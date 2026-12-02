@@ -14,14 +14,15 @@
 
 use async_trait::async_trait;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
-use hickory_server::net::NetError;
 use hickory_server::net::xfer::Protocol;
+use hickory_server::net::{DnsError, NetError, NoRecords};
 use hickory_server::server::{Request, RequestInfo, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::{
-    AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, MessageResponse, ZoneHandler,
-    ZoneType,
+    AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, MessageResponse,
+    ZoneHandler, ZoneType,
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
@@ -204,4 +205,33 @@ impl ZoneHandler for MockZoneHandler {
     ) -> LookupControlFlow<AuthLookup> {
         LookupControlFlow::Skip
     }
+}
+
+/// An external handler that breaks with a clamped upstream negative, the way
+/// `forward` does after carrying the SOA out of the resolver. The `response_code`
+/// picks the verdict the negative reports (NXDomain or NoError for NODATA).
+pub fn external_negative_soa(response_code: ResponseCode) -> MockZoneHandler {
+    MockZoneHandler::new(ZoneType::External, ".", move |_, _, _, _| {
+        let soa = Record::from_rdata(
+            Name::from_str("test.").unwrap(),
+            60,
+            SOA::new(
+                Name::from_str("test.").unwrap(),
+                Name::from_str("admin.test.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            ),
+        );
+        // `NoRecords` is `#[non_exhaustive]`: build through the constructor and
+        // the public fields, not a struct literal.
+        let mut no_records = NoRecords::new(Query::new(), response_code);
+        no_records.soa = Some(Box::new(soa));
+        no_records.negative_ttl = Some(60);
+        LookupControlFlow::Break(Err(LookupError::NetError(NetError::Dns(
+            DnsError::NoRecordsFound(no_records),
+        ))))
+    })
 }

@@ -1,7 +1,8 @@
-use hickory_proto::rr::{LowerName, Record, RecordType};
+use hickory_proto::rr::{LowerName, RData, Record, RecordType};
+use hickory_server::net::{DnsError, NetError};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{
-    AuthLookup, LookupControlFlow, LookupOptions, ZoneHandler, ZoneType,
+    AuthLookup, LookupControlFlow, LookupError, LookupOptions, ZoneHandler, ZoneType,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -16,7 +17,9 @@ pub struct ResolveResult {
     pub handler_name: Option<Arc<str>>,
     /// Whether the responding handler owns its zone (AA flag).
     pub authoritative: bool,
-    /// Apex SOA to attach to negative answers for downstream caching.
+    /// The SOA to attach to a negative answer for downstream caching: an
+    /// authoritative handler's zone apex, or the upstream's clamped copy that
+    /// a forwarder carried out.
     pub soa: Option<Arc<Record>>,
 }
 
@@ -152,19 +155,32 @@ impl AuthorityChain {
     }
 }
 
-/// The apex SOA to attach to an authoritative negative answer.
+/// The SOA to attach to a negative answer: the external handler's carried one
+/// (already clamped by the authority) or the authoritative handler's apex record.
 async fn negative_soa(
     entry: &NamedHandler,
     authoritative: bool,
     result: &LookupControlFlow<AuthLookup>,
     request_info: Option<&RequestInfo<'_>>,
 ) -> Option<Arc<Record>> {
-    if !authoritative
-        || !matches!(
-            result,
-            LookupControlFlow::Continue(Err(_)) | LookupControlFlow::Break(Err(_))
-        )
-    {
+    let error = match result {
+        LookupControlFlow::Continue(Err(error)) | LookupControlFlow::Break(Err(error)) => error,
+        _ => return None,
+    };
+
+    if !authoritative {
+        // An external negative brings its own SOA (already clamped by the
+        // authority); an apex lookup would name a zone nobody owns here.
+        // A SERVFAIL-family error is not a NoRecordsFound and carries nothing.
+        if let LookupError::NetError(NetError::Dns(DnsError::NoRecordsFound(no_records))) = error {
+            return no_records.soa.as_ref().map(|soa| {
+                Arc::new(Record::from_rdata(
+                    soa.name.clone(),
+                    soa.ttl,
+                    RData::SOA(soa.data.clone()),
+                ))
+            });
+        }
         return None;
     }
 

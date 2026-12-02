@@ -1,11 +1,15 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
-use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, rdata::A};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{
+    LowerName, Name, RData, Record, RecordType,
+    rdata::{A, SOA},
+};
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_server::net::{DnsError, NetError};
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions, ZoneHandler};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
@@ -50,9 +54,12 @@ async fn forward_resolves_known_domain() {
     }
 }
 
-/// Spawn a UDP DNS server that answers every query with `rcode` and,
-/// optionally, a single A record.
-async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) -> SocketAddr {
+/// Spawn a UDP DNS server that answers every query with `rcode`, with
+/// `decorate` applied to the response before encoding.
+async fn spawn_mock_dns_with(
+    rcode: ResponseCode,
+    decorate: impl Fn(&mut Message, &Query) + Send + 'static,
+) -> SocketAddr {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("failed to bind mock DNS socket");
@@ -64,9 +71,8 @@ async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) ->
             let Ok((n, src)) = socket.recv_from(&mut buf).await else {
                 break;
             };
-            let request = match Message::from_vec(&buf[..n]) {
-                Ok(request) => request,
-                Err(_) => continue,
+            let Ok(request) = Message::from_vec(&buf[..n]) else {
+                continue;
             };
             let Some(query) = request.queries.first().cloned() else {
                 continue;
@@ -77,14 +83,8 @@ async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) ->
             response.metadata.recursion_desired = request.metadata.recursion_desired;
             response.metadata.recursion_available = true;
             response.metadata.response_code = rcode;
-            response.add_query(query.clone());
-            if let Some((ip, ttl)) = answer {
-                response.add_answer(Record::from_rdata(
-                    query.name().clone(),
-                    ttl,
-                    RData::A(A(ip)),
-                ));
-            }
+            decorate(&mut response, &query);
+            response.add_query(query);
 
             let bytes = response.to_vec().expect("failed to encode mock response");
             let _ = socket.send_to(&bytes, src).await;
@@ -92,6 +92,21 @@ async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) ->
     });
 
     addr
+}
+
+/// Spawn a UDP DNS server that answers every query with `rcode` and,
+/// optionally, a single A record.
+async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) -> SocketAddr {
+    spawn_mock_dns_with(rcode, move |response, query| {
+        if let Some((ip, ttl)) = answer {
+            response.add_answer(Record::from_rdata(
+                query.name().clone(),
+                ttl,
+                RData::A(A(ip)),
+            ));
+        }
+    })
+    .await
 }
 
 async fn forward_to(upstream: SocketAddr) -> ForwardAuthority {
@@ -219,8 +234,11 @@ async fn forward_transport_failure_is_a_provisional_servfail() {
     let options = builder.options_mut();
     options.timeout = Duration::from_millis(250);
     options.attempts = 1;
-    let authority =
-        ForwardAuthority::from_resolver(builder.build().expect("failed to build test resolver"), 1);
+    let authority = ForwardAuthority::from_resolver(
+        builder.build().expect("failed to build test resolver"),
+        1,
+        Duration::from_secs(60),
+    );
 
     let name = LowerName::from(Name::from_str("unreachable.test.").unwrap());
     let result = authority
@@ -268,4 +286,77 @@ async fn forward_forwards_names_with_underscore_labels() {
         answers, 1,
         "an underscore label must be forwarded, not failed locally"
     );
+}
+
+/// Spawn a UDP DNS server that answers every query with `rcode` and an
+/// authoritative-section SOA (owner `zone`, record TTL `soa_ttl`, RDATA
+/// MINIMUM `soa_minimum`).
+async fn spawn_mock_dns_soa(
+    rcode: ResponseCode,
+    zone: &str,
+    soa_ttl: u32,
+    soa_minimum: u32,
+) -> SocketAddr {
+    let zone_name = Name::from_str(zone).expect("valid mock zone");
+    spawn_mock_dns_with(rcode, move |response, _| {
+        response.metadata.authoritative = true;
+        response.add_authority(Record::from_rdata(
+            zone_name.clone(),
+            soa_ttl,
+            RData::SOA(SOA::new(
+                zone_name.clone(),
+                Name::from_str("admin.test.").expect("valid admin name"),
+                1,
+                3600,
+                600,
+                86400,
+                soa_minimum,
+            )),
+        ));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn forward_negative_soa_is_carried_out_clamped() {
+    // Upstream says "negative for an hour"; forward_to caps the plugin at 60s.
+    let upstream = spawn_mock_dns_soa(ResponseCode::NXDomain, "test.", 3600, 3600).await;
+    let authority = forward_to(upstream).await;
+
+    let name = LowerName::from(Name::from_str("missing.test.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::A, None, LookupOptions::default())
+        .await;
+
+    let LookupControlFlow::Break(Err(LookupError::NetError(NetError::Dns(
+        DnsError::NoRecordsFound(no_records),
+    )))) = result
+    else {
+        panic!("a negative answer with an upstream SOA must carry it out: {result}");
+    };
+    assert_eq!(no_records.response_code, ResponseCode::NXDomain);
+    assert_eq!(no_records.negative_ttl, Some(60));
+    let soa = no_records.soa.expect("SOA must ride along");
+    assert_eq!(soa.ttl, 60, "record TTL must be clamped to max_ttl");
+    assert_eq!(soa.data.minimum, 60, "RDATA MINIMUM must be clamped too");
+}
+
+#[tokio::test]
+async fn forward_nodata_soa_is_clamped_the_same_way() {
+    let upstream = spawn_mock_dns_soa(ResponseCode::NoError, "test.", 3600, 3600).await;
+    let authority = forward_to(upstream).await;
+
+    let name = LowerName::from(Name::from_str("no-data.test.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::AAAA, None, LookupOptions::default())
+        .await;
+
+    let LookupControlFlow::Break(Err(LookupError::NetError(NetError::Dns(
+        DnsError::NoRecordsFound(no_records),
+    )))) = result
+    else {
+        panic!("NODATA with an upstream SOA must carry it out: {result}");
+    };
+    assert_eq!(no_records.response_code, ResponseCode::NoError);
+    assert_eq!(no_records.negative_ttl, Some(60));
 }

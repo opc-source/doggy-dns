@@ -6,7 +6,7 @@ use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_server::net::{DnsError, NetError};
+use hickory_server::net::{DnsError, NetError, NoRecords};
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
     AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler, ZoneType,
@@ -19,6 +19,7 @@ pub struct ForwardAuthority {
     resolver: Resolver<TokioRuntimeProvider>,
     origin: LowerName,
     upstream_count: usize,
+    max_ttl: Duration,
 }
 
 impl ForwardAuthority {
@@ -50,23 +51,31 @@ impl ForwardAuthority {
         opts.cache_size = cache_size;
         opts.positive_min_ttl = Some(min_ttl);
         opts.positive_max_ttl = Some(max_ttl);
+        opts.negative_max_ttl = Some(max_ttl);
 
         let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(opts)
             .build()?;
 
-        Ok(Self::from_resolver(resolver, upstream_count))
+        Ok(Self::from_resolver(resolver, upstream_count, max_ttl))
     }
 
     /// Build from a caller-supplied resolver.
     ///
     /// `new` builds one around the configured upstreams; this is the seam for
     /// tests that need specific resolver options such as a short timeout.
-    pub fn from_resolver(resolver: Resolver<TokioRuntimeProvider>, upstream_count: usize) -> Self {
+    /// `max_ttl` is the ceiling the plugin applies to an upstream negative SOA
+    /// it carries out, so the seam also has to know the configured window.
+    pub fn from_resolver(
+        resolver: Resolver<TokioRuntimeProvider>,
+        upstream_count: usize,
+        max_ttl: Duration,
+    ) -> Self {
         Self {
             resolver,
             origin: LowerName::from(Name::root()),
             upstream_count,
+            max_ttl,
         }
     }
 }
@@ -79,6 +88,21 @@ impl crate::CachePurge for ForwardAuthority {
     fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
         crate::cache_purge::clear_resolver_name(&self.resolver, name, record_types);
     }
+}
+
+/// Clamp an upstream negative so the emitted SOA cannot outlive our own
+/// `max_ttl`: both the record TTL and the RDATA MINIMUM are capped, so even
+/// a client that reads only the MINIMUM field gets our window, not the
+/// zone's. `negative_ttl` is already the resolver's remaining time on a
+/// cache hit, so this clamps fresh and decayed values alike.
+fn clamp_negative_soa(no_records: &mut NoRecords, max_ttl: Duration) {
+    let cap = max_ttl.as_secs().min(u64::from(u32::MAX)) as u32;
+    let ttl = no_records.negative_ttl.unwrap_or(cap).min(cap);
+    if let Some(soa) = no_records.soa.as_mut() {
+        soa.ttl = ttl;
+        soa.data.minimum = soa.data.minimum.min(ttl);
+    }
+    no_records.negative_ttl = Some(ttl);
 }
 
 /// Map a resolver failure to the DNS result it represents.
@@ -183,6 +207,16 @@ impl ZoneHandler for ForwardAuthority {
                         "upstream forward lookup failed"
                     );
                 }
+                // Only SOA-bearing negatives change variant; all others keep the flat mapping.
+                let lookup_error = match e {
+                    NetError::Dns(DnsError::NoRecordsFound(mut no_records))
+                        if no_records.soa.is_some() =>
+                    {
+                        clamp_negative_soa(&mut no_records, self.max_ttl);
+                        LookupError::NetError(NetError::Dns(DnsError::NoRecordsFound(no_records)))
+                    }
+                    _ => lookup_error,
+                };
                 // A SERVFAIL is a failed backend, not a verdict: leave it
                 // provisional so a later authority can still answer. Every
                 // other upstream response code is final.
