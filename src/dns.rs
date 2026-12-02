@@ -7,8 +7,9 @@
 
 use anyhow::{Context, Result};
 use doggy_dns_core::config::DoggyDnsConfig;
-use doggy_dns_core::handler::DoggyDnsHandler;
+use doggy_dns_core::handler::{DoggyDnsHandler, SharedHandler};
 use doggy_dns_core::server::build_server;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -52,7 +53,7 @@ pub(crate) fn build_runtime(config: &DoggyDnsConfig) -> Result<tokio::runtime::R
 pub(crate) async fn start_server(
     dns_handle: &tokio::runtime::Handle,
     config: DoggyDnsConfig,
-    handler: DoggyDnsHandler,
+    handler: Arc<DoggyDnsHandler>,
 ) -> Result<ServerHandle> {
     let (started_tx, started_rx) = oneshot::channel::<Result<()>>();
     let (done_tx, done_rx) = mpsc::channel::<Result<()>>(1);
@@ -74,12 +75,12 @@ pub(crate) async fn start_server(
 
 async fn serve(
     config: DoggyDnsConfig,
-    handler: DoggyDnsHandler,
+    handler: Arc<DoggyDnsHandler>,
     started: oneshot::Sender<Result<()>>,
     done: mpsc::Sender<Result<()>>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut server = match build_server(&config, handler).await {
+    let mut server = match build_server(&config, SharedHandler::new(handler)).await {
         Ok(server) => server,
         Err(error) => {
             let _ = started.send(Err(error));

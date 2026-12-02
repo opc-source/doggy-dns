@@ -3,10 +3,15 @@
 mod common;
 
 use chrono::Utc;
-use common::{FakeLogs, forward_plugins, test_live, test_state, test_state_with_logs};
-use doggy_dns_control::server::{DoggyMcpServer, LogLevelArgs};
+use common::{
+    FakeCaches, FakeLogs, forward_plugins, test_live, test_state, test_state_with_caches,
+    test_state_with_logs,
+};
+use doggy_dns_control::server::{DoggyMcpServer, FlushCacheArgs, FlushStrategy, LogLevelArgs};
 use doggy_dns_control::state::McpState;
-use doggy_dns_control::{LogLevelAdmin, LogLevelState};
+use doggy_dns_control::{
+    CacheAdmin, CacheAdminError, CacheFlushOutcome, LogLevelAdmin, LogLevelState,
+};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::ErrorCode;
 use std::sync::Arc;
@@ -80,6 +85,7 @@ password = "hunter2"
         Vec::new(),
         raw,
         FakeLogs::new("info"),
+        FakeCaches::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), test_live());
     let result = server.get_config().await.unwrap();
@@ -105,6 +111,7 @@ async fn get_config_returns_parse_error_for_malformed_content() {
         Vec::new(),
         "this is = = not valid toml",
         FakeLogs::new("info"),
+        FakeCaches::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), test_live());
     let result = server.get_config().await.unwrap();
@@ -119,7 +126,7 @@ async fn tools_declare_annotations() {
         test_live(),
     );
     let tools = server.tool_declarations();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
 
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert!(names.contains(&"get_status"));
@@ -127,12 +134,14 @@ async fn tools_declare_annotations() {
     assert!(names.contains(&"get_config"));
     assert!(names.contains(&"get_runtime_status"));
     assert!(names.contains(&"set_log_level"));
+    assert!(names.contains(&"flush_cache"));
 
     for tool in &tools {
         let annotations = tool.annotations.as_ref().unwrap();
+        let mutating = matches!(tool.name.as_ref(), "set_log_level" | "flush_cache");
         assert_eq!(
             annotations.read_only_hint,
-            Some(tool.name.as_ref() != "set_log_level"),
+            Some(!mutating),
             "unexpected read_only_hint on {}",
             tool.name
         );
@@ -258,4 +267,240 @@ async fn set_log_level_errors_when_no_output_is_enabled() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+}
+
+fn flush_args(
+    names: Option<&[&str]>,
+    all: bool,
+    record_types: Option<&[&str]>,
+    strategy: FlushStrategy,
+) -> Parameters<FlushCacheArgs> {
+    Parameters(FlushCacheArgs {
+        names: names.map(|v| v.iter().map(|s| s.to_string()).collect()),
+        all,
+        record_types: record_types.map(|v| v.iter().map(|s| s.to_string()).collect()),
+        strategy,
+    })
+}
+
+fn server_with_caches(caches: Arc<dyn CacheAdmin>) -> DoggyMcpServer {
+    DoggyMcpServer::new(
+        Arc::new(test_state_with_caches(
+            forward_plugins(),
+            CONFIG_TEXT,
+            caches,
+        )),
+        test_live(),
+    )
+}
+
+#[tokio::test]
+async fn flush_cache_clear_uses_default_types() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let json = first_text_json(
+        &server
+            .flush_cache(flush_args(
+                Some(&["a.example.com"]),
+                false,
+                None,
+                FlushStrategy::Clear,
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["strategy"], "clear");
+    assert_eq!(json["record_types"], serde_json::json!(["A", "AAAA"]));
+    assert_eq!(json["xdp"]["entries_removed"], 0);
+    assert_eq!(json["resolvers"], serde_json::json!(["fake"]));
+    assert_eq!(json["refreshed"], serde_json::json!([]));
+
+    let calls = caches.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].names, vec!["a.example.com".to_string()]);
+    assert_eq!(calls[0].strategy, FlushStrategy::Clear);
+}
+
+#[tokio::test]
+async fn flush_cache_refresh_echoes_per_type_results() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let json = first_text_json(
+        &server
+            .flush_cache(flush_args(
+                Some(&["a.example.com"]),
+                false,
+                Some(&["A", "AAAA"]),
+                FlushStrategy::Refresh,
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["strategy"], "refresh");
+    assert_eq!(json["record_types"], serde_json::json!(["A", "AAAA"]));
+    // Refresh deletes nothing, so the XDP counter is absent, not zero.
+    assert!(json["xdp"].is_null());
+    assert_eq!(json["refreshed"].as_array().unwrap().len(), 2);
+    assert_eq!(json["refreshed"][0]["record_type"], "A");
+    assert_eq!(json["refreshed"][1]["record_type"], "AAAA");
+    assert_eq!(json["refreshed"][0]["status"], "NOERROR");
+    assert_eq!(json["refreshed"][0]["answers"], 1);
+    assert_eq!(
+        json["refreshed"][0]["records"],
+        serde_json::json!([{
+            "name": "a.example.com",
+            "record_type": "A",
+            "ttl": 30,
+            "data": "192.0.2.9",
+        }])
+    );
+}
+
+#[tokio::test]
+async fn flush_cache_all_routes_to_flush_all() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let json = first_text_json(
+        &server
+            .flush_cache(flush_args(None, true, None, FlushStrategy::Clear))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["record_types"], serde_json::json!([]));
+    assert_eq!(*caches.all_calls.lock().unwrap(), 1);
+    assert!(caches.calls.lock().unwrap().is_empty());
+}
+
+/// A rejected call answers invalid params and reaches neither admin entry point.
+async fn assert_rejected(
+    server: &DoggyMcpServer,
+    caches: &FakeCaches,
+    args: Parameters<FlushCacheArgs>,
+) {
+    let error = server.flush_cache(args).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert!(caches.calls.lock().unwrap().is_empty());
+    assert_eq!(*caches.all_calls.lock().unwrap(), 0);
+}
+
+// One test per rejection rule, so a failure names the rule that broke.
+
+#[tokio::test]
+async fn flush_cache_rejects_names_together_with_all() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    assert_rejected(
+        &server,
+        &caches,
+        flush_args(Some(&["a.example.com"]), true, None, FlushStrategy::Clear),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn flush_cache_rejects_neither_names_nor_all() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    assert_rejected(
+        &server,
+        &caches,
+        flush_args(None, false, None, FlushStrategy::Clear),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn flush_cache_rejects_refresh_with_all() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    assert_rejected(
+        &server,
+        &caches,
+        flush_args(None, true, None, FlushStrategy::Refresh),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn flush_cache_rejects_record_types_with_all() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    assert_rejected(
+        &server,
+        &caches,
+        flush_args(None, true, Some(&["A"]), FlushStrategy::Clear),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn flush_cache_rejects_empty_names() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    assert_rejected(
+        &server,
+        &caches,
+        flush_args(Some(&[]), false, None, FlushStrategy::Clear),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn flush_cache_rejects_empty_record_types() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    assert_rejected(
+        &server,
+        &caches,
+        flush_args(
+            Some(&["a.example.com"]),
+            false,
+            Some(&[]),
+            FlushStrategy::Clear,
+        ),
+    )
+    .await;
+}
+
+/// A cache admin that refuses both entry points, one per error variant.
+struct RejectingCaches;
+
+#[async_trait::async_trait]
+impl CacheAdmin for RejectingCaches {
+    async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError> {
+        Err(CacheAdminError::Internal(
+            "no cache layer is configured".to_string(),
+        ))
+    }
+
+    async fn flush_names(
+        &self,
+        _names: &[String],
+        _record_types: &[String],
+        _strategy: FlushStrategy,
+    ) -> Result<CacheFlushOutcome, CacheAdminError> {
+        Err(CacheAdminError::Invalid("invalid name `?`".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn flush_cache_maps_adapter_errors() {
+    let server = server_with_caches(Arc::new(RejectingCaches));
+
+    let error = server
+        .flush_cache(flush_args(None, true, None, FlushStrategy::Clear))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+
+    let error = server
+        .flush_cache(flush_args(
+            Some(&["a.example.com"]),
+            false,
+            None,
+            FlushStrategy::Clear,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
 }

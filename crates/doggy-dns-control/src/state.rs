@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use doggy_dns_basic::DoggyDnsConfig;
 
-use crate::{ConfigSnapshot, LogLevelAdmin, PluginSnapshot};
+use crate::{CacheAdmin, ConfigSnapshot, LogLevelAdmin, PluginSnapshot};
 
 /// Snapshot of a doggy-dns instance's startup state, plus the live log-filter
-/// control the `set_log_level` tool operates on.
+/// control the `set_log_level` tool operates on and the cache purge the
+/// `flush_cache` tool calls.
 #[derive(Clone)]
 pub struct McpState {
     pub instance_id: String,
@@ -19,6 +20,7 @@ pub struct McpState {
     pub plugins: Vec<PluginSnapshot>,
     pub config: ConfigSnapshot,
     pub log_control: Arc<dyn LogLevelAdmin>,
+    pub cache_control: Arc<dyn CacheAdmin>,
 }
 
 impl McpState {
@@ -45,6 +47,7 @@ impl McpState {
         plugins: Vec<PluginSnapshot>,
         config_content: &str,
         log_control: Arc<dyn LogLevelAdmin>,
+        cache_control: Arc<dyn CacheAdmin>,
     ) -> Self {
         let instance_id = format!("{host}-{pid}");
         let config = ConfigSnapshot::capture(config_content);
@@ -59,6 +62,7 @@ impl McpState {
             plugins,
             config,
             log_control,
+            cache_control,
         }
     }
 }

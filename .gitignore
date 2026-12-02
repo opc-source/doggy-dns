@@ -24,3 +24,6 @@ __pycache__/
 # Local A/B benchmark output (scripts/perf_ab.py)
 /perf-results/
 /dist/
+
+# Local scratch (SDD ledgers, build/debug logs)
+/.superpowers/

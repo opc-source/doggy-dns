@@ -28,6 +28,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+doggy-dns-core = { path = "../doggy-dns-core" }
 
 [[bench]]
 name = "xdp_component_bench"

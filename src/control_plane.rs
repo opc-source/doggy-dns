@@ -1,5 +1,6 @@
 //! Control plane wiring: the live signals it reports and the listener itself.
 
+use doggy_dns_control::cache_control::CacheAdmin;
 use doggy_dns_control::live::LiveState;
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_core::config::DoggyDnsConfig;
@@ -29,6 +30,7 @@ pub(crate) fn start_control_plane(
     config_content: &str,
     live: Arc<LiveState>,
     log_level: LogLevelHandle,
+    cache_admin: Arc<dyn CacheAdmin>,
 ) -> Option<doggy_dns_control::ControlPlaneHandle> {
     if !config.control.enabled {
         return None;
@@ -46,6 +48,7 @@ pub(crate) fn start_control_plane(
         doggy_dns_control::snapshots_from(&config.plugins),
         config_content,
         Arc::new(ObservabilityLogs(log_level)),
+        cache_admin,
     ));
 
     let control_config = config.control.clone();

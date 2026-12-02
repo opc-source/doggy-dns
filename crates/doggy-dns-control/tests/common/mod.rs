@@ -8,7 +8,11 @@
 //! list and the registered live signal are what every target reports.
 
 use chrono::Utc;
+use doggy_dns_control::cache_control::{
+    AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
+};
 use doggy_dns_control::live::LiveState;
+use doggy_dns_control::server::FlushStrategy;
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{LogLevelAdmin, LogLevelState, PluginSnapshot};
 use std::sync::{Arc, Mutex};
@@ -34,6 +38,27 @@ pub fn test_state_with_logs(
         plugins,
         config_text,
         log_control,
+        FakeCaches::new(),
+    )
+}
+
+/// Like [`test_state`], with the cache admin the fixture reports.
+pub fn test_state_with_caches(
+    plugins: Vec<PluginSnapshot>,
+    config_text: &str,
+    cache_control: Arc<dyn CacheAdmin>,
+) -> McpState {
+    McpState::from_parts(
+        "dns-node-1".into(),
+        4242,
+        "0.1.0".into(),
+        Utc::now(),
+        "0.0.0.0:15353".into(),
+        vec!["udp".into(), "tcp".into()],
+        plugins,
+        config_text,
+        FakeLogs::new("info"),
+        cache_control,
     )
 }
 
@@ -76,6 +101,87 @@ impl LogLevelAdmin for FakeLogs {
     fn reset(&self) -> Result<LogLevelState, String> {
         *self.directives.lock().unwrap() = self.baseline.clone();
         Ok(self.state())
+    }
+}
+
+/// One recorded `flush_names` call.
+#[derive(Clone, Debug)]
+pub struct CacheCall {
+    pub names: Vec<String>,
+    pub record_types: Vec<String>,
+    pub strategy: FlushStrategy,
+}
+
+/// A cache admin that records calls and reports a fixed per-layer outcome, so
+/// the tools' wiring can be tested without an XDP map or a resolver.
+pub struct FakeCaches {
+    pub calls: Mutex<Vec<CacheCall>>,
+    pub all_calls: Mutex<u32>,
+}
+
+impl FakeCaches {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            all_calls: Mutex::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CacheAdmin for FakeCaches {
+    async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError> {
+        *self.all_calls.lock().unwrap() += 1;
+        Ok(CacheFlushOutcome {
+            strategy: FlushStrategy::Clear,
+            record_types: Vec::new(),
+            xdp_entries_removed: Some(0),
+            resolvers_flushed: vec!["fake".to_string()],
+            refreshed: Vec::new(),
+        })
+    }
+
+    async fn flush_names(
+        &self,
+        names: &[String],
+        record_types: &[String],
+        strategy: FlushStrategy,
+    ) -> Result<CacheFlushOutcome, CacheAdminError> {
+        self.calls.lock().unwrap().push(CacheCall {
+            names: names.to_vec(),
+            record_types: record_types.to_vec(),
+            strategy,
+        });
+        let refreshed = if strategy == FlushStrategy::Refresh {
+            names
+                .iter()
+                .flat_map(|name| {
+                    record_types.iter().map(move |rtype| RefreshedName {
+                        name: name.clone(),
+                        record_type: rtype.clone(),
+                        status: "NOERROR".to_string(),
+                        answers: 1,
+                        records: vec![AnswerRecord {
+                            name: name.clone(),
+                            record_type: rtype.clone(),
+                            ttl: 30,
+                            data: "192.0.2.9".to_string(),
+                        }],
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(CacheFlushOutcome {
+            strategy,
+            record_types: record_types.to_vec(),
+            // A refresh resolves through the handler instead of deleting
+            // entries, so the contract reports no XDP count for it.
+            xdp_entries_removed: (strategy == FlushStrategy::Clear).then_some(0),
+            resolvers_flushed: vec!["fake".to_string()],
+            refreshed,
+        })
     }
 }
 

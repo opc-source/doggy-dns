@@ -1,0 +1,64 @@
+//! Response-cache purge contract behind the MCP `flush_cache` tool.
+
+use async_trait::async_trait;
+use serde::Serialize;
+
+use crate::server::FlushStrategy;
+
+/// Record types a flush touches when the caller names none.
+pub const DEFAULT_FLUSH_RECORD_TYPES: [&str; 2] = ["A", "AAAA"];
+
+/// One answer record from a refresh resolution.
+#[derive(Debug, Clone, Serialize)]
+pub struct AnswerRecord {
+    /// Record owner, FQDN-normalized.
+    pub name: String,
+    pub record_type: String,
+    pub ttl: u32,
+    /// RDATA in its textual form (an address, a target name, ...).
+    pub data: String,
+}
+
+/// One refreshed `(name, type)` pair and what its resolution produced.
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshedName {
+    pub name: String,
+    pub record_type: String,
+    /// `NOERROR`, `NODATA` (NOERROR with no answers), `NXDOMAIN`, `SERVFAIL`,
+    /// or another RFC mnemonic.
+    pub status: String,
+    pub answers: u16,
+    pub records: Vec<AnswerRecord>,
+}
+
+/// Per-layer result of one flush call.
+#[derive(Debug, Serialize)]
+pub struct CacheFlushOutcome {
+    pub strategy: FlushStrategy,
+    pub record_types: Vec<String>,
+    /// `None` when the XDP layer did not run (disabled, or refresh strategy);
+    /// otherwise the deletion count, which may be 0.
+    pub xdp_entries_removed: Option<u64>,
+    pub resolvers_flushed: Vec<String>,
+    pub refreshed: Vec<RefreshedName>,
+}
+
+#[derive(Debug)]
+pub enum CacheAdminError {
+    Invalid(String),
+    Internal(String),
+}
+
+/// What the MCP `flush_cache` tool calls into: one implementation per process,
+/// joining the XDP map, the authority caches and the in-process resolver.
+#[async_trait]
+pub trait CacheAdmin: Send + Sync {
+    async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError>;
+
+    async fn flush_names(
+        &self,
+        names: &[String],
+        record_types: &[String],
+        strategy: FlushStrategy,
+    ) -> Result<CacheFlushOutcome, CacheAdminError>;
+}

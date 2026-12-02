@@ -22,6 +22,10 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # The coverage run uses tarpaulin's LLVM backend, which needs
+          # llvm-profdata/llvm-cov from this component.
+          components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
 

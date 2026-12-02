@@ -38,6 +38,16 @@ impl NativeAuthority {
     }
 }
 
+impl crate::CachePurge for NativeAuthority {
+    fn clear_all(&self) {
+        self.resolver.clear_cache();
+    }
+
+    fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
+        crate::cache_purge::clear_resolver_name(&self.resolver, name, record_types);
+    }
+}
+
 #[async_trait]
 impl ZoneHandler for NativeAuthority {
     fn zone_type(&self) -> ZoneType {

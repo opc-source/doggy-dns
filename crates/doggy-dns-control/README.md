@@ -1,25 +1,26 @@
 # doggy-dns-control
 
 Node-side service control plane for doggy-dns: one HTTP listener exposing the
-MCP (Model Context Protocol) endpoint — introspection tools plus one runtime
-control — and plain health probes backed by live runtime signals.
+MCP (Model Context Protocol) endpoint — introspection tools plus two runtime
+controls — and plain health probes backed by live runtime signals.
 
 ## Overview
 
 This crate provides the control plane listener. The MCP protocol side serves
-tools over Streamable HTTP; all but `set_log_level` are read-only. The health
-endpoints report live runtime signals sampled at request time. It is designed
-for integration with the doggy-dns-console project and other AI-powered
-management tools, and as a Kubernetes probe target.
+tools over Streamable HTTP; all but `set_log_level` and `flush_cache` are
+read-only. The health endpoints report live runtime signals sampled at request
+time. It is designed for integration with the doggy-dns-console project and
+other AI-powered management tools, and as a Kubernetes probe target.
 
 **Key properties:**
 
 - **Disabled by default** — set `[control].enabled = true` to activate.
 - **Endpoint selection** — `control.endpoints` decides which routes exist
   (`mcp`, `healthz`, `readyz`); everything else 404s.
-- **One runtime control** — `set_log_level` retargets the log filters
-  (`readOnlyHint = false`, non-destructive, idempotent); the other four tools
-  are read-only, and the current filters ride along in `get_runtime_status`.
+- **Two runtime controls** — `set_log_level` retargets the log filters
+  (`readOnlyHint = false`, non-destructive, idempotent), and `flush_cache`
+  purges the DNS response caches (same annotations). The other four tools are
+  read-only, and the current filters ride along in `get_runtime_status`.
 - **Non-fatal** — if the control plane port is already in use, the DNS server continues running and the bind is retried every 10s until the port frees (see `BIND_RETRY_INTERVAL`). The control port is deliberately *not* in the `SO_REUSEPORT` group the DNS sockets join: two processes answering `/readyz` for one node would look like two instances.
 - **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`) with `"***"`.
 - **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it.
@@ -214,6 +215,71 @@ survive a restart.
 Every filter installed on the OTLP output appends exclusions for the OTel SDK's
 own crates, so the bridge never re-exports the SDK's logs.
 
+### `flush_cache`
+
+Purges the DNS response caches — the XDP kernel map and the `forward`/`native`
+resolver caches. Nacos' naming cache is not a response cache and is untouched.
+
+**Input:** exactly one of `names` and `all`.
+
+```json
+{ "names": ["order-service.nacos.local"], "record_types": ["A", "AAAA"] }
+```
+
+- `names` — the names to purge, or
+- `"all": true` — purge every entry in every layer
+- `record_types` — only with `names`; defaults to `A`, `AAAA`. List any other
+  types you also want (case-sensitive), e.g. `["A", "AAAA", "TXT"]`. Types not
+  listed are not purged: their existing entries stay until their own TTL
+  expires. Use `all` to purge every type.
+- `strategy` — `"clear"` (default) drops entries; `"refresh"` re-resolves them
+  and requires `names`.
+
+Validation rejects `names` together with `all`, neither, an empty `names` or
+`record_types` list, `all` with `record_types`, `refresh` with `all`, and an
+unparsable name or record type — all before any cache is touched. A process
+with no purge layer at all (XDP off and no `forward`/`native` plugin) answers
+`internal_error`. When one layer fails mid-call the others have already run;
+the tool still answers `internal_error` with the collected errors, so a failure
+does not mean nothing was purged.
+
+`clear` removes resolver entries first, then XDP entries: a window miss then
+resolves fresh data instead of refilling XDP from a stale resolver cache. A
+full purge walks the map best-effort while DNS workers may still be writing, so
+stragglers can remain; run it again if needed. `refresh` clears the resolver
+entries for the given names, then resolves every (name, type) through the full
+request pipeline so the XDP entries are overwritten with fresh answers. It
+never deletes an XDP entry, so a failed resolution leaves the old one in place
+until its TTL expires; the outcome is reported per (name, type) as `status`,
+`answers` and the answer `records` in the response.
+A refresh is an ordinary query: it advances the answer-rotation cursor and is
+visible in logs and metrics as a normal query. One call may schedule at most
+1024 resolutions (`names` × `record_types`, after de-duplication); a larger
+request is rejected as invalid params.
+
+**Output:** snake_case, unlike the camelCase bodies of the other tools.
+
+```json
+{"strategy":"clear","record_types":["A","AAAA"],"xdp":{"entries_removed":12},"resolvers":["native","forward[8.8.8.8:53]"],"refreshed":[]}
+```
+
+```json
+{"strategy":"refresh","record_types":["A","AAAA"],"xdp":null,"resolvers":["native"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
+```
+
+`xdp` is `null` when the XDP layer did not run (fast path disabled, or
+`refresh`, which never deletes); otherwise it reports `entries_removed`,
+which may be 0. `record_types` is the effective set, and `all` reports an
+empty list. Per-name purging matches the FNV64 name hash stored in the key, so
+a hash collision could also drop another name's entry
+([xdp.md](../../docs/xdp.md)); such an entry refills on the next query. Input
+names are echoed FQDN-normalized, so `a.example.com` comes back as
+`a.example.com.`. Each `refreshed[]` entry reports the resolution's `status`
+(`NOERROR`, `NODATA` for a NOERROR response without answers, `NXDOMAIN`,
+`SERVFAIL`, or another RFC mnemonic), the `answers` count, and the answer
+`records` as `{name, record_type, ttl, data}` with RDATA in textual form. A
+failed resolution is not a tool error — it is simply what the refresh found.
+
 ## Authentication
 
 When `[control].token` is set, requests to `/mcp` must include:
@@ -235,6 +301,10 @@ The following JSON field names are part of the stable contract and must not be r
 - `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`
 - `GET /readyz` → `signals`
 - `set_log_level` → `stdout`, `otlp`
+- `flush_cache` → `strategy`, `record_types`, `xdp.entries_removed`,
+  `resolvers`, `refreshed[].name`, `refreshed[].record_type`,
+  `refreshed[].status`, `refreshed[].answers`, `refreshed[].records[].name`,
+  `record_type`, `ttl`, `data`
 - `GET /healthz` → `status`
 
 ## Smoke Test
@@ -263,9 +333,10 @@ curl -s http://127.0.0.1:19090/mcp \
 
 ## Mutating Surface
 
-`set_log_level` is the only tool that changes process state, and the only state
-it changes is the in-memory log filter. It declares `readOnlyHint = false`,
-`destructiveHint = false` and `idempotentHint = true`; the other four tools
-declare `readOnlyHint = true`. There are no tools, resources, or prompts that
-modify configuration, clear caches, restart services, or perform any
-destructive action.
+`set_log_level` and `flush_cache` change process state: the first replaces the
+in-memory log filters, the second drops or refills response-cache entries. Both
+declare `readOnlyHint = false`, `destructiveHint = false` and
+`idempotentHint = true`; the other four tools declare `readOnlyHint = true`.
+`flush_cache` does not touch the Nacos naming cache. Neither tool modifies
+configuration on disk, restarts services or performs a destructive action —
+purged entries refill from the next query.

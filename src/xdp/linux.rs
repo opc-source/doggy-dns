@@ -3,25 +3,62 @@
 //! Selected by cfg in `main.rs`; the stub counterpart keeps the same surface
 //! so `async_main` itself stays free of cfg branches.
 
+use crate::cache_admin::XdpCachePurge;
 use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
+use doggy_dns_xdp::cache::{DnsCacheMap, PurgeFilter, name_hash};
 use doggy_dns_xdp::{XdpCacheMiddleware, XdpManager};
-use std::sync::Arc;
+use hickory_server::proto::rr::{Name, RecordType};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// Owns the [`XdpManager`].
+/// Owns the [`XdpManager`] and the control plane's purge handle.
 ///
 /// The manager must stay alive for the server lifetime — dropping it detaches
 /// the XDP program from the interface.
-pub struct Xdp(Option<XdpManager>);
+pub struct Xdp {
+    manager: Option<XdpManager>,
+    purge: Option<Arc<dyn XdpCachePurge>>,
+}
 
 impl Xdp {
     /// Whether the kernel fast path is active.
     pub fn enabled(&self) -> bool {
-        self.0.is_some()
+        self.manager.is_some()
+    }
+
+    /// Hand the control plane its purge handle, once.
+    pub fn take_cache_purge(&mut self) -> Option<Arc<dyn XdpCachePurge>> {
+        self.purge.take()
+    }
+}
+
+/// The second file descriptor on the cache map, so the control plane can delete
+/// entries without borrowing the middleware's handle.
+struct MapPurger(Mutex<DnsCacheMap>);
+
+impl XdpCachePurge for MapPurger {
+    fn purge_names(&self, names: &[Name], record_types: &[RecordType]) -> Result<u64, String> {
+        let filter = PurgeFilter {
+            name_hashes: names.iter().map(name_hash).collect(),
+            qtypes: record_types.iter().map(|&t| u16::from(t)).collect(),
+        };
+        self.0
+            .lock()
+            .map_err(|_| "purge handle poisoned".to_string())?
+            .purge(Some(&filter))
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn purge_all(&self) -> Result<u64, String> {
+        self.0
+            .lock()
+            .map_err(|_| "purge handle poisoned".to_string())?
+            .purge(None)
+            .map_err(|error| format!("{error:#}"))
     }
 }
 
@@ -31,11 +68,29 @@ impl Xdp {
 /// initialization is logged and degrades to running without the fast path.
 pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>) -> Xdp {
     if !config.xdp.enabled {
-        return Xdp(None);
+        return Xdp {
+            manager: None,
+            purge: None,
+        };
     }
     match XdpManager::new(&config.xdp, config.server.port) {
         Ok(mut mgr) => {
             let cache = mgr.take_cache();
+            // A second descriptor on the same BPF map. The middleware keeps the
+            // original, so the kill switch stays available if this fails.
+            let purge = match cache.try_clone() {
+                Ok(handle) => {
+                    Some(Arc::new(MapPurger(Mutex::new(handle))) as Arc<dyn XdpCachePurge>)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to duplicate the XDP cache for control-plane purge; \
+                         flush_cache will not touch XDP"
+                    );
+                    None
+                }
+            };
             let middleware = XdpCacheMiddleware::new(cache, &config.xdp);
             middlewares.push(Arc::new(middleware));
             // Drain kernel-side failure records into tracing. The task is
@@ -48,14 +103,20 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
                 attach_mode = %config.xdp.attach_mode,
                 "XDP fast path enabled"
             );
-            Xdp(Some(mgr))
+            Xdp {
+                manager: Some(mgr),
+                purge,
+            }
         }
         Err(e) => {
             tracing::warn!(
                 error = %format!("{e:#}"),
                 "failed to initialize XDP fast path, continuing without it"
             );
-            Xdp(None)
+            Xdp {
+                manager: None,
+                purge: None,
+            }
         }
     }
 }
@@ -70,7 +131,7 @@ pub fn start_stats(
     metrics: Option<Arc<XdpMetrics>>,
     period: Duration,
 ) -> Option<(watch::Sender<bool>, JoinHandle<()>)> {
-    let manager = xdp.0.as_mut()?;
+    let manager = xdp.manager.as_mut()?;
     // Take the reader even when metrics are off so the state machine matches
     // the original single-shot take.
     let reader = manager.take_stats();

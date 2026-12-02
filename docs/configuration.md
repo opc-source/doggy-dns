@@ -100,7 +100,7 @@ data_id = "doggy-dns.toml"
 
 # Optional: node-side service control plane (one HTTP listener).
 # `endpoints` selects what is exposed: "mcp" (JSON-RPC tools at /mcp, plus
-# the set_log_level runtime control), "healthz" (liveness probe), "readyz"
+# the runtime controls), "healthz" (liveness probe), "readyz"
 # (live runtime signals report).
 [control]
 enabled = true
@@ -197,6 +197,9 @@ when the entry was written until its TTL expires; startup logs one `warn` when
 both settings are on. See [xdp.md](xdp.md#limitations--notes).
 
 ## Nacos subscription
+
+The bundled client (nacos-sdk 0.9.0-beta) requires a Nacos server of at least
+2.3.0.
 
 The authority keeps no instance cache of its own. Every answer is the Nacos client's
 naming cache (`get_all_instances`, `subscribe = true`), which the client's pushes and
@@ -327,13 +330,18 @@ disabled by default. `mcp` nests the JSON-RPC tools at `/mcp` over
 Streamable HTTP — `get_status` (instance identity/uptime), `list_plugins`
 (authority chain), `get_config` (TOML with secrets redacted) and
 `get_runtime_status` (live signals sampled at call time, plus the current log
-filter directives), and `set_log_level`, the one runtime control: it replaces
-or resets the log filter of every enabled output (see
-[observability.md](observability.md#runtime-log-level)); the Bearer token
-guards this endpoint only. `healthz` is a trivial liveness probe
-and `readyz` reports live runtime signals (per-zone Nacos subscribed-name
-count, XDP attach state); both are plain GET, never require auth and
-always answer 200 — `readyz` is a report, not a verdict, so deciding what
+filter directives) — plus two runtime controls. `set_log_level` replaces or
+resets the log filter of every enabled output (see
+[observability.md](observability.md#runtime-log-level)). `flush_cache` purges
+the DNS response caches: pass `names` (optionally `record_types`, default
+`A/AAAA`, case-sensitive) or `all = true`. `strategy = "clear"` (default)
+removes entries resolver-first then XDP; `strategy = "refresh"` (requires
+`names`) re-resolves each (name, type) in process to overwrite the entries.
+Nacos' naming cache is not a response cache and is not touched. The Bearer
+token guards this endpoint only. `healthz` is a
+trivial liveness probe and `readyz` reports live runtime signals (per-zone Nacos
+subscribed-name count, XDP attach state); both are plain GET, never require auth
+and always answer 200 — `readyz` is a report, not a verdict, so deciding what
 counts as "not ready" stays with the operator or doggy-dns-console. Full
 contract: [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md).
 

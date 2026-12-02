@@ -1,0 +1,89 @@
+//! Answer-record rotation for the trailing A/AAAA tail of a response.
+
+use hickory_proto::rr::{Record, RecordType};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Cycles the address records of a multi-record response, one step per rotated response.
+///
+/// A DNS client that takes the first record — which is what most resolvers and every
+/// `getaddrinfo` caller effectively do — otherwise keeps landing on the same instance, because
+/// the authority emits them in registration order.
+/// Only the answer's trailing A/AAAA records rotate: records ahead of them stay put, because a
+/// CNAME at the head of a chain is answer structure, and no other record type carries a set of
+/// interchangeable instances to spread across. Address order is free to move — RFC 4034 §6.3
+/// sorts an RRset canonically before signing — so rotating anything else would only reorder an
+/// authority's output for no benefit.
+/// The cursor is one counter for the whole handler, not one per name: every rotated response
+/// moves it by one, whereas a per-name cursor would need a table that grows with the names seen
+/// and an eviction policy to go with it. Traffic on other names only makes a given name's step
+/// jump further ahead, which spreads no worse.
+/// Rotation returns the start of the trailing address records and an offset into them, so the
+/// emit path replays the records from there without moving or cloning them.
+#[derive(Debug)]
+pub struct AnswerRotation {
+    enabled: bool,
+    cursor: AtomicUsize,
+}
+
+impl AnswerRotation {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    /// Advances the cursor and returns the start of the rotating tail and the offset into it, so
+    /// its first entry walks the instance list. Tails of one record and empty answers are left
+    /// alone; one instance is the common case.
+    pub fn turn(&self, answers: &[Record]) -> (usize, usize) {
+        if !self.enabled {
+            return (0, 0);
+        }
+        let start = rotating_tail(answers);
+        let tail_len = answers.len() - start;
+        if tail_len < 2 {
+            return (start, 0);
+        }
+        (
+            start,
+            self.cursor.fetch_add(1, Ordering::Relaxed) % tail_len,
+        )
+    }
+}
+
+/// Where the rotating tail begins: the last answer and every A/AAAA record before it. The scan
+/// compares record types only, not owner names: a compliant answer holds one address RRset at
+/// the question's final name, so an adjacent same-type run of another owner only appears in
+/// non-compliant upstream data. A and AAAA are separate RRsets whose order carries no meaning
+/// either way (RFC 4034 §6.3), so one RRset can end up split across the wrap point.
+fn rotating_tail(answers: &[Record]) -> usize {
+    let Some(last) = answers.last() else {
+        return 0;
+    };
+    if !is_address(last.record_type()) {
+        return answers.len();
+    }
+    let mut start = answers.len() - 1;
+    while start > 0 && is_address(answers[start - 1].record_type()) {
+        start -= 1;
+    }
+    start
+}
+
+fn is_address(record_type: RecordType) -> bool {
+    matches!(record_type, RecordType::A | RecordType::AAAA)
+}
+
+/// The answer records with the tail starting at `tail_start` rotated to begin at `offset`;
+/// everything ahead of the tail keeps its place.
+pub(super) fn rotated(
+    records: &[Record],
+    tail_start: usize,
+    offset: usize,
+) -> impl Iterator<Item = &Record> {
+    let (head, tail) = records.split_at(tail_start);
+    head.iter()
+        .chain(tail[offset..].iter())
+        .chain(tail[..offset].iter())
+}
