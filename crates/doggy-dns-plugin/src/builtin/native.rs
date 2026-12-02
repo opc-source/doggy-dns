@@ -23,6 +23,7 @@ impl NativeAuthority {
         opts.cache_size = cache_size;
         opts.positive_min_ttl = Some(min_ttl);
         opts.positive_max_ttl = Some(max_ttl);
+        opts.negative_max_ttl = Some(max_ttl);
         let resolver = builder.build()?;
 
         Ok(Self::from_resolver(resolver))

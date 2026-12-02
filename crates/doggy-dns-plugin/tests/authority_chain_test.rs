@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_plugin::authority_chain::AuthorityChain;
-use doggy_dns_testutil::MockZoneHandler;
+use doggy_dns_testutil::{MockZoneHandler, external_negative_soa};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
@@ -432,4 +432,32 @@ async fn negative_answers_fetch_the_apex_soa_only_once() {
         1,
         "second negative must cost only its own answer lookup, not two"
     );
+}
+
+#[tokio::test]
+async fn non_authoritative_negative_surfaces_its_soa() {
+    let chain = AuthorityChain::new(vec![(
+        "forward".to_string(),
+        Arc::new(external_negative_soa(ResponseCode::NXDomain)),
+    )]);
+    let name = LowerName::from(Name::from_str("missing.test.").unwrap());
+    let result = chain.resolve(&name, RecordType::A, None).await;
+
+    let soa = result
+        .soa
+        .expect("the carried SOA must reach the resolve result");
+    assert_eq!(soa.record_type(), RecordType::SOA);
+    assert_eq!(soa.ttl, 60);
+    assert!(
+        !result.authoritative,
+        "an external handler does not own the answer"
+    );
+}
+
+#[tokio::test]
+async fn bare_nxdomain_error_still_carries_no_soa() {
+    let chain = AuthorityChain::new(vec![("forward".to_string(), Arc::new(external_nxdomain()))]);
+    let name = LowerName::from(Name::from_str("missing.test.").unwrap());
+    let result = chain.resolve(&name, RecordType::A, None).await;
+    assert!(result.soa.is_none());
 }

@@ -21,8 +21,9 @@ Part of [README](../README.md).
    - `Skip` -- does not handle this query, try the next handler
    - `Break(Ok(records))` -- final answer, return it
    - `Break(Err(e))` -- final failure; the lookup error maps to `NXDOMAIN`
-     (`ResponseCode::NXDomain`), `NODATA` (`NameExists`), or `SERVFAIL` for
-     anything else
+     (`ResponseCode::NXDomain`, or a carried `NoRecordsFound` with that code),
+     `NODATA` (`NameExists`, or `NoRecordsFound` with `NoError`), or `SERVFAIL`
+     for anything else
    - `Continue` -- provisional: the first one is kept as a fallback while later
      handlers are tried, and returned only if none breaks. External backends use
      `Continue(SERVFAIL)` for a failed lookup, so native → forward fallback
@@ -33,6 +34,10 @@ Part of [README](../README.md).
    (`ZoneType::Primary`) set `AA`, clear `RA`, and carry the zone apex `SOA`
    in negative responses so downstream resolvers can cache them (RFC 2308).
    External handlers (forward/native) clear `AA` and set `RA`.
+   `forward` negatives instead carry the upstream's own SOA copy with its TTL
+   (record and RDATA MINIMUM) clamped to the plugin's `max_ttl`, so downstream
+   negative caching runs on our window; an upstream negative without an SOA
+   emits none, and `native`'s negatives stay `Skip` by design.
 5. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,
@@ -65,9 +70,11 @@ Plugins are evaluated in the order defined in the `[[plugins]]` config array. Th
 
 `ForwardAuthority` keeps upstream semantics: `NXDOMAIN` and `NODATA` responses
 are final negatives and every other upstream response code keeps its value, so
-neither silently falls through nor turns into `NXDOMAIN`. An upstream `SERVFAIL`
-or a transport failure (timeout, I/O) is provisional (`Continue(SERVFAIL)`): a
-later plugin may still answer, and the `SERVFAIL` is used only if none does.
+neither silently falls through nor turns into `NXDOMAIN`. A negative that
+arrives with an SOA is answered with that SOA, TTL-clamped. An upstream
+`SERVFAIL` or a transport failure (timeout, I/O) is provisional
+(`Continue(SERVFAIL)`): a later plugin may still answer, and the `SERVFAIL` is
+used only if none does.
 `NativeAuthority` skips `NXDOMAIN`/`NODATA` so a later `forward` can answer, and
 answers `Continue(SERVFAIL)` when the resolver itself fails.
 

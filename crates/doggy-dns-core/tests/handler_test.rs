@@ -9,7 +9,7 @@ use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
-use doggy_dns_testutil::{CapturingHandler, MockZoneHandler};
+use doggy_dns_testutil::{CapturingHandler, MockZoneHandler, external_negative_soa};
 use hickory_proto::op::{Edns, Message, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -531,6 +531,60 @@ async fn handler_authoritative_nodata_sets_aa_and_carries_soa() {
     assert!(!message.metadata.recursion_available, "RA must be clear");
     assert!(message.answers.is_empty());
     assert_eq!(soa_records(&message).len(), 1);
+}
+
+#[tokio::test]
+async fn forward_negative_soa_reaches_the_wire() {
+    let chain = AuthorityChain::new(vec![(
+        "forward".to_string(),
+        Arc::new(external_negative_soa(ResponseCode::NXDomain)),
+    )]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("missing.test.", RecordType::A);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        !message.metadata.authoritative,
+        "forward does not own the answer"
+    );
+    let soas = soa_records(&message);
+    assert_eq!(soas.len(), 1, "the carried SOA must be emitted once");
+    assert_eq!(soas[0].ttl, 60);
+    let RData::SOA(rdata) = &soas[0].data else {
+        panic!("the emitted record must carry SOA rdata");
+    };
+    assert_eq!(rdata.minimum, 60, "clamped MINIMUM survives to the wire");
+}
+
+/// Pins the `NoRecordsFound(NoError)` → NODATA mapping at the wire: without it
+/// a forwarded NODATA would regress to SERVFAIL through every suite above.
+#[tokio::test]
+async fn forward_nodata_soa_reaches_the_wire() {
+    let chain = AuthorityChain::new(vec![(
+        "forward".to_string(),
+        Arc::new(external_negative_soa(ResponseCode::NoError)),
+    )]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("no-data.test.", RecordType::AAAA);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    assert!(!message.metadata.authoritative);
+    assert!(message.answers.is_empty(), "NODATA carries no answers");
+    let soas = soa_records(&message);
+    assert_eq!(soas.len(), 1, "the NODATA SOA must be emitted once");
+    assert_eq!(soas[0].ttl, 60);
 }
 
 #[tokio::test]
