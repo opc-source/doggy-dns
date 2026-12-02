@@ -8,6 +8,7 @@ use doggy_dns_core::config::{
 };
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::{NacosServiceWatcher, ServiceFilter};
+use doggy_dns_plugin::CachePurge;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
@@ -37,11 +38,19 @@ const DEFAULT_FORWARD_CACHE_SIZE: u64 = 1024;
 const DEFAULT_FORWARD_MIN_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_FORWARD_MAX_TTL: Duration = Duration::from_secs(600);
 
-pub(crate) async fn build_authority_chain(
-    config: &DoggyDnsConfig,
-) -> Result<(Vec<(String, Arc<NacosServiceWatcher>)>, AuthorityChain)> {
+/// Everything `build_authority_chain` produces, kept together because three
+/// consumers need a different part of it: the handler takes `chain`, the live
+/// state keeps `watchers` alive, and the cache admin flushes `caches`.
+pub(crate) struct AuthorityBuild {
+    pub(crate) watchers: Vec<(String, Arc<NacosServiceWatcher>)>,
+    pub(crate) chain: AuthorityChain,
+    pub(crate) caches: Vec<(String, Arc<dyn CachePurge>)>,
+}
+
+pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<AuthorityBuild> {
     let mut handlers: Vec<(String, Arc<dyn ZoneHandler>)> = Vec::new();
     let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::new();
+    let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::new();
 
     if config.plugins.is_empty() {
         tracing::info!("no plugins configured, defaulting to forward");
@@ -52,11 +61,15 @@ pub(crate) async fn build_authority_chain(
             DEFAULT_FORWARD_MAX_TTL,
         )
         .await?;
-        handlers.push((
-            format!("{}[default]", PluginKind::Forward.as_str()),
-            Arc::new(forward),
-        ));
-        return Ok((watchers, AuthorityChain::new(handlers)));
+        let forward = Arc::new(forward);
+        let name = format!("{}[default]", PluginKind::Forward.as_str());
+        handlers.push((name.clone(), forward.clone()));
+        caches.push((name, forward));
+        return Ok(AuthorityBuild {
+            watchers,
+            chain: AuthorityChain::new(handlers),
+            caches,
+        });
     }
 
     for (i, plugin) in config.plugins.iter().enumerate() {
@@ -84,7 +97,8 @@ pub(crate) async fn build_authority_chain(
 
                 let name = format!("{}[{}]", PluginKind::Nacos.as_str(), zone);
                 let authority = NacosAuthority::new(watcher.clone(), zone, grp, ns, plugin.ttl);
-                handlers.push((name.clone(), Arc::new(authority)));
+                let authority = Arc::new(authority);
+                handlers.push((name.clone(), authority));
                 watchers.push((zone.to_string(), watcher));
                 tracing::info!(plugin = %name, zone = zone, addr = addr, "loaded plugin");
             }
@@ -95,9 +109,11 @@ pub(crate) async fn build_authority_chain(
                     Duration::from_secs(plugin.max_ttl as u64),
                 )
                 .await?;
+                let authority = Arc::new(authority);
                 let name = PluginKind::Native.as_str().to_string();
-                handlers.push((name.clone(), Arc::new(authority)));
                 tracing::info!(plugin = %name, "loaded plugin");
+                handlers.push((name.clone(), authority.clone()));
+                caches.push((name, authority));
             }
             PluginKind::Forward => {
                 let (addrs, configured) = match &plugin.upstream {
@@ -124,12 +140,18 @@ pub(crate) async fn build_authority_chain(
                     Duration::from_secs(plugin.max_ttl as u64),
                 )
                 .await?;
-                handlers.push((name.clone(), Arc::new(authority)));
+                let authority = Arc::new(authority);
                 tracing::info!(plugin = %name, "loaded plugin");
+                handlers.push((name.clone(), authority.clone()));
+                caches.push((name, authority));
             }
         }
     }
 
     tracing::info!(chain_length = handlers.len(), "authority chain built");
-    Ok((watchers, AuthorityChain::new(handlers)))
+    Ok(AuthorityBuild {
+        watchers,
+        chain: AuthorityChain::new(handlers),
+        caches,
+    })
 }

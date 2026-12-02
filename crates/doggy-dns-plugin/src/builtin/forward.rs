@@ -71,6 +71,16 @@ impl ForwardAuthority {
     }
 }
 
+impl crate::CachePurge for ForwardAuthority {
+    fn clear_all(&self) {
+        self.resolver.clear_cache();
+    }
+
+    fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
+        crate::cache_purge::clear_resolver_name(&self.resolver, name, record_types);
+    }
+}
+
 /// Map a resolver failure to the DNS result it represents.
 fn classify_error(error: &NetError) -> (ResponseCode, LookupError) {
     if error.is_nx_domain() {

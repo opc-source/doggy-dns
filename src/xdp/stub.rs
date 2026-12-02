@@ -19,6 +19,11 @@ impl Xdp {
     pub fn enabled(&self) -> bool {
         false
     }
+
+    /// No fast path, so no cache for the control plane to purge.
+    pub fn take_cache_purge(&mut self) -> Option<Arc<dyn crate::cache_admin::XdpCachePurge>> {
+        None
+    }
 }
 
 pub fn init(_config: &DoggyDnsConfig, _middlewares: &mut Vec<Arc<dyn Middleware>>) -> Xdp {

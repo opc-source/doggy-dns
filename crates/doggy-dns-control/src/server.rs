@@ -10,6 +10,9 @@ use serde::Serialize;
 
 use crate::ConfigSnapshot;
 use crate::PluginSnapshot;
+use crate::cache_control::{
+    CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES, RefreshedName,
+};
 use crate::live::LiveState;
 use crate::state::McpState;
 
@@ -49,6 +52,37 @@ struct ConfigResponse<'a> {
     redacted_keys: &'a [String],
 }
 
+/// `flush_cache` body: the cache admin's outcome with the XDP counter nested,
+/// so an absent count reads as `null` next to the resolver layers it qualifies.
+#[derive(Serialize)]
+struct FlushCacheResponse<'a> {
+    strategy: FlushStrategy,
+    record_types: &'a [String],
+    xdp: Option<XdpPurge>,
+    resolvers: &'a [String],
+    refreshed: &'a [RefreshedName],
+}
+
+/// The XDP layer's share of a flush: how many entries it deleted.
+#[derive(Serialize)]
+struct XdpPurge {
+    entries_removed: u64,
+}
+
+impl<'a> FlushCacheResponse<'a> {
+    fn from_outcome(outcome: &'a CacheFlushOutcome) -> Self {
+        Self {
+            strategy: outcome.strategy,
+            record_types: &outcome.record_types,
+            xdp: outcome
+                .xdp_entries_removed
+                .map(|entries_removed| XdpPurge { entries_removed }),
+            resolvers: &outcome.resolvers_flushed,
+            refreshed: &outcome.refreshed,
+        }
+    }
+}
+
 /// `error` member of a failed tool result.
 #[derive(Serialize)]
 struct ErrorDetail<'a> {
@@ -80,9 +114,44 @@ mod args {
         #[serde(default)]
         pub reset: bool,
     }
+
+    /// Arguments of `flush_cache`; exactly one of `names` and `all` is required.
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    pub struct FlushCacheArgs {
+        /// Names to purge; mutually exclusive with `all`.
+        pub names: Option<Vec<String>>,
+        /// Purge every entry in every cache layer.
+        #[serde(default)]
+        pub all: bool,
+        /// Record types to touch; defaults to A, AAAA.
+        pub record_types: Option<Vec<String>>,
+        /// `clear` (default) drops entries; `refresh` re-resolves them.
+        #[serde(default)]
+        pub strategy: FlushStrategy,
+    }
+
+    /// Which layers `flush_cache` touches: `clear` only drops entries;
+    /// `refresh` also re-resolves every (name, type) through the server.
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Default,
+        serde::Serialize,
+        serde::Deserialize,
+        schemars::JsonSchema,
+    )]
+    #[serde(rename_all = "snake_case")]
+    pub enum FlushStrategy {
+        #[default]
+        Clear,
+        Refresh,
+    }
 }
 
-pub use args::LogLevelArgs;
+pub use args::{FlushCacheArgs, FlushStrategy, LogLevelArgs};
 
 impl DoggyMcpServer {
     pub fn new(state: Arc<McpState>, live: Arc<LiveState>) -> Self {
@@ -232,6 +301,75 @@ impl DoggyMcpServer {
             ));
         }
         json_text(&state)
+    }
+
+    #[tool(
+        name = "flush_cache",
+        description = "Purge the DNS response caches: XDP entries and forward/native resolver caches for the given names (optionally restricted to record_types), or everything. `strategy = refresh` re-resolves the given names through the server so the XDP entries are overwritten with fresh answers; it requires `names`.",
+        annotations(
+            title = "Flush DNS caches",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn flush_cache(
+        &self,
+        Parameters(args): Parameters<FlushCacheArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let outcome = match (args.names, args.all) {
+            (Some(_), true) => {
+                return Err(ErrorData::invalid_params(
+                    "pass either `names` or `all`, not both",
+                    None,
+                ));
+            }
+            (None, false) => {
+                return Err(ErrorData::invalid_params("pass `names` or `all`", None));
+            }
+            (None, true) => {
+                if args.strategy == FlushStrategy::Refresh {
+                    return Err(ErrorData::invalid_params(
+                        "`strategy = refresh` requires `names`",
+                        None,
+                    ));
+                }
+                if args.record_types.is_some() {
+                    return Err(ErrorData::invalid_params(
+                        "`record_types` cannot be combined with `all`",
+                        None,
+                    ));
+                }
+                self.state.cache_control.flush_all().await
+            }
+            (Some(names), false) => {
+                if names.is_empty() {
+                    return Err(ErrorData::invalid_params("`names` must not be empty", None));
+                }
+                let record_types = args.record_types.unwrap_or_else(|| {
+                    DEFAULT_FLUSH_RECORD_TYPES
+                        .iter()
+                        .map(|t| t.to_string())
+                        .collect()
+                });
+                if record_types.is_empty() {
+                    return Err(ErrorData::invalid_params(
+                        "`record_types` must not be empty",
+                        None,
+                    ));
+                }
+                self.state
+                    .cache_control
+                    .flush_names(&names, &record_types, args.strategy)
+                    .await
+            }
+        };
+        let outcome = outcome.map_err(|error| match error {
+            CacheAdminError::Invalid(message) => ErrorData::invalid_params(message, None),
+            CacheAdminError::Internal(message) => ErrorData::internal_error(message, None),
+        })?;
+        json_text(&FlushCacheResponse::from_outcome(&outcome))
     }
 }
 

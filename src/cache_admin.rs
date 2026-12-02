@@ -1,0 +1,270 @@
+//! The cache admin the `flush_cache` tool calls: XDP purge seam, resolver
+//! purge layers, and the in-process refresh that overwrites XDP entries.
+
+use async_trait::async_trait;
+use doggy_dns_control::cache_control::{
+    AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
+};
+use doggy_dns_control::server::FlushStrategy;
+use doggy_dns_core::handler::{DoggyDnsHandler, resolve_in_process};
+use doggy_dns_plugin::CachePurge;
+use hickory_server::proto::rr::{Name, RecordType};
+use std::collections::HashSet;
+use std::str::FromStr;
+use std::sync::Arc;
+use tokio::task::JoinSet;
+
+/// Upper bound on the resolutions one refresh may schedule (names × types).
+///
+/// The control plane may run without a bearer token, so an unbounded fan-out
+/// would let any reachable caller trigger an upstream burst and a same-sized
+/// result buffer on the management runtime.
+const REFRESH_TASK_LIMIT: usize = 1024;
+
+/// Purge seam over the XDP cache handle, implemented by `src/xdp/linux.rs`.
+///
+/// Defined here rather than in the XDP crate because only this binary knows
+/// both the control plane's contract and the XDP map; the stub platform
+/// implements nothing, so the admin simply has no XDP layer.
+pub(crate) trait XdpCachePurge: Send + Sync {
+    fn purge_names(&self, names: &[Name], record_types: &[RecordType]) -> Result<u64, String>;
+    fn purge_all(&self) -> Result<u64, String>;
+}
+
+/// What the MCP `flush_cache` tool calls into.
+struct Caches {
+    /// `None` when the fast path is off or its map handle could not be
+    /// duplicated; the other layers still flush.
+    xdp: Option<Arc<dyn XdpCachePurge>>,
+    /// The forward/native authorities that keep a hickory cache, by label.
+    resolvers: Vec<(String, Arc<dyn CachePurge>)>,
+    /// Shared with the DNS runtime, so a refresh resolves through the same
+    /// chain — and the same cache — queries use.
+    handler: Arc<DoggyDnsHandler>,
+}
+
+pub(crate) fn build_cache_admin(
+    xdp: Option<Arc<dyn XdpCachePurge>>,
+    resolvers: Vec<(String, Arc<dyn CachePurge>)>,
+    handler: Arc<DoggyDnsHandler>,
+) -> Arc<dyn CacheAdmin> {
+    Arc::new(Caches {
+        xdp,
+        resolvers,
+        handler,
+    })
+}
+
+/// Parse and de-duplicate the tool's string inputs, keeping the caller's order.
+fn parse_inputs(
+    names: &[String],
+    record_types: &[String],
+) -> Result<(Vec<Name>, Vec<RecordType>), CacheAdminError> {
+    let mut parsed_names = Vec::new();
+    let mut seen_names = HashSet::new();
+    for raw in names {
+        // `Name::from_str("")` parses as the root, which would silently turn an
+        // empty string into a purge of `.`.
+        if raw.is_empty() {
+            return Err(CacheAdminError::Invalid(
+                "name must not be empty".to_string(),
+            ));
+        }
+        // The map key is a hash of the lowercased wire form and hickory
+        // lowercases there, so the case a caller writes does not matter.
+        let mut name = Name::from_str(raw)
+            .map_err(|error| CacheAdminError::Invalid(format!("invalid name `{raw}`: {error}")))?;
+        name.set_fqdn(true);
+        if seen_names.insert(name.clone()) {
+            parsed_names.push(name);
+        }
+    }
+    let mut parsed_types = Vec::new();
+    let mut seen_types = HashSet::new();
+    for raw in record_types {
+        let rtype = RecordType::from_str(raw).map_err(|error| {
+            CacheAdminError::Invalid(format!("invalid record type `{raw}`: {error}"))
+        })?;
+        if seen_types.insert(rtype) {
+            parsed_types.push(rtype);
+        }
+    }
+    Ok((parsed_names, parsed_types))
+}
+
+/// Run one blocking map operation off the management runtime, naming the layer
+/// in whatever it returns.
+///
+/// A full purge walks every key and issues one syscall per delete, and the map
+/// handle is a mutex over a file descriptor, so running it inline would stall
+/// the single-threaded management runtime the control plane, XDP polling and
+/// shutdown orchestration all share. A panicked task has no count to report, so
+/// it becomes a layer error like any other failure rather than unwinding the
+/// tool call.
+async fn purge_off_thread(
+    xdp: Arc<dyn XdpCachePurge>,
+    operation: impl FnOnce(&dyn XdpCachePurge) -> Result<u64, String> + Send + 'static,
+) -> Result<u64, String> {
+    match tokio::task::spawn_blocking(move || operation(&*xdp)).await {
+        Ok(result) => result.map_err(|error| format!("xdp: {error}")),
+        Err(error) => Err(format!("xdp: purge task failed: {error}")),
+    }
+}
+
+impl Caches {
+    fn ensure_layers(&self) -> Result<(), CacheAdminError> {
+        if self.xdp.is_none() && self.resolvers.is_empty() {
+            return Err(CacheAdminError::Internal(
+                "no cache layer is configured (XDP disabled and no forward/native plugin)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run the resolver layers for every name, returning their labels.
+    ///
+    /// Resolver first: a miss in the window must not refill XDP from a stale
+    /// hickory cache.
+    fn clear_resolvers(&self, names: &[Name], record_types: &[RecordType]) -> Vec<String> {
+        let mut labels = Vec::with_capacity(self.resolvers.len());
+        for (label, resolver) in &self.resolvers {
+            for name in names {
+                resolver.clear_name(name, record_types);
+            }
+            labels.push(label.clone());
+        }
+        labels
+    }
+
+    /// Resolve every `(name, type)` concurrently, one task each, and return the
+    /// outcomes in the caller's order. A task that panicked has nothing to
+    /// report, so its slot stays empty and its failure joins the errors.
+    async fn refresh(
+        &self,
+        names: &[Name],
+        record_types: &[RecordType],
+        errors: &mut Vec<String>,
+    ) -> Vec<RefreshedName> {
+        let mut jobs = JoinSet::new();
+        for (i, name) in names.iter().enumerate() {
+            for (j, &rtype) in record_types.iter().enumerate() {
+                let handler = Arc::clone(&self.handler);
+                let name = name.clone();
+                jobs.spawn(
+                    async move { ((i, j), resolve_in_process(&handler, &name, rtype).await) },
+                );
+            }
+        }
+        let mut slots: Vec<Option<RefreshedName>> = vec![None; names.len() * record_types.len()];
+        while let Some(joined) = jobs.join_next().await {
+            match joined {
+                Ok(((i, j), resolution)) => {
+                    let status = resolution.status().into_owned();
+                    let records: Vec<AnswerRecord> = resolution
+                        .answers
+                        .iter()
+                        .map(|record| AnswerRecord {
+                            name: record.name.to_string(),
+                            record_type: record.record_type().to_string(),
+                            ttl: record.ttl,
+                            data: record.data.to_string(),
+                        })
+                        .collect();
+                    let answers = u16::try_from(records.len()).unwrap_or(u16::MAX);
+                    slots[i * record_types.len() + j] = Some(RefreshedName {
+                        name: names[i].to_string(),
+                        record_type: record_types[j].to_string(),
+                        status,
+                        answers,
+                        records,
+                    });
+                }
+                Err(error) => errors.push(format!("refresh task failed: {error}")),
+            }
+        }
+        slots.into_iter().flatten().collect()
+    }
+}
+
+#[async_trait]
+impl CacheAdmin for Caches {
+    async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError> {
+        self.ensure_layers()?;
+        let mut resolvers_flushed = Vec::with_capacity(self.resolvers.len());
+        for (label, resolver) in &self.resolvers {
+            resolver.clear_all();
+            resolvers_flushed.push(label.clone());
+        }
+        let xdp_entries_removed = match &self.xdp {
+            Some(xdp) => Some(
+                purge_off_thread(Arc::clone(xdp), |xdp: &dyn XdpCachePurge| xdp.purge_all())
+                    .await
+                    .map_err(CacheAdminError::Internal)?,
+            ),
+            None => None,
+        };
+        Ok(CacheFlushOutcome {
+            strategy: FlushStrategy::Clear,
+            record_types: Vec::new(),
+            xdp_entries_removed,
+            resolvers_flushed,
+            refreshed: Vec::new(),
+        })
+    }
+
+    async fn flush_names(
+        &self,
+        names: &[String],
+        record_types: &[String],
+        strategy: FlushStrategy,
+    ) -> Result<CacheFlushOutcome, CacheAdminError> {
+        let (names, record_types) = parse_inputs(names, record_types)?;
+        self.ensure_layers()?;
+        if strategy == FlushStrategy::Refresh {
+            let pairs = names.len().saturating_mul(record_types.len());
+            if pairs > REFRESH_TASK_LIMIT {
+                return Err(CacheAdminError::Invalid(format!(
+                    "refresh would schedule {pairs} resolutions (names × record_types); \
+                     at most {REFRESH_TASK_LIMIT} are allowed"
+                )));
+            }
+        }
+        let mut errors = Vec::new();
+        let resolvers_flushed = self.clear_resolvers(&names, &record_types);
+        let (xdp_entries_removed, refreshed) = match strategy {
+            FlushStrategy::Clear => {
+                let removed = match &self.xdp {
+                    Some(xdp) => {
+                        let record_types = record_types.clone();
+                        Some(
+                            purge_off_thread(Arc::clone(xdp), move |xdp: &dyn XdpCachePurge| {
+                                xdp.purge_names(&names, &record_types)
+                            })
+                            .await
+                            .map_err(CacheAdminError::Internal)?,
+                        )
+                    }
+                    None => None,
+                };
+                (removed, Vec::new())
+            }
+            // Refresh re-resolves through the handler, which repopulates the
+            // caches it needs; the XDP entries are left to expire.
+            FlushStrategy::Refresh => {
+                let refreshed = self.refresh(&names, &record_types, &mut errors).await;
+                (None, refreshed)
+            }
+        };
+        if !errors.is_empty() {
+            return Err(CacheAdminError::Internal(errors.join("; ")));
+        }
+        Ok(CacheFlushOutcome {
+            strategy,
+            record_types: record_types.iter().map(ToString::to_string).collect(),
+            xdp_entries_removed,
+            resolvers_flushed,
+            refreshed,
+        })
+    }
+}

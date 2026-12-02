@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 
+mod cache_admin;
 mod control_plane;
 mod dns;
 mod plugins;
@@ -158,17 +159,19 @@ async fn async_main(
         Duration::from_secs(config.observability.metrics.interval_secs.max(1)),
     );
 
-    // Build authority chain from plugins (watchers kept alive for subscriptions
-    // and for the control plane's live cache signals).
-    let (watchers, authority_chain) = plugins::build_authority_chain(&config).await?;
+    // Build authority chain from plugins. The watchers stay alive for
+    // subscriptions and the control plane's live cache signals, and the cache
+    // handles go to the flush_cache admin.
+    let build = plugins::build_authority_chain(&config).await?;
 
-    // Create handler
-    let handler = DoggyDnsHandler::new(
+    // Create handler. It is shared: the DNS runtime serves it, and refresh
+    // resolves through the same instance later.
+    let handler = Arc::new(DoggyDnsHandler::new(
         middlewares,
-        Arc::new(authority_chain),
+        Arc::new(build.chain),
         xdp.enabled(),
         AnswerRotation::new(config.server.rotate_answers),
-    );
+    ));
 
     // The kernel answers a cache hit without asking userspace again, so the
     // record order frozen into the cached reply is the one every hit replays
@@ -186,7 +189,7 @@ async fn async_main(
     let dns::ServerHandle {
         stop: server_stop,
         mut done,
-    } = dns::start_server(dns_handle, config.clone(), handler).await?;
+    } = dns::start_server(dns_handle, config.clone(), handler.clone()).await?;
 
     tracing::info!("doggy-dns is ready");
 
@@ -194,9 +197,16 @@ async fn async_main(
     // process has not released it yet (non-fatal either way). The XDP
     // attach flag is fixed after startup — the manager lives as long as this
     // function and dropping it detaches the program.
-    let live = control_plane::build_live_state(&watchers, xdp.enabled());
-    let mcp_handle =
-        control_plane::start_control_plane(&config, config_content, live, telemetry.log_level());
+    let live = control_plane::build_live_state(&build.watchers, xdp.enabled());
+    let cache_admin =
+        cache_admin::build_cache_admin(xdp.take_cache_purge(), build.caches, handler.clone());
+    let mcp_handle = control_plane::start_control_plane(
+        &config,
+        config_content,
+        live,
+        telemetry.log_level(),
+        cache_admin,
+    );
 
     // Run server until shutdown signal
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout);

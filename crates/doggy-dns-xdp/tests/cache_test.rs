@@ -1,11 +1,13 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_xdp::cache::{fnv1a_64, make_cache_key};
-use doggy_dns_xdp::types::CacheValue;
+use doggy_dns_xdp::cache::{PurgeFilter, fnv1a_64, make_cache_key, matches_filter, name_hash};
+use doggy_dns_xdp::types::{CacheKey, CacheValue};
 use doggy_dns_xdp_abi::{
     FLAG_NEGATIVE, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, fnv1a_word, lower_word,
 };
 use hickory_proto::rr::Name;
+use std::collections::HashSet;
+use std::str::FromStr;
 
 fn name(s: &str) -> Name {
     Name::from_ascii(s).expect("valid name")
@@ -192,4 +194,94 @@ fn cache_value_truncates_oversized_payloads() {
     let value = CacheValue::new_positive(&resp, 1);
     assert_eq!(value.resp_len as usize, MAX_RESPONSE_SIZE);
     assert_eq!(&value.resp_data[..], &resp[..MAX_RESPONSE_SIZE]);
+}
+
+#[test]
+fn name_hash_matches_make_cache_key() {
+    for text in [
+        "example.com.",
+        "Example.COM.",
+        "a.b.c.",
+        ".",
+        "web-app.DEFAULT_GROUP.public.nacos.local.",
+    ] {
+        let name = Name::from_str(text).expect("valid name");
+        let key = make_cache_key(&name, 1, 1);
+        assert_eq!(name_hash(&name), key.name_hash, "wire hash for {text}");
+    }
+}
+
+#[test]
+fn name_hash_is_case_insensitive() {
+    let lower = Name::from_str("example.com.").expect("valid name");
+    // `from_str` goes through IDNA and would lowercase the upper-case side
+    // too, so `from_ascii` builds it with its case intact. `Name` equality
+    // ignores case by design, so the case is proven with the case-sensitive
+    // comparison: only `name_hash`'s own fold can make the two hashes agree.
+    let upper = Name::from_ascii("EXAMPLE.COM.").expect("valid name");
+    assert!(!lower.eq_case(&upper), "the upper-case name keeps its case");
+    assert_eq!(name_hash(&lower), name_hash(&upper));
+}
+
+fn filter(names: &[&str], qtypes: &[u16]) -> PurgeFilter {
+    PurgeFilter {
+        name_hashes: names
+            .iter()
+            .map(|n| name_hash(&Name::from_str(n).expect("valid name")))
+            .collect::<HashSet<_>>(),
+        qtypes: qtypes.iter().copied().collect(),
+    }
+}
+
+#[test]
+fn matches_filter_requires_name_and_type() {
+    let target = Name::from_str("a.example.com.").expect("valid name");
+    let other = Name::from_str("b.example.com.").expect("valid name");
+    let f = filter(&["a.example.com."], &[1, 28]);
+
+    assert!(
+        matches_filter(&make_cache_key(&target, 1, 1), &f),
+        "A IN matches"
+    );
+    assert!(
+        matches_filter(&make_cache_key(&target, 28, 1), &f),
+        "AAAA IN matches"
+    );
+    assert!(
+        !matches_filter(&make_cache_key(&target, 15, 1), &f),
+        "MX not requested"
+    );
+    assert!(
+        !matches_filter(&make_cache_key(&other, 1, 1), &f),
+        "other name excluded"
+    );
+}
+
+#[test]
+fn matches_filter_ignores_query_class() {
+    let name = Name::from_str("a.example.com.").expect("valid name");
+    let f = filter(&["a.example.com."], &[1]);
+    let key: CacheKey = make_cache_key(&name, 1, 3); // CH class
+    assert!(matches_filter(&key, &f));
+}
+
+#[test]
+fn matches_filter_with_an_empty_side_matches_nothing() {
+    let name = Name::from_str("a.example.com.").expect("valid name");
+    let key = make_cache_key(&name, 1, 1);
+
+    // A purge was asked for no names, so no entry qualifies — not even one
+    // whose type is listed.
+    let no_names = PurgeFilter {
+        name_hashes: HashSet::new(),
+        qtypes: [1u16].into_iter().collect(),
+    };
+    assert!(!matches_filter(&key, &no_names), "no names, listed type");
+
+    // Same the other way round: a listed name with no types deletes nothing.
+    let no_types = PurgeFilter {
+        name_hashes: [name_hash(&name)].into_iter().collect(),
+        qtypes: HashSet::new(),
+    };
+    assert!(!matches_filter(&key, &no_types), "listed name, no types");
 }

@@ -54,6 +54,7 @@ hickory-server = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 core_affinity = { workspace = true }
 
 [dev-dependencies]
@@ -61,6 +62,13 @@ dashmap = { workspace = true }
 hickory-proto = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
 nacos-sdk = { workspace = true }
+# tests/runtime_smoke_test.rs drives the `flush_cache` MCP tool over HTTP.
+# Reuses the workspace reqwest (the same line the control crate builds with);
+# the test only sends and reads strings against a loopback control port, so it
+# needs no extra features or TLS backend.
+reqwest = { workspace = true }
+# The MCP request bodies and responses the same test builds and asserts on.
+serde_json = { workspace = true }
 
 # The `xdp` feature only has an implementation on Linux (`src/xdp/linux.rs`);
 # elsewhere `src/xdp/stub.rs` is used and does not touch this crate. Gating the

@@ -206,6 +206,20 @@ diagram leaves out:
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
   serve another name's answer. Acceptable for a private resolver cache, worth
   knowing before exposing it publicly.
+- **Cache purge via the control plane** — the `flush_cache` MCP tool empties
+  entries without a restart (see
+  [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md#flush_cache)).
+  Per-name purging matches the FNV64 name hash stored in the key, so the
+  astronomically unlikely collision above could also drop another name's
+  entry; entries refill on the next query. A full purge snapshots the map's
+  keys and deletes them best-effort — an entry written after that snapshot
+  survives as a straggler, so run it again if needed; an eviction that races
+  the delete is only the tolerated `NotFound` case, not a straggler. `clear`
+  always runs the resolver layer first so a window miss cannot refill XDP from
+  a stale resolver cache; `refresh` re-resolves through the request pipeline,
+  and a successful answer overwrites the entry — unless it exceeds the 512-byte
+  cache limit, which leaves it uncached and the old entry in place until its
+  TTL expires.
 - **`cache_size` is fixed when the map is created** — it is applied at load
   time, not resized in place, and a restart reuses the pinned map instead of
   creating a new one. Editing `cache_size` therefore changes nothing until the

@@ -1,8 +1,9 @@
 //! Node-side service control plane: one HTTP listener whose endpoints are
 //! selected by configuration — the MCP introspection protocol at `/mcp`, with
-//! one runtime control (`set_log_level`), plus unauthenticated
+//! runtime controls (`set_log_level`, `flush_cache`), plus unauthenticated
 //! `healthz`/`readyz` probes backed by live runtime signals.
 
+pub mod cache_control;
 pub mod live;
 pub mod log_control;
 pub mod redact;
@@ -10,6 +11,10 @@ pub mod server;
 pub mod state;
 pub mod transport;
 
+pub use cache_control::{
+    AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES,
+    RefreshedName,
+};
 pub use log_control::{LogLevelAdmin, LogLevelState};
 pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retrying};
 
@@ -166,6 +171,7 @@ impl PluginSnapshot {
 
 /// Build an `McpState` from the individual parts.
 /// Takes `pid` and `started_at` from the current process.
+#[allow(clippy::too_many_arguments)]
 pub fn build_state(
     host: String,
     version: String,
@@ -174,6 +180,7 @@ pub fn build_state(
     plugins: Vec<PluginSnapshot>,
     config_content: &str,
     log_control: Arc<dyn LogLevelAdmin>,
+    cache_control: Arc<dyn CacheAdmin>,
 ) -> state::McpState {
     state::McpState::from_parts(
         host,
@@ -185,5 +192,6 @@ pub fn build_state(
         plugins,
         config_content,
         log_control,
+        cache_control,
     )
 }

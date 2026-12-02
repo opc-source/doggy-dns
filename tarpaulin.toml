@@ -3,3 +3,9 @@ workspace = true
 out = ["Xml", "Html"]
 exclude-files = ["src/**"]
 timeout = "120s"
+
+# The default ptrace backend corrupts registers around breakpoints for this
+# test binary on x86_64 ("free(): invalid pointer" / SIGSEGV from libc), while
+# the same suite is clean under plain cargo test and valgrind. Upstream
+# recommends the LLVM backend as the more reliable one.
+engine = "Llvm"

@@ -6,7 +6,7 @@
 ## 1. 目标
 
 - 控制面新增 MCP 工具 `flush_cache`：按域名列表清理响应缓存，或全量清理。
-- 按名清理接受记录类型列表 `record_types`，默认 `["A","AAAA","CNAME","TXT","MX"]`；XDP 与 resolver 两层都按该集合过滤。
+- 按名清理接受记录类型列表 `record_types`，默认 `["A","AAAA"]`（CNAME 最终解析为地址族；TXT/MX 极少变动，均按需显式传入）；XDP 与 resolver 两层都按该集合过滤。
 - 两种策略：
   - `clear`（默认）：只清理。按名与类型清 XDP 条目，并把 forward/native resolver 对应 (名字, 类型) 查询从 hickory 缓存中清除；全量清空 XDP 与 resolver 缓存。
   - `refresh`：先清 resolver 对应 (名字, 类型)，再在进程内对每个 (名字, 类型) 发起解析，经既有 middleware 把新响应写入并覆盖 XDP 条目。
@@ -40,7 +40,7 @@
 - 控制面：`rmcp` 3.12，`#[tool_router]` 声明工具，`/mcp` 有 bearer 守卫；`LogLevelAdmin` 是 trait + binary 适配的现成先例（`crates/doggy-dns-control/src/log_control.rs:13-22`、`src/control_plane.rs:76-97`）。`McpState` 在 `crates/doggy-dns-control/src/state.rs:21` 持有控制句柄，由 `build_state` 注入。
 - XDP 初始化在控制面启动之前完成（`src/main.rs:153` 对比 `:199`），middleware 通过 `mgr.take_cache()` 拿走唯一句柄（`src/xdp/linux.rs:38-40`）；`DnsCacheMap::try_clone` 已用于每线程写句柄，证明 fd dup 共享可行。
 - 进程内解析可行：`Request::from_bytes`/`from_message`（hickory-server 0.26.4 `server/request_handler.rs:41-66`）；`DoggyDnsHandler::handle_request::<_, TokioTime>`（`crates/doggy-dns-core/src/handler.rs:345-350`）；`finish()` 在 `handle_request` 返回前执行 middleware 的 `after_request`（`handler.rs:472`），即返回时 XDP 条目已写入；`ResponseInfo` 解引用到 `Metadata`（`server/request_handler.rs:153-181`），其中 `response_code` 是公开字段。
-- `ResponseHandler` 要求 `Clone + Send + Sync + Unpin + 'static`；其 `send_response` 收到 `MessageResponse`，可读 `metadata()` 拿 rcode；`MessageResponse` 的 `counts` 不可读，sink 返回的 `ResponseInfo` 用 `HeaderCounts::default()` 构造即可（handler 只透传该值，rcode 以 sink 捕获值为准）。
+- `ResponseHandler` 要求 `Clone + Send + Sync + Unpin + 'static`；其 `send_response` 收到 `MessageResponse`，可读 `metadata()` 拿 rcode，但 answer 迭代器与 counts 都不公开。sink 用 `destructive_emit` 序列化一次，从返回的 `ResponseInfo` 取真实 counts、从 wire 形式重解析 `Message` 取 answer 记录；refresh 是管理路径，这次额外序列化不在查询热路径上。
 
 ## 4. 设计
 
@@ -70,7 +70,20 @@ pub enum FlushStrategy {
     Refresh,
 }
 
-pub struct RefreshedName { pub name: String, pub record_type: String, pub rcode: u16 }
+pub struct AnswerRecord {
+    pub name: String,        // owner，FQDN
+    pub record_type: String,
+    pub ttl: u32,
+    pub data: String,        // RDATA 文本形式
+}
+
+pub struct RefreshedName {
+    pub name: String,
+    pub record_type: String,
+    pub status: String,      // NOERROR / NODATA / NXDOMAIN / SERVFAIL / 其它 RFC 助记符
+    pub answers: u16,
+    pub records: Vec<AnswerRecord>,
+}
 
 pub struct CacheFlushOutcome {
     pub strategy: FlushStrategy,
@@ -97,7 +110,7 @@ pub trait CacheAdmin: Send + Sync {
 }
 ```
 
-`record_types` 以字符串跨层传递，由 binary 适配器解析为 `hickory_proto::rr::RecordType`（`FromStr` 已实现），control crate 保持不依赖 hickory。默认集合 `DEFAULT_FLUSH_RECORD_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX"]` 定义在 control crate。
+`record_types` 以字符串跨层传递，由 binary 适配器解析为 `hickory_proto::rr::RecordType`（`FromStr` 已实现），control crate 保持不依赖 hickory。默认集合 `DEFAULT_FLUSH_RECORD_TYPES = ["A", "AAAA"]` 定义在 control crate。
 
 `McpState` 增加 `cache_control: Arc<dyn CacheAdmin>`，`from_parts` 与 `build_state` 增加参数（`from_parts` 已有 `#[allow(clippy::too_many_arguments)]`）。`CacheFlushOutcome` / `RefreshedName` / `FlushStrategy` 需要 `Serialize`（`FlushStrategy` 同时 `Deserialize`/`JsonSchema`）；control crate 新增 `async-trait` 依赖（workspace 已声明）。
 
@@ -132,13 +145,13 @@ annotations：`read_only_hint = false, destructive_hint = false, idempotent_hint
 
 ```json
 // clear + names，XDP 启用
-{"strategy":"clear","record_types":["A","AAAA","CNAME","TXT","MX"],"xdp":{"entries_removed":12},"resolvers":["native","forward[8.8.8.8:53]"],"refreshed":[]}
+{"strategy":"clear","record_types":["A","AAAA"],"xdp":{"entries_removed":12},"resolvers":["native","forward[8.8.8.8:53]"],"refreshed":[]}
 
 // clear + all，XDP 未启用
 {"strategy":"clear","record_types":[],"xdp":null,"resolvers":["native"],"refreshed":[]}
 
 // refresh + names
-{"strategy":"refresh","record_types":["A","AAAA"],"xdp":null,"resolvers":["native"],"refreshed":[{"name":"a.example.com","record_type":"A","rcode":0},{"name":"a.example.com","record_type":"AAAA","rcode":0}]}
+{"strategy":"refresh","record_types":["A","AAAA"],"xdp":null,"resolvers":["native"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]},{"name":"a.example.com.","record_type":"AAAA","status":"NODATA","answers":0,"records":[]}]}
 ```
 
 `xdp` 为 `null` 表示本次没有发生 XDP 删除（未启用，或 refresh 策略不做删除）。
@@ -212,12 +225,12 @@ pub trait CachePurge: Send + Sync {
 
 1. 对去重后的每个名字，resolver 层 `clear_name(name, record_types)`；**不删除** XDP 条目；
 2. 对每个 (名字, 类型) 构造查询：`Message::new()` + `set_message_type(Query)` + `set_op_code(OpCode::Query)` + `set_recursion_desired(true)` + `add_query(Query::query(name, rtype))`，编码后 `Request::from_bytes(bytes, 127.0.0.1:0, Protocol::Udp)`；
-3. 在管理运行时上 `handler.handle_request::<_, TokioTime>(&request, sink)` 直接 await。sink 为 `DiscardSink`（`Arc<Mutex<Option<u16>>>` + `Clone`），在 `send_response` 中读取 `response.metadata().response_code` 并返回 `ResponseInfo::from(Header { metadata, counts: HeaderCounts::default() })`；
-4. 从 sink 取回 rcode（`u16`）写入 `refreshed`。
+3. 在管理运行时上 `handler.handle_request::<_, TokioTime>(&request, sink)` 直接 await。sink 为 `CapturingSink`（`Arc<Mutex<Option<Resolution>>>` + `Clone`），在 `send_response` 中 `destructive_emit` 序列化响应、返回真实 `ResponseInfo`，并从 wire 形式重解析出 rcode 与 answer 记录存入 `Resolution`；
+4. 从 `Resolution` 派生 `status`（NOERROR 且 answers 为空 → `NODATA`，否则用 `response_code_name` 的 RFC 助记符）、`answers` 计数与 `records` 文本明细写入 `refreshed`。
 
-默认类型集合包含 5 个常见类型；按名全类型覆盖可显式传 `record_types`，全量清理则本来就不分类型。对 Nacos 名字刷新非 A/AAAA 类型会得到 NODATA，由 middleware 按负缓存规则写入，与未刷新时的行为一致。
+默认类型集合为 `A/AAAA` 两个（CNAME 最终解析为地址族；TXT/MX 极少变动，按需显式传入），全量清理则本来就不分类型。对 Nacos 名字刷新非 A/AAAA 类型会得到 NODATA，由 middleware 按负缓存规则写入，与未刷新时的行为一致。
 
-选择不先删 XDP 条目：成功解析即被 `insert`（BPF_ANY）覆盖；上游失败（SERVFAIL）时旧条目保留到 TTL 过期，可用性优先，rcode 在响应中可见。若后续要求"失败即失效"，改成先删再解析即可。
+选择不先删 XDP 条目：成功解析即被 `insert`（BPF_ANY）覆盖；上游失败（SERVFAIL）时旧条目保留到 TTL 过期，可用性优先，结果在响应的 `status`/`answers`/`records` 中可见。若后续要求"失败即失效"，改成先删再解析即可。
 
 可接受副作用：refresh 查询经过 logging/metrics middleware，计入指标并推进 rotation 游标；命中 Nacos 时不产生上游查询，只刷新 XDP 条目的过期时间。
 
@@ -248,7 +261,7 @@ pub trait CachePurge: Send + Sync {
 - 参数与名字格式错误 → MCP `invalid_params`，且不产生部分清理。
 - 无任何可清缓存层 → MCP `internal_error`。
 - 层内失败（map syscall、resolver 清理异常）：其余层照常执行，错误串接后返回 `internal_error`；成功的层仍已生效。
-- 单个名字 refresh 解析失败（SERVFAIL）不是工具错误，作为 `rcode` 回报。
+- 单个名字 refresh 解析失败（SERVFAIL）不是工具错误，作为该 (名字, 类型) 的 `status`/`answers`/`records` 回报。
 
 ## 7. 测试
 
@@ -258,7 +271,7 @@ pub trait CachePurge: Send + Sync {
   - 纯选择逻辑（key 列表 + 名字哈希集 + 类型集 → 待删集合）跨平台单测，覆盖"同名不同类型只删指定类型"；
   - 真实 LRU map 上的 `purge`（按名+类型、全删、重复删容忍 NotFound）在 Linux 且能创建 map 时运行，无法创建时打印原因并跳过，模式同 `benches/cache_write_bench.rs`。
 - plugin：本地 mock upstream（`doggy-dns-testutil` 的 wire builder）验证 `clear_name` 后下一次对应类型解析确实重新请求上游，且未指定类型仍走缓存。
-- binary 集成：refresh 路径用 testutil 上游验证"解析发生、rcode 正确、XDP 条目被覆盖"；XDP 覆盖断言放在 Linux 特权测试桶，非特权环境跳过。
+- binary 集成：refresh 路径用 loopback mock upstream 验证"解析发生、`status`/`answers`/`records` 正确、XDP 条目被覆盖"；XDP 覆盖断言放在 Linux 特权测试桶，非特权环境跳过。
 - 新测试先做变异验证（去掉删除/覆盖逻辑必须变红）。
 - 构建矩阵：默认构建与 `--features xdp` 均需编译通过、clippy `-D warnings` 干净。
 

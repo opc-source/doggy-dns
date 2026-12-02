@@ -692,6 +692,7 @@ name = "doggy-dns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "core_affinity",
  "dashmap",
  "doggy-dns-control",
@@ -703,6 +704,8 @@ dependencies = [
  "hickory-proto",
  "hickory-server",
  "nacos-sdk",
+ "reqwest",
+ "serde_json",
  "tikv-jemallocator",
  "tokio",
  "tracing",
@@ -722,6 +725,7 @@ name = "doggy-dns-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "doggy-dns-basic",
@@ -838,6 +842,7 @@ dependencies = [
  "aya-log",
  "criterion",
  "doggy-dns-basic",
+ "doggy-dns-core",
  "doggy-dns-plugin",
  "doggy-dns-xdp-abi",
  "hickory-proto",

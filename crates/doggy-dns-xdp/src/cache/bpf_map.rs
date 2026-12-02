@@ -5,8 +5,10 @@
 
 use anyhow::Result;
 use aya::maps::{HashMap, IterableMap, Map, MapData, MapType};
+use std::io;
 use std::os::fd::AsFd;
 
+use crate::cache::{PurgeFilter, matches_filter};
 use crate::pin::PinnedCacheShape;
 use crate::types::{CacheKey, CacheValue};
 
@@ -51,6 +53,32 @@ impl DnsCacheMap {
             Ok(value) => Ok(Some(value)),
             Err(_) => Ok(None),
         }
+    }
+
+    /// Delete every entry, or only those matching `filter`.
+    ///
+    /// Keys are snapshotted first: `bpf_map_get_next_key` skips or repeats when
+    /// the map mutates mid-iteration, so deleting while iterating would leave
+    /// gaps. A key evicted between the snapshot and the delete is not an error.
+    pub fn purge(&mut self, filter: Option<&PurgeFilter>) -> Result<u64> {
+        let keys: Vec<_> = self.inner.keys().collect::<Result<_, _>>()?;
+        let mut removed = 0;
+        for key in keys {
+            if filter.is_some_and(|f| !matches_filter(&key, f)) {
+                continue;
+            }
+            match self.inner.remove(&key) {
+                Ok(()) => removed += 1,
+                Err(aya::maps::MapError::SyscallError(e))
+                    if e.io_error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "{error}; {removed} entries were already deleted"
+                    ));
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Capacity the map was created with, as reported by the kernel.

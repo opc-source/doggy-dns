@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::mem::MaybeUninit;
 use std::slice;
 
@@ -28,14 +29,14 @@ pub fn fnv1a_64(data: &[u8]) -> u64 {
     hash
 }
 
-/// Build a [`CacheKey`] from DNS question name, type, and class.
+/// Hash of the lowercased wire form of `name` (FNV-1a 64).
 ///
-/// The name is hashed in wire form — each label prefixed with its length and
+/// The name is encoded in wire form — each label prefixed with its length and
 /// terminated by the root label — with the label bytes lowercased for
 /// case-insensitive matching. The eBPF parser hashes the packet's QNAME bytes
 /// exactly the same way, eight at a time; the length prefixes keep the
 /// encoding injective, so `ab.c` and `a.bc` hash differently.
-pub fn make_cache_key(name: &Name, qtype: u16, qclass: u16) -> CacheKey {
+pub fn name_hash(name: &Name) -> u64 {
     // hickory bounds the encoded length on both construction paths: appends go
     // through `extend_name`, which rejects anything past `Name::MAX_LENGTH`
     // (255, terminator included), and wire parsing rejects a name once its
@@ -71,12 +72,36 @@ pub fn make_cache_key(name: &Name, qtype: u16, qclass: u16) -> CacheKey {
     // Safety: bytes `0..pos` are all initialised above, `pos <= Name::MAX_LENGTH`
     // by the invariant just asserted, and `storage` outlives the borrow.
     let wire = unsafe { slice::from_raw_parts(wire, pos) };
+    fnv1a_64(wire)
+}
 
+/// Build a [`CacheKey`] from DNS question name, type, and class.
+///
+/// The name goes through [`name_hash`], so keys hash the lowercased wire form
+/// exactly as the eBPF parser does.
+pub fn make_cache_key(name: &Name, qtype: u16, qclass: u16) -> CacheKey {
     CacheKey {
-        name_hash: fnv1a_64(wire),
+        name_hash: name_hash(name),
         qtype_class: ((qtype as u32) << 16) | (qclass as u32),
         _pad: 0,
     }
+}
+
+/// Name (all qtypes) plus requested qtypes for a per-name purge.
+#[derive(Debug)]
+pub struct PurgeFilter {
+    pub name_hashes: HashSet<u64>,
+    pub qtypes: HashSet<u16>,
+}
+
+/// Whether `key` names one of the filtered names with one of the filtered types.
+///
+/// The query class is deliberately ignored: a purge for `A IN` also drops a
+/// stale `A CH` entry for the same name, since the class does not change what
+/// the entry holds.
+pub fn matches_filter(key: &CacheKey, filter: &PurgeFilter) -> bool {
+    filter.name_hashes.contains(&key.name_hash)
+        && filter.qtypes.contains(&((key.qtype_class >> 16) as u16))
 }
 
 // ---------------------------------------------------------------------------
