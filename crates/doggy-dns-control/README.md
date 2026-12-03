@@ -102,6 +102,7 @@ Returns all configured DNS authority plugins in evaluation order.
         "namespace": "public",
         "group": "DEFAULT_GROUP",
         "dnsZone": "nacos.local",
+        "nameservers": ["ns1.example.com."],
         "ttl": 6
       }
     },

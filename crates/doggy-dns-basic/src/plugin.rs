@@ -26,6 +26,13 @@ impl PluginKind {
             Self::Forward => "forward",
         }
     }
+
+    /// Whether this kind owns a DNS zone and can therefore carry zone
+    /// metadata such as apex NS records. Other registry-backed kinds will
+    /// join this set; resolver-only kinds never will.
+    pub fn owns_zone(&self) -> bool {
+        matches!(self, Self::Nacos)
+    }
 }
 
 /// Flat plugin config. Each field is optional; only the fields relevant
@@ -42,6 +49,9 @@ pub struct PluginConfig {
     pub group: Option<String>,
     pub dns_zone: Option<String>,
     pub service_pattern: Option<String>,
+    /// Apex NS targets for the zone. Empty keeps the apex NS query at NODATA.
+    #[serde(default)]
+    pub nameservers: Vec<String>,
     #[serde(default = "default_ttl")]
     pub ttl: u32,
     // Resolver-specific (native / forward)

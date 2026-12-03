@@ -234,38 +234,25 @@ impl DoggyDnsHandler {
         )
     }
 
-    /// Send the `NXDOMAIN` for a query that no authority in the chain claimed.
-    /// There is no answering authority to name and nothing recursive about the
-    /// refusal, so both the log and the response leave those out.
+    /// Send `REFUSED` for a query no authority in the chain claimed. There is no
+    /// answering authority to name and nothing authoritative to cache, so the log
+    /// and the response leave both out.
     async fn send_unhandled<R: ResponseHandler>(
         &self,
         request: &Request,
         response_handle: &mut R,
         ctx: &QueryContext<'_>,
     ) -> (ResponseInfo, RequestOutcome) {
-        let resp_bytes = if self.xdp_enabled {
-            xdp_error_payload(request, ResponseCode::NXDomain, false, None)
-        } else {
-            None
-        };
-
         tracing::info!(
             request_id = ctx.request_id,
             query = %ctx.query,
             qtype = ?ctx.qtype,
-            response_code = ?ResponseCode::NXDomain,
+            response_code = ?ResponseCode::Refused,
             "no authority handled query"
         );
         (
-            send_error(
-                request,
-                response_handle,
-                ResponseCode::NXDomain,
-                false,
-                None,
-            )
-            .await,
-            RequestOutcome::nxdomain(resp_bytes),
+            send_error(request, response_handle, ResponseCode::Refused, false, None).await,
+            RequestOutcome::error(ResponseCode::Refused),
         )
     }
 

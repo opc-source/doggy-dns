@@ -71,6 +71,9 @@ server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
 dns_zone = "nacos.local"
+# Optional apex NS set; the first entry becomes the SOA MNAME. Omit to keep
+# apex NS queries at NODATA.
+nameservers = ["ns1.example.com.", "ns2.example.com."]
 ttl = 6
 # Omit service_pattern for the built-in bare-application-name rule. Setting it to
 # "[A-Za-z0-9_-]+" selects the same names but takes the regex path.
@@ -127,7 +130,9 @@ be written bare (`::1`, `::`) or bracketed (`[::1]`); `::` listens on all
 interfaces. TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
 If no `[[plugins]]` are configured, defaults to forwarding to `8.8.8.8` and
-`1.1.1.1`.
+`1.1.1.1`. A name every enabled plugin skips is answered `REFUSED`; the server
+does not claim it does not exist. `native` skips its negative answers, so a
+deployment that must resolve external names keeps a `forward` plugin.
 
 ## CPU affinity
 
@@ -290,6 +295,12 @@ unknown name, and the client cache carries no presence flag to tell them apart.
 service with an empty list gets `NODATA`, which is the answer a future catalog
 with a presence flag will be able to give.)
 
+`nameservers` gives the zone a public apex: `NS` queries at the apex return the
+configured set, and the first entry becomes the SOA MNAME. Glue belongs to the
+parent zone; doggy-dns does not synthesize address records for nameserver
+targets. With the field omitted, the apex `NS` query stays `NODATA`, which is
+fine for a privately addressed service zone but not for a delegated one.
+
 ## Endpoint formats
 
 The base endpoint is `<host>/api/<org>` for OpenObserve and `http://host:4318`
@@ -313,7 +324,8 @@ the available set aborts startup when the runtime is built); TLS and HTTPS cert
 files exist when enabled; `remote_config` fields non-empty when
 enabled; plugin rules — at least one enabled plugin when `[[plugins]]` is
 present, Nacos `server_addr`/`namespace`/`group`/`dns_zone` present with a
-syntactically valid and unique zone, `service_pattern` non-blank when given (its
+syntactically valid and unique zone, optional `nameservers` syntactically valid,
+unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
 regex syntax is judged when the plugin is built, which aborts startup before any
 Nacos connection), `min_ttl <= max_ttl` for native/forward, and forward
 `upstream` entries parse as IP or IP:port; observability signal

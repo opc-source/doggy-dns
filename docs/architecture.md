@@ -32,7 +32,8 @@ Part of [README](../README.md).
      `Continue(SERVFAIL)` for a failed lookup, so native → forward fallback
      works without turning an outage into `NXDOMAIN`.
 4. If all handlers skip and no provisional result exists, the response is
-   `NXDOMAIN`.
+   `REFUSED`: the server is not authoritative for the name and will not claim it
+   does not exist. `REFUSED` carries no SOA and is never XDP-cached.
 5. **Response flags and negative caching**: answers from a zone-owning handler
    (`ZoneType::Primary`) set `AA`, clear `RA`, and carry the zone apex `SOA`
    in negative responses so downstream resolvers can cache them (RFC 2308).
@@ -114,8 +115,8 @@ answers `Continue(SERVFAIL)` when the resolver itself fails.
 - The catalog is keyed by the bare service name. One plugin serves one
   group/namespace pair and the authority checks those two labels against its own
   config before asking for it, so the key never has to carry them.
-- The apex `SOA` is built once at authority construction and cached again on the
-  authority chain entry, so a negative answer costs no extra lookup after the first.
+- The apex `SOA` and `NS` records are built once at authority construction.
+  A negative answer costs no extra lookup after the first.
 - DNS name format: `<service>.<group>.<namespace>.<zone_suffix>.`
 - Example: `dig user-service.DEFAULT_GROUP.public.nacos.local A`
 - The name is split from the right, so the mapping itself accepts dotted service
@@ -126,9 +127,11 @@ answers `Continue(SERVFAIL)` when the resolver itself fails.
   service returns `NXDOMAIN`; a service with no instance of the requested
   family (or a non-`A`/`AAAA` query type) returns `NODATA`
 - `A` queries return only `A` records and `AAAA` queries only `AAAA` records
-- The apex answers `SOA` queries with a synthesized record (MNAME = zone,
-  RNAME = `hostmaster.<zone>`, minimum TTL = the plugin `ttl`); the same record
-  is attached to `NXDOMAIN`/`NODATA` responses
+- The apex answers `SOA` queries with a synthesized record (MNAME = the first
+  configured `nameservers` entry, or the zone when none is set; RNAME =
+  `hostmaster.<zone>`, minimum TTL = the plugin `ttl`); the same record is
+  attached to `NXDOMAIN`/`NODATA` responses. Apex `NS` queries return the
+  configured nameservers, or `NODATA` when none are configured
 
 ## Server protocols
 
@@ -165,7 +168,7 @@ Structured logging via `tracing`. Key log events:
 | Event | Level | Fields |
 |-------|-------|--------|
 | Query resolved | `INFO` | `query`, `qtype`, `authority`, `answers`, `duration_ms`, `response_code` |
-| No authority handled query | `INFO` | `query`, `qtype`, `response_code=NXDomain` |
+| No authority handled query | `INFO` | `query`, `qtype`, `response_code=Refused` |
 | Authority returned negative response | `DEBUG` | `query`, `qtype`, `authority`, `response_code=NXDomain/NoError` |
 | Authority returned error | `WARN` | `query`, `qtype`, `authority`, `error`, `response_code=ServFail` |
 | Middleware short-circuit | `WARN` | `duration_ms`, `response_code=Refused` |

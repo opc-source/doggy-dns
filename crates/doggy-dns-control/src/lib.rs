@@ -92,6 +92,7 @@ struct NacosDetails {
     namespace: String,
     group: String,
     dns_zone: String,
+    nameservers: Vec<String>,
     ttl: u32,
 }
 
@@ -146,6 +147,7 @@ impl PluginSnapshot {
                     .as_deref()
                     .unwrap_or(NACOS_DEFAULT_DNS_ZONE)
                     .to_string(),
+                nameservers: p.nameservers.clone(),
                 ttl: p.ttl,
             }),
             PluginKind::Native => PluginDetails::Native(NativeDetails {

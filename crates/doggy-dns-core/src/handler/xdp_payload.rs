@@ -92,9 +92,9 @@ pub(super) fn serialize_for_xdp(
     Some(bytes)
 }
 
-/// The XDP cache payload for a response that carries no answer records: the
-/// negative and all-skipped paths share this shape, and only the SOA in the
-/// authority section tells them apart.
+/// The XDP cache payload for a negative response that carries no answer
+/// records: NXDOMAIN and NODATA share this shape, and the SOA in the
+/// authority section identifies the zone.
 pub(super) fn xdp_error_payload(
     request: &Request,
     response_code: ResponseCode,

@@ -28,7 +28,7 @@ A Rust-based service discovery DNS server built on [hickory-dns](https://github.
 ```
 
 Queries pass the middleware chain, then the authority chain (first non-`Skip`
-handler wins; all-skip answers `NXDOMAIN`), then the middleware chain again on
+handler wins; all-skip answers `REFUSED`), then the middleware chain again on
 the way out. Details — dependency graph, plugin axes, Nacos integration,
 protocol ports, log events — in [docs/architecture.md](docs/architecture.md).
 
