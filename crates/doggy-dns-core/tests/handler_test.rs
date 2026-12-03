@@ -10,11 +10,12 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use doggy_dns_testutil::{
-    CapturingHandler, MockZoneHandler, dns_request_with_opcode, external_negative_soa,
+    CapturingHandler, MockZoneHandler, dns_request_with_class, dns_request_with_opcode,
+    external_negative_soa,
 };
 use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, RequestHandler};
@@ -578,6 +579,41 @@ async fn handler_non_query_opcode_returns_notimp_and_echoes_opcode() {
         assert!(
             message.answers.is_empty(),
             "an unsupported opcode must not reach the authority chain"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handler_non_in_query_class_returns_refused() {
+    let authority = make_nacos_authority_with_hit();
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    for query_class in [DNSClass::CH, DNSClass::HS, DNSClass::ANY] {
+        // A resolvable name: Refused with no records proves the authority
+        // chain was never consulted.
+        let request = dns_request_with_class(
+            1234,
+            "my-svc.DEFAULT_GROUP.public.nacos.local.",
+            RecordType::A,
+            None,
+            query_class,
+        );
+        let mock = CapturingHandler::new();
+        let _info = handler
+            .handle_request::<_, TokioTime>(&request, mock.clone())
+            .await;
+
+        let message = mock.message().expect("a response must be sent");
+        assert_eq!(
+            message.metadata.response_code,
+            ResponseCode::Refused,
+            "class {query_class:?} must be refused"
+        );
+        assert!(!message.metadata.authoritative);
+        assert!(
+            message.answers.is_empty(),
+            "a non-IN class must not reach the authority chain"
         );
     }
 }

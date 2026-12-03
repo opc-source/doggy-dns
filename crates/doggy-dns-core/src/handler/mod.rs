@@ -13,7 +13,7 @@ use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::naming::{protocol_name, response_code_name};
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use hickory_proto::op::{Edns, Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode};
-use hickory_proto::rr::{LowerName, Record, RecordType};
+use hickory_proto::rr::{DNSClass, LowerName, Record, RecordType};
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::{
@@ -391,6 +391,32 @@ impl RequestHandler for DoggyDnsHandler {
             };
 
             record_query_fields(&span_for_body, &request_info);
+
+            // Only Internet-class data exists here. CHAOS/HESIOD and the
+            // meta-classes are refused before the authority chain, which
+            // otherwise answers them with IN records.
+            let query_class = request_info.query.query_class();
+            if query_class != DNSClass::IN {
+                tracing::warn!(
+                    request_id,
+                    query = %request_info.query.name(),
+                    qtype = %request_info.query.query_type(),
+                    qclass = ?query_class,
+                    client = %request_info.src,
+                    protocol = ?request_info.protocol,
+                    "unsupported query class"
+                );
+                return self
+                    .finish_with_error(
+                        request,
+                        &mut response_handle,
+                        ResponseCode::Refused,
+                        middleware_count,
+                        start,
+                        &span_for_body,
+                    )
+                    .await;
+            }
 
             // Resolve through authority chain. `query.name()` is the `LowerName`
             // the server already lowercased once at parse time, so it goes to the

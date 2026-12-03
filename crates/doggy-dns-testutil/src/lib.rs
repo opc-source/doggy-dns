@@ -15,7 +15,7 @@
 use async_trait::async_trait;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::SOA;
-use hickory_proto::rr::{LowerName, Name, Record, RecordType};
+use hickory_proto::rr::{DNSClass, LowerName, Name, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::net::{DnsError, NetError, NoRecords};
@@ -48,12 +48,36 @@ pub fn dns_request_with_opcode(
     edns: Option<Edns>,
     op_code: OpCode,
 ) -> Request {
+    dns_request_full(id, domain, rtype, edns, op_code, DNSClass::IN)
+}
+
+/// The same wire builder with an explicit query class, for the non-IN paths
+/// that must be refused before any authority is asked.
+pub fn dns_request_with_class(
+    id: u16,
+    domain: &str,
+    rtype: RecordType,
+    edns: Option<Edns>,
+    query_class: DNSClass,
+) -> Request {
+    dns_request_full(id, domain, rtype, edns, OpCode::Query, query_class)
+}
+
+fn dns_request_full(
+    id: u16,
+    domain: &str,
+    rtype: RecordType,
+    edns: Option<Edns>,
+    op_code: OpCode,
+    query_class: DNSClass,
+) -> Request {
     let mut message = Message::new(id, MessageType::Query, op_code);
     message.metadata.recursion_desired = true;
 
     let mut query = Query::new();
     query.set_name(Name::from_str(domain).unwrap());
     query.set_query_type(rtype);
+    query.set_query_class(query_class);
     message.add_query(query);
     if let Some(edns) = edns {
         message.set_edns(edns);

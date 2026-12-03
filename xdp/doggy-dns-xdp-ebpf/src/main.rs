@@ -28,6 +28,9 @@ use protocol::{
 // A QNAME is at most 255 bytes on the wire, including the root label.
 const MAX_QNAME_LEN: usize = 255;
 const DNS_HDR_LEN: usize = 12;
+// The only class this server owns data for; other classes are passed to
+// userspace, which answers REFUSED.
+const DNS_CLASS_IN: u16 = 1;
 // Largest UDP/L4 length the fast path will touch. Only queries that carry a
 // single question ever match the cache, so anything above this is passed on.
 const MAX_UDP_DNS_LEN: usize = 1500;
@@ -189,6 +192,13 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         Some(v) => v,
         None => return Ok((xdp_action::XDP_PASS, None)),
     };
+
+    // Only IN data exists here: pass other classes to userspace so it can
+    // answer REFUSED. A pinned map may hold a non-IN entry from an older
+    // build, which this keeps out of the replay path.
+    if qclass != DNS_CLASS_IN {
+        return Ok((xdp_action::XDP_PASS, None));
+    }
 
     let key = CacheKey {
         name_hash,

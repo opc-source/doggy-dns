@@ -20,7 +20,9 @@ Part of [README](../README.md).
    `UPDATE`, `STATUS` and reserved opcodes are answered `NOTIMP` before any
    middleware or authority runs, and the response echoes the request's opcode.
 2. **Middleware chain** runs `before_request()` on each middleware in order. If any returns `ShortCircuit`, the request is refused immediately.
-3. **Authority chain** iterates handlers sequentially. Each handler returns one of:
+3. **Authority chain** iterates handlers sequentially. Only `IN` class queries
+   reach it: CHAOS, HESIOD, ANY and other classes are answered `REFUSED` once
+   the request has been parsed. Each handler returns one of:
    - `Skip` -- does not handle this query, try the next handler
    - `Break(Ok(records))` -- final answer, return it
    - `Break(Err(e))` -- final failure; the lookup error maps to `NXDOMAIN`
@@ -173,6 +175,7 @@ Structured logging via `tracing`. Key log events:
 | Authority returned error | `WARN` | `query`, `qtype`, `authority`, `error`, `response_code=ServFail` |
 | Middleware short-circuit | `WARN` | `duration_ms`, `response_code=Refused` |
 | Request refused before resolution | `WARN` | `request_id`, `reason`, `op_code`, `edns_version`, `client`, `protocol` |
+| Unsupported query class | `WARN` | `request_id`, `query`, `qtype`, `qclass`, `client`, `protocol` |
 | Configuration loaded | `INFO` | `listen_addr`, `port`, `worker_threads`, `plugin_count`, ... |
 
 Control log level at startup via `RUST_LOG` or `observability.logs.level`, or at
