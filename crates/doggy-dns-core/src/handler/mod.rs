@@ -297,6 +297,30 @@ impl RequestHandler for DoggyDnsHandler {
         let span_for_body = span.clone();
 
         async move {
+            // Only QUERY is implemented. NOTIFY/UPDATE/STATUS and reserved
+            // opcodes are answered before any middleware or authority runs,
+            // echoing the request's opcode instead of forcing QUERY.
+            let op_code = request.metadata.op_code;
+            if op_code != OpCode::Query {
+                let outcome = RequestOutcome::error(ResponseCode::NotImp);
+                self.finish(request, start, &span_for_body, &outcome, 0);
+                tracing::warn!(
+                    request_id,
+                    op_code = %op_code,
+                    client = %request.src(),
+                    protocol = ?request.protocol(),
+                    "unsupported opcode"
+                );
+                return send_error(
+                    request,
+                    &mut response_handle,
+                    ResponseCode::NotImp,
+                    false,
+                    None,
+                )
+                .await;
+            }
+
             let middleware_count = self.middlewares.len();
 
             // Run before_request on all middlewares
@@ -510,7 +534,6 @@ fn response_metadata(
 ) -> Metadata {
     let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.message_type = MessageType::Response;
-    metadata.op_code = OpCode::Query;
     metadata.response_code = response_code;
     metadata.authoritative = authoritative;
     metadata.recursion_available = !authoritative;

@@ -16,8 +16,11 @@ Part of [README](../README.md).
 
 ## Request flow
 
-1. **Middleware chain** runs `before_request()` on each middleware in order. If any returns `ShortCircuit`, the request is refused immediately.
-2. **Authority chain** iterates handlers sequentially. Each handler returns one of:
+1. **Opcode check**: only the standard `QUERY` opcode is served. `NOTIFY`,
+   `UPDATE`, `STATUS` and reserved opcodes are answered `NOTIMP` before any
+   middleware or authority runs, and the response echoes the request's opcode.
+2. **Middleware chain** runs `before_request()` on each middleware in order. If any returns `ShortCircuit`, the request is refused immediately.
+3. **Authority chain** iterates handlers sequentially. Each handler returns one of:
    - `Skip` -- does not handle this query, try the next handler
    - `Break(Ok(records))` -- final answer, return it
    - `Break(Err(e))` -- final failure; the lookup error maps to `NXDOMAIN`
@@ -28,9 +31,9 @@ Part of [README](../README.md).
      handlers are tried, and returned only if none breaks. External backends use
      `Continue(SERVFAIL)` for a failed lookup, so native → forward fallback
      works without turning an outage into `NXDOMAIN`.
-3. If all handlers skip and no provisional result exists, the response is
+4. If all handlers skip and no provisional result exists, the response is
    `NXDOMAIN`.
-4. **Response flags and negative caching**: answers from a zone-owning handler
+5. **Response flags and negative caching**: answers from a zone-owning handler
    (`ZoneType::Primary`) set `AA`, clear `RA`, and carry the zone apex `SOA`
    in negative responses so downstream resolvers can cache them (RFC 2308).
    External handlers (forward/native) clear `AA` and set `RA`.
@@ -38,7 +41,7 @@ Part of [README](../README.md).
    (record and RDATA MINIMUM) clamped to the plugin's `max_ttl`, so downstream
    negative caching runs on our window; an upstream negative without an SOA
    emits none, and `native`'s negatives stay `Skip` by design.
-5. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
+6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,
    so clients that use the first record spread across instances. Everything
@@ -49,7 +52,7 @@ Part of [README](../README.md).
    authority gets it and negative and non-address answers are untouched. It
    supplies the tail's start and an offset that the emit path reads as three
    borrowed slices: resolver-owned answers are never cloned or moved.
-6. Middleware chain runs `after_request()` with elapsed time and the final outcome (response code, authority, answer count).
+7. Middleware chain runs `after_request()` with elapsed time and the final outcome (response code, authority, answer count).
 
 ## Plugin axes
 
@@ -164,6 +167,7 @@ Structured logging via `tracing`. Key log events:
 | Authority returned negative response | `DEBUG` | `query`, `qtype`, `authority`, `response_code=NXDomain/NoError` |
 | Authority returned error | `WARN` | `query`, `qtype`, `authority`, `error`, `response_code=ServFail` |
 | Middleware short-circuit | `WARN` | `duration_ms`, `response_code=Refused` |
+| Unsupported opcode | `WARN` | `request_id`, `op_code`, `client`, `protocol` |
 | Configuration loaded | `INFO` | `listen_addr`, `port`, `worker_threads`, `plugin_count`, ... |
 
 Control log level at startup via `RUST_LOG` or `observability.logs.level`, or at

@@ -9,8 +9,10 @@ use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
-use doggy_dns_testutil::{CapturingHandler, MockZoneHandler, external_negative_soa};
-use hickory_proto::op::{Edns, Message, Query, ResponseCode};
+use doggy_dns_testutil::{
+    CapturingHandler, MockZoneHandler, dns_request_with_opcode, external_negative_soa,
+};
+use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::net::runtime::TokioTime;
@@ -531,6 +533,49 @@ async fn handler_authoritative_nodata_sets_aa_and_carries_soa() {
     assert!(!message.metadata.recursion_available, "RA must be clear");
     assert!(message.answers.is_empty());
     assert_eq!(soa_records(&message).len(), 1);
+}
+
+#[tokio::test]
+async fn handler_non_query_opcode_returns_notimp_and_echoes_opcode() {
+    let authority = make_nacos_authority_with_hit();
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    for op_code in [
+        OpCode::Status,
+        OpCode::Notify,
+        OpCode::Update,
+        OpCode::Unknown(7),
+    ] {
+        // A resolvable name: answering NotImp with no records proves the
+        // authority chain was never consulted.
+        let request = dns_request_with_opcode(
+            1234,
+            "my-svc.DEFAULT_GROUP.public.nacos.local.",
+            RecordType::A,
+            None,
+            op_code,
+        );
+        let mock = CapturingHandler::new();
+        let _info = handler
+            .handle_request::<_, TokioTime>(&request, mock.clone())
+            .await;
+
+        let message = mock.message().expect("a response must be sent");
+        assert_eq!(
+            message.metadata.response_code,
+            ResponseCode::NotImp,
+            "opcode {op_code} must be refused as unimplemented"
+        );
+        assert_eq!(
+            message.metadata.op_code, op_code,
+            "the response must echo the request opcode"
+        );
+        assert!(
+            message.answers.is_empty(),
+            "an unsupported opcode must not reach the authority chain"
+        );
+    }
 }
 
 #[tokio::test]
