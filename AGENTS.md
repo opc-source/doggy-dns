@@ -69,7 +69,11 @@ DNS query → **Middleware chain** (before_request) → **AuthorityChain** (sequ
 
 Only the standard `QUERY` opcode is served: `NOTIFY`, `UPDATE`, `STATUS` and
 reserved opcodes are answered `NOTIMP` before any middleware or authority runs,
-and the response echoes the request's opcode.
+and the response echoes the request's opcode. Requests carrying EDNS get an OPT
+record echoed (version 0, the requestor's payload size and DO bit); an
+unsupported EDNS version is answered `BADVERS` before resolution. Because cache
+entries carry no OPT, queries with any additional section (EDNS, TSIG) bypass
+the XDP cache.
 
 **AuthorityChain** iterates `Vec<(String, Arc<dyn ZoneHandler>)>` in order. Each handler returns `Skip` (try next), `Continue` (provisional), or `Break` (final, stop). The first `Break` wins; if none breaks, the first `Continue` is the fallback; an all-`Skip` chain returns `NXDomain`. Negatives answered by a handler carry an SOA: the zone apex for an authoritative handler, the upstream's clamped copy (≤ `max_ttl`) for `forward` when upstream carries one; `native`'s `Skip` drops its negatives, and the all-`Skip` `NXDomain` carries none, both by design. Authorities use `Break` for definitive answers — including authoritative NXDOMAIN/NODATA and a forwarder's upstream verdict. Only a failed external backend returns `Continue(SERVFAIL)`, so `native` can fall back to `forward` while an outage still answers `SERVFAIL` when nothing else does. Returns a `ResolveResult` with `outcome` + `handler_name`; the handler maps outcomes to `NoError`, `NXDomain`, or `ServFail`.
 

@@ -40,7 +40,9 @@ Part of [README](../README.md).
    `forward` negatives instead carry the upstream's own SOA copy with its TTL
    (record and RDATA MINIMUM) clamped to the plugin's `max_ttl`, so downstream
    negative caching runs on our window; an upstream negative without an SOA
-   emits none, and `native`'s negatives stay `Skip` by design.
+   emits none, and `native`'s negatives stay `Skip` by design. Requests carrying
+   EDNS get an OPT record echoed (version 0, the requestor's payload size and DO
+   bit); an unsupported EDNS version is answered `BADVERS` before resolution.
 6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,
@@ -167,7 +169,7 @@ Structured logging via `tracing`. Key log events:
 | Authority returned negative response | `DEBUG` | `query`, `qtype`, `authority`, `response_code=NXDomain/NoError` |
 | Authority returned error | `WARN` | `query`, `qtype`, `authority`, `error`, `response_code=ServFail` |
 | Middleware short-circuit | `WARN` | `duration_ms`, `response_code=Refused` |
-| Unsupported opcode | `WARN` | `request_id`, `op_code`, `client`, `protocol` |
+| Request refused before resolution | `WARN` | `request_id`, `reason`, `op_code`, `edns_version`, `client`, `protocol` |
 | Configuration loaded | `INFO` | `listen_addr`, `port`, `worker_threads`, `plugin_count`, ... |
 
 Control log level at startup via `RUST_LOG` or `observability.logs.level`, or at

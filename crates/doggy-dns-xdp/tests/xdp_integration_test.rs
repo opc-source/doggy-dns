@@ -17,7 +17,7 @@ mod linux_tests {
     use doggy_dns_xdp::pin::versioned_pin_path;
     use doggy_dns_xdp::stats::XdpStatsReader;
     use doggy_dns_xdp::types::XdpStats;
-    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
     use std::net::{Ipv4Addr, UdpSocket};
     use std::str::FromStr;
@@ -38,6 +38,20 @@ mod linux_tests {
 
     fn query_bytes(name: &str) -> Vec<u8> {
         query_for(&Name::from_str(name).expect("valid name"), CACHED_ID)
+    }
+
+    /// The same question with an OPT record, so the additional section is not
+    /// empty and the cache must not answer it.
+    fn query_bytes_with_edns(name: &str, id: u16) -> Vec<u8> {
+        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+        let mut query = Query::new();
+        query.set_name(Name::from_str(name).expect("valid name"));
+        query.set_query_type(RecordType::A);
+        message.add_query(query);
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        message.set_edns(edns);
+        message.to_vec().expect("serialize EDNS query")
     }
 
     fn response_for(name: &Name, code: ResponseCode) -> Vec<u8> {
@@ -178,6 +192,75 @@ mod linux_tests {
         assert_eq!(
             reply, expected,
             "cached reply must be copied verbatim with only the transaction id patched"
+        );
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn edns_query_bypasses_the_cache() {
+        let port: u16 = 5545;
+        let pin = pin_path("edns", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "edns.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = compute_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            ResponseCode::NoError,
+            &cached,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        // Userspace would answer a passed EDNS query; this listener is what
+        // proves the kernel passed it instead of replaying the cached reply.
+        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+
+        // Control: the same question without EDNS is a cache hit.
+        socket
+            .send_to(&query_bytes(name), ("127.0.0.1", port))
+            .expect("send plain query");
+        assert_eq!(
+            recv_datagram(&socket).expect("plain query must hit the cache"),
+            cached,
+            "plain query must be served from the cache"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
+        assert_eq!(snapshot.hit, 1, "plain hit counter: {snapshot:?}");
+
+        // EDNS adds an OPT RR (ARCOUNT=1): the program must pass the datagram
+        // untouched and leave every cache counter alone.
+        let edns_query = query_bytes_with_edns(name, 0x9999);
+        socket
+            .send_to(&edns_query, ("127.0.0.1", port))
+            .expect("send EDNS query");
+        assert_eq!(
+            recv_datagram(&listener).expect("EDNS query was not passed to userspace"),
+            edns_query,
+            "the passed query must be untouched"
+        );
+        let snapshot = stats.snapshot().expect("read stats map");
+        assert_eq!(
+            snapshot.hit, 1,
+            "an EDNS query must not be answered from the cache: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
+            0,
+            "an EDNS query must not touch the cache counters: {snapshot:?}"
         );
 
         drop(cache);

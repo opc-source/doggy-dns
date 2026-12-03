@@ -31,6 +31,14 @@ pub(super) fn serialize_for_xdp(
     request: &Request,
     emit_fn: impl FnOnce(&mut BinEncoder<'_>) -> bool,
 ) -> Option<Vec<u8>> {
+    // Entries are keyed by name/type only, while an EDNS reply carries a
+    // client-specific OPT (payload size and DO). Replaying one client's entry
+    // to another would add or drop OPT, so queries with any additional section
+    // bypass the cache. The kernel applies the same rule from ARCOUNT.
+    if carries_additionals(request) {
+        return None;
+    }
+
     let max_size = max_message_size(request.protocol(), request.edns.as_ref());
 
     let mut bytes = Vec::with_capacity(XDP_CACHE_MAX_SIZE);
@@ -107,6 +115,13 @@ pub(super) fn xdp_error_payload(
     })
 }
 
+/// Whether the request carried anything in its additional section: an OPT
+/// record, a TSIG signature or any other additional RR. `MessageRequest`
+/// extracts OPT and TSIG into their own fields, so this covers all three.
+fn carries_additionals(request: &Request) -> bool {
+    request.edns.is_some() || !request.additionals.is_empty() || request.signature.is_some()
+}
+
 /// Compute the max message size for the BinEncoder, matching hickory-server's internal logic.
 fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) -> u16 {
     match protocol {
@@ -140,14 +155,23 @@ mod tests {
         );
     }
 
-    /// The cap is only worth anything if serialization actually stops at it:
-    /// without `set_max_size` the whole 40-record answer fits the client's 1232
-    /// bytes, and this length check is what turns red.
+    /// EDNS replies carry a client-specific OPT, so no request with an
+    /// additional section may produce a cache payload.
     #[test]
-    fn the_probe_stops_emitting_at_the_cache_cap() {
+    fn edns_queries_are_not_serialized_for_the_cache() {
         let mut edns = Edns::new();
         edns.set_max_payload(1232);
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
+
+        assert!(serialize_for_xdp(&request, |_| true).is_none());
+    }
+
+    /// The cap is only worth anything if serialization actually stops at it:
+    /// without `set_max_size` the whole 40-record answer fits the client's 512
+    /// bytes, and this length check is what turns red.
+    #[test]
+    fn the_probe_stops_emitting_at_the_cache_cap() {
+        let request = dns_request(1234, "my-svc.example.", RecordType::A, None);
 
         let name = Name::from_str("my-svc.example.").expect("valid name");
         let records: Vec<Record> = (0..40)
