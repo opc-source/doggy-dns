@@ -36,7 +36,19 @@ use std::sync::{Arc, Mutex};
 /// drifting between copies — the golden test pins its id into the expected
 /// bytes, so the id stays an explicit argument rather than a hidden default.
 pub fn dns_request(id: u16, domain: &str, rtype: RecordType, edns: Option<Edns>) -> Request {
-    let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+    dns_request_with_opcode(id, domain, rtype, edns, OpCode::Query)
+}
+
+/// The same wire builder with an explicit opcode, for the non-`QUERY` paths
+/// that must be refused before any authority is asked.
+pub fn dns_request_with_opcode(
+    id: u16,
+    domain: &str,
+    rtype: RecordType,
+    edns: Option<Edns>,
+    op_code: OpCode,
+) -> Request {
+    let mut message = Message::new(id, MessageType::Query, op_code);
     message.metadata.recursion_desired = true;
 
     let mut query = Query::new();
