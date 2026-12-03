@@ -177,6 +177,94 @@ async fn zone_apex_soa_query_returns_soa_record() {
 }
 
 #[tokio::test]
+async fn zone_apex_ns_without_nameservers_returns_nodata() {
+    let cache = make_test_cache();
+    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+
+    let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::NS, None, LookupOptions::default())
+        .await;
+
+    assert!(matches!(
+        result,
+        LookupControlFlow::Break(Err(LookupError::NameExists))
+    ));
+}
+
+#[tokio::test]
+async fn zone_apex_ns_query_returns_configured_nameservers() {
+    let cache = make_test_cache();
+    let authority = NacosAuthority::with_nameservers(
+        cache,
+        "nacos.local",
+        "DEFAULT_GROUP",
+        "public",
+        6,
+        vec![
+            Name::from_str("ns1.example.com.").unwrap(),
+            Name::from_str("ns2.example.com.").unwrap(),
+        ],
+    );
+
+    let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::NS, None, LookupOptions::default())
+        .await;
+
+    match result {
+        LookupControlFlow::Break(Ok(lookup)) => {
+            let records: Vec<_> = lookup.iter().collect();
+            assert_eq!(records.len(), 2);
+            for (record, expected) in records.iter().zip(["ns1.example.com.", "ns2.example.com."]) {
+                assert_eq!(&record.name, &Name::from_str("nacos.local.").unwrap());
+                assert_eq!(record.ttl, 6);
+                let RData::NS(target) = &record.data else {
+                    panic!("expected NS rdata, got {:?}", record.data);
+                };
+                assert_eq!(target.0, Name::from_str(expected).unwrap());
+            }
+        }
+        _ => panic!("Expected Break(Ok) with NS records"),
+    }
+}
+
+#[tokio::test]
+async fn soa_mname_is_the_first_nameserver_when_configured() {
+    let cache = make_test_cache();
+    let authority = NacosAuthority::with_nameservers(
+        cache,
+        "nacos.local",
+        "DEFAULT_GROUP",
+        "public",
+        6,
+        vec![
+            Name::from_str("ns1.example.com.").unwrap(),
+            Name::from_str("ns2.example.com.").unwrap(),
+        ],
+    );
+
+    let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::SOA, None, LookupOptions::default())
+        .await;
+
+    match result {
+        LookupControlFlow::Break(Ok(lookup)) => {
+            let record = lookup
+                .iter()
+                .next()
+                .expect("apex SOA query returns one record");
+            let RData::SOA(soa) = &record.data else {
+                panic!("expected SOA rdata, got {:?}", record.data);
+            };
+            assert_eq!(&soa.mname, &Name::from_str("ns1.example.com.").unwrap());
+        }
+        _ => panic!("Expected Break(Ok) with an SOA record"),
+    }
+}
+
+#[tokio::test]
 async fn family_without_records_returns_nodata() {
     let cache = make_test_cache();
     let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);

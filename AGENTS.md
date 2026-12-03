@@ -75,7 +75,7 @@ unsupported EDNS version is answered `BADVERS` before resolution. Because cache
 entries carry no OPT, queries with any additional section (EDNS, TSIG) bypass
 the XDP cache.
 
-**AuthorityChain** iterates `Vec<(String, Arc<dyn ZoneHandler>)>` in order. Each handler returns `Skip` (try next), `Continue` (provisional), or `Break` (final, stop). The first `Break` wins; if none breaks, the first `Continue` is the fallback; an all-`Skip` chain returns `NXDomain`. Negatives answered by a handler carry an SOA: the zone apex for an authoritative handler, the upstream's clamped copy (≤ `max_ttl`) for `forward` when upstream carries one; `native`'s `Skip` drops its negatives, and the all-`Skip` `NXDomain` carries none, both by design. Authorities use `Break` for definitive answers — including authoritative NXDOMAIN/NODATA and a forwarder's upstream verdict. Only a failed external backend returns `Continue(SERVFAIL)`, so `native` can fall back to `forward` while an outage still answers `SERVFAIL` when nothing else does. Returns a `ResolveResult` with `outcome` + `handler_name`; the handler maps outcomes to `NoError`, `NXDomain`, or `ServFail`.
+**AuthorityChain** iterates `Vec<(String, Arc<dyn ZoneHandler>)>` in order. Each handler returns `Skip` (try next), `Continue` (provisional), or `Break` (final, stop). The first `Break` wins; if none breaks, the first `Continue` is the fallback; an all-`Skip` chain answers `REFUSED`. Negatives answered by a handler carry an SOA: the zone apex for an authoritative handler, the upstream's clamped copy (≤ `max_ttl`) for `forward` when upstream carries one; `native`'s `Skip` drops its negatives, and with no provisional result the chain answers `REFUSED` with no SOA, by design. Authorities use `Break` for definitive answers — including authoritative NXDOMAIN/NODATA and a forwarder's upstream verdict. Only a failed external backend returns `Continue(SERVFAIL)`, so `native` can fall back to `forward` while an outage still answers `SERVFAIL` when nothing else does. Returns a `ResolveResult` with `outcome` + `handler_name`; the handler maps outcomes to `NoError`, `NXDomain`, `Refused`, or `ServFail`.
 
 **Middleware** trait (`plugin.rs`): `before_request()` returns `Continue` or `ShortCircuit`; `after_request()` receives elapsed time plus the final outcome (response code, authority, answer count).
 
@@ -83,7 +83,7 @@ the XDP cache.
 
 | Kind | Struct | Crate | What it does |
 |------|--------|-------|-------------|
-| `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<group>.<ns>.<zone>` from the Nacos client's naming cache |
+| `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<group>.<ns>.<zone>` from the Nacos client's naming cache; apex SOA/NS come from config |
 | `native` | `NativeAuthority` | doggy-dns-plugin | Forwards to OS system resolver (/etc/resolv.conf) |
 | `forward` | `ForwardAuthority` | doggy-dns-plugin | Forwards to explicit upstream servers (e.g., 8.8.8.8) |
 
@@ -269,7 +269,7 @@ An instance list is replaced wholesale, never mutated in place (the Nacos client
 
 TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` (`doggy_dns_basic`): `DoggyDnsConfig`, `ServerConfig`, `PluginConfig` (flat — fields per kind), `PluginKind` enum (`Nacos`, `Native`, `Forward`). `doggy-dns-core` re-exports the module as `config`.
 
-`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; Nacos connection fields, valid unique zone, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
+`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
 
 ## Test Conventions
 

@@ -140,6 +140,14 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
             continue;
         }
         let label = format!("plugins[{index}] ({})", plugin.kind.as_str());
+        if plugin.kind.owns_zone() {
+            validate_nameservers(&label, &plugin.nameservers)?;
+        } else {
+            anyhow::ensure!(
+                plugin.nameservers.is_empty(),
+                "{label}.nameservers is only valid for a plugin that owns a DNS zone"
+            );
+        }
         match plugin.kind {
             PluginKind::Nacos => {
                 for (field, value) in [
@@ -157,7 +165,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 }
                 let configured = plugin.dns_zone.as_deref().unwrap_or_default();
                 let zone = configured.strip_suffix('.').unwrap_or(configured);
-                validate_dns_zone(&label, zone)?;
+                validate_dns_name(&format!("{label}.dns_zone"), zone)?;
                 let zone = zone.to_ascii_lowercase();
                 anyhow::ensure!(
                     zones.insert(zone.clone()),
@@ -183,25 +191,33 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_dns_zone(label: &str, zone: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(!zone.is_empty(), "{label}.dns_zone must not be empty");
-    anyhow::ensure!(
-        zone.len() <= 253,
-        "{label}.dns_zone must be at most 253 bytes"
-    );
-    for part in zone.split('.') {
+fn validate_nameservers(label: &str, nameservers: &[String]) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    for (index, value) in nameservers.iter().enumerate() {
+        let field = format!("{label}.nameservers[{index}]");
+        let name = value.strip_suffix('.').unwrap_or(value);
+        validate_dns_name(&field, name)?;
         anyhow::ensure!(
-            !part.is_empty(),
-            "{label}.dns_zone must not contain empty labels"
+            seen.insert(name.to_ascii_lowercase()),
+            "{field} duplicates an earlier nameserver"
         );
+    }
+    Ok(())
+}
+
+fn validate_dns_name(field: &str, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!name.is_empty(), "{field} must not be empty");
+    anyhow::ensure!(name.len() <= 253, "{field} must be at most 253 bytes");
+    for part in name.split('.') {
+        anyhow::ensure!(!part.is_empty(), "{field} must not contain empty labels");
         anyhow::ensure!(
             part.len() <= 63,
-            "{label}.dns_zone label '{part}' must be at most 63 bytes"
+            "{field} label '{part}' must be at most 63 bytes"
         );
         anyhow::ensure!(
             part.bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
-            "{label}.dns_zone label '{part}' may only contain letters, digits, '-' and '_'"
+            "{field} label '{part}' may only contain letters, digits, '-' and '_'"
         );
     }
     Ok(())

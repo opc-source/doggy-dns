@@ -1050,6 +1050,55 @@ dns_zone = "nacos.local"
 }
 
 #[test]
+fn nacos_nameservers_parse_when_specified() {
+    let config: DoggyDnsConfig = toml::from_str(&nacos_plugin(
+        r#"nameservers = ["ns1.example.com.", "ns2.example.com"]"#,
+    ))
+    .expect("parse failed");
+
+    assert_eq!(
+        config.plugins[0].nameservers,
+        ["ns1.example.com.", "ns2.example.com"]
+    );
+    validate_config(&config).expect("valid nameservers must validate");
+}
+
+#[test]
+fn validate_nacos_rejects_malformed_nameserver() {
+    let err = validation_error(&nacos_plugin(r#"nameservers = ["ns1..example.com"]"#));
+
+    assert!(err.contains("nameservers"), "unexpected error: {err}");
+}
+
+#[test]
+fn validate_nacos_rejects_duplicate_nameservers() {
+    let err = validation_error(&nacos_plugin(
+        r#"nameservers = ["ns1.example.com", "NS1.example.com."]"#,
+    ));
+
+    assert!(err.contains("duplicates"), "unexpected error: {err}");
+}
+
+#[test]
+fn validate_rejects_nameservers_on_a_forward_plugin() {
+    let err = validation_error(
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "forward"
+enabled = true
+upstream = ["8.8.8.8:53"]
+nameservers = ["ns1.example.com."]
+"#,
+    );
+
+    assert!(err.contains("owns a DNS zone"), "unexpected error: {err}");
+}
+
+#[test]
 fn validate_forward_rejects_empty_upstream() {
     let err = validation_error(
         r#"

@@ -65,6 +65,7 @@ fn snapshots_from_applies_kind_defaults_and_order() {
 [[plugins]]
 kind = "nacos"
 enabled = false
+nameservers = ["ns1.example.com."]
 
 [[plugins]]
 kind = "forward"
@@ -87,13 +88,21 @@ kind = "native"
     assert!(!snapshots[0].enabled);
     assert_eq!(
         detail_keys(&snapshots[0].details),
-        ["dnsZone", "group", "namespace", "serverAddr", "ttl"],
+        [
+            "dnsZone",
+            "group",
+            "nameservers",
+            "namespace",
+            "serverAddr",
+            "ttl"
+        ],
         "nacos details keys"
     );
     assert_eq!(snapshots[0].details["serverAddr"], "127.0.0.1:8848");
     assert_eq!(snapshots[0].details["namespace"], "public");
     assert_eq!(snapshots[0].details["group"], "DEFAULT_GROUP");
     assert_eq!(snapshots[0].details["dnsZone"], "nacos.local");
+    assert_eq!(snapshots[0].details["nameservers"][0], "ns1.example.com.");
     assert_eq!(snapshots[0].details["ttl"], 6);
 
     assert_eq!(snapshots[1].kind, "forward");

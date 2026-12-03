@@ -143,7 +143,7 @@ async fn handler_resolves_query_returns_no_error() {
 }
 
 #[tokio::test]
-async fn handler_all_skip_returns_nxdomain() {
+async fn handler_all_skip_returns_refused() {
     let chain = AuthorityChain::new(vec![]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
@@ -153,7 +153,14 @@ async fn handler_all_skip_returns_nxdomain() {
         .handle_request::<_, TokioTime>(&request, mock.clone())
         .await;
 
-    assert_eq!(mock.response_code(), Some(ResponseCode::NXDomain));
+    assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
+    let message = mock.message().expect("response not captured");
+    assert!(!message.metadata.authoritative);
+    assert!(message.answers.is_empty());
+    assert!(
+        message.authorities.is_empty(),
+        "REFUSED must not carry an SOA"
+    );
 }
 
 #[tokio::test]
@@ -436,12 +443,10 @@ async fn handler_authoritative_nxdomain_is_cached_for_xdp() {
     assert_eq!(decoded.metadata.response_code, ResponseCode::NXDomain);
 }
 
-/// The all-skip path builds the response and the XDP payload from two different
-/// helpers, so nothing else in this file can see them disagree: one decides
-/// what the client gets, the other decides what the map replays for the rest of
-/// the TTL. One query, both compared.
+/// REFUSED is not cacheable: the XDP middleware stores only NOERROR/NXDOMAIN
+/// replies, and an all-skip request must not produce a payload either.
 #[tokio::test]
-async fn all_skip_xdp_payload_matches_the_sent_response() {
+async fn all_skip_refused_is_not_cached_for_xdp() {
     let chain = AuthorityChain::new(vec![]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
     let handler = DoggyDnsHandler::new(
@@ -457,26 +462,13 @@ async fn all_skip_xdp_payload_matches_the_sent_response() {
         .handle_request::<_, TokioTime>(&request, mock.clone())
         .await;
 
-    let sent = mock.message().expect("response captured");
+    assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
     let outcome = capture.outcome().expect("outcome not captured");
-    let bytes = outcome
-        .response_bytes
-        .expect("all-skip NXDOMAIN should be cached for XDP");
-    let cached = Message::from_vec(&bytes).expect("cached bytes must be a valid DNS message");
-
-    assert_eq!(cached.metadata.response_code, ResponseCode::NXDomain);
-    assert_eq!(cached.metadata.authoritative, sent.metadata.authoritative);
-    assert_eq!(
-        cached.metadata.recursion_available,
-        sent.metadata.recursion_available
-    );
+    assert_eq!(outcome.response_code, ResponseCode::Refused);
     assert!(
-        !cached.metadata.authoritative,
-        "no authority claimed the name, so nothing owns the answer"
+        outcome.response_bytes.is_none(),
+        "REFUSED must not enter the XDP cache"
     );
-    // The distinction from an authority's own NXDOMAIN: no SOA to replay.
-    assert!(cached.answers.is_empty());
-    assert!(cached.authorities.is_empty());
 }
 
 fn soa_records(message: &Message) -> Vec<&Record> {

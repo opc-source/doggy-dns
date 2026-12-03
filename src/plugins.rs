@@ -12,6 +12,7 @@ use doggy_dns_plugin::CachePurge;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
+use hickory_server::proto::rr::Name;
 use hickory_server::zone_handler::ZoneHandler;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -92,15 +93,43 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                 let zone = plugin.dns_zone.as_deref().unwrap_or(NACOS_DEFAULT_DNS_ZONE);
                 let filter = ServiceFilter::from_config(plugin.service_pattern.as_deref())
                     .context(format!("plugins[{i}].service_pattern"))?;
+                let nameservers = plugin
+                    .nameservers
+                    .iter()
+                    .enumerate()
+                    .map(|(ns_index, value)| {
+                        let fqdn = if value.ends_with('.') {
+                            value.clone()
+                        } else {
+                            format!("{value}.")
+                        };
+                        Name::from_ascii(&fqdn).with_context(|| {
+                            format!("plugins[{i}].nameservers[{ns_index}] '{value}'")
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
 
                 let watcher = Arc::new(NacosServiceWatcher::new(addr, ns, grp, filter).await?);
 
                 let name = format!("{}[{}]", PluginKind::Nacos.as_str(), zone);
-                let authority = NacosAuthority::new(watcher.clone(), zone, grp, ns, plugin.ttl);
+                let authority = NacosAuthority::with_nameservers(
+                    watcher.clone(),
+                    zone,
+                    grp,
+                    ns,
+                    plugin.ttl,
+                    nameservers,
+                );
                 let authority = Arc::new(authority);
                 handlers.push((name.clone(), authority));
                 watchers.push((zone.to_string(), watcher));
-                tracing::info!(plugin = %name, zone = zone, addr = addr, "loaded plugin");
+                tracing::info!(
+                    plugin = %name,
+                    zone = zone,
+                    addr = addr,
+                    nameservers = plugin.nameservers.len(),
+                    "loaded plugin"
+                );
             }
             PluginKind::Native => {
                 let authority = NativeAuthority::new(

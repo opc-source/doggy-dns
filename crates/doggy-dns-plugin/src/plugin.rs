@@ -72,17 +72,6 @@ impl RequestOutcome {
             min_answer_ttl,
         }
     }
-
-    /// NXDomain: no authority matched, with optional XDP cache bytes.
-    pub fn nxdomain(response_bytes: Option<Vec<u8>>) -> Self {
-        Self {
-            response_code: ResponseCode::NXDomain,
-            authority: None,
-            answers: 0,
-            response_bytes,
-            min_answer_ttl: None,
-        }
-    }
 }
 
 /// Cross-cutting middleware plugin (logging, metrics, etc.).

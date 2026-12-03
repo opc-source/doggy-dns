@@ -2,7 +2,7 @@ use crate::mapping::{service_name_from_name, to_dns_records};
 use crate::watcher::CachedInstance;
 use async_trait::async_trait;
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::rdata::SOA;
+use hickory_proto::rr::rdata::{NS, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, TSigResponseContext};
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
@@ -54,16 +54,37 @@ pub struct NacosAuthority<C: ServiceCatalog + 'static> {
     /// Apex SOA, built once. Every in-zone negative answer attaches it, and
     /// rebuilding it cost two `format!` plus two `Name::from_ascii` per query.
     apex_soa: Record,
+    /// Apex NS records, built once from the configured nameservers. Empty when
+    /// the zone defines none, which keeps the apex NS query at NODATA.
+    apex_ns: Vec<Record>,
 }
 
 impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
     /// Answer every query from `catalog`. Production hands in the Nacos client's
     /// cache; tests and benchmarks may hand in any map-like source.
     pub fn new(catalog: Arc<C>, dns_zone: &str, group: &str, namespace: &str, ttl: u32) -> Self {
+        Self::with_nameservers(catalog, dns_zone, group, namespace, ttl, Vec::new())
+    }
+
+    /// Same as [`new`], plus the zone's apex NS set. The first nameserver
+    /// becomes the SOA MNAME; an empty set leaves the apex NS query at NODATA.
+    pub fn with_nameservers(
+        catalog: Arc<C>,
+        dns_zone: &str,
+        group: &str,
+        namespace: &str,
+        ttl: u32,
+        nameservers: Vec<Name>,
+    ) -> Self {
         let zone_name = format!("{}.", dns_zone.trim_end_matches('.'));
         let zone = Name::from_ascii(&zone_name).unwrap_or_default();
         let origin = LowerName::from(zone.clone());
-        let apex_soa = build_soa_record(&zone, ttl);
+        let mname = nameservers.first().unwrap_or(&zone).clone();
+        let apex_soa = build_soa_record(&zone, ttl, &mname);
+        let apex_ns = nameservers
+            .into_iter()
+            .map(|nameserver| Record::from_rdata(zone.clone(), ttl, RData::NS(NS(nameserver))))
+            .collect();
         Self {
             catalog,
             ttl,
@@ -71,6 +92,7 @@ impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
             group: group.to_string(),
             namespace: namespace.to_string(),
             apex_soa,
+            apex_ns,
         }
     }
 
@@ -120,11 +142,12 @@ fn servfail() -> LookupControlFlow<AuthLookup> {
 /// SOA for the zone apex.
 ///
 /// The zone is synthesized from Nacos, so there is no real primary or serial:
-/// the apex itself is the MNAME, `hostmaster.<zone>` the RNAME and the
-/// configured record TTL doubles as the negative-caching TTL.
-fn build_soa_record(zone: &Name, ttl: u32) -> Record {
+/// `mname` is the first configured nameserver (the apex itself when the zone
+/// defines none), `hostmaster.<zone>` is the RNAME and the configured record
+/// TTL doubles as the negative-caching TTL.
+fn build_soa_record(zone: &Name, ttl: u32, mname: &Name) -> Record {
     let admin = Name::from_ascii(format!("hostmaster.{zone}")).unwrap_or_default();
-    let soa = SOA::new(zone.clone(), admin, 1, 3600, 600, 86400, ttl);
+    let soa = SOA::new(mname.clone(), admin, 1, 3600, 600, 86400, ttl);
     Record::from_rdata(zone.clone(), ttl, RData::SOA(soa))
 }
 
@@ -165,14 +188,16 @@ impl<C: ServiceCatalog + 'static> ZoneHandler for NacosAuthority<C> {
         // native/forward, or internal names could leak to an upstream resolver.
         // Equal label count plus `zone_of` is name equality.
         if name.iter().count() == self.origin.iter().count() {
-            return if rtype == RecordType::SOA {
-                LookupControlFlow::Break(Ok(AuthLookup::answers(
+            return match rtype {
+                RecordType::SOA => LookupControlFlow::Break(Ok(AuthLookup::answers(
                     LookupRecords::Section(vec![self.apex_soa.clone()]),
                     None,
-                )))
-            } else {
+                ))),
+                RecordType::NS if !self.apex_ns.is_empty() => LookupControlFlow::Break(Ok(
+                    AuthLookup::answers(LookupRecords::Section(self.apex_ns.clone()), None),
+                )),
                 // The zone exists, so every other apex type is NODATA.
-                LookupControlFlow::Break(Err(LookupError::NameExists))
+                _ => LookupControlFlow::Break(Err(LookupError::NameExists)),
             };
         }
 
