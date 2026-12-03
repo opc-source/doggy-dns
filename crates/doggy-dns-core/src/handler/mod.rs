@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::naming::{protocol_name, response_code_name};
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
-use hickory_proto::op::{Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode};
+use hickory_proto::op::{Edns, Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_proto::rr::{LowerName, Record, RecordType};
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandler, ResponseInfo};
@@ -103,6 +103,7 @@ impl DoggyDnsHandler {
         let answers = records.as_slice();
         let (tail_start, offset) = self.rotation.turn(answers);
         let answer_count = answers.len();
+        let edns = response_edns(request);
 
         // AA marks data the server owns; RA only when the answer
         // came from a recursive backend (forward/native).
@@ -126,7 +127,7 @@ impl DoggyDnsHandler {
             None
         };
 
-        let send_builder = MessageResponseBuilder::from_message_request(request);
+        let send_builder = response_builder(request, edns.as_ref());
         let rotated_answers = rotated(answers, tail_start, offset);
         let response = send_builder.build(metadata, rotated_answers, &[], &[], &[]);
 
@@ -267,6 +268,41 @@ impl DoggyDnsHandler {
             RequestOutcome::nxdomain(resp_bytes),
         )
     }
+
+    /// Report an error outcome and send the bare error response. Callers own
+    /// the log line, since its context differs; `started` is the number of
+    /// middlewares whose `before_request` ran.
+    async fn finish_with_error<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: &mut R,
+        response_code: ResponseCode,
+        started: usize,
+        start: Instant,
+        span: &tracing::Span,
+    ) -> ResponseInfo {
+        self.finish(
+            request,
+            start,
+            span,
+            &RequestOutcome::error(response_code),
+            started,
+        );
+        send_error(request, response_handle, response_code, false, None).await
+    }
+}
+
+/// The refusal for a request the handler cannot serve before middleware and
+/// the authority chain: BADVERS for an EDNS version above 0 (checked first,
+/// like hickory's Catalog), NOTIMP for a non-QUERY opcode.
+fn early_refusal(request: &Request) -> Option<(ResponseCode, &'static str)> {
+    if request.edns.as_ref().is_some_and(|edns| edns.version() > 0) {
+        return Some((ResponseCode::BADVERS, "unsupported EDNS version"));
+    }
+    if request.metadata.op_code != OpCode::Query {
+        return Some((ResponseCode::NotImp, "unsupported opcode"));
+    }
+    None
 }
 
 #[async_trait]
@@ -297,28 +333,28 @@ impl RequestHandler for DoggyDnsHandler {
         let span_for_body = span.clone();
 
         async move {
-            // Only QUERY is implemented. NOTIFY/UPDATE/STATUS and reserved
-            // opcodes are answered before any middleware or authority runs,
-            // echoing the request's opcode instead of forcing QUERY.
-            let op_code = request.metadata.op_code;
-            if op_code != OpCode::Query {
-                let outcome = RequestOutcome::error(ResponseCode::NotImp);
-                self.finish(request, start, &span_for_body, &outcome, 0);
+            // Anything the handler cannot serve is refused before middleware
+            // and the authority chain; the reason is logged with the request.
+            if let Some((response_code, reason)) = early_refusal(request) {
                 tracing::warn!(
                     request_id,
-                    op_code = %op_code,
+                    reason,
+                    op_code = %request.metadata.op_code,
+                    edns_version = ?request.edns.as_ref().map(Edns::version),
                     client = %request.src(),
                     protocol = ?request.protocol(),
-                    "unsupported opcode"
+                    "request refused before resolution"
                 );
-                return send_error(
-                    request,
-                    &mut response_handle,
-                    ResponseCode::NotImp,
-                    false,
-                    None,
-                )
-                .await;
+                return self
+                    .finish_with_error(
+                        request,
+                        &mut response_handle,
+                        response_code,
+                        0,
+                        start,
+                        &span_for_body,
+                    )
+                    .await;
             }
 
             let middleware_count = self.middlewares.len();
@@ -326,22 +362,22 @@ impl RequestHandler for DoggyDnsHandler {
             // Run before_request on all middlewares
             for (index, middleware) in self.middlewares.iter().enumerate() {
                 if let MiddlewareAction::ShortCircuit = middleware.before_request(request) {
-                    let outcome = RequestOutcome::error(ResponseCode::Refused);
-                    self.finish(request, start, &span_for_body, &outcome, index + 1);
                     tracing::warn!(
                         request_id = request_id,
                         duration_ms = start.elapsed().as_millis() as u64,
                         response_code = ?ResponseCode::Refused,
                         "request short-circuited by middleware"
                     );
-                    return send_error(
-                        request,
-                        &mut response_handle,
-                        ResponseCode::Refused,
-                        false,
-                        None,
-                    )
-                    .await;
+                    return self
+                        .finish_with_error(
+                            request,
+                            &mut response_handle,
+                            ResponseCode::Refused,
+                            index + 1,
+                            start,
+                            &span_for_body,
+                        )
+                        .await;
                 }
             }
 
@@ -349,21 +385,21 @@ impl RequestHandler for DoggyDnsHandler {
             let request_info = match request.request_info() {
                 Ok(info) => info,
                 Err(e) => {
-                    let outcome = RequestOutcome::error(ResponseCode::FormErr);
-                    self.finish(request, start, &span_for_body, &outcome, middleware_count);
                     tracing::warn!(
                         request_id = request_id,
                         error = %e,
                         "failed to parse request info"
                     );
-                    return send_error(
-                        request,
-                        &mut response_handle,
-                        ResponseCode::FormErr,
-                        false,
-                        None,
-                    )
-                    .await;
+                    return self
+                        .finish_with_error(
+                            request,
+                            &mut response_handle,
+                            ResponseCode::FormErr,
+                            middleware_count,
+                            start,
+                            &span_for_body,
+                        )
+                        .await;
                 }
             };
 
@@ -524,6 +560,30 @@ fn min_ttl_from_records(records: &[hickory_proto::rr::Record]) -> Option<u32> {
     records.iter().map(|r| r.ttl).min()
 }
 
+/// The OPT record a response echoes. Present only when the request carried
+/// one: always version 0, with the requestor's payload size and DO bit
+/// (RFC 6891, RFC 3225). Request options are not echoed.
+fn response_edns(request: &Request) -> Option<Edns> {
+    let request_edns = request.edns.as_ref()?;
+    let mut edns = Edns::new();
+    edns.set_version(0);
+    edns.set_max_payload(request_edns.max_payload());
+    edns.set_dnssec_ok(request_edns.flags().dnssec_ok);
+    Some(edns)
+}
+
+/// A response builder carrying the echoed OPT record, if the request had one.
+fn response_builder<'a>(
+    request: &'a Request,
+    edns: Option<&'a Edns>,
+) -> MessageResponseBuilder<'a> {
+    let mut builder = MessageResponseBuilder::from_message_request(request);
+    if let Some(edns) = edns {
+        builder.edns(edns);
+    }
+    builder
+}
+
 /// Build response metadata with the AA/RA flags that match the answering
 /// authority: authoritative zones set AA and clear RA, recursive backends do
 /// the opposite.
@@ -547,7 +607,8 @@ async fn send_error<R: ResponseHandler>(
     authoritative: bool,
     soa: Option<&Record>,
 ) -> ResponseInfo {
-    let builder = MessageResponseBuilder::from_message_request(request);
+    let edns = response_edns(request);
+    let builder = response_builder(request, edns.as_ref());
     let response = builder.build(
         response_metadata(request, response_code, authoritative),
         std::iter::empty::<&Record>(),

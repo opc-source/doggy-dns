@@ -133,6 +133,10 @@ diagram leaves out:
   bits still set.
 - Freshness uses `expires_at` against `bpf_ktime_get_ns`, the same monotonic
   clock userspace timestamps with.
+- Queries with a non-zero ARCOUNT (EDNS, TSIG) are passed to userspace before
+  the cache lookup: entries carry no OPT, so replaying one would drop a record
+  the client asked for. Userspace refuses to store those replies for the same
+  reason.
 - Positive replies keep the incoming query's transaction ID and question
   untouched — the question's case included — and overwrite the cached header
   words at offsets 2..12. The tail is copied from the cached reply at
@@ -198,11 +202,14 @@ diagram leaves out:
   userspace.
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
-- **Cache admission is limited to 512-byte replies** — the response is
-  serialized with the client's EDNS payload size, then cached only if the
-  actual wire length is ≤512 bytes and the reply is not truncated. EDNS
-  queries with small answers are cached; larger or truncated answers are
-  served from userspace and never cached.
+- **EDNS queries bypass the cache** — entries are keyed by name/type and carry
+  no OPT, so any query with an additional section (EDNS, TSIG) is answered in
+  userspace and its reply is never admitted. The kernel applies the same
+  ARCOUNT rule before the lookup.
+- **Cache admission is limited to 512-byte replies** — a plain query's response
+  is cached only if its actual wire length is ≤512 bytes and the reply is not
+  truncated; larger or truncated answers are served from userspace and never
+  cached.
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
   serve another name's answer. Acceptable for a private resolver cache, worth
   knowing before exposing it publicly.

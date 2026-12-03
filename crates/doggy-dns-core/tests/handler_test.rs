@@ -32,12 +32,6 @@ fn make_dns_request(domain: &str, rtype: RecordType) -> Request {
     dns_request(1234, domain, rtype, None)
 }
 
-fn make_edns_dns_request(domain: &str, rtype: RecordType, max_payload: u16) -> Request {
-    let mut edns = Edns::new();
-    edns.set_max_payload(max_payload);
-    dns_request(1234, domain, rtype, Some(edns))
-}
-
 /// A middleware with a fixed action that counts `after_request` calls.
 struct CountingMiddleware {
     short_circuit: bool,
@@ -141,6 +135,11 @@ async fn handler_resolves_query_returns_no_error() {
         .await;
 
     assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    let message = mock.message().expect("response not captured");
+    assert!(
+        message.edns.is_none(),
+        "a query without EDNS must not get an OPT record"
+    );
 }
 
 #[tokio::test]
@@ -249,7 +248,7 @@ fn many_ips() -> Vec<String> {
 }
 
 #[tokio::test]
-async fn handler_edns_query_caches_small_response() {
+async fn handler_edns_query_echoes_opt_and_bypasses_the_cache() {
     let authority = make_nacos_authority_with_hit();
     let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
@@ -260,10 +259,14 @@ async fn handler_edns_query_caches_small_response() {
         AnswerRotation::new(false),
     );
 
-    let request = make_edns_dns_request(
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    edns.set_dnssec_ok(true);
+    let request = dns_request(
+        1234,
         "my-svc.DEFAULT_GROUP.public.nacos.local.",
         RecordType::A,
-        1232,
+        Some(edns),
     );
     let mock = CapturingHandler::new();
     let _info = handler
@@ -271,14 +274,59 @@ async fn handler_edns_query_caches_small_response() {
         .await;
 
     assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    let message = mock.message().expect("response not captured");
+    let response_edns = message.edns.expect("an EDNS response must echo OPT");
+    assert_eq!(response_edns.version(), 0);
+    assert_eq!(response_edns.max_payload(), 1232);
+    assert!(
+        response_edns.flags().dnssec_ok,
+        "the DO bit must be copied from the request"
+    );
+
     let outcome = capture.outcome().expect("outcome not captured");
-    let bytes = outcome
-        .response_bytes
-        .expect("small EDNS response should be cached");
-    assert!(bytes.len() <= 512, "cached payload exceeds XDP capacity");
-    let decoded = Message::from_vec(&bytes).expect("cached bytes must be a valid DNS message");
-    assert_eq!(decoded.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(decoded.answers.len(), 1);
+    assert!(
+        outcome.response_bytes.is_none(),
+        "EDNS replies are client-specific and must not enter the XDP cache"
+    );
+}
+
+#[tokio::test]
+async fn handler_unsupported_edns_version_returns_badvers() {
+    let authority = make_nacos_authority_with_hit();
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let mut edns = Edns::new();
+    edns.set_version(1);
+    edns.set_max_payload(1232);
+    let request = dns_request(
+        1234,
+        "my-svc.DEFAULT_GROUP.public.nacos.local.",
+        RecordType::A,
+        Some(edns),
+    );
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response not captured");
+    assert_eq!(
+        u16::from(message.metadata.response_code),
+        u16::from(ResponseCode::BADVERS),
+        "the wire RCODE is 16; hickory parses 16 back as the BADSIG alias"
+    );
+    assert!(
+        message.answers.is_empty(),
+        "BADVERS must not reach the authority chain"
+    );
+    let response_edns = message.edns.expect("BADVERS must carry OPT");
+    assert_eq!(
+        response_edns.version(),
+        0,
+        "the echoed OPT advertises our version"
+    );
+    assert_eq!(response_edns.max_payload(), 1232);
 }
 
 #[tokio::test]
@@ -295,11 +343,7 @@ async fn handler_oversized_response_is_not_cached() {
         AnswerRotation::new(false),
     );
 
-    let request = make_edns_dns_request(
-        "my-svc.DEFAULT_GROUP.public.nacos.local.",
-        RecordType::A,
-        1232,
-    );
+    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -310,38 +354,6 @@ async fn handler_oversized_response_is_not_cached() {
     assert!(
         outcome.response_bytes.is_none(),
         "response larger than 512 bytes must not be cached"
-    );
-}
-
-#[tokio::test]
-async fn handler_truncated_response_is_not_cached() {
-    let ips = many_ips();
-    let refs: Vec<&str> = ips.iter().map(String::as_str).collect();
-    let authority = make_nacos_authority_with_ips(&refs);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
-    let capture = Arc::new(OutcomeCaptureMiddleware::new());
-    let handler = DoggyDnsHandler::new(
-        vec![capture.clone() as Arc<dyn Middleware>],
-        Arc::new(chain),
-        true,
-        AnswerRotation::new(false),
-    );
-
-    let request = make_edns_dns_request(
-        "my-svc.DEFAULT_GROUP.public.nacos.local.",
-        RecordType::A,
-        512,
-    );
-    let mock = CapturingHandler::new();
-    let _info = handler
-        .handle_request::<_, TokioTime>(&request, mock.clone())
-        .await;
-
-    assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
-    let outcome = capture.outcome().expect("outcome not captured");
-    assert!(
-        outcome.response_bytes.is_none(),
-        "truncated responses must not be cached"
     );
 }
 

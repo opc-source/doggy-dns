@@ -176,6 +176,14 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
+    // Queries with an additional section (EDNS, TSIG) bypass the cache: entries
+    // are keyed by name/type only, and their replies carry no OPT, so replaying
+    // one to such a client would drop a record it asked for. Userspace refuses
+    // to store these entries for the same reason.
+    if read_u16_be(dns_ptr, 10) != 0 {
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+
     // 5. Extract QNAME and compute hash
     let (name_hash, qtype, qclass, question_len) = match parse_dns_question(ctx, dns_offset) {
         Some(v) => v,
