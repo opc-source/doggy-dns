@@ -18,7 +18,7 @@ mod linux_tests {
     use doggy_dns_xdp::stats::XdpStatsReader;
     use doggy_dns_xdp::types::XdpStats;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
+    use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::A};
     use std::net::{Ipv4Addr, UdpSocket};
     use std::str::FromStr;
     use std::time::Duration;
@@ -28,10 +28,15 @@ mod linux_tests {
     const CACHED_ID: u16 = 0x1234;
 
     fn query_for(name: &Name, id: u16) -> Vec<u8> {
+        query_for_class(name, id, DNSClass::IN)
+    }
+
+    fn query_for_class(name: &Name, id: u16, class: DNSClass) -> Vec<u8> {
         let mut message = Message::new(id, MessageType::Query, OpCode::Query);
         let mut query = Query::new();
         query.set_name(name.clone());
         query.set_query_type(RecordType::A);
+        query.set_query_class(class);
         message.add_query(query);
         message.to_vec().expect("serialize query")
     }
@@ -261,6 +266,56 @@ mod linux_tests {
             snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
             0,
             "an EDNS query must not touch the cache counters: {snapshot:?}"
+        );
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn non_in_class_bypasses_the_cache() {
+        let port: u16 = 5546;
+        let pin = pin_path("class", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "class.example.";
+        // An entry an older build could have written for a CHAOS query: the
+        // class is part of the key, so only a non-IN query reaches it. The
+        // kernel must now pass that query to userspace instead of replaying.
+        let (key, value) = compute_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            u16::from(DNSClass::CH),
+            ResponseCode::NoError,
+            &response_bytes(name, ResponseCode::NoError),
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert CH entry");
+
+        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let query = query_for_class(&Name::from_str(name).expect("name"), 0xABCD, DNSClass::CH);
+        socket
+            .send_to(&query, ("127.0.0.1", port))
+            .expect("send CH query");
+        assert_eq!(
+            recv_datagram(&listener).expect("non-IN query was not passed to userspace"),
+            query,
+            "the passed query must be untouched"
+        );
+        let snapshot = stats.snapshot().expect("read stats map");
+        assert_eq!(
+            snapshot.hit + snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
+            0,
+            "a non-IN query must not touch the cache counters: {snapshot:?}"
         );
 
         drop(cache);

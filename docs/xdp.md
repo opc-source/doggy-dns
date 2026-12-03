@@ -137,6 +137,9 @@ diagram leaves out:
   the cache lookup: entries carry no OPT, so replaying one would drop a record
   the client asked for. Userspace refuses to store those replies for the same
   reason.
+- Queries whose class is not `IN` are also passed to userspace, which answers
+  `REFUSED`. This keeps a non-IN entry written by an older build out of the
+  replay path even when the pinned map survives the upgrade.
 - Positive replies keep the incoming query's transaction ID and question
   untouched — the question's case included — and overwrite the cached header
   words at offsets 2..12. The tail is copied from the cached reply at
@@ -202,10 +205,11 @@ diagram leaves out:
   userspace.
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
-- **EDNS queries bypass the cache** — entries are keyed by name/type and carry
-  no OPT, so any query with an additional section (EDNS, TSIG) is answered in
-  userspace and its reply is never admitted. The kernel applies the same
-  ARCOUNT rule before the lookup.
+- **EDNS and non-IN queries bypass the cache** — entries are keyed by
+  name/type/class and carry no OPT, so any query with an additional section
+  (EDNS, TSIG) or a class other than `IN` is answered in userspace and its
+  reply is never admitted. The kernel applies the same ARCOUNT and class rules
+  before the lookup.
 - **Cache admission is limited to 512-byte replies** — a plain query's response
   is cached only if its actual wire length is ≤512 bytes and the reply is not
   truncated; larger or truncated answers are served from userspace and never
