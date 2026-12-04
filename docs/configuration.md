@@ -243,11 +243,11 @@ does not matter.
 | `metadata_refresh_interval_secs` | 5 | How often `PRAGMA data_version` is polled; a moved counter re-reads every zone's SOA and cut list |
 | `query_timeout_secs` | 3 | Bound on one source read, including the retry after a serial change |
 | `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for `PRAGMA data_version` |
-| `max_inflight_lookups` | 256 | Plugin total; split evenly across the plugin's zones (at least one each). This bounds queued lookups; the connection pool is the real database concurrency limit |
+| `max_inflight_lookups` | 256 | Plugin total; split evenly across the plugin's zones (at least one each). A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
 | `cache_size` | 4096 | Entries, plugin total, split across zones. The default comes from the resolver field, so a multi-zone plugin should set it |
 | `max_cache_bytes` | 268435456 | Bytes, plugin total, split across zones |
 | `max_stale_secs` | 3600 | How long an expired entry may still be served when the database cannot answer; past it the query is `SERVFAIL` |
-| `min_cache_ttl_secs` | 0 | Floor on a positive entry's lifetime |
+| `min_cache_ttl_secs` | 0 | Floor on a positive or referral entry's lifetime |
 | `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
 
 `nameservers`, `dns_zone`, `server_addr`, `namespace`, `group` and
@@ -493,8 +493,8 @@ Nacos connection), `authoritative = false` only on a plugin that owns a DNS zone
 `upstream` entries parse as IP or IP:port, SQL `database_url` present with a
 non-empty unique `zones` list (each a valid name) and no Nacos-only field,
 `cache_size > 0`, and every other SQL limit above zero when given
-(`min_cache_ttl_secs` defaults to 0 and is allowed; the URL itself is parsed
-when the plugin is built); observability signal
+(`min_cache_ttl_secs` defaults to 0 and is allowed; the scheme is checked
+here, and sqlx opens the file when the plugin is built); observability signal
 ranges, profile duration/frequency, log level and endpoint format;
 `xdp.cache_size > 0`, `xdp.negative_ttl > 0` and `xdp.attach_mode` is `auto` or
 `manual` when the fast path is enabled; `control.listen_addr` is a valid IP

@@ -14,8 +14,8 @@ the XDP fast path) on one host; it is not a server ceiling.
 - Query mix: 90 % sampled existing names (A/AAAA/CNAME/MX/TXT/NS), 10 % manifest
   NXDOMAIN candidates. Authoritative zones only; overlay zones are not sampled
   because dnsperf reports aggregate RCODE counts.
-- Every run: 12 s measured after a 2 s warm-up, 4 dnsperf clients x 4 threads,
-  128 outstanding queries, `RUST_LOG=warn`, observability and logging off.
+- Every run: 12 s measured after a 2 s warm-up, dnsperf `-c 4 -T 4 -q 32`,
+  `RUST_LOG=warn`, observability and logging off.
 - Server config: `kind = "sql"`, all 100 zones, `cache_size = 100000`,
   `max_inflight_lookups = 3200`, `max_cache_bytes = 512 MiB`, 4 DNS workers.
 

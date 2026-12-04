@@ -197,7 +197,8 @@ diagram leaves out:
   `after_request` it caches only `NoError` and `NXDomain` responses that carry
   the serialized reply: positive entries expire at the minimum TTL across the
   answer, authority and additional sections, negative entries at
-  `negative_ttl`. Expiry uses
+  `negative_ttl`. (A NODATA that carries the SOA is stored as a positive entry
+  but has no answer records, so it too expires at `negative_ttl`.) Expiry uses
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
   clock. A cache write failure is logged and the request still succeeds.
 - **Stats**: the program counts `hit` / `negative_hit` / `miss` / `expired` /

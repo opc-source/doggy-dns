@@ -150,8 +150,9 @@ each). The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
 authoritative zone beside an overlay one. `[[plugins]].authoritative` is only the
 default for a configured zone whose metadata is not loaded (database unavailable
 at startup): authoritative breaks on that `SERVFAIL`, overlay keeps it
-provisional. It also supplies the AA bit of an error outcome, because the `Err`
-channel carries no class; answers follow the per-zone column.
+provisional. On the `Err` channel — which carries no class — AA follows the
+owning zone's column once it is loaded, and this default only while it is not;
+answers follow the per-zone column.
 
 ```text
 query ──▶ SqlAuthority::lookup
