@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::lazy::{
-    LazyZoneConfig, LazyZoneHandler, LookupResult, ZoneMetadata, ZoneSource,
+    LazyZoneConfig, LazyZoneHandler, LookupResult, SourceHealth, ZoneMetadata, ZoneSource,
 };
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, NS, SOA};
@@ -225,6 +225,7 @@ async fn skips_names_outside_the_zone() {
         source,
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     assert!(matches!(
         lookup(&handler, "www.other.com.", RecordType::A).await,
@@ -240,6 +241,7 @@ async fn answers_from_the_source() {
         source.clone(),
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     match lookup(&handler, "www.example.com.", RecordType::A).await {
         LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
@@ -258,6 +260,7 @@ async fn answers_nodata_from_the_source() {
         source,
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     match lookup(&handler, "www.example.com.", RecordType::AAAA).await {
         LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
@@ -279,6 +282,7 @@ async fn names_below_a_cut_get_a_referral() {
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     assert!(matches!(
         lookup(&handler, "www.sub.example.com.", RecordType::A).await,
@@ -302,6 +306,7 @@ async fn ds_at_a_cut_is_authoritative_nodata_without_the_source() {
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     match lookup(&handler, "sub.example.com.", RecordType::DS).await {
         LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
@@ -320,6 +325,7 @@ async fn a_stale_serial_is_not_served() {
         source,
         metadata("example.com.", 7, &[]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     assert!(matches!(
         lookup(&handler, "www.example.com.", RecordType::A).await,
@@ -335,6 +341,7 @@ async fn a_failing_source_answers_servfail() {
         source,
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
     assert!(matches!(
         lookup(&handler, "www.example.com.", RecordType::A).await,
@@ -355,7 +362,21 @@ fn handler_with(
     zone_metadata: ZoneMetadata,
     config: LazyZoneConfig,
 ) -> LazyZoneHandler {
-    LazyZoneHandler::new(name("example.com."), source, zone_metadata, config)
+    handler_with_health(
+        source,
+        zone_metadata,
+        config,
+        Arc::new(SourceHealth::default()),
+    )
+}
+
+fn handler_with_health(
+    source: Arc<FakeSource>,
+    zone_metadata: ZoneMetadata,
+    config: LazyZoneConfig,
+    health: Arc<SourceHealth>,
+) -> LazyZoneHandler {
+    LazyZoneHandler::new(name("example.com."), source, zone_metadata, config, health)
 }
 
 /// The common fixture: serial 1, no cuts, the canned `answer`.
@@ -609,6 +630,32 @@ async fn stale_beyond_max_stale_is_servfail() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_down_source_serves_stale_beyond_max_stale() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let health = Arc::new(SourceHealth::default());
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig {
+            max_stale: Duration::from_secs(5),
+            ..LazyZoneConfig::default()
+        },
+        Arc::clone(&health),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+
+    health.mark_down();
+    source.set_failing(true);
+    tokio::time::advance(Duration::from_secs(7)).await;
+
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("expected the cached answer during an outage, got {other}"),
+    }
+    assert_eq!(source.lookups(), 1, "an outage must not attempt the source");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_refresh_backs_off() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
     let handler = with_stale(source.clone(), Duration::from_secs(60));
@@ -629,7 +676,7 @@ async fn a_failed_refresh_backs_off() {
 }
 
 #[tokio::test]
-async fn a_greater_serial_advances_the_epoch_and_clears_the_cache() {
+async fn a_greater_serial_retires_the_previous_generation() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
@@ -642,13 +689,255 @@ async fn a_greater_serial_advances_the_epoch_and_clears_the_cache() {
     );
     assert_eq!(handler.epoch(), 1);
     assert_eq!(handler.metadata().serial(), 2);
+    let stats = handler.stats();
+    assert_eq!(stats.entries, 1, "the bump must not clear the cache");
+    assert_eq!(stats.retired_entries, 1);
+    assert!(stats.retired_bytes > 0);
 
-    // The source publishes the new serial together with the metadata refresh, so
-    // the refill passes `fetch_checked`'s serial validation.
     source.set_serial(2);
+    source.set_failing(true);
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("expected the retired answer, got {other}"),
+    }
+    assert_eq!(handler.stats().retired_hits, 1);
+    assert_eq!(
+        source.lookups(),
+        2,
+        "a healthy source gets one refill attempt; the retired answer covers its failure"
+    );
+}
+
+#[tokio::test]
+async fn a_down_source_serves_the_retired_generation_after_a_bump() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let health = Arc::new(SourceHealth::default());
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    source.set_serial(2);
+    source.set_failing(true);
+    health.mark_down();
+
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("expected the retired answer during an outage, got {other}"),
+    }
+    assert_eq!(
+        source.lookups(),
+        1,
+        "the retired answer must not hit the source"
+    );
+    assert_eq!(handler.stats().retired_hits, 1);
+}
+
+#[tokio::test]
+async fn a_down_source_does_not_serve_a_retired_nxdomain() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |_, _| {
+        AuthorityResponse::Negative {
+            response_code: ResponseCode::NXDomain,
+            soa: Arc::new(soa("example.com.", 60)),
+            negative_ttl: 60,
+        }
+    });
+    let health = Arc::new(SourceHealth::default());
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    );
+
+    assert!(matches!(
+        lookup(&handler, "gone.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
+            response_code: ResponseCode::NXDomain,
+            ..
+        }))
+    ));
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    source.set_serial(2);
+    source.set_failing(true);
+    health.mark_down();
+
+    assert!(matches!(
+        lookup(&handler, "gone.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        source.lookups(),
+        1,
+        "a retired negative must not be served or re-fetched"
+    );
+}
+
+#[tokio::test]
+async fn a_down_source_does_not_hit_the_source_on_a_cold_miss() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let health = Arc::new(SourceHealth::default());
+    health.mark_down();
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    );
+
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(source.lookups(), 0, "an outage must not attempt the source");
+}
+
+#[tokio::test]
+async fn a_second_bump_drops_the_older_generation() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let health = Arc::new(SourceHealth::default());
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    );
 
     lookup(&handler, "www.example.com.", RecordType::A).await;
-    assert_eq!(source.lookups(), 2, "the epoch bump cleared the cache");
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    source.set_serial(2);
+    lookup(&handler, "other.example.com.", RecordType::A).await;
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 3, &[]))
+            .is_some()
+    );
+    source.set_serial(3);
+    source.set_failing(true);
+    health.mark_down();
+
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert!(matches!(
+        lookup(&handler, "other.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+    assert_eq!(
+        source.lookups(),
+        2,
+        "only the two initial fills reached the source"
+    );
+}
+
+#[tokio::test]
+async fn a_down_source_serves_a_retired_referral() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let health = Arc::new(SourceHealth::default());
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    );
+
+    lookup(&handler, "www.sub.example.com.", RecordType::A).await;
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &["sub.example.com."]))
+            .is_some()
+    );
+    source.set_serial(2);
+    source.set_failing(true);
+    health.mark_down();
+
+    match lookup(&handler, "www.sub.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. })) => {}
+        other => panic!("expected the retired referral during an outage, got {other}"),
+    }
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test]
+async fn flush_cache_clears_the_retired_generation() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let health = Arc::new(SourceHealth::default());
+    let handler = handler_with_health(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    source.set_serial(2);
+    health.mark_down();
+
+    CachePurge::clear_all(&handler);
+
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_source_bounds_the_retired_fallback() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let handler = handler_with(
+        Arc::clone(&source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig {
+            max_stale: Duration::from_secs(5),
+            ..LazyZoneConfig::default()
+        },
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    source.set_serial(2);
+    source.set_failing(true);
+    tokio::time::advance(Duration::from_secs(7)).await;
+
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        source.lookups(),
+        2,
+        "the healthy source gets one refill attempt"
+    );
 }
 
 #[tokio::test]
@@ -1160,6 +1449,7 @@ async fn overlay_source_failure_is_provisional() {
         Arc::new(FailingSource),
         overlay_metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
     );
 
     assert!(matches!(

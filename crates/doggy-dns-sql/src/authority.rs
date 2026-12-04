@@ -5,7 +5,9 @@
 //! longest configured suffix, refreshes the zones' metadata together and fans
 //! cache purges out to them.
 
-use crate::lazy::{LazyZoneConfig, LazyZoneHandler, LazyZoneStats, ZoneMetadata, ZoneSource};
+use crate::lazy::{
+    LazyZoneConfig, LazyZoneHandler, LazyZoneStats, SourceHealth, ZoneMetadata, ZoneSource,
+};
 use crate::source::{SqlZoneSource, is_invalid_zone, is_permanent_zone_error, is_signed_zone};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
@@ -32,6 +34,10 @@ pub struct SqlAuthority {
     zones: RwLock<HashMap<LowerName, Arc<LazyZoneHandler>>>,
     /// The plugin-level budgets already divided across the zones.
     zone_config: LazyZoneConfig,
+    /// Live availability flag shared with every zone handler. `mark_source_down`
+    /// and `mark_source_up` are its only writers; `SqlSnapshot::source_down` is
+    /// a point-in-time read of this flag, not a second mutable field.
+    source_health: Arc<SourceHealth>,
     /// The mode a configured origin answers with while its metadata is not
     /// loaded. Once a zone loads, its own `zones.authoritative` column decides;
     /// this is only the pre-metadata default (`[[plugins]].authoritative`).
@@ -60,6 +66,10 @@ pub struct SqlSnapshot {
     pub configured: usize,
     pub refresh_failures: u64,
     pub poll_age: Option<Duration>,
+    /// Whether the source was down when `snapshot()` captured this view. The live
+    /// flag lives in `SqlAuthority::source_health`; this field is never updated
+    /// in place.
+    pub source_down: bool,
     pub zones: Vec<SqlZoneSnapshot>,
 }
 
@@ -71,6 +81,7 @@ impl SqlAuthority {
         source: Arc<SqlZoneSource>,
         origins: Vec<LowerName>,
         config: LazyZoneConfig,
+        source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
         let configured: BTreeSet<LowerName> = origins.iter().cloned().collect();
@@ -79,6 +90,7 @@ impl SqlAuthority {
             configured,
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
             zone_config: config.split(origins.len()),
+            source_health,
             default_authoritative,
             refresh_failures: AtomicU64::new(0),
             last_poll: RwLock::new(None),
@@ -120,6 +132,7 @@ impl SqlAuthority {
             }
         }
         if unavailable {
+            authority.mark_source_down();
             info!("configured SQL zones answer SERVFAIL until the database returns");
         }
         Ok(authority)
@@ -134,6 +147,7 @@ impl SqlAuthority {
             self.source.clone(),
             metadata,
             self.zone_config.clone(),
+            Arc::clone(&self.source_health),
         );
         self.zones
             .write()
@@ -175,7 +189,15 @@ impl SqlAuthority {
     /// is gone (`Ok(None)`) is a configuration problem, not a read failure, so it
     /// stays a warning.
     pub async fn refresh_metadata(&self, conn: &mut SqliteConnection) -> anyhow::Result<()> {
-        let mut tx = conn.begin().await?;
+        let mut tx = match conn.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                // A transaction cannot start: the source itself is unavailable,
+                // not one zone's metadata.
+                self.mark_source_down();
+                return Err(error.into());
+            }
+        };
         let mut failure: Option<anyhow::Error> = None;
         for origin in self.configured.iter() {
             match self.source.metadata_on(&mut tx, origin).await {
@@ -227,10 +249,19 @@ impl SqlAuthority {
         }
         // A failed commit is a failed round too: the caller must not consume the
         // polled version, so the state it read is retried on the next poll.
-        tx.commit().await?;
+        if let Err(error) = tx.commit().await {
+            self.mark_source_down();
+            return Err(error.into());
+        }
         match failure {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                // A successful metadata read is direct evidence that the
+                // source is reachable, including when a caller drives this
+                // method without going through `refresh_round`.
+                self.mark_source_up();
+                Ok(())
+            }
         }
     }
 
@@ -276,6 +307,9 @@ impl SqlAuthority {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .map(|at| at.elapsed()),
+            // Read the live flag once so this snapshot stays internally
+            // consistent; the field is not updated in place.
+            source_down: self.source_health.is_down(),
             zones,
         }
     }
@@ -314,6 +348,9 @@ impl SqlAuthority {
                             Err(_) => {
                                 // A stalled read would otherwise park the
                                 // management runtime the control plane shares.
+                                if let Some(authority) = weak.upgrade() {
+                                    authority.mark_source_down();
+                                }
                                 warn!("data_version poll timed out");
                                 redial = true;
                             }
@@ -337,9 +374,18 @@ impl SqlAuthority {
                                         // on a fresh connection.
                                         redial = true;
                                     }
+                                } else {
+                                    // The poll answered and no round is due: the
+                                    // source is reachable. Marking up before a
+                                    // round would flap the health flag whenever
+                                    // that round keeps failing.
+                                    authority.mark_source_up();
                                 }
                             }
                             Ok(Err(error)) => {
+                                if let Some(authority) = weak.upgrade() {
+                                    authority.mark_source_down();
+                                }
                                 warn!(error = %error, "data_version poll failed");
                                 redial = true;
                             }
@@ -353,6 +399,9 @@ impl SqlAuthority {
                         }
                     },
                     Err(error) => {
+                        if let Some(authority) = weak.upgrade() {
+                            authority.mark_source_down();
+                        }
                         warn!(error = %error, "metadata connection failed");
                     }
                 }
@@ -366,19 +415,41 @@ impl SqlAuthority {
         })
     }
 
+    /// Move the live flag shared with the zone handlers. The snapshot field is
+    /// derived from it on the next `snapshot()` call.
+    fn mark_source_down(&self) {
+        if self.source_health.mark_down() {
+            warn!("sql source unavailable; serving cached data");
+        }
+    }
+
+    fn mark_source_up(&self) {
+        if self.source_health.mark_up() {
+            info!("sql source available");
+        }
+    }
+
     /// One refresh round bounded by the zone budgets, so a read that stalls
     /// cannot park the only refresh loop. Returns whether the round completed;
     /// a timeout is a failed round like any other and is not consumed.
     async fn refresh_round(&self, conn: &mut SqliteConnection) -> bool {
         let timeout = self.zone_config.query_timeout;
         match tokio::time::timeout(timeout, self.refresh_metadata(conn)).await {
-            Ok(Ok(())) => true,
+            Ok(Ok(())) => {
+                self.mark_source_up();
+                true
+            }
             Ok(Err(error)) => {
+                // The round failed for at least one zone, but a zone-local
+                // metadata/schema error must not stop every other zone from
+                // reading the source. Only a broken connection/commit marks the
+                // whole source down.
                 self.refresh_failures.fetch_add(1, Ordering::Relaxed);
                 warn!(error = %error, "metadata refresh failed; retrying on the next poll");
                 false
             }
             Err(_) => {
+                self.mark_source_down();
                 self.refresh_failures.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     timeout = ?timeout,

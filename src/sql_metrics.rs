@@ -105,6 +105,8 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
                 hits: zone.stats.hits,
                 misses: zone.stats.misses,
                 stale_hits: zone.stats.stale_hits,
+                outage_stale_hits: zone.stats.outage_stale_hits,
+                retired_hits: zone.stats.retired_hits,
                 refreshes: zone.stats.refreshes,
                 failures: zone.stats.failures,
                 rejected_stale: zone.stats.rejected_stale,
@@ -113,6 +115,8 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
             gauges: SqlGauges {
                 entries: zone.stats.entries as u64,
                 bytes: zone.stats.bytes as u64,
+                retired_entries: zone.stats.retired_entries as u64,
+                retired_bytes: zone.stats.retired_bytes as u64,
                 in_flight: zone.stats.in_flight as u64,
                 metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
             },
@@ -123,5 +127,6 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
         metrics.record_poll_age(label, age.as_secs_f64());
     }
     metrics.record_zones(label, snapshot.configured, snapshot.zones.len());
+    metrics.record_source_down(label, snapshot.source_down);
     metrics.record_refresh_failures(label, snapshot.refresh_failures);
 }

@@ -246,7 +246,7 @@ does not matter.
 | `max_inflight_lookups` | 256 | Plugin total; split evenly across the plugin's zones (at least one each). A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
 | `cache_size` | 4096 | Entries, plugin total, split across zones. The default comes from the resolver field, so a multi-zone plugin should set it |
 | `max_cache_bytes` | 268435456 | Bytes, plugin total, split across zones |
-| `max_stale_secs` | 3600 | How long an expired entry may still be served when the database cannot answer; past it the query is `SERVFAIL` |
+| `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see "Availability during a source outage" |
 | `min_cache_ttl_secs` | 0 | Floor on a positive or referral entry's lifetime |
 | `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
 
@@ -281,8 +281,9 @@ next metadata poll, and only when the zone's serial moved up:
 
 - *Bump the serial on every change.* The refresh task polls `PRAGMA data_version`,
   which moves on any commit, then re-reads every zone's SOA and cut list. A serial
-  that went **up** advances that zone's epoch and clears its cache, so the next
-  query reads the new rows. An unchanged serial changes nothing; a serial that went
+  that went **up** advances that zone's epoch and retires the previous generation
+  instead of clearing it, so the next query reads the new rows while a failed
+  read can still fall back to the retired data. An unchanged serial changes nothing; a serial that went
   **backwards** — or differs by exactly 2^31, where RFC 1982 leaves the comparison
   undefined — is refused with a `warn` and the previous metadata stays, so bump
   forward, never reset. A mode flip (`zones.authoritative` `1` → `0` or back) is a
@@ -306,13 +307,28 @@ next metadata poll, and only when the zone's serial moved up:
   rest are dropped.
 
 `metadata_refresh_interval_secs` is the upper bound on how long a committed
-write takes to matter for a **new** name; answers already cached keep serving
-until their TTL, and a poll that sees a moved `data_version` but an unchanged
-serial changes nothing. A lookup whose read carries a serial **newer** than the
-cached metadata answers, so a commit does not open a `SERVFAIL` window between
-writes; a read that carries a **rollback** (or a 2^31 difference) answers
-`SERVFAIL` until the writer moves the serial forward. `flush_cache` purges these
-per-zone caches like the resolver ones.
+write takes to matter for a **new** name. A serial bump retires the previous
+generation and drops anything older; it does not clear the cache. A lookup
+whose read carries a serial **newer** than the cached metadata answers, so a
+commit does not open a `SERVFAIL` window between writes; a read that carries a
+**rollback** (or a 2^31 difference) answers `SERVFAIL` unless the retired
+generation can serve a positive or referral answer, and the writer must still
+move the serial forward. `flush_cache` purges both the current and retired
+generations.
+
+**Availability during a source outage.** The refresh task marks the plugin's
+source down when a `data_version` poll, the startup metadata read, a refresh
+round or a commit fails. While it is down, both the current and the retired
+generation keep serving: cached entries are not removed, `max_stale_secs` is
+suspended, and a current miss falls back to the retired generation without
+waiting on the database. Only retired positives and referrals are served — a
+retired `NXDOMAIN`/`NODATA` is not, because an update may have added the name
+or type, and a false authoritative negative is worse than `SERVFAIL`. A name
+that was never cached still answers `SERVFAIL`, and a zone that never loaded at
+startup still answers `SERVFAIL` until the database answers. `flush_cache` is
+the explicit purge. Both generations share the same `cache_size` /
+`max_cache_bytes` budget. When the source recovers, the normal `max_stale_secs`
+bound resumes.
 
 **Startup.** A listed zone with no `zones` row aborts startup: the config claims a
 zone the database does not hold. An unreadable database does not: the zones start
@@ -520,7 +536,8 @@ resolver caches. Nacos' naming cache is not a response cache and is not touched.
 token guards this endpoint only. `healthz` is a
 trivial liveness probe and `readyz` reports live runtime signals (per-zone Nacos
 subscribed-name count, each `sql` plugin's per-zone stats — origin, serial,
-epoch, cache size and counters — and the XDP attach state); both are plain GET,
+epoch, cache size, retired-generation size, counters and the `sourceDown`
+flag — and the XDP attach state); both are plain GET,
 never require auth and always answer 200 — `readyz` is a report, not a verdict,
 so deciding what counts as "not ready" stays with the operator or
 doggy-dns-console. Full

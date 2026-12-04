@@ -22,7 +22,7 @@ struct XdpSignal {
 /// One loaded SQL zone's cache and refresh stats, as of the collector's last
 /// tick. Neutral by design: the control plane renders whatever the binary hands
 /// it and cannot depend on `doggy-dns-sql` to learn the shape.
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlZoneSignal {
     pub origin: String,
@@ -35,9 +35,15 @@ pub struct SqlZoneSignal {
     pub metadata_age_secs: u64,
     pub entries: usize,
     pub bytes: usize,
+    pub retired_entries: usize,
+    pub retired_bytes: usize,
     pub hits: u64,
     pub misses: u64,
     pub stale_hits: u64,
+    /// Stale answers served while the database was unavailable.
+    pub outage_stale_hits: u64,
+    /// Answers served from the generation retired by the latest serial move.
+    pub retired_hits: u64,
     pub refreshes: u64,
     pub failures: u64,
     pub rejected_stale: u64,
@@ -62,6 +68,8 @@ pub struct SqlSignal {
     /// Seconds since the `data_version` poll last answered; `null` when it
     /// never has.
     pub poll_age_secs: Option<u64>,
+    /// Whether the refresh task currently considers the database unavailable.
+    pub source_down: bool,
     pub zones: Vec<SqlZoneSignal>,
 }
 

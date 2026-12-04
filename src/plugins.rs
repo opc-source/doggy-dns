@@ -14,7 +14,7 @@ use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
 use doggy_dns_sql::authority::SqlAuthority;
-use doggy_dns_sql::lazy::LazyZoneConfig;
+use doggy_dns_sql::lazy::{LazyZoneConfig, SourceHealth};
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_server::proto::rr::{LowerName, Name};
 use std::net::SocketAddr;
@@ -234,6 +234,7 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                     min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
                     negative_ttl_cap: tuning.negative_cache_ttl_secs,
                 };
+                let source_health = Arc::new(SourceHealth::default());
                 // The plugin index is part of the label: two plugins listing the
                 // same origins would otherwise collide in `LiveState`, and the
                 // signal would render as `sql.sql[...]`.
@@ -246,9 +247,15 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                         .join(",")
                 );
                 let authority = Arc::new(
-                    SqlAuthority::build(source, origins, config, plugin.authoritative)
-                        .await
-                        .with_context(|| format!("plugins[{i}]"))?,
+                    SqlAuthority::build(
+                        source,
+                        origins,
+                        config,
+                        source_health,
+                        plugin.authoritative,
+                    )
+                    .await
+                    .with_context(|| format!("plugins[{i}]"))?,
                 );
                 // Nobody joins this handle: the task holds a `Weak` and stops
                 // once the authority is dropped.

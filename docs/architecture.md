@@ -164,14 +164,16 @@ query ──▶ SqlAuthority::lookup
                ├─ cache hit, key = NXDOMAIN | NODATA(name,type) | positive(name,type)
                │     fresh ─▶ answer from the entry
                │     expired but within max_stale ─▶ refresh it, or serve it stale
-               │                                     when the source cannot answer
-               │     past max_stale ─▶ SERVFAIL
-               └─ miss ─▶ singleflight leader ─▶ SqlZoneSource::lookup
-                                                 (one read transaction)
-                         ─▶ serial must not lag the metadata serial
-                            (a newer read answers); a rollback or a 2^31
-                            difference retries once, then SERVFAIL
-                         ─▶ answer cached under the epoch it was validated against
+               │     past max_stale, source healthy ─▶ SERVFAIL
+               │     source confirmed down ─▶ serve it without a staleness bound
+               └─ miss ─▶ source confirmed down? ─▶ retired generation, or SERVFAIL
+                          else singleflight leader ─▶ SqlZoneSource::lookup
+                              (one read transaction)
+                              ─▶ read fails ─▶ retired generation, or SERVFAIL
+                              ─▶ serial must not lag the metadata serial
+                                 (a newer read answers); a rollback or a 2^31
+                                 difference retries once, then SERVFAIL
+                              ─▶ answer cached under the epoch it was validated against
 ```
 
 **What the source answers**, in this order, all from one read transaction that
@@ -224,21 +226,32 @@ sees one database snapshot. A round that fails (error or `query_timeout_secs`
 timeout) does not consume the version and is retried on the next poll over a fresh
 connection.
 
-A serial that moved **up** (RFC 1982) advances that zone's epoch and clears its
-cache, so no entry outlives the data it was derived from; the metadata carries the
-zone's mode too, so a serial bump that flips `zones.authoritative` takes effect on
-the next lookup. An unchanged serial
-changes nothing. A serial that went **backwards**, or differs by exactly 2^31
-(where RFC 1982 leaves the comparison undefined), is refused with a `warn` and the
-old metadata stays — the write contract in
+A serial that moved **up** (RFC 1982) advances that zone's epoch and retires the
+previous generation instead of clearing it; the retired generation is read only
+when the current generation misses and the source cannot answer, and a second
+bump drops the older one. Retired negatives are never served: an update may have
+added the name or type, and a false authoritative `NXDOMAIN`/`NODATA` is worse
+than `SERVFAIL`; current-generation negatives answer normally. The metadata
+carries the zone's mode too, so a serial bump that flips
+`zones.authoritative` takes effect on the next lookup. An
+unchanged serial changes nothing. A serial that went **backwards**, or differs
+by exactly 2^31 (where RFC 1982 leaves the comparison undefined), is refused
+with a `warn` and the old metadata stays — the write contract in
 [configuration.md](configuration.md#sql-zones). A zone whose row disappears has
 its handler removed, so it answers `SERVFAIL` rather than serving a decommissioned
 zone. One lookup is bounded at 128 RRsets per name, 1024 records per RRset, 4096
 records for an `ANY` and 32 additional targets; names are stored lowercase and
 dot-terminated, which the schema enforces.
 
-**Caches and the fast path.** `flush_cache` purges these per-zone caches like the
-resolver caches (`SqlAuthority` implements `CachePurge`). The XDP cache has no
+The refresh task marks the plugin's source down when a `data_version` poll, the
+startup metadata read, a metadata round or a commit fails. While it is down,
+current and retired entries keep serving without the `max_stale_secs` bound,
+and a current miss falls back to the retired generation without waiting on the database. A name that was never
+cached still answers `SERVFAIL`; when the source recovers, the normal staleness
+bound resumes.
+
+**Caches and the fast path.** `flush_cache` purges both the current and retired
+generations like the resolver caches (`SqlAuthority` implements `CachePurge`). The XDP cache has no
 invalidation hook for a committed change, so keep the fast path off for
 SQL-served zones; the in-process refresh strategy re-resolves through the same
 chain, so it repopulates them. Answer rotation applies as it does to every other

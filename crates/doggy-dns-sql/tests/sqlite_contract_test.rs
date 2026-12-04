@@ -11,7 +11,7 @@
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
-use doggy_dns_sql::lazy::LazyZoneConfig;
+use doggy_dns_sql::lazy::{LazyZoneConfig, SourceHealth};
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
@@ -128,6 +128,7 @@ async fn startup_never_reads_rrsets() {
         Arc::new(source),
         vec![lower("example.com.")],
         LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
         true,
     )
     .await

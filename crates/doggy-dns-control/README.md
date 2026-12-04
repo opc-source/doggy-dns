@@ -177,6 +177,7 @@ source:
       "loaded": 1,
       "refreshFailures": 0,
       "pollAgeSecs": 2,
+      "sourceDown": false,
       "zones": [
         {
           "origin": "example.com.",
@@ -186,9 +187,13 @@ source:
           "metadataAgeSecs": 2,
           "entries": 1,
           "bytes": 123,
+          "retiredEntries": 0,
+          "retiredBytes": 0,
           "hits": 0,
           "misses": 1,
           "staleHits": 0,
+          "outageStaleHits": 0,
+          "retiredHits": 0,
           "refreshes": 0,
           "failures": 0,
           "rejectedStale": 0,
@@ -220,13 +225,18 @@ sorted by origin; a configured zone that has not loaded — the database has not
 answered — has no entry, and `configured > loaded` is how it stays visible.
 `pollAgeSecs` is how long ago the `data_version` poll last answered (`null`
 before the first answer), `metadataAgeSecs` is the same age per loaded zone,
-and `refreshFailures` counts metadata rounds that failed.
+and `refreshFailures` counts metadata rounds that failed. `sourceDown` is
+`true` while the refresh task considers the database unavailable; the zones
+keep serving cached data in that state.
 `authoritative` is each zone's own `zones.authoritative` column (`true` = owner,
-`false` = overlay), not the plugin-level default. `rejectedInflight` counts
-lookups refused because the zone's `max_inflight_lookups` was already reached,
-and `inFlight` is how many hold a permit at snapshot time. The `details` object
-of a `sql` plugin in `list_plugins` lists its zones and limits and deliberately
-omits `database_url`.
+`false` = overlay), not the plugin-level default. `retiredEntries`/`retiredBytes`
+are the previous generation kept for outage fallback and are included in
+`entries`/`bytes`; `outageStaleHits` is a subset of `staleHits`, and
+`retiredHits` answers a current miss, so those lookups also count in `misses`.
+`rejectedInflight` counts lookups refused because the zone's
+`max_inflight_lookups` was already reached, and `inFlight` is how many hold a
+permit at snapshot time. The `details` object of a `sql` plugin in
+`list_plugins` lists its zones and limits and deliberately omits `database_url`.
 `xdp.attached` is only reported by builds with the fast path
 wired in; the flag is fixed after startup because dropping the manager detaches
 the program.

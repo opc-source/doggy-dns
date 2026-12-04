@@ -7,7 +7,7 @@ use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
-use doggy_dns_sql::lazy::{LazyZoneConfig, LazyZoneStats};
+use doggy_dns_sql::lazy::{LazyZoneConfig, LazyZoneStats, SourceHealth};
 use doggy_dns_sql::rdata;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::op::ResponseCode;
@@ -82,9 +82,26 @@ async fn try_build(
     config: LazyZoneConfig,
     default_authoritative: bool,
 ) -> anyhow::Result<Arc<SqlAuthority>> {
+    try_build_with_health(
+        url,
+        zones,
+        config,
+        Arc::new(SourceHealth::default()),
+        default_authoritative,
+    )
+    .await
+}
+
+async fn try_build_with_health(
+    url: &str,
+    zones: &[&str],
+    config: LazyZoneConfig,
+    health: Arc<SourceHealth>,
+    default_authoritative: bool,
+) -> anyhow::Result<Arc<SqlAuthority>> {
     let origins = zones.iter().map(|zone| lower(zone)).collect();
     Ok(Arc::new(
-        SqlAuthority::build(source(url), origins, config, default_authoritative).await?,
+        SqlAuthority::build(source(url), origins, config, health, default_authoritative).await?,
     ))
 }
 
@@ -103,6 +120,38 @@ async fn build_with_default(
     try_build(url, zones, config, default_authoritative)
         .await
         .expect("build authority")
+}
+
+async fn build_with_health(
+    url: &str,
+    zones: &[&str],
+    config: LazyZoneConfig,
+    health: Arc<SourceHealth>,
+) -> Arc<SqlAuthority> {
+    try_build_with_health(url, zones, config, health, true)
+        .await
+        .expect("build authority")
+}
+
+#[tokio::test]
+async fn snapshot_reports_the_shared_source_health() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let _zone = insert_zone(&mut conn, "example.com.", 1).await;
+    let health = Arc::new(SourceHealth::default());
+    let authority = build_with_health(
+        &db.url(),
+        &["example.com."],
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    )
+    .await;
+
+    assert!(!authority.snapshot().source_down);
+    health.mark_down();
+    assert!(authority.snapshot().source_down);
+    health.mark_up();
+    assert!(!authority.snapshot().source_down);
 }
 
 async fn query(
@@ -296,6 +345,10 @@ async fn an_unreachable_database_starts_empty_and_answers_servfail() {
     .await;
 
     assert!(authority.stats().is_empty(), "no zone could be loaded");
+    assert!(
+        authority.snapshot().source_down,
+        "an unreachable database is already down at startup"
+    );
     assert!(matches!(
         query(&authority, "www.example.com.", RecordType::A).await,
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
@@ -416,6 +469,10 @@ async fn a_late_database_is_installed_by_the_refresh_round() {
         a_address(query(&authority, "www.example.com.", RecordType::A).await),
         Ipv4Addr::new(1, 1, 1, 1),
         "the refresh round loads a zone the database did not have at startup"
+    );
+    assert!(
+        !authority.snapshot().source_down,
+        "a successful metadata read brings the source back up"
     );
 
     let _ = std::fs::remove_file(&path);
@@ -812,7 +869,7 @@ async fn clear_name_routes_to_the_owning_zone() {
 }
 
 #[tokio::test]
-async fn refresh_metadata_advances_the_epoch_and_drops_the_cache() {
+async fn refresh_metadata_advances_the_epoch_and_reads_the_new_data() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone = insert_zone(&mut conn, "example.com.", 1).await;
@@ -916,6 +973,10 @@ async fn the_refresh_task_stamps_the_poll_and_counts_failed_rounds() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        !authority.snapshot().source_down,
+        "a zone-local metadata error must not take the whole plugin down"
+    );
 
     drop(authority);
     tokio::time::timeout(Duration::from_secs(2), task)
