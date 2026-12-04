@@ -15,6 +15,8 @@ pub struct SqlCounters {
     pub hits: u64,
     pub misses: u64,
     pub stale_hits: u64,
+    pub outage_stale_hits: u64,
+    pub retired_hits: u64,
     pub refreshes: u64,
     pub failures: u64,
     pub rejected_stale: u64,
@@ -28,6 +30,8 @@ pub struct SqlCounters {
 pub struct SqlGauges {
     pub entries: u64,
     pub bytes: u64,
+    pub retired_entries: u64,
+    pub retired_bytes: u64,
     pub in_flight: u64,
     pub metadata_age_secs: Option<f64>,
 }
@@ -47,12 +51,17 @@ pub struct SqlMetrics {
     zones: Gauge<u64>,
     entries: Gauge<u64>,
     cache_bytes: Gauge<u64>,
+    retired_entries: Gauge<u64>,
+    retired_bytes: Gauge<u64>,
+    source_down: Gauge<u64>,
     in_flight: Gauge<u64>,
     metadata_age: Gauge<f64>,
     poll_age: Gauge<f64>,
     hits: Counter<u64>,
     misses: Counter<u64>,
     stale_hits: Counter<u64>,
+    outage_stale_hits: Counter<u64>,
+    retired_hits: Counter<u64>,
     refreshes: Counter<u64>,
     failures: Counter<u64>,
     rejected_stale: Counter<u64>,
@@ -83,6 +92,21 @@ impl SqlMetrics {
             zones: gauge("sql.zones", "Configured SQL zones by load state", "1"),
             entries: gauge("sql.cache.entries", "Cached entries per SQL zone", "1"),
             cache_bytes: gauge("sql.cache.bytes", "Cache size per SQL zone", "By"),
+            retired_entries: gauge(
+                "sql.cache.retired_entries",
+                "Entries kept in the retired SQL zone generation",
+                "1",
+            ),
+            retired_bytes: gauge(
+                "sql.cache.retired_bytes",
+                "Bytes kept in the retired SQL zone generation",
+                "By",
+            ),
+            source_down: gauge(
+                "sql.source.down",
+                "Whether the SQL source is currently considered unavailable",
+                "1",
+            ),
             in_flight: gauge(
                 "sql.in_flight",
                 "SQL lookups holding an in-flight permit",
@@ -103,6 +127,14 @@ impl SqlMetrics {
             stale_hits: counter(
                 "sql.cache.stale_hits",
                 "SQL answers served from a stale entry",
+            ),
+            outage_stale_hits: counter(
+                "sql.cache.outage_stale_hits",
+                "SQL answers served while the source was unavailable",
+            ),
+            retired_hits: counter(
+                "sql.cache.retired_hits",
+                "SQL answers served from the retired generation",
             ),
             refreshes: counter("sql.refreshes", "Successful background cache refreshes"),
             failures: counter("sql.lookups.failures", "Failed SQL source lookups"),
@@ -135,12 +167,16 @@ impl SqlMetrics {
             total.hits += delta.hits;
             total.misses += delta.misses;
             total.stale_hits += delta.stale_hits;
+            total.outage_stale_hits += delta.outage_stale_hits;
+            total.retired_hits += delta.retired_hits;
             total.refreshes += delta.refreshes;
             total.failures += delta.failures;
             total.rejected_stale += delta.rejected_stale;
             total.rejected_inflight += delta.rejected_inflight;
             gauges.entries += zone.gauges.entries;
             gauges.bytes += zone.gauges.bytes;
+            gauges.retired_entries += zone.gauges.retired_entries;
+            gauges.retired_bytes += zone.gauges.retired_bytes;
             gauges.in_flight += zone.gauges.in_flight;
             if let Some(age) = zone.gauges.metadata_age_secs {
                 gauges.metadata_age_secs = Some(
@@ -182,6 +218,8 @@ impl SqlMetrics {
             hits: delta(current.hits, previous.hits),
             misses: delta(current.misses, previous.misses),
             stale_hits: delta(current.stale_hits, previous.stale_hits),
+            outage_stale_hits: delta(current.outage_stale_hits, previous.outage_stale_hits),
+            retired_hits: delta(current.retired_hits, previous.retired_hits),
             refreshes: delta(current.refreshes, previous.refreshes),
             failures: delta(current.failures, previous.failures),
             rejected_stale: delta(current.rejected_stale, previous.rejected_stale),
@@ -200,6 +238,8 @@ impl SqlMetrics {
         add(&self.hits, delta.hits);
         add(&self.misses, delta.misses);
         add(&self.stale_hits, delta.stale_hits);
+        add(&self.outage_stale_hits, delta.outage_stale_hits);
+        add(&self.retired_hits, delta.retired_hits);
         add(&self.refreshes, delta.refreshes);
         add(&self.failures, delta.failures);
         add(&self.rejected_stale, delta.rejected_stale);
@@ -207,6 +247,9 @@ impl SqlMetrics {
 
         self.entries.record(gauges.entries, attributes);
         self.cache_bytes.record(gauges.bytes, attributes);
+        self.retired_entries
+            .record(gauges.retired_entries, attributes);
+        self.retired_bytes.record(gauges.retired_bytes, attributes);
         self.in_flight.record(gauges.in_flight, attributes);
         if let Some(age) = gauges.metadata_age_secs {
             self.metadata_age.record(age, attributes);
@@ -218,6 +261,14 @@ impl SqlMetrics {
     pub fn record_poll_age(&self, plugin: &str, age_secs: f64) {
         self.poll_age.record(
             age_secs,
+            &[KeyValue::new("dns.authority", plugin.to_owned())],
+        );
+    }
+
+    /// Record whether the plugin's database is currently unavailable.
+    pub fn record_source_down(&self, plugin: &str, down: bool) {
+        self.source_down.record(
+            if down { 1 } else { 0 },
             &[KeyValue::new("dns.authority", plugin.to_owned())],
         );
     }
@@ -333,6 +384,7 @@ mod tests {
                 bytes: 10,
                 in_flight: 0,
                 metadata_age_secs: Some(age),
+                ..SqlGauges::default()
             },
         }
     }
@@ -382,6 +434,50 @@ mod tests {
 
         let age = age_points(metric(&exported, "sql.metadata.age"));
         assert_eq!(point_with_zone_f64(&age, Some("a.")).0, 2.5);
+    }
+
+    #[test]
+    fn outage_and_retired_metrics_are_exported() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = SqlMetrics::new(&provider.meter("test"));
+
+        let mut a = sample("a.", 0, 0, 1.0);
+        a.counters.outage_stale_hits = 2;
+        a.counters.retired_hits = 3;
+        a.gauges.retired_entries = 4;
+        a.gauges.retired_bytes = 500;
+        let mut b = sample("b.", 0, 0, 1.0);
+        b.counters.outage_stale_hits = 1;
+        b.counters.retired_hits = 1;
+        b.gauges.retired_entries = 1;
+        b.gauges.retired_bytes = 100;
+        metrics.record_plugin(PLUGIN, &[a, b], false);
+        metrics.record_source_down(PLUGIN, false);
+        provider.force_flush().expect("flush metrics");
+
+        let exported = exported(&exporter);
+        assert_eq!(
+            points(metric(&exported, "sql.cache.outage_stale_hits"))[0].0,
+            3,
+            "the plugin total sums both zones"
+        );
+        assert_eq!(points(metric(&exported, "sql.cache.retired_hits"))[0].0, 4);
+        assert_eq!(
+            gauge_points(metric(&exported, "sql.cache.retired_entries"))[0].0,
+            5
+        );
+        assert_eq!(
+            gauge_points(metric(&exported, "sql.cache.retired_bytes"))[0].0,
+            600
+        );
+        assert_eq!(
+            gauge_points(metric(&exported, "sql.source.down"))[0].0,
+            0,
+            "a healthy source is recorded as zero, not omitted"
+        );
     }
 
     fn point_with_zone_f64<'a>(

@@ -257,17 +257,23 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `dns.queries.in_flight` | up/down counter | `1` | — |
 | `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `miss`, `expired`, `drop`) |
 | `sql.zones` | gauge | `1` | `dns.authority`, `sql.state` (`loaded`, `unloaded`) |
-| `sql.cache.entries`, `sql.cache.bytes` | gauge | `1`, `By` | `dns.authority`, `dns.zone` |
+| `sql.cache.entries`, `sql.cache.bytes`, `sql.cache.retired_entries`, `sql.cache.retired_bytes` | gauge | `1`, `By`, `1`, `By` | `dns.authority`, `dns.zone` |
 | `sql.in_flight` | gauge | `1` | same |
 | `sql.metadata.age` | gauge | `s` | same |
 | `sql.poll.age` | gauge | `s` | `dns.authority` |
-| `sql.cache.hits`, `sql.cache.misses`, `sql.cache.stale_hits` | counter | `1` | same |
+| `sql.source.down` | gauge | `1` | `dns.authority` |
+| `sql.cache.hits`, `sql.cache.misses`, `sql.cache.stale_hits`, `sql.cache.outage_stale_hits`, `sql.cache.retired_hits` | counter | `1` | same |
 | `sql.lookups.failures`, `sql.lookups.rejected_stale`, `sql.lookups.rejected_inflight` | counter | `1` | same |
 | `sql.refreshes` | counter | `1` | same |
 | `sql.refresh.failures` | counter | `1` | `dns.authority` |
 | `tokio.runtime.workers` | gauge | `1` | `tokio.runtime.name` (`dns`) |
 | `tokio.runtime.alive_tasks` | gauge | `1` | same |
 | `tokio.runtime.global_queue_depth` | gauge | `1` | same |
+
+`sql.cache.outage_stale_hits` is a subset of `sql.cache.stale_hits`, and
+`sql.cache.retired_hits` answers a current miss, so those lookups also count in
+`sql.cache.misses`. `sql.cache.entries`/`bytes` include the retired generation,
+with `retired_*` as its subset. Do not sum these series as disjoint.
 
 Buckets: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500,
 5000` ms. Query names and client IPs are intentionally **not** metric

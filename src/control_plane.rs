@@ -56,9 +56,13 @@ fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
             metadata_age_secs: zone.metadata_age.as_secs(),
             entries: zone.stats.entries,
             bytes: zone.stats.bytes,
+            retired_entries: zone.stats.retired_entries,
+            retired_bytes: zone.stats.retired_bytes,
             hits: zone.stats.hits,
             misses: zone.stats.misses,
             stale_hits: zone.stats.stale_hits,
+            outage_stale_hits: zone.stats.outage_stale_hits,
+            retired_hits: zone.stats.retired_hits,
             refreshes: zone.stats.refreshes,
             failures: zone.stats.failures,
             rejected_stale: zone.stats.rejected_stale,
@@ -71,6 +75,7 @@ fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
         loaded: snapshot.zones.len(),
         refresh_failures: snapshot.refresh_failures,
         poll_age_secs: snapshot.poll_age.map(|age| age.as_secs()),
+        source_down: snapshot.source_down,
         zones,
     }
 }

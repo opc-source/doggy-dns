@@ -46,6 +46,7 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
         loaded: 2,
         refresh_failures: 1,
         poll_age_secs: Some(3),
+        source_down: true,
         zones: vec![
             SqlZoneSignal {
                 origin: "example.com.".to_string(),
@@ -55,9 +56,13 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
                 metadata_age_secs: 4,
                 entries: 3,
                 bytes: 1234,
+                retired_entries: 1,
+                retired_bytes: 99,
                 hits: 11,
                 misses: 5,
                 stale_hits: 2,
+                outage_stale_hits: 2,
+                retired_hits: 3,
                 refreshes: 1,
                 failures: 4,
                 rejected_stale: 6,
@@ -80,6 +85,7 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
                 rejected_stale: 0,
                 rejected_inflight: 0,
                 in_flight: 0,
+                ..Default::default()
             },
         ],
     });
@@ -96,6 +102,10 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
     assert_eq!(zone["hits"], 11);
     assert_eq!(zone["misses"], 5);
     assert_eq!(zone["staleHits"], 2, "snake_case fields render camelCase");
+    assert_eq!(zone["outageStaleHits"], 2);
+    assert_eq!(zone["retiredHits"], 3);
+    assert_eq!(zone["retiredEntries"], 1);
+    assert_eq!(zone["retiredBytes"], 99);
     assert_eq!(zone["refreshes"], 1);
     assert_eq!(zone["failures"], 4);
     assert_eq!(zone["rejectedStale"], 6);
@@ -113,6 +123,7 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
     assert_eq!(signal["loaded"], 2);
     assert_eq!(signal["refreshFailures"], 1);
     assert_eq!(signal["pollAgeSecs"], 3);
+    assert_eq!(signal["sourceDown"], true);
 }
 
 /// A plugin whose database has not answered yet has no loaded zone: the signal
@@ -127,6 +138,7 @@ fn sql_signal_with_no_loaded_zone_renders_an_empty_list() {
         refresh_failures: 0,
         poll_age_secs: None,
         zones: Vec::new(),
+        ..Default::default()
     });
 
     let snapshot = live.snapshot();
