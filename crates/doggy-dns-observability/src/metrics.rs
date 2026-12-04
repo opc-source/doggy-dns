@@ -1,5 +1,6 @@
 use crate::endpoint::{self, Signal};
 use crate::exporter::configured_http;
+use crate::sql_metrics::SqlMetrics;
 use anyhow::{Context, Result};
 use doggy_dns_basic::{MetricsTemporality, ObservabilityConfig};
 use doggy_dns_plugin::naming::{protocol_name, record_type_name, response_code_name};
@@ -154,7 +155,7 @@ pub(crate) fn build_meter_provider(
     config: &ObservabilityConfig,
     resource: Resource,
     headers: HashMap<String, String>,
-) -> Result<(SdkMeterProvider, Meter, DnsMetrics, XdpMetrics)> {
+) -> Result<(SdkMeterProvider, Meter, DnsMetrics, XdpMetrics, SqlMetrics)> {
     let endpoint = endpoint::resolve_signal_endpoint(config, Signal::Metrics)?;
     let temporality = match config.metrics.temporality {
         MetricsTemporality::Cumulative => Temporality::Cumulative,
@@ -183,7 +184,8 @@ pub(crate) fn build_meter_provider(
     let meter = provider.meter(doggy_dns_plugin::APP_NAME);
     let metrics = DnsMetrics::new(&meter);
     let xdp_metrics = XdpMetrics::new(&meter);
-    Ok((provider, meter, metrics, xdp_metrics))
+    let sql_metrics = SqlMetrics::new(&meter);
+    Ok((provider, meter, metrics, xdp_metrics, sql_metrics))
 }
 
 struct DnsMetricsMiddleware {

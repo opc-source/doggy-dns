@@ -42,12 +42,17 @@ fn xdp_signal_reports_attach_state() {
 fn sql_signal_reports_every_zone_under_camel_case_keys() {
     let mut live = LiveState::new();
     live.register_sql("sql[0][example.com.,example.org.]", || SqlSignal {
+        configured: 2,
+        loaded: 2,
+        refresh_failures: 1,
+        poll_age_secs: Some(3),
         zones: vec![
             SqlZoneSignal {
                 origin: "example.com.".to_string(),
                 serial: 7,
                 authoritative: true,
                 epoch: 2,
+                metadata_age_secs: 4,
                 entries: 3,
                 bytes: 1234,
                 hits: 11,
@@ -64,6 +69,7 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
                 serial: 9,
                 authoritative: false,
                 epoch: 0,
+                metadata_age_secs: 0,
                 entries: 1,
                 bytes: 10,
                 hits: 0,
@@ -84,6 +90,7 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
     assert_eq!(zone["serial"], 7);
     assert_eq!(zone["authoritative"], true, "an owner zone");
     assert_eq!(zone["epoch"], 2);
+    assert_eq!(zone["metadataAgeSecs"], 4);
     assert_eq!(zone["entries"], 3);
     assert_eq!(zone["bytes"], 1234);
     assert_eq!(zone["hits"], 11);
@@ -101,18 +108,31 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
         overlay["authoritative"], false,
         "the per-zone mode comes from the database, not the plugin"
     );
+    let signal = &snapshot["signals"]["sql[0][example.com.,example.org.]"];
+    assert_eq!(signal["configured"], 2);
+    assert_eq!(signal["loaded"], 2);
+    assert_eq!(signal["refreshFailures"], 1);
+    assert_eq!(signal["pollAgeSecs"], 3);
 }
 
 /// A plugin whose database has not answered yet has no loaded zone: the signal
-/// renders an empty array rather than failing or inventing a placeholder.
+/// reports the configured count and an empty array rather than inventing a
+/// placeholder zone.
 #[test]
 fn sql_signal_with_no_loaded_zone_renders_an_empty_list() {
     let mut live = LiveState::new();
-    live.register_sql("sql[0][example.com.]", || SqlSignal { zones: Vec::new() });
+    live.register_sql("sql[0][example.com.]", || SqlSignal {
+        configured: 1,
+        loaded: 0,
+        refresh_failures: 0,
+        poll_age_secs: None,
+        zones: Vec::new(),
+    });
 
     let snapshot = live.snapshot();
-    assert_eq!(
-        snapshot["signals"]["sql[0][example.com.]"]["zones"],
-        serde_json::json!([])
-    );
+    let signal = &snapshot["signals"]["sql[0][example.com.]"];
+    assert_eq!(signal["configured"], 1);
+    assert_eq!(signal["loaded"], 0);
+    assert!(signal["pollAgeSecs"].is_null());
+    assert_eq!(signal["zones"], serde_json::json!([]));
 }

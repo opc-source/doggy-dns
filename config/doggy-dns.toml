@@ -63,6 +63,9 @@ stdout = true
 [observability.metrics]
 enabled = true
 interval_secs = 15
+# One series per SQL zone (dns.zone attribute); the plugin total is always
+# exported. Turn this off when the backend cannot absorb the zone cardinality.
+per_zone_sql = true
 
 [observability.traces]
 enabled = true

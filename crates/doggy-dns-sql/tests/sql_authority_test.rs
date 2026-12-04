@@ -606,6 +606,42 @@ async fn a_decommissioned_zone_is_dropped_on_the_next_refresh() {
     ));
 }
 
+/// The collector's view: a loaded zone carries its age, and a zone whose row
+/// vanished stays counted as configured while leaving the loaded list.
+#[tokio::test]
+async fn the_snapshot_reports_configured_loaded_and_metadata_age() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    let snapshot = authority.snapshot();
+    assert_eq!(snapshot.configured, 1);
+    assert_eq!(snapshot.refresh_failures, 0);
+    assert!(
+        snapshot.poll_age.is_none(),
+        "no poll task has run in this test"
+    );
+    assert_eq!(snapshot.zones.len(), 1);
+    assert_eq!(snapshot.zones[0].origin, lower("example.com."));
+    assert_eq!(snapshot.zones[0].stats.serial, 1);
+    assert!(snapshot.zones[0].metadata_age < Duration::from_secs(5));
+
+    sqlx::query("DELETE FROM zones WHERE name = ?1")
+        .bind("example.com.")
+        .execute(&mut conn)
+        .await
+        .expect("delete zone");
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("the round commits");
+
+    let snapshot = authority.snapshot();
+    assert_eq!(snapshot.configured, 1, "the zone is still configured");
+    assert!(snapshot.zones.is_empty());
+}
+
 /// An overlay still breaks on a referral: it owns the delegations it hands
 /// out, even though its own negatives fall through to a later resolver.
 #[tokio::test]
@@ -841,6 +877,45 @@ async fn the_refresh_task_follows_data_version_and_stops_with_the_authority() {
         a_address(query(&authority, "www.example.com.", RecordType::A).await),
         Ipv4Addr::new(9, 9, 9, 9)
     );
+
+    drop(authority);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the refresh task ends once the authority is dropped")
+        .expect("the refresh task does not panic");
+}
+
+/// A successful poll stamps its age, and a metadata round that fails is
+/// counted instead of vanishing into a log line.
+#[tokio::test]
+async fn the_refresh_task_stamps_the_poll_and_counts_failed_rounds() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    let task = authority.spawn_refresh(Duration::from_millis(10));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while authority.snapshot().poll_age.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the first poll never answered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Break the metadata read: the next round fails and must be counted.
+    sqlx::query("DROP TABLE names")
+        .execute(&mut conn)
+        .await
+        .expect("drop names");
+    while authority.snapshot().refresh_failures == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a failed round was never counted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     drop(authority);
     tokio::time::timeout(Duration::from_secs(2), task)

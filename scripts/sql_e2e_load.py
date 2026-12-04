@@ -183,7 +183,8 @@ def delta(before, after):
 
 
 def render_config(dns_port, control_port, fixture, zones, server_threads,
-                  cache_size, max_inflight, max_cache_bytes, xdp_pin=None):
+                  cache_size, max_inflight, max_cache_bytes, xdp_pin=None,
+                  observability_endpoint=None, observability_interval=5):
     zone_list = ", ".join(json.dumps(zone) for zone in zones)
     url = "sqlite://" + str(fixture)
     xdp_section = ""
@@ -196,6 +197,33 @@ pin_path = {json.dumps(str(xdp_pin))}
 cache_size = 65536
 negative_ttl = 30
 """
+    if observability_endpoint is None:
+        observability_section = "[observability]\nenabled = false\n"
+    else:
+        # Credentials stay in the environment: the binary expands ${OO_USER}
+        # and ${OO_PASS} before parsing, so no secret reaches this file.
+        observability_section = f"""[observability]
+enabled = true
+backend = "openobserve"
+endpoint = {json.dumps(observability_endpoint)}
+service_name = "doggy-sql-e2e"
+timeout_secs = 10
+basic_auth = {{ username = "${{OO_USER}}", password = "${{OO_PASS}}" }}
+
+[observability.logs]
+enabled = false
+
+[observability.metrics]
+enabled = true
+interval_secs = {observability_interval}
+per_zone_sql = true
+
+[observability.traces]
+enabled = false
+
+[observability.profiles]
+enabled = false
+"""
     return f"""[server]
 listen_addr = "127.0.0.1"
 port = {dns_port}
@@ -205,9 +233,7 @@ rotate_answers = false
 [middleware]
 logging = false
 
-[observability]
-enabled = false
-{xdp_section}
+{observability_section}{xdp_section}
 [control]
 enabled = true
 listen_addr = "127.0.0.1"
@@ -351,6 +377,12 @@ def main(argv):
     parser.add_argument("--xdp", action="store_true",
                         help="enable the XDP fast path on lo (needs root and a --features xdp "
                              "build; measurement only, SQL commits do not invalidate it)")
+    parser.add_argument("--observability-endpoint", default=None,
+                        help="OTLP/HTTP base endpoint for metrics (e.g. "
+                             "http://127.0.0.1:5080/api/default); credentials come from the "
+                             "OO_USER and OO_PASS environment variables")
+    parser.add_argument("--observability-interval", type=int, default=5,
+                        help="metrics export interval in seconds")
     args = parser.parse_args(argv)
 
     binary = Path(args.binary).resolve()
@@ -364,6 +396,8 @@ def main(argv):
         raise SystemExit(f"{manifest_path} does not exist; regenerate the fixture")
     if args.workers < 1 or args.window < 1 or args.duration <= 0:
         raise SystemExit("workers, window and duration must be positive")
+    if args.observability_interval < 1:
+        raise SystemExit("--observability-interval must be positive")
     if shutil.which(args.dnsperf) is None:
         raise SystemExit(f"{args.dnsperf} is not on PATH")
 
@@ -383,6 +417,7 @@ def main(argv):
     config_text = render_config(
         dns_port, control_port, fixture, zones, args.server_threads,
         args.cache_size, args.max_inflight, args.max_cache_bytes, xdp_pin,
+        args.observability_endpoint, args.observability_interval,
     )
 
     workdir = Path(tempfile.mkdtemp(prefix="doggy-sql-e2e-"))

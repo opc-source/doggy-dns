@@ -12,6 +12,7 @@ mod cache_admin;
 mod control_plane;
 mod dns;
 mod plugins;
+mod sql_metrics;
 
 /// XDP fast-path wiring, chosen per platform/feature so `async_main` stays
 /// cfg-free: the Linux module owns the real manager, the stub does nothing.
@@ -159,17 +160,30 @@ async fn async_main(
         Duration::from_secs(config.observability.metrics.interval_secs.max(1)),
     );
 
-    // Build authority chain from plugins. The watchers and the SQL authorities
-    // stay alive for the control plane's live signals, and the cache handles go
-    // to the flush_cache admin. Refresh tasks hold only a `Weak`: dropping the
-    // authority ends them, and the management runtime stops being driven when
-    // this function returns.
+    // Build authority chain from plugins. The watchers stay alive for the
+    // control plane's live signals, the cache handles go to the flush_cache
+    // admin, and the SQL authorities move into the snapshot collector.
     let plugins::AuthorityBuild {
         watchers,
         sql,
         chain,
         caches,
     } = plugins::build_authority_chain(&config).await?;
+    let has_sql = !sql.is_empty();
+
+    // One snapshot per interval, shared by `/readyz` and the OTLP recorder.
+    // Start it only when one of them is enabled.
+    let (sql_store, sql_task) = if config.control.enabled || telemetry.sql_metrics().is_some() {
+        let (store, task) = sql_metrics::start(
+            sql,
+            telemetry.sql_metrics(),
+            config.observability.metrics.per_zone_sql,
+            Duration::from_secs(config.observability.metrics.interval_secs.max(1)),
+        );
+        (Some(store), task)
+    } else {
+        (None, None)
+    };
 
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.
@@ -190,7 +204,7 @@ async fn async_main(
              order captured when the entry was written until its TTL expires"
         );
     }
-    if xdp.enabled() && !sql.is_empty() {
+    if xdp.enabled() && has_sql {
         tracing::warn!(
             "the XDP cache is not invalidated by SQL zone commits: a sql plugin's stale entries \
              are replayed until their TTL expires; do not enable the fast path for sql zones"
@@ -210,7 +224,7 @@ async fn async_main(
     // process has not released it yet (non-fatal either way). The XDP
     // attach flag is fixed after startup — the manager lives as long as this
     // function and dropping it detaches the program.
-    let live = control_plane::build_live_state(&watchers, &sql, xdp.enabled());
+    let live = control_plane::build_live_state(&watchers, sql_store.as_ref(), xdp.enabled());
     let cache_admin =
         cache_admin::build_cache_admin(xdp.take_cache_purge(), caches, handler.clone());
     let mcp_handle = control_plane::start_control_plane(
@@ -271,6 +285,12 @@ async fn async_main(
     if let Some(handle) = mcp_handle {
         handle.cancel.cancel();
         await_shutdown("mcp server", handle.wait()).await;
+    }
+
+    // Stop the SQL snapshot collector after the control plane no longer reads it.
+    if let Some((stop, handle)) = sql_task {
+        let _ = stop.send(true);
+        await_shutdown("sql metrics poller", handle).await;
     }
 
     Ok(drained)

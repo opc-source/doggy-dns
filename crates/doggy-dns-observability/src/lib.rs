@@ -9,6 +9,7 @@ mod metrics;
 mod profiles;
 mod resource;
 mod sampler;
+mod sql_metrics;
 #[cfg(test)]
 mod test_util;
 mod traces;
@@ -35,6 +36,7 @@ use tracing_subscriber::{Layer, Registry, fmt};
 pub use exposure::detect_hostname;
 pub use log_control::{LogLevelHandle, LogLevels};
 pub use metrics::{DnsMetrics, XdpMetrics};
+pub use sql_metrics::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneSample};
 
 /// Holds the OTel providers and the profile task. Drop (or call
 /// [`Observability::shutdown`]) flushes pending telemetry.
@@ -46,6 +48,7 @@ pub struct Observability {
     tracer_provider: Option<SdkTracerProvider>,
     metrics: Option<Arc<DnsMetrics>>,
     xdp: Option<Arc<XdpMetrics>>,
+    sql: Option<Arc<SqlMetrics>>,
     profile_exporter: Option<profiles::ProfileExporter>,
     profile_task: Option<JoinHandle<()>>,
     profile_stopper: Option<Arc<profiles::ProfileStopper>>,
@@ -67,6 +70,7 @@ impl Observability {
             tracer_provider: None,
             metrics: None,
             xdp: None,
+            sql: None,
             profile_exporter: None,
             profile_task: None,
             profile_stopper: None,
@@ -103,10 +107,11 @@ impl Observability {
             }
 
             if config.metrics.enabled {
-                let (provider, meter, metrics, xdp_metrics) =
+                let (provider, meter, metrics, xdp_metrics, sql_metrics) =
                     metrics::build_meter_provider(config, built_resource.clone(), headers.clone())?;
                 observability.metrics = Some(Arc::new(metrics));
                 observability.xdp = Some(Arc::new(xdp_metrics));
+                observability.sql = Some(Arc::new(sql_metrics));
                 observability.meter_provider = Some(provider);
                 observability.meter = Some(meter);
             }
@@ -153,6 +158,11 @@ impl Observability {
     /// Recorder for kernel-side XDP counters. `None` when OTLP metrics are disabled.
     pub fn xdp_metrics(&self) -> Option<Arc<XdpMetrics>> {
         self.xdp.clone()
+    }
+
+    /// Recorder for SQL zone metrics. `None` when OTLP metrics are disabled.
+    pub fn sql_metrics(&self) -> Option<Arc<SqlMetrics>> {
+        self.sql.clone()
     }
 
     /// Register Tokio runtime gauges for the given runtimes. No-op when OTLP metrics are disabled.

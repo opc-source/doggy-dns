@@ -1,0 +1,127 @@
+//! One SQL snapshot per interval, shared by `/readyz` and the OTLP recorder.
+
+use doggy_dns_observability::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneSample};
+use doggy_dns_sql::{SqlAuthority, SqlSnapshot};
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// The last collected snapshots, keyed by the plugin's chain label. `/readyz`
+/// reads this instead of walking every zone per probe.
+pub(crate) struct SqlSnapshotStore {
+    snapshots: RwLock<BTreeMap<String, Arc<SqlSnapshot>>>,
+}
+
+impl SqlSnapshotStore {
+    pub(crate) fn get(&self, label: &str) -> Option<Arc<SqlSnapshot>> {
+        self.snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(label)
+            .cloned()
+    }
+
+    pub(crate) fn labels(&self) -> Vec<String> {
+        self.snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn store(&self, snapshots: BTreeMap<String, Arc<SqlSnapshot>>) {
+        *self
+            .snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshots;
+    }
+}
+
+/// Collect once immediately, then every `period` until the stop switch fires.
+/// Returns `None` for the task when there is nothing to poll.
+pub(crate) fn start(
+    authorities: Vec<(String, Arc<SqlAuthority>)>,
+    metrics: Option<Arc<SqlMetrics>>,
+    per_zone: bool,
+    period: Duration,
+) -> (
+    Arc<SqlSnapshotStore>,
+    Option<(watch::Sender<bool>, JoinHandle<()>)>,
+) {
+    let store = Arc::new(SqlSnapshotStore {
+        snapshots: RwLock::new(BTreeMap::new()),
+    });
+    collect(&store, &authorities, metrics.as_deref(), per_zone);
+    if authorities.is_empty() {
+        return (store, None);
+    }
+
+    let (stop, mut stop_rx) = watch::channel(false);
+    let task_store = Arc::clone(&store);
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(period) => {}
+            }
+            collect(&task_store, &authorities, metrics.as_deref(), per_zone);
+        }
+        // One last sample so the tail between the previous tick and shutdown is
+        // not lost before the exporter flushes.
+        collect(&task_store, &authorities, metrics.as_deref(), per_zone);
+    });
+    (store, Some((stop, handle)))
+}
+
+/// Snapshot every plugin, store it, and record metrics. The plugin total is
+/// always recorded; per-zone points are added when `per_zone` is set.
+fn collect(
+    store: &SqlSnapshotStore,
+    authorities: &[(String, Arc<SqlAuthority>)],
+    metrics: Option<&SqlMetrics>,
+    per_zone: bool,
+) {
+    let mut snapshots = BTreeMap::new();
+    for (label, authority) in authorities {
+        let snapshot = authority.snapshot();
+        if let Some(metrics) = metrics {
+            record_plugin(metrics, label, &snapshot, per_zone);
+        }
+        snapshots.insert(label.clone(), Arc::new(snapshot));
+    }
+    store.store(snapshots);
+}
+
+fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_zone: bool) {
+    let zones: Vec<SqlZoneSample> = snapshot
+        .zones
+        .iter()
+        .map(|zone| SqlZoneSample {
+            zone: zone.origin.to_string(),
+            counters: SqlCounters {
+                hits: zone.stats.hits,
+                misses: zone.stats.misses,
+                stale_hits: zone.stats.stale_hits,
+                refreshes: zone.stats.refreshes,
+                failures: zone.stats.failures,
+                rejected_stale: zone.stats.rejected_stale,
+                rejected_inflight: zone.stats.rejected_inflight,
+            },
+            gauges: SqlGauges {
+                entries: zone.stats.entries as u64,
+                bytes: zone.stats.bytes as u64,
+                in_flight: zone.stats.in_flight as u64,
+                metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
+            },
+        })
+        .collect();
+    metrics.record_plugin(label, &zones, per_zone);
+    if let Some(age) = snapshot.poll_age {
+        metrics.record_poll_age(label, age.as_secs_f64());
+    }
+    metrics.record_zones(label, snapshot.configured, snapshot.zones.len());
+    metrics.record_refresh_failures(label, snapshot.refresh_failures);
+}

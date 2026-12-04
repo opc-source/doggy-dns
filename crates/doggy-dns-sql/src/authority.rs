@@ -16,9 +16,11 @@ use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use sqlx::{Connection, SqliteConnection};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 pub struct SqlAuthority {
@@ -34,6 +36,31 @@ pub struct SqlAuthority {
     /// loaded. Once a zone loads, its own `zones.authoritative` column decides;
     /// this is only the pre-metadata default (`[[plugins]].authoritative`).
     default_authoritative: bool,
+    /// Failed refresh rounds (a read that errored or timed out), for `/readyz`
+    /// and the `sql.refresh.failures` counter.
+    refresh_failures: AtomicU64,
+    /// When the `PRAGMA data_version` poll last answered; `None` while it never
+    /// has. Its age is the poller's liveness signal, independent of writes.
+    last_poll: RwLock<Option<Instant>>,
+}
+
+/// One loaded zone's stats plus how long since its metadata was read.
+#[derive(Clone, Debug)]
+pub struct SqlZoneSnapshot {
+    pub origin: LowerName,
+    pub stats: LazyZoneStats,
+    pub metadata_age: Duration,
+}
+
+/// A plugin's point-in-time view: every loaded zone, the configured count (so a
+/// zone that never loaded is visible), the failed-round count and how long ago
+/// the `data_version` poll last answered.
+#[derive(Clone, Debug)]
+pub struct SqlSnapshot {
+    pub configured: usize,
+    pub refresh_failures: u64,
+    pub poll_age: Option<Duration>,
+    pub zones: Vec<SqlZoneSnapshot>,
 }
 
 impl SqlAuthority {
@@ -53,6 +80,8 @@ impl SqlAuthority {
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
             zone_config: config.split(origins.len()),
             default_authoritative,
+            refresh_failures: AtomicU64::new(0),
+            last_poll: RwLock::new(None),
         };
         let mut unavailable = false;
         // Startup shares the management runtime with the control plane, so a
@@ -216,6 +245,41 @@ impl SqlAuthority {
             .collect()
     }
 
+    /// One point-in-time view for the metrics collector, which stores it for
+    /// `/readyz`. Both consumers therefore render the same instant, and the
+    /// unauthenticated probe never walks the zone map itself.
+    pub fn snapshot(&self) -> SqlSnapshot {
+        let zones = {
+            let zones = self
+                .zones
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut zones: Vec<SqlZoneSnapshot> = zones
+                .iter()
+                .map(|(origin, handler)| {
+                    let (stats, metadata_age) = handler.stats_with_age();
+                    SqlZoneSnapshot {
+                        origin: origin.clone(),
+                        stats,
+                        metadata_age,
+                    }
+                })
+                .collect();
+            zones.sort_unstable_by(|left, right| left.origin.cmp(&right.origin));
+            zones
+        };
+        SqlSnapshot {
+            configured: self.configured.len(),
+            refresh_failures: self.refresh_failures.load(Ordering::Relaxed),
+            poll_age: self
+                .last_poll
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|at| at.elapsed()),
+            zones,
+        }
+    }
+
     /// Poll `PRAGMA data_version` on one dedicated connection and refresh every
     /// configured zone when it moves. The task holds only a `Weak`, so dropping
     /// the authority ends it.
@@ -253,22 +317,28 @@ impl SqlAuthority {
                                 warn!("data_version poll timed out");
                                 redial = true;
                             }
-                            Ok(Ok(version)) if Some(version) != data_version => {
+                            Ok(Ok(version)) => {
                                 let Some(authority) = weak.upgrade() else {
                                     return;
                                 };
-                                if authority.refresh_round(&mut conn).await {
-                                    data_version = Some(version);
-                                } else {
-                                    // The round is retried on the next poll. A
-                                    // failed round can leave its read
-                                    // transaction open, so the retry starts on a
-                                    // fresh connection (which also drops a
-                                    // baseline this one no longer matches).
-                                    redial = true;
+                                // Stamp before the round: the poll answered, so
+                                // the poller is alive even if the round fails.
+                                *authority
+                                    .last_poll
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(Instant::now());
+                                if Some(version) != data_version {
+                                    if authority.refresh_round(&mut conn).await {
+                                        data_version = Some(version);
+                                    } else {
+                                        // A failed round can leave its read
+                                        // transaction open, so the retry starts
+                                        // on a fresh connection.
+                                        redial = true;
+                                    }
                                 }
                             }
-                            Ok(Ok(_)) => {}
                             Ok(Err(error)) => {
                                 warn!(error = %error, "data_version poll failed");
                                 redial = true;
@@ -304,10 +374,12 @@ impl SqlAuthority {
         match tokio::time::timeout(timeout, self.refresh_metadata(conn)).await {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
+                self.refresh_failures.fetch_add(1, Ordering::Relaxed);
                 warn!(error = %error, "metadata refresh failed; retrying on the next poll");
                 false
             }
             Err(_) => {
+                self.refresh_failures.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     timeout = ?timeout,
                     "metadata refresh timed out; retrying on the next poll"

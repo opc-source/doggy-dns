@@ -1,22 +1,23 @@
 //! Control plane wiring: the live signals it reports and the listener itself.
 
+use crate::sql_metrics::SqlSnapshotStore;
 use doggy_dns_control::cache_control::CacheAdmin;
 use doggy_dns_control::live::{LiveState, SqlSignal, SqlZoneSignal};
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_nacos::watcher::NacosServiceWatcher;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
-use doggy_dns_sql::authority::SqlAuthority;
+use doggy_dns_sql::SqlSnapshot;
 use std::sync::Arc;
 
 /// Register the live runtime signals the control plane reports: one per
-/// Nacos zone (subscription count), one per `sql` plugin (its zones' cache and
-/// refresh stats), plus the XDP attach state. Forward/native upstream health
-/// is deliberately not probed here — active upstream checks are a separate
+/// Nacos zone (subscription count), one per `sql` plugin (its collector-held
+/// snapshot), plus the XDP attach state. Forward/native upstream health is
+/// deliberately not probed here — active upstream checks are a separate
 /// concern.
 pub(crate) fn build_live_state(
     watchers: &[(String, Arc<NacosServiceWatcher>)],
-    sql: &[(String, Arc<SqlAuthority>)],
+    sql: Option<&Arc<SqlSnapshotStore>>,
     xdp_attached: bool,
 ) -> Arc<LiveState> {
     let mut live = LiveState::new();
@@ -24,41 +25,54 @@ pub(crate) fn build_live_state(
         let watcher = Arc::clone(watcher);
         live.register_nacos_zone(zone, move || watcher.subscribed_count() as u64);
     }
-    for (label, authority) in sql {
-        let authority = Arc::clone(authority);
-        // The label is the plugin's chain name, `sql[<index>][<origins>]`, and
-        // it is registered as-is: it is already unique per plugin.
-        live.register_sql(label.clone(), move || sql_signal(&authority));
+    if let Some(store) = sql {
+        for label in store.labels() {
+            let store = Arc::clone(store);
+            // The label is the plugin's chain name, `sql[<index>][<origins>]`;
+            // it is registered as-is because it is already unique per plugin.
+            live.register_sql(label.clone(), move || {
+                store
+                    .get(&label)
+                    .as_deref()
+                    .map(sql_signal)
+                    .unwrap_or_default()
+            });
+        }
     }
     live.register_xdp(move || xdp_attached);
     Arc::new(live)
 }
 
-/// One `sql` plugin's signal: every loaded zone's stats, sorted by origin so
-/// the render is stable.
-fn sql_signal(authority: &SqlAuthority) -> SqlSignal {
-    let mut zones = authority.stats();
-    zones.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    let zones = zones
-        .into_iter()
-        .map(|(origin, stats)| SqlZoneSignal {
-            origin: origin.to_string(),
-            serial: stats.serial,
-            authoritative: stats.authoritative,
-            epoch: stats.epoch,
-            entries: stats.entries,
-            bytes: stats.bytes,
-            hits: stats.hits,
-            misses: stats.misses,
-            stale_hits: stats.stale_hits,
-            refreshes: stats.refreshes,
-            failures: stats.failures,
-            rejected_stale: stats.rejected_stale,
-            rejected_inflight: stats.rejected_inflight,
-            in_flight: stats.in_flight,
+/// Render one collector snapshot. The zone list is already sorted by origin.
+fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
+    let zones = snapshot
+        .zones
+        .iter()
+        .map(|zone| SqlZoneSignal {
+            origin: zone.origin.to_string(),
+            serial: zone.stats.serial,
+            authoritative: zone.stats.authoritative,
+            epoch: zone.stats.epoch,
+            metadata_age_secs: zone.metadata_age.as_secs(),
+            entries: zone.stats.entries,
+            bytes: zone.stats.bytes,
+            hits: zone.stats.hits,
+            misses: zone.stats.misses,
+            stale_hits: zone.stats.stale_hits,
+            refreshes: zone.stats.refreshes,
+            failures: zone.stats.failures,
+            rejected_stale: zone.stats.rejected_stale,
+            rejected_inflight: zone.stats.rejected_inflight,
+            in_flight: zone.stats.in_flight,
         })
         .collect();
-    SqlSignal { zones }
+    SqlSignal {
+        configured: snapshot.configured,
+        loaded: snapshot.zones.len(),
+        refresh_failures: snapshot.refresh_failures,
+        poll_age_secs: snapshot.poll_age.map(|age| age.as_secs()),
+        zones,
+    }
 }
 
 pub(crate) fn start_control_plane(

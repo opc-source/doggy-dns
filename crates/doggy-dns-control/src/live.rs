@@ -19,9 +19,9 @@ struct XdpSignal {
     attached: bool,
 }
 
-/// One loaded SQL zone's cache and refresh stats. Neutral by design: the
-/// control plane renders whatever the binary hands it and cannot depend on
-/// `doggy-dns-sql` to learn the shape.
+/// One loaded SQL zone's cache and refresh stats, as of the collector's last
+/// tick. Neutral by design: the control plane renders whatever the binary hands
+/// it and cannot depend on `doggy-dns-sql` to learn the shape.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlZoneSignal {
@@ -31,6 +31,8 @@ pub struct SqlZoneSignal {
     /// zone's own `zones.authoritative` column.
     pub authoritative: bool,
     pub epoch: u64,
+    /// Seconds since this zone's metadata was read successfully.
+    pub metadata_age_secs: u64,
     pub entries: usize,
     pub bytes: usize,
     pub hits: u64,
@@ -45,12 +47,21 @@ pub struct SqlZoneSignal {
     pub in_flight: usize,
 }
 
-/// One SQL plugin's signal: every loaded zone, sorted by origin by the caller
-/// so the render is stable. A configured zone whose metadata has not loaded yet
-/// simply has no entry; an empty list is an empty `zones` array, not a failure —
-/// `/readyz` reports, it does not judge.
-#[derive(Serialize)]
+/// One SQL plugin's signal, from the collector's shared snapshot. Every loaded
+/// zone is listed, sorted by origin; `configured > loaded` is how a zone that
+/// never loaded stays visible, and `pollAgeSecs: null` means the
+/// `data_version` poll has not answered yet. `/readyz` reports, it does not
+/// judge.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct SqlSignal {
+    pub configured: usize,
+    pub loaded: usize,
+    /// Metadata refresh rounds that failed since the process started.
+    pub refresh_failures: u64,
+    /// Seconds since the `data_version` poll last answered; `null` when it
+    /// never has.
+    pub poll_age_secs: Option<u64>,
     pub zones: Vec<SqlZoneSignal>,
 }
 
