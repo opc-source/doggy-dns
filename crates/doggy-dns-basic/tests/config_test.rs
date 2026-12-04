@@ -348,6 +348,7 @@ stdout = false
 enabled = true
 interval_secs = 30
 temporality = "delta"
+per_zone_sql = false
 
 [observability.traces]
 enabled = true
@@ -389,6 +390,7 @@ frequency_hz = 199
     assert!(!observability.logs.stdout);
 
     assert_eq!(observability.metrics.interval_secs, 30);
+    assert!(!observability.metrics.per_zone_sql);
     assert_eq!(
         observability.metrics.temporality,
         doggy_dns_basic::MetricsTemporality::Delta
@@ -431,6 +433,10 @@ port = 53
     assert_eq!(observability.logs.level, "info");
     assert!(observability.logs.stdout);
     assert_eq!(observability.metrics.interval_secs, 15);
+    assert!(
+        observability.metrics.per_zone_sql,
+        "per-zone SQL series default on"
+    );
     assert!((observability.traces.sample_ratio - 0.05).abs() < f64::EPSILON);
     assert_eq!(observability.traces.max_queue_size, 8192);
     assert!(!observability.profiles.enabled);

@@ -156,9 +156,11 @@ validation normally prevents this):
 
 ### `get_runtime_status`
 
-Returns live runtime signals sampled at call time — the same `signals` object
-`/readyz` serves over GET — plus the current log filter directives under
-`logs`. One signal per registered source:
+Returns the runtime signals the control plane currently holds — the same
+`signals` object `/readyz` serves over GET (the Nacos and XDP probes are
+sampled at call time; a `sql` signal reads the collector's last snapshot) —
+plus the current log filter directives under `logs`. One signal per registered
+source:
 
 **Input:** `{}` (no arguments)
 
@@ -171,12 +173,17 @@ Returns live runtime signals sampled at call time — the same `signals` object
       "subscribedServices": 42
     },
     "sql[0][example.com.]": {
+      "configured": 1,
+      "loaded": 1,
+      "refreshFailures": 0,
+      "pollAgeSecs": 2,
       "zones": [
         {
           "origin": "example.com.",
           "serial": 1,
           "authoritative": true,
           "epoch": 0,
+          "metadataAgeSecs": 2,
           "entries": 1,
           "bytes": 123,
           "hits": 0,
@@ -206,8 +213,14 @@ lives in the Nacos client's cache, so the control plane reports no cache size
 or push timestamp. A `sql` signal is registered by the binary per SQL plugin
 under that plugin's chain name, `sql[<index>][<origins>]`: the `[[plugins]]`
 index keeps two plugins listing the same origins apart, and no extra prefix is
-added. Its zones are sorted by origin, and a configured zone that is not loaded
-yet — the database has not answered — has no entry rather than a placeholder.
+added. It is rendered from the collector's last snapshot (one per
+`observability.metrics.interval_secs`), which the `sql.*` metrics use too, so
+the probe never walks the zone map and both surfaces agree. Its zones are
+sorted by origin; a configured zone that has not loaded — the database has not
+answered — has no entry, and `configured > loaded` is how it stays visible.
+`pollAgeSecs` is how long ago the `data_version` poll last answered (`null`
+before the first answer), `metadataAgeSecs` is the same age per loaded zone,
+and `refreshFailures` counts metadata rounds that failed.
 `authoritative` is each zone's own `zones.authoritative` column (`true` = owner,
 `false` = overlay), not the plugin-level default. `rejectedInflight` counts
 lookups refused because the zone's `max_inflight_lookups` was already reached,

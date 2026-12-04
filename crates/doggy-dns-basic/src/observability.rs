@@ -196,6 +196,9 @@ pub struct MetricsConfig {
     pub enabled: bool,
     pub interval_secs: u64,
     pub temporality: MetricsTemporality,
+    /// Emit one series per SQL zone (`dns.zone` attribute); the plugin total is
+    /// always exported. Adds one series per instrument per zone.
+    pub per_zone_sql: bool,
     /// Full OTLP URL override, e.g. `http://host:4318/v1/metrics`.
     pub endpoint: Option<String>,
 }
@@ -206,6 +209,7 @@ impl Default for MetricsConfig {
             enabled: true,
             interval_secs: 15,
             temporality: MetricsTemporality::default(),
+            per_zone_sql: true,
             endpoint: None,
         }
     }

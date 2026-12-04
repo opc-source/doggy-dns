@@ -118,6 +118,7 @@ endpoint = ""                  # full URL override
 enabled = true
 interval_secs = 15
 temporality = "cumulative"     # cumulative | delta
+per_zone_sql = true            # one series per SQL zone; the plugin total is always exported
 endpoint = ""
 
 [observability.traces]
@@ -255,6 +256,15 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `dns.query.duration` | histogram | `ms` | same |
 | `dns.queries.in_flight` | up/down counter | `1` | — |
 | `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `miss`, `expired`, `drop`) |
+| `sql.zones` | gauge | `1` | `dns.authority`, `sql.state` (`loaded`, `unloaded`) |
+| `sql.cache.entries`, `sql.cache.bytes` | gauge | `1`, `By` | `dns.authority`, `dns.zone` |
+| `sql.in_flight` | gauge | `1` | same |
+| `sql.metadata.age` | gauge | `s` | same |
+| `sql.poll.age` | gauge | `s` | `dns.authority` |
+| `sql.cache.hits`, `sql.cache.misses`, `sql.cache.stale_hits` | counter | `1` | same |
+| `sql.lookups.failures`, `sql.lookups.rejected_stale`, `sql.lookups.rejected_inflight` | counter | `1` | same |
+| `sql.refreshes` | counter | `1` | same |
+| `sql.refresh.failures` | counter | `1` | `dns.authority` |
 | `tokio.runtime.workers` | gauge | `1` | `tokio.runtime.name` (`dns`) |
 | `tokio.runtime.alive_tasks` | gauge | `1` | same |
 | `tokio.runtime.global_queue_depth` | gauge | `1` | same |
@@ -280,6 +290,28 @@ non-negative while the counts since the last poll are lost). Kernel-side
 failure records are logs, not metrics: they arrive under the
 `doggy_dns_xdp::kernel` target at `warn`/`error` level. See
 [xdp.md](xdp.md) for the kernel side.
+
+The `sql.*` instruments come from a collector that samples every `sql` plugin
+once per `interval_secs` and shares that snapshot with `/readyz`, so a
+readiness probe never walks the zone map and both surfaces report the same
+instant. Per-zone series carry `dns.zone` and are on by default; set
+`metrics.per_zone_sql = false` to drop that attribute and keep only the plugin
+total (the same instruments sum the zones, taking the stalest metadata age).
+Counters report the increment since the previous sample — a first sample
+reports the totals so far, and a total that goes backwards (a rebuilt zone
+handler) is reported as its new total, so the restarted counter does not stall.
+The plugin total is the sum of the per-zone increments, so a zone that
+disappears cannot add the remaining total again. Gauges are point-in-time;
+`sql.metadata.age` takes the stalest zone and grows until the next commit is
+read (a static database looks old by design). `sql.zones{state="unloaded"}`
+exposes a zone that is not loading; `sql.poll.age` is the poller heartbeat — it
+only grows while the `PRAGMA data_version` read keeps failing, so a database
+that stops answering trips it while a static one does not.
+`sql.refresh.failures` counts metadata rounds that failed. `/readyz` reads the
+same snapshot, so its SQL section is at most one `interval_secs` old even when
+metric export is off. Zone names are
+high-cardinality on a deployment with many zones, which is why per-zone output
+can be turned off.
 
 ## Traces
 
