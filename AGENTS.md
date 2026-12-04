@@ -101,10 +101,11 @@ not loaded answers `SERVFAIL` rather than `NXDOMAIN` (as a `Continue`, not a
 `Break`, when the plugin-level default is overlay). Each zone's mode is its own
 `zones.authoritative` column, read with the metadata, so one plugin can hold an
 authoritative zone beside an overlay one; the plugin-level `authoritative` only
-covers a configured zone whose metadata is not loaded. A cache miss reads
-`SqlZoneSource` under `query_timeout_secs`, one read transaction per lookup; a
+covers a configured zone whose metadata is not loaded. While the source is
+healthy, a cache miss reads `SqlZoneSource` under `query_timeout_secs`, one read
+transaction per lookup; a
 read carrying a serial **newer** than the cached metadata is accepted (the writer
-committed before the poll, and the next poll's epoch bump clears what it cached),
+committed before the poll, and the next poll retires what it cached),
 while a rollback or an exact 2^31 difference is retried once and then answers
 `SERVFAIL`. Startup reads **metadata only** (the `zones` row's SOA plus the
 `is_cut` names): a configured zone with no `zones` row aborts startup, an
@@ -114,17 +115,27 @@ unreadable database does not — the zones stay configured but unloaded and
 connection refreshes once unconditionally) and re-reads every zone's metadata in a
 single transaction when it moves; a failed or timed-out round does not consume the
 version and is retried on the next poll. A serial that moved up (RFC 1982)
-advances the zone's epoch and clears its cache; the metadata carries the zone's
-mode too, so a serial bump that flips `zones.authoritative` changes the
-classification on the next lookup; a rollback, or a difference of
-exactly 2^31, keeps the old metadata with a `warn`. A zone whose `zones` row
+advances the zone's epoch and retires the previous generation instead of
+clearing it; that retired generation is read only when the current one misses
+and the source cannot answer, and a second bump drops the older one. Retired
+negatives are never served — only positives and referrals fall back, because an
+update may have added the name or type. The metadata carries the zone's mode
+too, so a serial bump that flips `zones.authoritative` changes the
+classification on the next lookup; a rollback, or a difference of exactly
+2^31, keeps the old metadata with a `warn`. A zone whose `zones` row
 disappears has its handler removed, so it answers `SERVFAIL` instead of serving
 a decommissioned zone. The source bounds one lookup at 128 RRsets per name,
 1024 records per RRset, 4096 records for an `ANY` and 32 additional targets
 (glue beyond the cap is dropped), rejects non-canonical (mixed-case or
 dot-less) names in the schema, and re-checks for DNSSEC rows on DNSSEC/`ANY`
-lookups so a signature committed after load fails closed. The XDP cache is not
-invalidated by a commit, so do not enable the fast path for SQL zones.
+lookups so a signature committed after load fails closed. The refresh task also
+marks a plugin-level source-health flag down on a failed poll, startup metadata
+read, round or commit; while it is down, current and retired entries keep
+serving without the `max_stale_secs` bound, and a current miss does not wait on
+the source (a name with no cached generation still answers `SERVFAIL`).
+`flush_cache` is the only explicit purge and clears both generations. The XDP
+cache is not invalidated by a commit, so do not enable the fast path for SQL
+zones.
 
 ### Authority Plugin Types
 
