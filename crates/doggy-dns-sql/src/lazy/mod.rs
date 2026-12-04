@@ -15,12 +15,37 @@ use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::warn;
+
+/// Availability signal shared by every zone of one SQL plugin. The refresh task
+/// marks it down when a database round fails and up when one succeeds; lookup
+/// failures alone do not move it, so one bad name cannot mark the whole source
+/// unavailable.
+#[derive(Debug, Default)]
+pub struct SourceHealth {
+    down: AtomicBool,
+}
+
+impl SourceHealth {
+    /// Returns whether this call changed the state, so callers log transitions
+    /// only once instead of on every failed poll.
+    pub fn mark_down(&self) -> bool {
+        !self.down.swap(true, Ordering::Relaxed)
+    }
+
+    pub fn mark_up(&self) -> bool {
+        self.down.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.load(Ordering::Relaxed)
+    }
+}
 
 /// Tuning knobs for one lazy zone. Phase 3 maps these from `[[plugins]]`.
 #[derive(Clone)]
@@ -117,6 +142,8 @@ struct Inner {
     origin: LowerName,
     source: Arc<dyn ZoneSource>,
     config: LazyZoneConfig,
+    /// Shared by every zone of one SQL plugin; the refresh task moves it.
+    health: Arc<SourceHealth>,
     state: RwLock<State>,
     cache: Mutex<BoundedCache>,
     flights: Flights<FlightKey>,
@@ -130,6 +157,8 @@ struct Stats {
     hits: AtomicU64,
     misses: AtomicU64,
     stale_hits: AtomicU64,
+    outage_stale_hits: AtomicU64,
+    retired_hits: AtomicU64,
     refreshes: AtomicU64,
     failures: AtomicU64,
     rejected_stale: AtomicU64,
@@ -148,9 +177,15 @@ pub struct LazyZoneStats {
     pub epoch: u64,
     pub entries: usize,
     pub bytes: usize,
+    pub retired_entries: usize,
+    pub retired_bytes: usize,
     pub hits: u64,
     pub misses: u64,
     pub stale_hits: u64,
+    /// Stale answers served while the source is confirmed unavailable.
+    pub outage_stale_hits: u64,
+    /// Answers served from the generation retired by the latest serial move.
+    pub retired_hits: u64,
     pub refreshes: u64,
     pub failures: u64,
     pub rejected_stale: u64,
@@ -170,8 +205,25 @@ enum FlightKey {
 struct State {
     metadata: ZoneMetadata,
     epoch: u64,
+    /// The generation retired by the latest serial move. It is kept only as a
+    /// fallback when the current generation misses and the source cannot answer.
+    retired_epoch: Option<u64>,
     /// When this zone's metadata was last read successfully, for the age gauge.
     loaded_at: Instant,
+}
+
+fn query_keys(name: &LowerName, record_type: RecordType) -> [CacheKey; 3] {
+    [
+        CacheKey::NxDomain { name: name.clone() },
+        CacheKey::NoData {
+            name: name.clone(),
+            qtype: record_type,
+        },
+        CacheKey::Positive {
+            name: name.clone(),
+            qtype: record_type,
+        },
+    ]
 }
 
 impl LazyZoneHandler {
@@ -180,6 +232,7 @@ impl LazyZoneHandler {
         source: Arc<dyn ZoneSource>,
         metadata: ZoneMetadata,
         config: LazyZoneConfig,
+        health: Arc<SourceHealth>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -190,9 +243,11 @@ impl LazyZoneHandler {
                 origin,
                 source,
                 config,
+                health,
                 state: RwLock::new(State {
                     metadata,
                     epoch: 0,
+                    retired_epoch: None,
                     loaded_at: Instant::now(),
                 }),
             }),
@@ -225,7 +280,7 @@ impl LazyZoneHandler {
     pub fn stats_with_age(&self) -> (LazyZoneStats, Duration) {
         // A poisoned lock must not turn the unauthenticated readiness probe
         // into a panic: these values are read-only, so the guard is usable.
-        let (serial, authoritative, epoch, age) = {
+        let (serial, authoritative, epoch, retired_epoch, age) = {
             let state = self
                 .inner
                 .state
@@ -235,6 +290,7 @@ impl LazyZoneHandler {
                 state.metadata.serial(),
                 state.metadata.authoritative,
                 state.epoch,
+                state.retired_epoch,
                 Instant::now().saturating_duration_since(state.loaded_at),
             )
         };
@@ -243,15 +299,21 @@ impl LazyZoneHandler {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (retired_entries, retired_bytes) =
+            retired_epoch.map_or((0, 0), |retired| cache.stats_for_epoch(retired));
         let stats = LazyZoneStats {
             serial,
             authoritative,
             epoch,
             entries: cache.len(),
             bytes: cache.bytes(),
+            retired_entries,
+            retired_bytes,
             hits: self.inner.stats.hits.load(Ordering::Relaxed),
             misses: self.inner.stats.misses.load(Ordering::Relaxed),
             stale_hits: self.inner.stats.stale_hits.load(Ordering::Relaxed),
+            outage_stale_hits: self.inner.stats.outage_stale_hits.load(Ordering::Relaxed),
+            retired_hits: self.inner.stats.retired_hits.load(Ordering::Relaxed),
             refreshes: self.inner.stats.refreshes.load(Ordering::Relaxed),
             failures: self.inner.stats.failures.load(Ordering::Relaxed),
             rejected_stale: self.inner.stats.rejected_stale.load(Ordering::Relaxed),
@@ -278,8 +340,8 @@ impl LazyZoneHandler {
     }
 
     /// Apply refreshed metadata. Returns the `(old, new)` serial pair when the
-    /// epoch advanced (and the cache was cleared). Rollbacks and the RFC 1982
-    /// half-range keep the old metadata.
+    /// epoch advanced (and the previous generation was retired). Rollbacks and
+    /// the RFC 1982 half-range keep the old metadata.
     ///
     /// The mode travels with the metadata: a serial that moved and flipped
     /// `authoritative` takes effect on the next lookup (and the epoch bump
@@ -290,15 +352,19 @@ impl LazyZoneHandler {
         match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
             Some(CmpOrdering::Greater) => {
                 let new = metadata.serial();
+                let old_epoch = state.epoch;
                 state.metadata = metadata;
                 state.epoch += 1;
+                state.retired_epoch = Some(old_epoch);
                 state.loaded_at = Instant::now();
                 drop(state);
+                // Keep exactly one generation: the one just retired. Anything
+                // older is dropped so repeated updates cannot grow the cache.
                 self.inner
                     .cache
                     .lock()
                     .expect("cache lock poisoned")
-                    .clear();
+                    .retain_epoch(old_epoch);
                 Some((old, new))
             }
             Some(CmpOrdering::Equal) => {
@@ -393,31 +459,31 @@ impl LazyZoneHandler {
             return self.referral(cut, deadline).await;
         }
 
-        for key in [
-            CacheKey::NxDomain { name: name.clone() },
-            CacheKey::NoData {
-                name: name.clone(),
-                qtype: record_type,
-            },
-            CacheKey::Positive {
-                name: name.clone(),
-                qtype: record_type,
-            },
-        ] {
-            if let Some(entry) = self.peek(&key) {
+        let keys = query_keys(name, record_type);
+        for key in &keys {
+            if let Some(entry) = self.peek(key) {
                 return self
-                    .handle_entry(&key, entry, name, record_type, deadline)
+                    .handle_entry(key, entry, name, record_type, deadline)
                     .await;
             }
+        }
+
+        self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+        if self.inner.health.is_down() {
+            return self.retired_response(&keys).ok_or(ResponseCode::ServFail);
         }
 
         let flight_key = FlightKey::Query {
             name: name.clone(),
             qtype: record_type,
         };
-        self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
-        self.resolve_miss(flight_key, None, name, record_type, deadline)
+        match self
+            .resolve_miss(flight_key, None, name, record_type, deadline)
             .await
+        {
+            Ok(response) => Ok(response),
+            Err(code) => self.retired_response(&keys).ok_or(code),
+        }
     }
 
     async fn referral(
@@ -432,10 +498,22 @@ impl LazyZoneHandler {
                     .await?
             }
             None => {
-                let flight_key = FlightKey::Referral { cut: cut.clone() };
                 self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
-                self.resolve_miss(flight_key, None, &cut, RecordType::NS, deadline)
-                    .await?
+                if self.inner.health.is_down() {
+                    self.retired_response(std::slice::from_ref(&key))
+                        .ok_or(ResponseCode::ServFail)?
+                } else {
+                    let flight_key = FlightKey::Referral { cut: cut.clone() };
+                    match self
+                        .resolve_miss(flight_key, None, &cut, RecordType::NS, deadline)
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(code) => self
+                            .retired_response(std::slice::from_ref(&key))
+                            .ok_or(code)?,
+                    }
+                }
             }
         };
         if !matches!(response, AuthorityResponse::Referral { .. }) {
@@ -467,6 +545,51 @@ impl LazyZoneHandler {
         (entry.epoch == epoch).then_some(entry)
     }
 
+    /// The previous generation's entry for `key`. A confirmed source outage
+    /// suspends the staleness bound; while the source is healthy, the retired
+    /// entry still has to be within `max_stale` to be served.
+    fn peek_retired(&self, key: &CacheKey) -> Option<CachedEntry> {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        let retired_epoch = state.retired_epoch?;
+        let down = self.inner.health.is_down();
+        let cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let entry = cache.peek(key)?;
+        if entry.epoch != retired_epoch {
+            return None;
+        }
+        if down {
+            return Some(entry);
+        }
+        if entry.stale_for(Instant::now()) <= self.inner.config.max_stale {
+            Some(entry)
+        } else {
+            self.inner
+                .stats
+                .rejected_stale
+                .fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn retired_response(&self, keys: &[CacheKey]) -> Option<AuthorityResponse> {
+        for key in keys {
+            // An update may have added the name or type, so a retired negative
+            // is not safe to serve: a false authoritative NXDOMAIN/NODATA is
+            // worse than SERVFAIL. Only positives and referrals fall back.
+            if matches!(key, CacheKey::NxDomain { .. } | CacheKey::NoData { .. }) {
+                continue;
+            }
+            if let Some(entry) = self.peek_retired(key) {
+                self.inner
+                    .stats
+                    .retired_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(entry.value.to_response());
+            }
+        }
+        None
+    }
+
     /// Serve a cached entry, refreshing an expired one or falling back to stale.
     async fn handle_entry(
         &self,
@@ -481,9 +604,23 @@ impl LazyZoneHandler {
             self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
             // A near-expiry hit is served from the cache; the refresh runs off
             // the request path and must not delay this answer.
-            if now >= entry.refresh_at && now >= entry.next_attempt_at {
+            if !self.inner.health.is_down()
+                && now >= entry.refresh_at
+                && now >= entry.next_attempt_at
+            {
                 self.spawn_refresh(key.clone(), name.clone(), record_type);
             }
+            return Ok(entry.value.to_response());
+        }
+        // A confirmed source outage suspends the staleness bound: the entry is
+        // still the best data this process has, and clearing it would turn the
+        // outage into an immediate SERVFAIL.
+        if self.inner.health.is_down() {
+            self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .outage_stale_hits
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(entry.value.to_response());
         }
         if entry.stale_for(now) > self.inner.config.max_stale {
@@ -986,6 +1123,7 @@ impl CachePurge for LazyZoneHandler {
         {
             let mut state = self.inner.state.write().expect("state lock poisoned");
             state.epoch += 1;
+            state.retired_epoch = None;
         }
         self.inner
             .cache

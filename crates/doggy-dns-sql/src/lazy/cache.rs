@@ -138,6 +138,19 @@ impl BoundedCache {
         self.map.get(key).cloned()
     }
 
+    /// Read without promoting the key in the LRU: a retired entry served as a
+    /// fallback must not crowd out the current generation.
+    pub(crate) fn peek(&self, key: &CacheKey) -> Option<CachedEntry> {
+        self.map.peek(key).cloned()
+    }
+
+    /// Drop every entry older than `min_epoch`, keeping the current generation
+    /// and the one generation retired immediately before it.
+    pub(crate) fn retain_epoch(&mut self, min_epoch: u64) {
+        self.map.retain(|_, entry| entry.epoch >= min_epoch);
+        self.bytes = self.map.iter().map(|(_, entry)| entry.bytes).sum();
+    }
+
     pub(crate) fn insert(&mut self, key: CacheKey, entry: CachedEntry) {
         self.bytes += entry.bytes;
         if let Some((_, replaced)) = self.map.push(key, entry) {
@@ -165,6 +178,15 @@ impl BoundedCache {
     pub(crate) fn clear_name(&mut self, name: &LowerName, types: &[RecordType]) {
         self.map.retain(|key, _| !key_matches(key, name, types));
         self.bytes = self.map.iter().map(|(_, entry)| entry.bytes).sum();
+    }
+
+    pub(crate) fn stats_for_epoch(&self, epoch: u64) -> (usize, usize) {
+        self.map
+            .iter()
+            .filter(|(_, entry)| entry.epoch == epoch)
+            .fold((0, 0), |(entries, bytes), (_, entry)| {
+                (entries + 1, bytes + entry.bytes)
+            })
     }
 
     pub(crate) fn len(&self) -> usize {
