@@ -358,14 +358,19 @@ fn handler_with(
     LazyZoneHandler::new(name("example.com."), source, zone_metadata, config)
 }
 
+/// The common fixture: serial 1, no cuts, the canned `answer`.
+fn default_handler(source: &Arc<FakeSource>) -> LazyZoneHandler {
+    handler_with(
+        Arc::clone(source),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    )
+}
+
 #[tokio::test]
 async fn a_repeated_query_hits_the_cache() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     lookup(&handler, "www.example.com.", RecordType::A).await;
     assert_eq!(source.lookups(), 1);
@@ -374,11 +379,7 @@ async fn a_repeated_query_hits_the_cache() {
 #[tokio::test]
 async fn different_qtypes_are_different_entries() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     lookup(&handler, "www.example.com.", RecordType::AAAA).await;
     assert_eq!(source.lookups(), 2);
@@ -393,11 +394,7 @@ async fn nxdomain_is_shared_across_qtypes() {
             negative_ttl: 60,
         }
     });
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "missing.example.com.", RecordType::A).await;
     lookup(&handler, "missing.example.com.", RecordType::AAAA).await;
     assert_eq!(source.lookups(), 1);
@@ -406,11 +403,7 @@ async fn nxdomain_is_shared_across_qtypes() {
 #[tokio::test]
 async fn nodata_is_per_type() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::AAAA).await;
     lookup(&handler, "www.example.com.", RecordType::TXT).await;
     assert_eq!(source.lookups(), 2);
@@ -554,11 +547,7 @@ async fn an_error_negative_is_not_cached() {
             negative_ttl: 60,
         }
     });
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
 
     for expected in [1, 2] {
         assert!(matches!(
@@ -642,11 +631,7 @@ async fn a_failed_refresh_backs_off() {
 #[tokio::test]
 async fn a_greater_serial_advances_the_epoch_and_clears_the_cache() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     assert_eq!(source.lookups(), 1);
 
@@ -830,11 +815,7 @@ async fn a_near_expiry_hit_refreshes_in_the_background() {
             additionals: Vec::new().into(),
         }
     });
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     assert_eq!(source.lookups(), 1);
 
@@ -855,11 +836,7 @@ async fn a_failed_background_refresh_keeps_the_entry() {
             additionals: Vec::new().into(),
         }
     });
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
 
     source.set_failing(true);
@@ -966,11 +943,7 @@ use doggy_dns_plugin::cache_purge::CachePurge;
 #[tokio::test]
 async fn clear_all_drops_every_entry() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     CachePurge::clear_all(&handler);
     lookup(&handler, "www.example.com.", RecordType::A).await;
@@ -980,11 +953,7 @@ async fn clear_all_drops_every_entry() {
 #[tokio::test]
 async fn clear_name_drops_only_that_name() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "a.example.com.", RecordType::A).await;
     lookup(&handler, "b.example.com.", RecordType::A).await;
 
@@ -1026,11 +995,7 @@ async fn clear_name_under_a_cut_drops_the_referral() {
 #[tokio::test]
 async fn stats_count_hits_and_misses() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     lookup(&handler, "www.example.com.", RecordType::A).await;
 
@@ -1220,11 +1185,7 @@ async fn overlay_referral_still_breaks() {
 #[tokio::test]
 async fn applying_metadata_flips_the_mode_on_the_next_lookup() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     assert!(handler.is_authoritative());
 
     assert!(
@@ -1249,11 +1210,7 @@ async fn applying_metadata_flips_the_mode_on_the_next_lookup() {
 #[tokio::test]
 async fn authoritative_negative_is_still_a_break() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     assert!(handler.is_authoritative());
 
     assert!(matches!(
@@ -1268,11 +1225,7 @@ async fn authoritative_negative_is_still_a_break() {
 #[tokio::test]
 async fn a_newer_read_is_answered_instead_of_a_servfail_window() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
 
     source.set_serial(2);
     match lookup(&handler, "www.example.com.", RecordType::A).await {
@@ -1339,25 +1292,12 @@ async fn a_half_range_serial_on_the_lookup_path_is_servfail() {
 #[tokio::test]
 async fn a_cancelled_leader_does_not_wedge_the_key() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     source.set_blocked(true);
 
     let mut pending = Box::pin(lookup(&handler, "www.example.com.", RecordType::A));
-    let entered = async {
-        for _ in 0..10_000 {
-            if source.entered() > 0 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("the lookup never reached the source");
-    };
     tokio::select! {
-        () = entered => {}
+        () = wait_for(|| source.entered() > 0) => {}
         _ = &mut pending => panic!("the lookup must block on the source"),
     }
     drop(pending);
@@ -1374,25 +1314,12 @@ async fn a_cancelled_leader_does_not_wedge_the_key() {
 #[tokio::test]
 async fn a_purge_is_not_undone_by_an_in_flight_lookup() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
-    let handler = handler_with(
-        source.clone(),
-        metadata("example.com.", 1, &[]),
-        LazyZoneConfig::default(),
-    );
+    let handler = default_handler(&source);
     source.set_blocked(true);
 
     let mut pending = Box::pin(lookup(&handler, "www.example.com.", RecordType::A));
-    let entered = async {
-        for _ in 0..10_000 {
-            if source.entered() > 0 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("the lookup never reached the source");
-    };
     tokio::select! {
-        () = entered => {}
+        () = wait_for(|| source.entered() > 0) => {}
         _ = &mut pending => panic!("the lookup must block on the source"),
     }
 

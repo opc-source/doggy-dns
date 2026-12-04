@@ -5,9 +5,11 @@
 #![allow(dead_code)]
 
 use doggy_dns_sql::rdata;
+use hickory_proto::rr::rdata::{A, CNAME};
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,6 +116,13 @@ pub async fn insert_name(conn: &mut SqliteConnection, zone_id: i64, name: &str, 
         .expect("insert name");
 }
 
+/// Insert a plain (non-cut) `names` row for each name.
+pub async fn insert_names(conn: &mut SqliteConnection, zone_id: i64, names: &[&str]) {
+    for name in names {
+        insert_name(conn, zone_id, name, false).await;
+    }
+}
+
 pub async fn insert_rrset(
     conn: &mut SqliteConnection,
     zone_id: i64,
@@ -145,4 +154,24 @@ pub async fn insert_rrset(
 
 pub fn lower(text: &str) -> LowerName {
     LowerName::from(Name::from_str(text).expect("valid name"))
+}
+
+/// Insert one `CNAME` RRset at `name`; the caller still writes its `names` row.
+pub async fn insert_cname(conn: &mut SqliteConnection, zone_id: i64, name: &str, target: &str) {
+    insert_rrset(
+        conn,
+        zone_id,
+        name,
+        RecordType::CNAME,
+        60,
+        &[RData::CNAME(CNAME(
+            Name::from_str(target).expect("cname target"),
+        ))],
+    )
+    .await;
+}
+
+/// Insert one `A` RRset at `name`; the caller still writes its `names` row.
+pub async fn insert_a_record(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
+    insert_rrset(conn, zone_id, name, RecordType::A, 60, &[RData::A(A(ip))]).await;
 }

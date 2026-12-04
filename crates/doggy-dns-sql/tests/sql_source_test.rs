@@ -5,7 +5,7 @@ use doggy_dns_sql::lazy::{LookupResult, ZoneSource};
 use doggy_dns_sql::rdata;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::rdata::{A, CNAME, MX, NS, SOA, TXT};
+use hickory_proto::rr::rdata::{A, MX, NS, SOA, TXT};
 use hickory_proto::rr::{Name, RData, RecordType};
 use sqlx::Connection;
 use std::net::Ipv4Addr;
@@ -58,13 +58,11 @@ async fn an_exact_answer_uses_the_rrset_ttl() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "www.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "www.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))],
+        Ipv4Addr::new(192, 0, 2, 1),
     )
     .await;
     conn.close().await.expect("close");
@@ -134,13 +132,11 @@ async fn an_empty_non_terminal_is_nodata_not_nxdomain() {
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "ent.example.com.", false).await;
     insert_name(&mut conn, zone_id, "child.ent.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "child.ent.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 9)))],
+        Ipv4Addr::new(192, 0, 2, 9),
     )
     .await;
     conn.close().await.expect("close");
@@ -162,13 +158,11 @@ async fn a_wildcard_synthesizes_at_the_qname() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "*.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "*.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 7)))],
+        Ipv4Addr::new(192, 0, 2, 7),
     )
     .await;
     conn.close().await.expect("close");
@@ -190,13 +184,11 @@ async fn a_wildcard_without_the_type_is_nodata() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "*.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "*.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 7)))],
+        Ipv4Addr::new(192, 0, 2, 7),
     )
     .await;
     conn.close().await.expect("close");
@@ -217,27 +209,24 @@ async fn a_cname_chain_stays_inside_the_zone() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
-    for name in ["alias.example.com.", "target.example.com."] {
-        insert_name(&mut conn, zone_id, name, false).await;
-    }
-    insert_rrset(
+    insert_names(
+        &mut conn,
+        zone_id,
+        &["alias.example.com.", "target.example.com."],
+    )
+    .await;
+    insert_cname(
         &mut conn,
         zone_id,
         "alias.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("target.example.com.").unwrap(),
-        ))],
+        "target.example.com.",
     )
     .await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "target.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 8)))],
+        Ipv4Addr::new(192, 0, 2, 8),
     )
     .await;
     conn.close().await.expect("close");
@@ -259,13 +248,11 @@ async fn any_returns_every_rrset_at_the_name() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "www.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "www.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))],
+        Ipv4Addr::new(192, 0, 2, 1),
     )
     .await;
     insert_rrset(
@@ -299,27 +286,24 @@ async fn a_cname_query_does_not_chase() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
-    for name in ["alias.example.com.", "target.example.com."] {
-        insert_name(&mut conn, zone_id, name, false).await;
-    }
-    insert_rrset(
+    insert_names(
+        &mut conn,
+        zone_id,
+        &["alias.example.com.", "target.example.com."],
+    )
+    .await;
+    insert_cname(
         &mut conn,
         zone_id,
         "alias.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("target.example.com.").unwrap(),
-        ))],
+        "target.example.com.",
     )
     .await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "target.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 8)))],
+        Ipv4Addr::new(192, 0, 2, 8),
     )
     .await;
     conn.close().await.expect("close");
@@ -335,21 +319,68 @@ async fn a_cname_query_does_not_chase() {
     }
 }
 
+/// RFC 1034 §3.6.2 forbids a CNAME beside other data. If a writer stores one
+/// anyway, the exact probe answers the queried type and a `CNAME` query still
+/// answers the link: this pins the order `answer()` relies on.
+#[tokio::test]
+async fn a_non_canonical_cname_node_answers_its_exact_type() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "both.example.com.", false).await;
+    insert_cname(
+        &mut conn,
+        zone_id,
+        "both.example.com.",
+        "target.example.com.",
+    )
+    .await;
+    insert_a_record(
+        &mut conn,
+        zone_id,
+        "both.example.com.",
+        Ipv4Addr::new(192, 0, 2, 77),
+    )
+    .await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    match lookup(&source, "both.example.com.", RecordType::A)
+        .await
+        .response
+    {
+        AuthorityResponse::Answer { answers, .. } => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(
+                answers[0].record_type(),
+                RecordType::A,
+                "the exact type wins over the CNAME"
+            );
+        }
+        other => panic!("expected the exact A, got {other:?}"),
+    }
+    match lookup(&source, "both.example.com.", RecordType::CNAME)
+        .await
+        .response
+    {
+        AuthorityResponse::Answer { answers, .. } => {
+            assert_eq!(answers[0].record_type(), RecordType::CNAME);
+        }
+        other => panic!("expected the CNAME link, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_cname_to_an_out_of_zone_target_stops_the_chain() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "alias.example.com.", false).await;
-    insert_rrset(
+    insert_cname(
         &mut conn,
         zone_id,
         "alias.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("target.example.net.").unwrap(),
-        ))],
+        "target.example.net.",
     )
     .await;
     conn.close().await.expect("close");
@@ -375,17 +406,7 @@ async fn a_cname_loop_is_an_error() {
         ("b.example.com.", "a.example.com."),
     ] {
         insert_name(&mut conn, zone_id, name, false).await;
-        insert_rrset(
-            &mut conn,
-            zone_id,
-            name,
-            RecordType::CNAME,
-            60,
-            &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-                Name::from_str(target).unwrap(),
-            ))],
-        )
-        .await;
+        insert_cname(&mut conn, zone_id, &name, &target).await;
     }
     conn.close().await.expect("close");
 
@@ -408,18 +429,17 @@ async fn a_cname_to_a_target_without_the_type_returns_the_chain() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
-    for name in ["alias.example.com.", "target.example.com."] {
-        insert_name(&mut conn, zone_id, name, false).await;
-    }
-    insert_rrset(
+    insert_names(
+        &mut conn,
+        zone_id,
+        &["alias.example.com.", "target.example.com."],
+    )
+    .await;
+    insert_cname(
         &mut conn,
         zone_id,
         "alias.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("target.example.com.").unwrap(),
-        ))],
+        "target.example.com.",
     )
     .await;
     insert_rrset(
@@ -454,24 +474,12 @@ async fn a_wildcard_cname_is_chased() {
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "*.example.com.", false).await;
     insert_name(&mut conn, zone_id, "target.example.com.", false).await;
-    insert_rrset(
-        &mut conn,
-        zone_id,
-        "*.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("target.example.com.").unwrap(),
-        ))],
-    )
-    .await;
-    insert_rrset(
+    insert_cname(&mut conn, zone_id, "*.example.com.", "target.example.com.").await;
+    insert_a_record(
         &mut conn,
         zone_id,
         "target.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 8)))],
+        Ipv4Addr::new(192, 0, 2, 8),
     )
     .await;
     conn.close().await.expect("close");
@@ -499,17 +507,7 @@ async fn a_wildcard_cname_to_an_out_of_zone_target_returns_the_chain() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "*.example.com.", false).await;
-    insert_rrset(
-        &mut conn,
-        zone_id,
-        "*.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("lb.example.net.").unwrap(),
-        ))],
-    )
-    .await;
+    insert_cname(&mut conn, zone_id, "*.example.com.", "lb.example.net.").await;
     conn.close().await.expect("close");
 
     let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
@@ -531,24 +529,18 @@ async fn a_chain_target_can_be_synthesized_by_a_wildcard() {
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "alias.example.com.", false).await;
     insert_name(&mut conn, zone_id, "*.example.com.", false).await;
-    insert_rrset(
+    insert_cname(
         &mut conn,
         zone_id,
         "alias.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-            Name::from_str("missing.example.com.").unwrap(),
-        ))],
+        "missing.example.com.",
     )
     .await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "*.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 7)))],
+        Ipv4Addr::new(192, 0, 2, 7),
     )
     .await;
     conn.close().await.expect("close");
@@ -646,13 +638,11 @@ async fn apex_any_includes_the_soa() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 11).await;
     insert_name(&mut conn, zone_id, "example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))],
+        Ipv4Addr::new(192, 0, 2, 1),
     )
     .await;
     conn.close().await.expect("close");
@@ -759,13 +749,11 @@ async fn a_cut_returns_a_referral_with_glue() {
         ))],
     )
     .await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "ns1.sub.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 53)))],
+        Ipv4Addr::new(192, 0, 2, 53),
     )
     .await;
     conn.close().await.expect("close");
@@ -803,9 +791,7 @@ async fn mx_targets_add_in_bailiwick_glue() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
-    for name in ["example.com.", "mail.example.com."] {
-        insert_name(&mut conn, zone_id, name, false).await;
-    }
+    insert_names(&mut conn, zone_id, &["example.com.", "mail.example.com."]).await;
     insert_rrset(
         &mut conn,
         zone_id,
@@ -824,24 +810,20 @@ async fn mx_targets_add_in_bailiwick_glue() {
         ],
     )
     .await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "mail.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 25)))],
+        Ipv4Addr::new(192, 0, 2, 25),
     )
     .await;
     // An out-of-bailiwick target has no glue even when a row for it exists:
     // the parent serves no address for a name outside its own zone.
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "mail.example.net.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(198, 51, 100, 25)))],
+        Ipv4Addr::new(198, 51, 100, 25),
     )
     .await;
     conn.close().await.expect("close");
@@ -909,26 +891,14 @@ async fn an_eight_link_cname_chain_resolves() {
         let name = format!("n{hop}.example.com.");
         let target = format!("n{}.example.com.", hop + 1);
         insert_name(&mut conn, zone_id, &name, false).await;
-        insert_rrset(
-            &mut conn,
-            zone_id,
-            &name,
-            RecordType::CNAME,
-            60,
-            &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-                Name::from_str(&target).unwrap(),
-            ))],
-        )
-        .await;
+        insert_cname(&mut conn, zone_id, &name, &target).await;
     }
     insert_name(&mut conn, zone_id, "n8.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "n8.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 9)))],
+        Ipv4Addr::new(192, 0, 2, 9),
     )
     .await;
     conn.close().await.expect("close");
@@ -962,26 +932,14 @@ async fn a_cname_chain_longer_than_eight_links_is_an_error() {
         let name = format!("n{hop}.example.com.");
         let target = format!("n{}.example.com.", hop + 1);
         insert_name(&mut conn, zone_id, &name, false).await;
-        insert_rrset(
-            &mut conn,
-            zone_id,
-            &name,
-            RecordType::CNAME,
-            60,
-            &[RData::CNAME(hickory_proto::rr::rdata::CNAME(
-                Name::from_str(&target).unwrap(),
-            ))],
-        )
-        .await;
+        insert_cname(&mut conn, zone_id, &name, &target).await;
     }
     insert_name(&mut conn, zone_id, "n9.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "n9.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 10)))],
+        Ipv4Addr::new(192, 0, 2, 10),
     )
     .await;
     conn.close().await.expect("close");
@@ -1057,24 +1015,18 @@ async fn a_cname_does_not_resolve_below_a_delegation() {
     // The parent's copy of the child's address is glue, not an authoritative
     // answer the chain may end with.
     insert_name(&mut conn, zone_id, "host.child.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "host.child.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 9)))],
+        Ipv4Addr::new(192, 0, 2, 9),
     )
     .await;
-    insert_rrset(
+    insert_cname(
         &mut conn,
         zone_id,
         "www.example.com.",
-        RecordType::CNAME,
-        60,
-        &[RData::CNAME(CNAME(
-            Name::from_str("host.child.example.com.").expect("target"),
-        ))],
+        "host.child.example.com.",
     )
     .await;
     conn.close().await.expect("close");
@@ -1102,13 +1054,11 @@ async fn a_dnssec_rrset_committed_after_load_fails_closed() {
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
     insert_name(&mut conn, zone_id, "www.example.com.", false).await;
-    insert_rrset(
+    insert_a_record(
         &mut conn,
         zone_id,
         "www.example.com.",
-        RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))],
+        Ipv4Addr::new(192, 0, 2, 1),
     )
     .await;
     conn.close().await.expect("close");

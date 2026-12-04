@@ -45,7 +45,7 @@ fn missing_db_url() -> String {
 /// Insert one `A` record at `name`, the shape most tests serve.
 async fn insert_a(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
     insert_name(conn, zone_id, name, false).await;
-    insert_rrset(conn, zone_id, name, RecordType::A, 60, &[RData::A(A(ip))]).await;
+    insert_a_record(conn, zone_id, name, ip).await;
 }
 
 /// Rewrite the single `A` record at `name` in place, as a zone writer would.
