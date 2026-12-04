@@ -1,0 +1,221 @@
+#![allow(clippy::disallowed_methods)]
+
+//! The SQLite contract the runtime depends on but cannot enforce itself: the
+//! service connection is read-only, the schema's `serial` CHECK keeps a value
+//! that fits in `u32`, `PRAGMA data_version` moves when another connection
+//! commits, and startup loads metadata without reading any RRset — so a corrupt
+//! record costs one lookup, not the whole zone.
+//!
+//! These read the database directly rather than through `SqlZoneSource`.
+
+use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_sql::authority::SqlAuthority;
+use doggy_dns_sql::lazy::LazyZoneConfig;
+use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
+use hickory_proto::op::ResponseCode;
+use hickory_proto::rr::RecordType;
+use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+use sqlx::{Connection, SqliteConnection};
+use std::sync::Arc;
+
+mod common;
+use common::*;
+
+#[tokio::test]
+async fn the_service_connection_is_read_only() {
+    let db = TempDb::new().await;
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    // The options the pool hands out are the contract: a second connection built
+    // from them is the same shape every runtime read runs on.
+    let options = source.options().clone();
+    let mut conn = SqliteConnection::connect_with(&options)
+        .await
+        .expect("connect");
+
+    let insert_zone_row = sqlx::query(
+        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, \
+         soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl) \
+         VALUES ('x.', 'x.', 'x.', 1, 1, 1, 1, 1, 1)",
+    )
+    .execute(&mut conn)
+    .await;
+    assert!(
+        insert_zone_row.is_err(),
+        "a read-only connection must reject writes"
+    );
+
+    // A read must still work on the same connection: the rejection has to come
+    // from the missing write permission, not from an unusable connection.
+    let zones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM zones")
+        .fetch_one(&mut conn)
+        .await
+        .expect("a read-only connection still reads");
+    assert_eq!(zones, 0);
+}
+
+#[tokio::test]
+async fn the_serial_check_rejects_out_of_range_values() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+
+    // 2^32 is the first value a u32 cannot hold; the schema rejects it so a
+    // writer cannot store a serial the loader would have to refuse at runtime.
+    let out_of_range = sqlx::query(
+        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, \
+         soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl) \
+         VALUES ('x.', 'x.', 'x.', 4294967296, 1, 1, 1, 1, 1)",
+    )
+    .execute(&mut conn)
+    .await;
+    assert!(out_of_range.is_err(), "serial must fit in u32");
+
+    // The largest representable serial is still accepted, so the CHECK bounds
+    // the value instead of refusing the column.
+    insert_zone(&mut conn, "example.com.", 4_294_967_295).await;
+}
+
+#[tokio::test]
+async fn data_version_moves_when_a_writer_commits() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let before: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut conn)
+        .await
+        .expect("read data_version");
+
+    let mut other = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut other, "example.com.", 1).await;
+    insert_name(&mut other, zone_id, "www.example.com.", false).await;
+    other.close().await.expect("close writer");
+
+    let after: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut conn)
+        .await
+        .expect("read data_version");
+    assert_ne!(
+        before, after,
+        "a commit on another connection must move this connection's data_version"
+    );
+}
+
+#[tokio::test]
+async fn startup_never_reads_rrsets() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "bad.example.com.", false).await;
+    // A record whose RDATA is not even a valid A record: metadata loading must
+    // not touch it, so the zone still starts.
+    sqlx::query(
+        "INSERT INTO rrsets (zone_id, name, record_type, ttl) \
+         VALUES (?1, 'bad.example.com.', 1, 60)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await
+    .expect("insert rrset");
+    sqlx::query(
+        "INSERT INTO records (rrset_id, ordinal, rdata) VALUES (last_insert_rowid(), 0, x'00')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert record");
+    conn.close().await.expect("close writer");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let authority = SqlAuthority::build(
+        Arc::new(source),
+        vec![lower("example.com.")],
+        LazyZoneConfig::default(),
+        true,
+    )
+    .await
+    .expect("metadata must load despite the corrupt record");
+
+    // The zone is loaded (it answers for another name), and only the lookup
+    // that reads the corrupt RRset fails.
+    match authority
+        .lookup(
+            &lower("other.example.com."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+        )
+        .await
+    {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
+            assert_eq!(
+                response_code,
+                ResponseCode::NXDomain,
+                "the zone itself started, without reading the corrupt RRset"
+            );
+        }
+        other => panic!("expected NXDOMAIN from a loaded zone, got {other}"),
+    }
+    let result = authority
+        .lookup(
+            &lower("bad.example.com."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ),
+        "the lookup that reads the corrupt RRset fails with SERVFAIL, got {result}"
+    );
+}
+
+/// `docs/configuration.md` recommends WAL for deployment; the `data_version`
+/// poll must still move there, on the same read-only connection shape the
+/// refresh task opens.
+#[tokio::test]
+async fn data_version_moves_under_wal() {
+    let db = TempDb::new().await;
+    let mut writer_conn = writer(&db.url()).await;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+        .fetch_one(&mut writer_conn)
+        .await
+        .expect("enable WAL");
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let mut reader = SqliteConnection::connect_with(source.options())
+        .await
+        .expect("read-only reader");
+    let before: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut reader)
+        .await
+        .expect("read data_version");
+
+    insert_zone(&mut writer_conn, "example.com.", 1).await;
+
+    let after: i64 = sqlx::query_scalar("PRAGMA data_version")
+        .fetch_one(&mut reader)
+        .await
+        .expect("read data_version");
+    assert_ne!(before, after, "a WAL commit still moves data_version");
+}
+
+/// Canonical form is the writer contract: lookups bind `LowerName`, so any
+/// other spelling could never match and would fail silently.
+#[tokio::test]
+async fn the_schema_rejects_non_canonical_names() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+
+    for bad in ["WWW.example.com.", "www.example.com"] {
+        let result = sqlx::query("INSERT INTO names (zone_id, name, is_cut) VALUES (?1, ?2, 0)")
+            .bind(zone_id)
+            .bind(bad)
+            .execute(&mut conn)
+            .await;
+        assert!(result.is_err(), "{bad} must be rejected by the schema");
+    }
+    insert_name(&mut conn, zone_id, "www.example.com.", false).await;
+}
