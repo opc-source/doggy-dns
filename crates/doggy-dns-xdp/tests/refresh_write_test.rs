@@ -6,6 +6,7 @@
 #[cfg(target_os = "linux")]
 mod linux_tests {
     use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, resolve_in_process};
+    use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
     use doggy_dns_plugin::authority_chain::AuthorityChain;
     use doggy_dns_plugin::builtin::forward::ForwardAuthority;
     use doggy_dns_xdp::cache::{DnsCacheMap, now_ktime_ns};
@@ -13,7 +14,6 @@ mod linux_tests {
     use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{Name, RData, Record, RecordType};
-    use hickory_server::zone_handler::ZoneHandler;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
     use std::str::FromStr;
@@ -112,7 +112,8 @@ mod linux_tests {
         )
         .await
         .expect("forward authority");
-        let zone_handler: Arc<dyn ZoneHandler> = Arc::new(forward);
+        let zone_handler: Arc<dyn AuthorityHandler> =
+            Arc::new(ZoneAuthority::external(Arc::new(forward)));
         let chain = AuthorityChain::new(vec![("forward".to_string(), zone_handler)]);
         let mut reader = f.cache.try_clone().expect("dup map handle");
         let middleware = XdpCacheMiddleware::new(f.cache, &Default::default());
