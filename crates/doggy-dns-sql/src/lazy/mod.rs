@@ -170,6 +170,8 @@ enum FlightKey {
 struct State {
     metadata: ZoneMetadata,
     epoch: u64,
+    /// When this zone's metadata was last read successfully, for the age gauge.
+    loaded_at: Instant,
 }
 
 impl LazyZoneHandler {
@@ -188,7 +190,11 @@ impl LazyZoneHandler {
                 origin,
                 source,
                 config,
-                state: RwLock::new(State { metadata, epoch: 0 }),
+                state: RwLock::new(State {
+                    metadata,
+                    epoch: 0,
+                    loaded_at: Instant::now(),
+                }),
             }),
         }
     }
@@ -212,9 +218,14 @@ impl LazyZoneHandler {
     /// one path that holds the state read guard across the cache insert; every
     /// nested path takes them in state-then-cache order.
     pub fn stats(&self) -> LazyZoneStats {
+        self.stats_with_age().0
+    }
+
+    /// The same snapshot plus how long since the zone's metadata was read.
+    pub fn stats_with_age(&self) -> (LazyZoneStats, Duration) {
         // A poisoned lock must not turn the unauthenticated readiness probe
         // into a panic: these values are read-only, so the guard is usable.
-        let (serial, authoritative, epoch) = {
+        let (serial, authoritative, epoch, age) = {
             let state = self
                 .inner
                 .state
@@ -224,6 +235,7 @@ impl LazyZoneHandler {
                 state.metadata.serial(),
                 state.metadata.authoritative,
                 state.epoch,
+                Instant::now().saturating_duration_since(state.loaded_at),
             )
         };
         let cache = self
@@ -231,7 +243,7 @@ impl LazyZoneHandler {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        LazyZoneStats {
+        let stats = LazyZoneStats {
             serial,
             authoritative,
             epoch,
@@ -249,7 +261,8 @@ impl LazyZoneHandler {
                 .config
                 .max_inflight_lookups
                 .saturating_sub(self.inner.permits.available_permits()),
-        }
+        };
+        (stats, age)
     }
 
     /// Whether the current metadata makes the zone an authoritative owner.
@@ -279,6 +292,7 @@ impl LazyZoneHandler {
                 let new = metadata.serial();
                 state.metadata = metadata;
                 state.epoch += 1;
+                state.loaded_at = Instant::now();
                 drop(state);
                 self.inner
                     .cache
@@ -287,7 +301,11 @@ impl LazyZoneHandler {
                     .clear();
                 Some((old, new))
             }
-            Some(CmpOrdering::Equal) => None,
+            Some(CmpOrdering::Equal) => {
+                // An unchanged serial still proves the database answered.
+                state.loaded_at = Instant::now();
+                None
+            }
             Some(CmpOrdering::Less) => {
                 warn!(
                     old,

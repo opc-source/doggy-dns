@@ -7,3 +7,6 @@ pub mod authority;
 pub mod lazy;
 pub mod rdata;
 pub mod source;
+
+pub use authority::{SqlAuthority, SqlSnapshot, SqlZoneSnapshot};
+pub use lazy::LazyZoneStats;
