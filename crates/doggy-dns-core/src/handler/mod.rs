@@ -476,7 +476,7 @@ impl RequestHandler for DoggyDnsHandler {
             "client.port" = tracing::field::Empty,
             "dns.response.code" = tracing::field::Empty,
             "dns.authority" = tracing::field::Empty,
-            "dns.answers" = tracing::field::Empty,
+            "dns.answers.count" = tracing::field::Empty,
             "dns.duration_ms" = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -591,7 +591,7 @@ impl RequestHandler for DoggyDnsHandler {
                 "dns.question.name" = %query_name,
                 "dns.question.type" = tracing::field::display(query_type),
                 "dns.authority" = tracing::field::Empty,
-                "dns.answers" = tracing::field::Empty,
+                "dns.answers.count" = tracing::field::Empty,
             );
             let resolve_result = self
                 .authority_chain
@@ -631,7 +631,10 @@ impl RequestHandler for DoggyDnsHandler {
                 }
             };
 
-            resolve_span.record("dns.answers", tracing::field::display(outcome.answers));
+            resolve_span.record(
+                "dns.answers.count",
+                tracing::field::display(outcome.answers),
+            );
             self.finish(request, start, &span_for_body, &outcome, middleware_count);
 
             response_info
@@ -693,7 +696,10 @@ fn record_outcome(span: &tracing::Span, outcome: &RequestOutcome, duration_ms: u
         "dns.authority",
         tracing::field::display(outcome.authority.as_deref().unwrap_or("none")),
     );
-    span.record("dns.answers", tracing::field::display(outcome.answers));
+    span.record(
+        "dns.answers.count",
+        tracing::field::display(outcome.answers),
+    );
 
     let status = if matches!(
         outcome.response_code,

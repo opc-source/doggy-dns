@@ -159,7 +159,7 @@ impl ZoneHandler for ForwardAuthority {
             "dns.question.name" = %name,
             "dns.question.type" = tracing::field::display(rtype),
             "dns.upstream.count" = self.upstream_count as u64,
-            "dns.answers" = tracing::field::Empty,
+            "dns.answers.count" = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
         match self
@@ -170,7 +170,7 @@ impl ZoneHandler for ForwardAuthority {
         {
             Ok(lookup) => {
                 let answers = lookup.answers().len();
-                span.record("dns.answers", tracing::field::display(answers));
+                span.record("dns.answers.count", tracing::field::display(answers));
                 span.record("otel.status_code", "OK");
                 if answers == 0 {
                     tracing::debug!(
