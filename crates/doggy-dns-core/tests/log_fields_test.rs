@@ -13,6 +13,7 @@ use dashmap::DashMap;
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
+use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_testutil::CapturingHandler;
 use hickory_proto::rr::RecordType;
@@ -41,9 +42,7 @@ impl SharedLogs {
     }
 }
 
-type MapCatalog = DashMap<String, Vec<CachedInstance>>;
-
-fn hit_authority() -> NacosAuthority<MapCatalog> {
+fn hit_authority() -> Arc<dyn AuthorityHandler> {
     let cache = Arc::new(DashMap::new());
     cache.insert(
         "my-svc".to_string(),
@@ -53,12 +52,12 @@ fn hit_authority() -> NacosAuthority<MapCatalog> {
             healthy: true,
         }],
     );
-    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60)
+    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60).into_authority()
 }
 
 #[tokio::test]
 async fn handler_renders_the_same_log_field_values_as_before() {
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(hit_authority()))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), hit_authority())]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
     let request = dns_request(
         1234,

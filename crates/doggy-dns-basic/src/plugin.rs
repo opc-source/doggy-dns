@@ -8,12 +8,40 @@ pub const NACOS_DEFAULT_NAMESPACE: &str = "public";
 pub const NACOS_DEFAULT_GROUP: &str = "DEFAULT_GROUP";
 pub const NACOS_DEFAULT_DNS_ZONE: &str = "nacos.local";
 
+/// Defaults a SQL plugin falls back to when a field is omitted. They stay out of
+/// the config file so a deployment that never sets them cannot drift from the
+/// binary's own tuning.
+pub const SQL_DEFAULT_METADATA_REFRESH_SECS: u64 = 5;
+pub const SQL_DEFAULT_QUERY_TIMEOUT_SECS: u64 = 3;
+pub const SQL_DEFAULT_MAX_CONNECTIONS: u32 = 4;
+pub const SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS: usize = 256;
+pub const SQL_DEFAULT_MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+pub const SQL_DEFAULT_MAX_STALE_SECS: u64 = 3_600;
+pub const SQL_DEFAULT_MIN_CACHE_TTL_SECS: u64 = 0;
+
+/// One SQL plugin's effective tuning: every knob `[[plugins]]` may override,
+/// already resolved to the configured value or its default. The binary and the
+/// control plane read the same struct, so neither restates a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlTuning {
+    pub metadata_refresh_interval_secs: u64,
+    pub query_timeout_secs: u64,
+    pub max_connections: u32,
+    pub max_inflight_lookups: usize,
+    pub cache_size: u32,
+    pub max_cache_bytes: u64,
+    pub max_stale_secs: u64,
+    pub min_cache_ttl_secs: u64,
+    pub negative_cache_ttl_secs: Option<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
     Nacos,
     Native,
     Forward,
+    Sql,
 }
 
 impl PluginKind {
@@ -24,6 +52,7 @@ impl PluginKind {
             Self::Nacos => "nacos",
             Self::Native => "native",
             Self::Forward => "forward",
+            Self::Sql => "sql",
         }
     }
 
@@ -31,18 +60,24 @@ impl PluginKind {
     /// metadata such as apex NS records. Other registry-backed kinds will
     /// join this set; resolver-only kinds never will.
     pub fn owns_zone(&self) -> bool {
-        matches!(self, Self::Nacos)
+        matches!(self, Self::Nacos | Self::Sql)
     }
 }
 
 /// Flat plugin config. Each field is optional; only the fields relevant
 /// to the plugin's `kind` are used. Unknown fields for a given kind
 /// are simply ignored at runtime.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct PluginConfig {
     pub kind: PluginKind,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Whether a zone-owning plugin owns its names. `false` makes it an
+    /// overlay: it answers the names it knows (`AA=0`, `RA=1`) and lets every
+    /// negative fall through to a later resolver. Rejected on native/forward,
+    /// which own no zone.
+    #[serde(default = "default_authoritative")]
+    pub authoritative: bool,
     // Nacos-specific
     pub server_addr: Option<String>,
     pub namespace: Option<String>,
@@ -63,9 +98,77 @@ pub struct PluginConfig {
     pub max_ttl: u32,
     // Forward-specific
     pub upstream: Option<Vec<String>>,
+    // SQL-specific
+    pub database_url: Option<String>,
+    /// The zones this plugin serves. A SQL plugin owns all of them, so the
+    /// apex NS and SOA come from the database, not from config.
+    #[serde(default)]
+    pub zones: Vec<String>,
+    pub metadata_refresh_interval_secs: Option<u64>,
+    pub query_timeout_secs: Option<u64>,
+    /// The database pool size: the number of reads that can run at once.
+    /// `max_inflight_lookups` bounds how many lookups may queue on the pool,
+    /// so the pool, not the semaphore, is the real concurrency limit.
+    pub max_connections: Option<u32>,
+    pub max_inflight_lookups: Option<usize>,
+    pub max_cache_bytes: Option<u64>,
+    pub max_stale_secs: Option<u64>,
+    pub min_cache_ttl_secs: Option<u64>,
+    pub negative_cache_ttl_secs: Option<u32>,
+}
+
+impl PluginConfig {
+    /// Effective SQL tuning: the configured value or its default.
+    pub fn sql_tuning(&self) -> SqlTuning {
+        SqlTuning {
+            metadata_refresh_interval_secs: self
+                .metadata_refresh_interval_secs
+                .unwrap_or(SQL_DEFAULT_METADATA_REFRESH_SECS),
+            query_timeout_secs: self
+                .query_timeout_secs
+                .unwrap_or(SQL_DEFAULT_QUERY_TIMEOUT_SECS),
+            max_connections: self.max_connections.unwrap_or(SQL_DEFAULT_MAX_CONNECTIONS),
+            max_inflight_lookups: self
+                .max_inflight_lookups
+                .unwrap_or(SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS),
+            cache_size: self.cache_size,
+            max_cache_bytes: self.max_cache_bytes.unwrap_or(SQL_DEFAULT_MAX_CACHE_BYTES),
+            max_stale_secs: self.max_stale_secs.unwrap_or(SQL_DEFAULT_MAX_STALE_SECS),
+            min_cache_ttl_secs: self
+                .min_cache_ttl_secs
+                .unwrap_or(SQL_DEFAULT_MIN_CACHE_TTL_SECS),
+            negative_cache_ttl_secs: self.negative_cache_ttl_secs,
+        }
+    }
+}
+
+/// `database_url` may carry credentials in a URL or a path an operator would
+/// rather not see, so `Debug` redacts it. The field is still public and every
+/// consumer reads it directly.
+impl std::fmt::Debug for PluginConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginConfig")
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field("authoritative", &self.authoritative)
+            .field("dns_zone", &self.dns_zone)
+            .field("zones", &self.zones)
+            .field(
+                "database_url",
+                &self.database_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_enabled() -> bool {
+    true
+}
+
+/// Zone-owning plugins default to authoritative; `authoritative = false`
+/// opts one into overlay mode.
+fn default_authoritative() -> bool {
     true
 }
 

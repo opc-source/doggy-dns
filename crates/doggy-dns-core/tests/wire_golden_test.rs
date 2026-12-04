@@ -43,7 +43,7 @@ fn nacos_handler() -> (DoggyDnsHandler, CapturingHandler) {
     let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
     let chain = Arc::new(AuthorityChain::new(vec![(
         "nacos".to_string(),
-        Arc::new(authority),
+        authority.into_authority(),
     )]));
     (
         DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false)),

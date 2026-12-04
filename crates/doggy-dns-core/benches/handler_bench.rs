@@ -13,7 +13,7 @@ use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
-use doggy_dns_testutil::MockZoneHandler;
+use doggy_dns_testutil::{MockZoneHandler, external_authority};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use hickory_server::net::NetError;
@@ -99,7 +99,7 @@ fn nacos_handler(instance_count: u8, xdp_enabled: bool, rotate: bool) -> DoggyDn
     let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
     let chain = Arc::new(AuthorityChain::new(vec![(
         "nacos".to_string(),
-        Arc::new(authority),
+        authority.into_authority(),
     )]));
     DoggyDnsHandler::new(vec![], chain, xdp_enabled, AnswerRotation::new(rotate))
 }
@@ -210,7 +210,7 @@ fn bench_handler_pipeline_nacos_servfail(c: &mut Criterion) {
     );
     let chain = Arc::new(AuthorityChain::new(vec![(
         "nacos".to_string(),
-        Arc::new(authority),
+        authority.into_authority(),
     )]));
     let handler = DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false));
     bench_pipeline(
@@ -242,7 +242,7 @@ fn resolved_handler(domain: &str, instance_count: u8) -> MockZoneHandler {
 fn bench_handler_pipeline_resolved_clone(c: &mut Criterion) {
     let chain = Arc::new(AuthorityChain::new(vec![(
         "resolved".to_string(),
-        Arc::new(resolved_handler("resolved.example.com.", 4)),
+        external_authority(resolved_handler("resolved.example.com.", 4)),
     )]));
     let handler = DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false));
     bench_pipeline(

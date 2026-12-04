@@ -3,13 +3,13 @@
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, SharedHandler, resolve_in_process};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
+use doggy_dns_testutil::external_authority;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{
     Name, RData, Record, RecordType,
     rdata::{A, NS},
 };
 use hickory_server::server::RequestHandler;
-use hickory_server::zone_handler::ZoneHandler;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -71,8 +71,7 @@ async fn handler_with(upstream: SocketAddr) -> Arc<DoggyDnsHandler> {
     )
     .await
     .expect("forward authority");
-    let handler: Arc<dyn ZoneHandler> = Arc::new(forward);
-    let chain = AuthorityChain::new(vec![("forward".to_string(), handler)]);
+    let chain = AuthorityChain::new(vec![("forward".to_string(), external_authority(forward))]);
     Arc::new(DoggyDnsHandler::new(
         Vec::new(),
         Arc::new(chain),

@@ -1,10 +1,296 @@
-use anyhow::Result;
-use hickory_server::zone_handler::ZoneHandler;
+//! Plugin-level authority contract and the hickory adapter.
+
+use crate::response::AuthorityResponse;
+use async_trait::async_trait;
+use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::rr::{LowerName, RData, Record, RecordType};
+use hickory_server::server::RequestInfo;
+use hickory_server::zone_handler::{
+    AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords, ZoneHandler,
+};
 use std::sync::Arc;
 
-/// Factory trait for creating a ZoneHandler from a plugin config section.
-/// Each backend crate (nacos, native, forward) implements this trait.
-pub trait AuthorityPlugin: Send + Sync {
-    /// Create a ZoneHandler from config values.
-    fn create_zone_handler(&self) -> Result<Arc<dyn ZoneHandler>>;
+/// One entry of the authority chain: a whole plugin, possibly owning several zones.
+#[async_trait]
+pub trait AuthorityHandler: Send + Sync {
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        request_info: Option<&RequestInfo<'_>>,
+        options: LookupOptions,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError>;
+
+    /// Only the error path needs this: successful responses carry their own
+    /// AA/RA class, while `Err` has no response variant to read it from.
+    fn is_authoritative(&self) -> bool;
+
+    /// The AA/RA class for a *failed* lookup of `name`. A handler that owns
+    /// several zones with different modes overrides this; the plugin-level
+    /// default would misreport the zone that actually failed.
+    fn is_authoritative_for(&self, _name: &LowerName) -> bool {
+        self.is_authoritative()
+    }
+}
+
+enum Kind {
+    /// The adapter owns its zone; every negative carries this SOA.
+    Authoritative { soa: Arc<Record>, negative_ttl: u32 },
+    /// Resolver-backed (native/forward): AA=0, RA=1.
+    External,
+    /// A non-authoritative zone owner: positives and referrals break, every
+    /// negative falls through to a later resolver (AA=0, RA=1).
+    Overlay,
+}
+
+/// Adapts one hickory [`ZoneHandler`] to [`AuthorityHandler`].
+pub struct ZoneAuthority {
+    handler: Arc<dyn ZoneHandler>,
+    kind: Kind,
+}
+
+impl ZoneAuthority {
+    /// A zone-owning handler. Every negative answer carries `soa`, clamped once
+    /// here to `negative_ttl` so the record on the wire can never outlive the
+    /// negative TTL the response reports.
+    pub fn authoritative(
+        handler: Arc<dyn ZoneHandler>,
+        soa: Arc<Record>,
+        negative_ttl: u32,
+    ) -> Self {
+        Self {
+            handler,
+            kind: Kind::Authoritative {
+                soa: Arc::new(clamp_negative_soa(&soa, negative_ttl)),
+                negative_ttl,
+            },
+        }
+    }
+
+    /// A resolver-backed handler (native/forward): AA=0, RA=1.
+    pub fn external(handler: Arc<dyn ZoneHandler>) -> Self {
+        Self {
+            handler,
+            kind: Kind::External,
+        }
+    }
+
+    /// A non-authoritative zone owner: a positive answer or referral still wins
+    /// over later plugins, but every negative or empty answer falls through to
+    /// them. Needs no SOA, because an overlay never emits one.
+    pub fn overlay(handler: Arc<dyn ZoneHandler>) -> Self {
+        Self {
+            handler,
+            kind: Kind::Overlay,
+        }
+    }
+
+    fn on_lookup(&self, lookup: AuthLookup) -> Result<AuthorityResponse, LookupError> {
+        let Kind::Authoritative { soa, negative_ttl } = &self.kind else {
+            return Ok(AuthorityResponse::External(lookup));
+        };
+        if let AuthLookup::Response(message) = lookup {
+            return authoritative_message(soa, *negative_ttl, message);
+        }
+        let (answers, additionals) = split_lookup(lookup);
+        if answers.is_empty() {
+            return Ok(negative(soa, *negative_ttl, ResponseCode::NoError));
+        }
+        Ok(AuthorityResponse::Answer {
+            answers: answers.into(),
+            additionals: additionals.into(),
+        })
+    }
+
+    fn on_error(&self, error: LookupError) -> Result<AuthorityResponse, LookupError> {
+        let Kind::Authoritative { soa, negative_ttl } = &self.kind else {
+            return Err(error);
+        };
+        // Only these two shapes are a zone owner's verdict. Any other
+        // `LookupError` (including a nested `NetError`) is a failure, not a
+        // negative, and must not be turned into one with this zone's SOA.
+        match error {
+            LookupError::NameExists => Ok(negative(soa, *negative_ttl, ResponseCode::NoError)),
+            LookupError::ResponseCode(code @ (ResponseCode::NoError | ResponseCode::NXDomain)) => {
+                Ok(negative(soa, *negative_ttl, code))
+            }
+            other => Err(other),
+        }
+    }
+
+    fn convert(
+        &self,
+        result: Result<AuthLookup, LookupError>,
+    ) -> Result<AuthorityResponse, LookupError> {
+        match result {
+            Ok(lookup) => self.on_lookup(lookup),
+            Err(error) => self.on_error(error),
+        }
+    }
+
+    /// Map one overlay result: a non-empty positive is final, and every
+    /// negative or empty answer is left to a later handler so a resolver behind
+    /// the overlay answers it. A backend failure stays provisional so it can
+    /// fall back the same way; only when nothing else answers is it SERVFAIL.
+    fn overlay_result(
+        result: Result<AuthLookup, LookupError>,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        match result {
+            Ok(AuthLookup::Response(message)) => {
+                if !message.answers.is_empty() {
+                    return LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
+                        answers: message.answers.into(),
+                        additionals: message.additionals.into(),
+                    }));
+                }
+                if is_referral(&message) {
+                    return LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
+                        authorities: message.authorities.into(),
+                        additionals: message.additionals.into(),
+                    }));
+                }
+                match message.metadata.response_code {
+                    ResponseCode::NoError | ResponseCode::NXDomain => LookupControlFlow::Skip,
+                    code => LookupControlFlow::Continue(Err(LookupError::ResponseCode(code))),
+                }
+            }
+            Ok(lookup) => {
+                let (answers, additionals) = split_lookup(lookup);
+                if answers.is_empty() {
+                    return LookupControlFlow::Skip;
+                }
+                LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
+                    answers: answers.into(),
+                    additionals: additionals.into(),
+                }))
+            }
+            Err(LookupError::NameExists)
+            | Err(LookupError::ResponseCode(ResponseCode::NoError | ResponseCode::NXDomain)) => {
+                LookupControlFlow::Skip
+            }
+            Err(error) => LookupControlFlow::Continue(Err(error)),
+        }
+    }
+}
+
+fn negative(
+    soa: &Arc<Record>,
+    negative_ttl: u32,
+    response_code: ResponseCode,
+) -> AuthorityResponse {
+    AuthorityResponse::Negative {
+        response_code,
+        soa: Arc::clone(soa),
+        negative_ttl,
+    }
+}
+
+/// Map a zone owner's `AuthLookup::Response` without dropping its verdict: a
+/// non-empty answer is positive, an NS-only authority section is a referral,
+/// and an empty NoError/NXDomain message is the zone's negative.
+fn authoritative_message(
+    soa: &Arc<Record>,
+    negative_ttl: u32,
+    message: Message,
+) -> Result<AuthorityResponse, LookupError> {
+    if !message.answers.is_empty() {
+        return Ok(AuthorityResponse::Answer {
+            answers: message.answers.into(),
+            additionals: message.additionals.into(),
+        });
+    }
+    if is_referral(&message) {
+        return Ok(AuthorityResponse::Referral {
+            authorities: message.authorities.into(),
+            additionals: message.additionals.into(),
+        });
+    }
+    match message.metadata.response_code {
+        code @ (ResponseCode::NoError | ResponseCode::NXDomain) => {
+            Ok(negative(soa, negative_ttl, code))
+        }
+        code => Err(LookupError::ResponseCode(code)),
+    }
+}
+
+/// A referral names the child's servers instead of carrying the parent's
+/// verdict; an SOA in the authority section makes it a negative instead.
+fn is_referral(message: &Message) -> bool {
+    message.metadata.response_code == ResponseCode::NoError
+        && message
+            .authorities
+            .iter()
+            .any(|record| record.record_type() == RecordType::NS)
+        && !message
+            .authorities
+            .iter()
+            .any(|record| record.record_type() == RecordType::SOA)
+}
+
+/// RFC 2308 caps a negative answer at `min(SOA.TTL, SOA.MINIMUM)`; clamping
+/// both fields once at construction keeps the carried record and the reported
+/// negative TTL consistent without touching the hot path.
+fn clamp_negative_soa(soa: &Record, negative_ttl: u32) -> Record {
+    let mut clamped = soa.clone();
+    clamped.ttl = clamped.ttl.min(negative_ttl);
+    if let RData::SOA(inner) = &mut clamped.data {
+        inner.minimum = inner.minimum.min(negative_ttl);
+    }
+    clamped
+}
+
+/// Split an authoritative lookup into answers and additionals, moving the
+/// `Section` vector when the handler produced one.
+///
+/// An external handler never reaches this: it is wrapped by
+/// [`ZoneAuthority::external`] and returns before the split. An
+/// `AuthLookup::Response` is classified before this split, because its
+/// authority section and RCODE have no slot here.
+fn split_lookup(mut lookup: AuthLookup) -> (Vec<Record>, Vec<Record>) {
+    let additionals = lookup
+        .take_additionals()
+        .map(|records| records.iter().cloned().collect())
+        .unwrap_or_default();
+    let answers = match lookup {
+        AuthLookup::Records {
+            answers: LookupRecords::Section(records),
+            ..
+        } => records,
+        other => other.iter().cloned().collect(),
+    };
+    (answers, additionals)
+}
+
+#[async_trait]
+impl AuthorityHandler for ZoneAuthority {
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        request_info: Option<&RequestInfo<'_>>,
+        options: LookupOptions,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        let result = self
+            .handler
+            .lookup(name, record_type, request_info, options)
+            .await;
+        if matches!(self.kind, Kind::Overlay) {
+            return match result {
+                LookupControlFlow::Skip => LookupControlFlow::Skip,
+                LookupControlFlow::Continue(result) => Self::overlay_result(result),
+                LookupControlFlow::Break(result) => Self::overlay_result(result),
+            };
+        }
+        match result {
+            LookupControlFlow::Skip => LookupControlFlow::Skip,
+            LookupControlFlow::Continue(result) => {
+                LookupControlFlow::Continue(self.convert(result))
+            }
+            LookupControlFlow::Break(result) => LookupControlFlow::Break(self.convert(result)),
+        }
+    }
+
+    fn is_authoritative(&self) -> bool {
+        matches!(self.kind, Kind::Authoritative { .. })
+    }
 }

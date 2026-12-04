@@ -1,6 +1,6 @@
 //! Wire payloads the XDP cache middleware stores in the kernel map.
 
-use super::response_metadata;
+use super::{ResponseClass, response_metadata};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
@@ -98,13 +98,13 @@ pub(super) fn serialize_for_xdp(
 pub(super) fn xdp_error_payload(
     request: &Request,
     response_code: ResponseCode,
-    authoritative: bool,
+    class: ResponseClass,
     soa: Option<&Record>,
 ) -> Option<Vec<u8>> {
     serialize_for_xdp(request, |probe| {
         MessageResponseBuilder::from_message_request(request)
             .build(
-                response_metadata(request, response_code, authoritative),
+                response_metadata(request, response_code, class),
                 std::iter::empty::<&Record>(),
                 &[],
                 soa,
@@ -135,7 +135,7 @@ fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{XDP_CACHE_MAX_SIZE, serialize_for_xdp};
+    use super::{ResponseClass, XDP_CACHE_MAX_SIZE, serialize_for_xdp};
     use doggy_dns_testutil::dns_request;
     use hickory_proto::op::{Edns, ResponseCode};
     use hickory_proto::rr::rdata::A;
@@ -177,7 +177,11 @@ mod tests {
         let records: Vec<Record> = (0..40)
             .map(|i| Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, i)))))
             .collect();
-        let metadata = super::super::response_metadata(&request, ResponseCode::NoError, true);
+        let metadata = super::super::response_metadata(
+            &request,
+            ResponseCode::NoError,
+            ResponseClass::Authoritative,
+        );
 
         let mut emitted_len = 0;
         let result = serialize_for_xdp(&request, |probe| {

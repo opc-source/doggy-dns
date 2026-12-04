@@ -11,13 +11,17 @@ pub use rotation::AnswerRotation;
 use async_trait::async_trait;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::naming::{protocol_name, response_code_name};
+use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
-use hickory_proto::op::{Edns, Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode};
-use hickory_proto::rr::{DNSClass, LowerName, Record, RecordType};
+use hickory_proto::op::{
+    Edns, Header, HeaderCounts, Message, MessageType, Metadata, OpCode, ResponseCode,
+};
+use hickory_proto::rr::{DNSClass, LowerName, RData, Record, RecordType};
+use hickory_server::net::{DnsError, NetError};
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::{
-    AuthLookup, LookupControlFlow, LookupError, LookupRecords, MessageResponseBuilder,
+    AuthLookup, LookupControlFlow, LookupError, MessageResponseBuilder,
 };
 use rotation::rotated;
 use std::sync::Arc;
@@ -33,6 +37,8 @@ struct QueryContext<'a> {
     qtype: RecordType,
     /// The handler that answered, or `None` when the chain skipped everything.
     authority: Option<&'a Arc<str>>,
+    /// Only the error path still uses it; successful responses derive AA/RA
+    /// from their `AuthorityResponse` variant.
     authoritative: bool,
     start: Instant,
 }
@@ -47,6 +53,26 @@ impl QueryContext<'_> {
     fn authority_owned(&self) -> Arc<str> {
         self.authority.cloned().unwrap_or_else(|| Arc::from("none"))
     }
+}
+
+/// AA/RA class of one emitted response.
+#[derive(Clone, Copy)]
+pub(crate) enum ResponseClass {
+    Authoritative,
+    Recursive,
+    Referral,
+}
+
+/// The sections and flags one response emits. `soa` goes into the authority
+/// section through the builder's dedicated slot.
+struct Sections<'a> {
+    class: ResponseClass,
+    response_code: ResponseCode,
+    negative: bool,
+    answers: &'a [Record],
+    authorities: &'a [Record],
+    additionals: &'a [Record],
+    soa: Option<&'a Record>,
 }
 
 pub struct DoggyDnsHandler {
@@ -89,69 +115,190 @@ impl DoggyDnsHandler {
         }
     }
 
-    /// Send a successful lookup. Rotation happens before anything reads the
-    /// order, so the response, the XDP cache payload and the answer count all
-    /// see one sequence.
-    async fn send_ok<R: ResponseHandler>(
+    /// Send one plugin-level response: positive, negative, referral, overlay or an
+    /// external (native/forward) lookup.
+    async fn send_response<R: ResponseHandler>(
         &self,
         request: &Request,
         response_handle: &mut R,
-        lookup: AuthLookup,
+        response: AuthorityResponse,
         ctx: &QueryContext<'_>,
     ) -> (ResponseInfo, RequestOutcome) {
-        let records = answer_records(lookup);
-        let answers = records.as_slice();
-        let (tail_start, offset) = self.rotation.turn(answers);
-        let answer_count = answers.len();
-        let edns = response_edns(request);
+        match response {
+            AuthorityResponse::Answer {
+                answers,
+                additionals,
+            } => {
+                let sections = Sections {
+                    class: ResponseClass::Authoritative,
+                    response_code: ResponseCode::NoError,
+                    negative: false,
+                    answers: &answers,
+                    authorities: &[],
+                    additionals: &additionals,
+                    soa: None,
+                };
+                self.emit(request, response_handle, &sections, ctx).await
+            }
+            AuthorityResponse::Negative {
+                response_code, soa, ..
+            } => {
+                let sections = Sections {
+                    class: ResponseClass::Authoritative,
+                    response_code,
+                    negative: true,
+                    answers: &[],
+                    authorities: &[],
+                    additionals: &[],
+                    soa: Some(&soa),
+                };
+                self.emit(request, response_handle, &sections, ctx).await
+            }
+            AuthorityResponse::Referral {
+                authorities,
+                additionals,
+            } => {
+                let sections = Sections {
+                    class: ResponseClass::Referral,
+                    response_code: ResponseCode::NoError,
+                    negative: false,
+                    answers: &[],
+                    authorities: &authorities,
+                    additionals: &additionals,
+                    soa: None,
+                };
+                self.emit(request, response_handle, &sections, ctx).await
+            }
+            AuthorityResponse::Overlay {
+                answers,
+                additionals,
+            } => {
+                let sections = Sections {
+                    class: ResponseClass::Recursive,
+                    response_code: ResponseCode::NoError,
+                    negative: false,
+                    answers: &answers,
+                    authorities: &[],
+                    additionals: &additionals,
+                    soa: None,
+                };
+                self.emit(request, response_handle, &sections, ctx).await
+            }
+            AuthorityResponse::External(lookup) => {
+                let view = ExternalView::from(&lookup);
+                let (answers, authorities, additionals) = view.parts();
+                let sections = Sections {
+                    class: ResponseClass::Recursive,
+                    response_code: ResponseCode::NoError,
+                    negative: false,
+                    answers,
+                    authorities,
+                    additionals,
+                    soa: None,
+                };
+                self.emit(request, response_handle, &sections, ctx).await
+            }
+        }
+    }
 
-        // AA marks data the server owns; RA only when the answer
-        // came from a recursive backend (forward/native).
-        let metadata = response_metadata(request, ResponseCode::NoError, ctx.authoritative);
+    /// Emit one response from borrowed sections. The response message and the
+    /// XDP payload are built from the same slices, so a cache hit and a miss
+    /// cannot disagree.
+    async fn emit<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: &mut R,
+        sections: &Sections<'_>,
+        ctx: &QueryContext<'_>,
+    ) -> (ResponseInfo, RequestOutcome) {
+        let (tail_start, offset) = self.rotation.turn(sections.answers);
+        let answer_count = sections.answers.len();
+        let edns = response_edns(request);
+        let metadata = response_metadata(request, sections.response_code, sections.class);
 
         let resp_bytes = if self.xdp_enabled {
-            serialize_for_xdp(request, |probe| {
-                let b = MessageResponseBuilder::from_message_request(request);
-                let rotated_answers = rotated(answers, tail_start, offset);
-                b.build(metadata, rotated_answers, &[], &[], &[])
-                    .destructive_emit(probe)
-                    .is_ok()
-            })
+            if sections.negative {
+                // Only NXDOMAIN/NODATA are cacheable negatives; a negative
+                // variant carrying any other code must stay out of the cache.
+                if matches!(
+                    sections.response_code,
+                    ResponseCode::NoError | ResponseCode::NXDomain
+                ) {
+                    xdp_error_payload(
+                        request,
+                        sections.response_code,
+                        sections.class,
+                        sections.soa,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                serialize_for_xdp(request, |probe| {
+                    MessageResponseBuilder::from_message_request(request)
+                        .build(
+                            metadata,
+                            rotated(sections.answers, tail_start, offset),
+                            sections.authorities,
+                            sections.soa,
+                            sections.additionals,
+                        )
+                        .destructive_emit(probe)
+                        .is_ok()
+                })
+            }
         } else {
             None
         };
 
-        let min_ttl = if self.xdp_enabled {
-            min_ttl_from_records(answers)
+        let min_ttl = if self.xdp_enabled && !sections.negative {
+            min_ttl_from_sections(sections)
         } else {
             None
         };
 
         let send_builder = response_builder(request, edns.as_ref());
-        let rotated_answers = rotated(answers, tail_start, offset);
-        let response = send_builder.build(metadata, rotated_answers, &[], &[], &[]);
+        let response = send_builder.build(
+            metadata,
+            rotated(sections.answers, tail_start, offset),
+            sections.authorities,
+            sections.soa,
+            sections.additionals,
+        );
 
         match response_handle.send_response(response).await {
             Ok(info) => {
-                tracing::info!(
-                    request_id = ctx.request_id,
-                    query = %ctx.query,
-                    qtype = ?ctx.qtype,
-                    authority = ctx.authority_name(),
-                    answers = answer_count,
-                    duration_ms = ctx.start.elapsed().as_millis() as u64,
-                    response_code = ?ResponseCode::NoError,
-                    "query resolved"
-                );
-                (
-                    info,
+                if sections.negative {
+                    log_negative(ctx, sections.response_code);
+                } else {
+                    tracing::info!(
+                        request_id = ctx.request_id,
+                        query = %ctx.query,
+                        qtype = ?ctx.qtype,
+                        authority = ctx.authority_name(),
+                        answers = answer_count,
+                        duration_ms = ctx.start.elapsed().as_millis() as u64,
+                        response_code = ?sections.response_code,
+                        "query resolved"
+                    );
+                }
+
+                let outcome = if sections.negative {
+                    let mut outcome = RequestOutcome::authority_error(
+                        sections.response_code,
+                        ctx.authority_owned(),
+                    );
+                    outcome.response_bytes = resp_bytes;
+                    outcome
+                } else {
                     RequestOutcome::success(
                         ctx.authority_owned(),
                         answer_count,
                         resp_bytes,
                         min_ttl,
-                    ),
-                )
+                    )
+                };
+                (info, outcome)
             }
             Err(e) => {
                 tracing::error!(
@@ -167,7 +314,7 @@ impl DoggyDnsHandler {
                         request,
                         response_handle,
                         ResponseCode::ServFail,
-                        false,
+                        ResponseClass::Recursive,
                         None,
                     )
                     .await,
@@ -184,7 +331,6 @@ impl DoggyDnsHandler {
         request: &Request,
         response_handle: &mut R,
         error: &LookupError,
-        soa: Option<&Record>,
         ctx: &QueryContext<'_>,
     ) -> (ResponseInfo, RequestOutcome) {
         let response_code = response_code_for_lookup_error(error);
@@ -192,8 +338,14 @@ impl DoggyDnsHandler {
             response_code,
             ResponseCode::NoError | ResponseCode::NXDomain
         );
+        let class = if ctx.authoritative {
+            ResponseClass::Authoritative
+        } else {
+            ResponseClass::Recursive
+        };
+        let soa = carried_soa(error);
         let resp_bytes = if self.xdp_enabled && negative_cacheable {
-            xdp_error_payload(request, response_code, ctx.authoritative, soa)
+            xdp_error_payload(request, response_code, class, soa.as_ref())
         } else {
             None
         };
@@ -209,27 +361,13 @@ impl DoggyDnsHandler {
                 "authority returned error"
             );
         } else {
-            tracing::debug!(
-                request_id = ctx.request_id,
-                query = %ctx.query,
-                qtype = ?ctx.qtype,
-                authority = ctx.authority_name(),
-                response_code = ?response_code,
-                "authority returned negative response"
-            );
+            log_negative(ctx, response_code);
         }
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.response_bytes = resp_bytes;
         (
-            send_error(
-                request,
-                response_handle,
-                response_code,
-                ctx.authoritative,
-                soa,
-            )
-            .await,
+            send_error(request, response_handle, response_code, class, soa.as_ref()).await,
             outcome,
         )
     }
@@ -251,7 +389,14 @@ impl DoggyDnsHandler {
             "no authority handled query"
         );
         (
-            send_error(request, response_handle, ResponseCode::Refused, false, None).await,
+            send_error(
+                request,
+                response_handle,
+                ResponseCode::Refused,
+                ResponseClass::Recursive,
+                None,
+            )
+            .await,
             RequestOutcome::error(ResponseCode::Refused),
         )
     }
@@ -275,7 +420,14 @@ impl DoggyDnsHandler {
             &RequestOutcome::error(response_code),
             started,
         );
-        send_error(request, response_handle, response_code, false, None).await
+        send_error(
+            request,
+            response_handle,
+            response_code,
+            ResponseClass::Recursive,
+            None,
+        )
+        .await
     }
 }
 
@@ -288,6 +440,21 @@ fn early_refusal(request: &Request) -> Option<(ResponseCode, &'static str)> {
     }
     if request.metadata.op_code != OpCode::Query {
         return Some((ResponseCode::NotImp, "unsupported opcode"));
+    }
+    None
+}
+
+/// The refusal for a parsed query the handler cannot serve: only IN-class data
+/// exists here, and zone transfers are not implemented. Both are refused after
+/// middleware but before the authority chain, which would otherwise answer them
+/// with IN records or a NODATA.
+fn unsupported_query(request_info: &RequestInfo<'_>) -> Option<(ResponseCode, &'static str)> {
+    let query = &request_info.query;
+    if query.query_class() != DNSClass::IN {
+        return Some((ResponseCode::Refused, "unsupported query class"));
+    }
+    if matches!(query.query_type(), RecordType::AXFR | RecordType::IXFR) {
+        return Some((ResponseCode::Refused, "zone transfer"));
     }
     None
 }
@@ -392,25 +559,25 @@ impl RequestHandler for DoggyDnsHandler {
 
             record_query_fields(&span_for_body, &request_info);
 
-            // Only Internet-class data exists here. CHAOS/HESIOD and the
-            // meta-classes are refused before the authority chain, which
-            // otherwise answers them with IN records.
-            let query_class = request_info.query.query_class();
-            if query_class != DNSClass::IN {
+            // Only IN-class data exists here, and zone transfers are not
+            // implemented. Both are refused after middleware but before the
+            // chain, so no authority can answer them with IN records or NODATA.
+            if let Some((response_code, reason)) = unsupported_query(&request_info) {
                 tracing::warn!(
                     request_id,
+                    reason,
                     query = %request_info.query.name(),
                     qtype = %request_info.query.query_type(),
-                    qclass = ?query_class,
+                    qclass = ?request_info.query.query_class(),
                     client = %request_info.src,
                     protocol = ?request_info.protocol,
-                    "unsupported query class"
+                    "request refused after middleware"
                 );
                 return self
                     .finish_with_error(
                         request,
                         &mut response_handle,
-                        ResponseCode::Refused,
+                        response_code,
                         middleware_count,
                         start,
                         &span_for_body,
@@ -436,8 +603,6 @@ impl RequestHandler for DoggyDnsHandler {
                 .instrument(resolve_span.clone())
                 .await;
 
-            let authoritative = resolve_result.authoritative;
-            let soa = resolve_result.soa;
             resolve_span.record(
                 "dns.authority",
                 tracing::field::display(resolve_result.handler_name.as_deref().unwrap_or("none")),
@@ -450,17 +615,18 @@ impl RequestHandler for DoggyDnsHandler {
                 query: query_name,
                 qtype: query_type,
                 authority: resolve_result.handler_name.as_ref(),
-                authoritative,
+                authoritative: resolve_result.authoritative,
                 start,
             };
 
             let (response_info, outcome) = match resolve_result.outcome {
-                LookupControlFlow::Continue(Ok(lookup)) | LookupControlFlow::Break(Ok(lookup)) => {
-                    self.send_ok(request, &mut response_handle, lookup, &ctx)
+                LookupControlFlow::Continue(Ok(response))
+                | LookupControlFlow::Break(Ok(response)) => {
+                    self.send_response(request, &mut response_handle, response, &ctx)
                         .await
                 }
                 LookupControlFlow::Continue(Err(e)) | LookupControlFlow::Break(Err(e)) => {
-                    self.send_lookup_error(request, &mut response_handle, &e, soa.as_deref(), &ctx)
+                    self.send_lookup_error(request, &mut response_handle, &e, &ctx)
                         .await
                 }
                 LookupControlFlow::Skip => {
@@ -510,6 +676,19 @@ fn record_query_fields(span: &tracing::Span, info: &RequestInfo<'_>) {
     span.record("client.port", info.src.port());
 }
 
+/// The debug line every negative response shares, whether it came back as a
+/// plugin-level `Negative` or as a `LookupError`.
+fn log_negative(ctx: &QueryContext<'_>, response_code: ResponseCode) {
+    tracing::debug!(
+        request_id = ctx.request_id,
+        query = %ctx.query,
+        qtype = ?ctx.qtype,
+        authority = ctx.authority_name(),
+        response_code = ?response_code,
+        "authority returned negative response"
+    );
+}
+
 fn record_outcome(span: &tracing::Span, outcome: &RequestOutcome, duration_ms: u64) {
     let code = response_code_name(outcome.response_code);
     span.record("dns.response.code", tracing::field::display(code));
@@ -531,46 +710,76 @@ fn record_outcome(span: &tracing::Span, outcome: &RequestOutcome, duration_ms: u
     span.record("otel.status_code", status);
 }
 
-/// Answer records borrowed from the lookup they belong to, or moved out of it
-/// when the lookup owns a contiguous `Vec`.
-///
-/// The authorities we own build answers as `LookupRecords::Section`, an owned
-/// `Vec`, so handing it over is a free transfer. `forward` and `native` return
-/// `AuthLookup::Resolved`, whose records live inside the resolver's `Lookup`
-/// behind an `Arc`; keeping the `Lookup` alive and borrowing its slice avoids
-/// the per-record clone that used to allocate a new `Name` whenever it outgrew
-/// `Name`'s inline buffer. The remaining record-set shapes are not contiguous,
-/// so those still collect by clone. Order is preserved: `Section` iterates
-/// forward, and `AuthLookup::iter` already ignored `additionals`, so the `..`
-/// binding drops nothing the response carried.
-enum AnswerRecords {
-    Owned(Vec<Record>),
-    Resolved(Lookup),
+/// Borrowed view of a native/forward lookup. `Resolved` and `Response` stay
+/// borrowed; the record-set shapes materialize because they are not contiguous.
+enum ExternalView<'a> {
+    Lookup(&'a Lookup),
+    Message(&'a Message),
+    Owned {
+        answers: Vec<Record>,
+        additionals: Vec<Record>,
+    },
+    Empty,
 }
 
-impl AnswerRecords {
-    fn as_slice(&self) -> &[Record] {
+impl<'a> ExternalView<'a> {
+    fn from(lookup: &'a AuthLookup) -> Self {
+        match lookup {
+            AuthLookup::Resolved(lookup) => Self::Lookup(lookup),
+            AuthLookup::Response(message) => Self::Message(message),
+            AuthLookup::Records {
+                answers,
+                additionals,
+            } => Self::Owned {
+                answers: answers.iter().cloned().collect(),
+                additionals: additionals
+                    .as_ref()
+                    .map(|records| records.iter().cloned().collect())
+                    .unwrap_or_default(),
+            },
+            _ => Self::Empty,
+        }
+    }
+
+    fn parts(&self) -> (&[Record], &[Record], &[Record]) {
         match self {
-            Self::Owned(records) => records,
-            Self::Resolved(lookup) => lookup.answers(),
+            Self::Lookup(lookup) => (lookup.answers(), lookup.authorities(), lookup.additionals()),
+            Self::Message(message) => {
+                (&message.answers, &message.authorities, &message.additionals)
+            }
+            Self::Owned {
+                answers,
+                additionals,
+            } => (answers, &[], additionals),
+            Self::Empty => (&[], &[], &[]),
         }
     }
 }
 
-fn answer_records(lookup: AuthLookup) -> AnswerRecords {
-    match lookup {
-        AuthLookup::Records {
-            answers: LookupRecords::Section(records),
-            ..
-        } => AnswerRecords::Owned(records),
-        AuthLookup::Resolved(lookup) => AnswerRecords::Resolved(lookup),
-        lookup => AnswerRecords::Owned(lookup.iter().cloned().collect()),
-    }
+fn min_ttl_from_sections(sections: &Sections<'_>) -> Option<u32> {
+    sections
+        .answers
+        .iter()
+        .chain(sections.authorities)
+        .chain(sections.additionals)
+        .map(|record| record.ttl)
+        .min()
 }
 
-/// Extract the minimum TTL from a slice of DNS records.
-fn min_ttl_from_records(records: &[hickory_proto::rr::Record]) -> Option<u32> {
-    records.iter().map(|r| r.ttl).min()
+/// The SOA a `NoRecordsFound` negative carried, if any. The authority already
+/// clamped it to its own `max_ttl`.
+///
+/// `NoRecords::soa` is a typed `Record<SOA>`, while the response builder takes
+/// an untyped `Record<RData>`, so this rebuilds the record header around the
+/// same rdata instead of borrowing it.
+fn carried_soa(error: &LookupError) -> Option<Record> {
+    match error {
+        LookupError::NetError(NetError::Dns(DnsError::NoRecordsFound(no_records))) => no_records
+            .soa
+            .as_ref()
+            .map(|soa| Record::from_rdata(soa.name.clone(), soa.ttl, RData::SOA(soa.data.clone()))),
+        _ => None,
+    }
 }
 
 /// The OPT record a response echoes. Present only when the request carried
@@ -598,18 +807,23 @@ fn response_builder<'a>(
 }
 
 /// Build response metadata with the AA/RA flags that match the answering
-/// authority: authoritative zones set AA and clear RA, recursive backends do
-/// the opposite.
+/// authority's class: an authoritative zone sets AA and clears RA, a recursive
+/// backend does the opposite, and a referral sets neither.
 fn response_metadata(
     request: &Request,
     response_code: ResponseCode,
-    authoritative: bool,
+    class: ResponseClass,
 ) -> Metadata {
     let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.message_type = MessageType::Response;
     metadata.response_code = response_code;
+    let (authoritative, recursion_available) = match class {
+        ResponseClass::Authoritative => (true, false),
+        ResponseClass::Recursive => (false, true),
+        ResponseClass::Referral => (false, false),
+    };
     metadata.authoritative = authoritative;
-    metadata.recursion_available = !authoritative;
+    metadata.recursion_available = recursion_available;
     metadata
 }
 
@@ -617,13 +831,13 @@ async fn send_error<R: ResponseHandler>(
     request: &Request,
     response_handle: &mut R,
     response_code: ResponseCode,
-    authoritative: bool,
+    class: ResponseClass,
     soa: Option<&Record>,
 ) -> ResponseInfo {
     let edns = response_edns(request);
     let builder = response_builder(request, edns.as_ref());
     let response = builder.build(
-        response_metadata(request, response_code, authoritative),
+        response_metadata(request, response_code, class),
         std::iter::empty::<&Record>(),
         &[],
         soa,
@@ -638,7 +852,11 @@ async fn send_error<R: ResponseHandler>(
                 "failed to send error response"
             );
             Header {
-                metadata: response_metadata(request, ResponseCode::ServFail, false),
+                metadata: response_metadata(
+                    request,
+                    ResponseCode::ServFail,
+                    ResponseClass::Recursive,
+                ),
                 counts: HeaderCounts::default(),
             }
             .into()

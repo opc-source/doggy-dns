@@ -4,7 +4,7 @@ use dashmap::DashMap;
 use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
 use doggy_dns_nacos::test_support::{instances, qname};
 use doggy_dns_nacos::watcher::CachedInstance;
-use doggy_dns_plugin::authority_chain::AuthorityChain;
+use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions, ZoneHandler};
@@ -444,13 +444,7 @@ async fn apex_soa_is_identical_across_lookups() {
 #[tokio::test]
 async fn apex_soa_matches_the_record_a_negative_answer_carries() {
     let cache = make_test_cache();
-    let authority = Arc::new(NacosAuthority::new(
-        cache,
-        "nacos.local",
-        "DEFAULT_GROUP",
-        "public",
-        6,
-    ));
+    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
     let apex = LowerName::from(Name::from_str("nacos.local.").unwrap());
     let missing =
         LowerName::from(Name::from_str("unknown.default_group.public.nacos.local.").unwrap());
@@ -463,13 +457,19 @@ async fn apex_soa_matches_the_record_a_negative_answer_carries() {
         other => panic!("expected an apex SOA, got {other}"),
     };
 
-    let handler: Arc<dyn ZoneHandler> = authority.clone();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), handler)]);
-    let attached = chain.resolve(&missing, RecordType::A, None).await.soa;
+    let adapter = authority.into_authority();
+    let result = adapter
+        .lookup(&missing, RecordType::A, None, LookupOptions::default())
+        .await;
 
-    assert!(
-        published.is_some() && attached.as_deref() == published.as_ref(),
-        "the chain must attach the same SOA the zone publishes"
+    let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) = result else {
+        panic!("a miss inside the zone must be an authoritative negative");
+    };
+    let published = published.expect("the apex publishes one SOA");
+    assert_eq!(
+        (soa.name.clone(), soa.data.clone()),
+        (published.name, published.data),
+        "the adapter must carry the same SOA the zone publishes"
     );
 }
 

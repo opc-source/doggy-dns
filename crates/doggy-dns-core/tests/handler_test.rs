@@ -7,18 +7,20 @@ use dashmap::DashMap;
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
+use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
+use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use doggy_dns_testutil::{
-    CapturingHandler, MockZoneHandler, dns_request_with_class, dns_request_with_opcode,
-    external_negative_soa,
+    CapturingHandler, MockZoneHandler, authoritative_authority, dns_request_with_class,
+    dns_request_with_opcode, external_authority, external_negative_soa, test_soa,
 };
 use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX};
-use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
+use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS};
+use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::resolver::lookup::Lookup;
-use hickory_server::server::{Request, RequestHandler};
+use hickory_server::server::{Request, RequestHandler, RequestInfo};
 use hickory_server::zone_handler::{
     AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords, ZoneType,
 };
@@ -73,13 +75,11 @@ impl Middleware for CountingMiddleware {
     }
 }
 
-type MapCatalog = DashMap<String, Vec<CachedInstance>>;
-
-fn make_nacos_authority_with_hit() -> NacosAuthority<MapCatalog> {
+fn make_nacos_authority_with_hit() -> Arc<dyn AuthorityHandler> {
     make_nacos_authority_with_ips(&["10.0.0.1"])
 }
 
-fn make_nacos_authority_with_ips(ips: &[&str]) -> NacosAuthority<MapCatalog> {
+fn make_nacos_authority_with_ips(ips: &[&str]) -> Arc<dyn AuthorityHandler> {
     let cache = Arc::new(DashMap::new());
     cache.insert(
         "my-svc".to_string(),
@@ -91,7 +91,7 @@ fn make_nacos_authority_with_ips(ips: &[&str]) -> NacosAuthority<MapCatalog> {
             })
             .collect(),
     );
-    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60)
+    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60).into_authority()
 }
 
 /// Captures the final `RequestOutcome` so tests can inspect the XDP cache payload.
@@ -126,7 +126,7 @@ impl Middleware for OutcomeCaptureMiddleware {
 #[tokio::test]
 async fn handler_resolves_query_returns_no_error() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
@@ -168,13 +168,13 @@ async fn handler_all_skip_returns_refused() {
 async fn handler_authority_error_returns_servfail() {
     let chain = AuthorityChain::new(vec![(
         "error".to_string(),
-        Arc::new(MockZoneHandler::new(
-            ZoneType::Primary,
-            "error.local.",
-            |_, _, _, _| {
+        authoritative_authority(
+            MockZoneHandler::new(ZoneType::Primary, "error.local.", |_, _, _, _| {
                 LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
-            },
-        )),
+            }),
+            test_soa("error.local.", 60),
+            60,
+        ),
     )]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
@@ -185,6 +185,11 @@ async fn handler_authority_error_returns_servfail() {
         .await;
 
     assert_eq!(mock.response_code(), Some(ResponseCode::ServFail));
+    let message = mock.message().expect("response not captured");
+    assert!(
+        message.metadata.authoritative,
+        "an authoritative handler's error must still set AA"
+    );
 }
 
 #[tokio::test]
@@ -239,7 +244,7 @@ async fn after_request_skips_middlewares_that_never_ran_before_request() {
 #[tokio::test]
 async fn handler_no_middlewares_resolves_normally() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
@@ -258,7 +263,7 @@ fn many_ips() -> Vec<String> {
 #[tokio::test]
 async fn handler_edns_query_echoes_opt_and_bypasses_the_cache() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
     let handler = DoggyDnsHandler::new(
         vec![capture.clone() as Arc<dyn Middleware>],
@@ -301,7 +306,7 @@ async fn handler_edns_query_echoes_opt_and_bypasses_the_cache() {
 #[tokio::test]
 async fn handler_unsupported_edns_version_returns_badvers() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let mut edns = Edns::new();
@@ -342,7 +347,7 @@ async fn handler_oversized_response_is_not_cached() {
     let ips = many_ips();
     let refs: Vec<&str> = ips.iter().map(String::as_str).collect();
     let authority = make_nacos_authority_with_ips(&refs);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
     let handler = DoggyDnsHandler::new(
         vec![capture.clone() as Arc<dyn Middleware>],
@@ -365,18 +370,20 @@ async fn handler_oversized_response_is_not_cached() {
     );
 }
 
+/// An in-zone handler that answers NXDOMAIN, behind the authoritative adapter.
+fn nxdomain_authority() -> Arc<dyn AuthorityHandler> {
+    authoritative_authority(
+        MockZoneHandler::new(ZoneType::Primary, "nacos.local.", |_, _, _, _| {
+            LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+        }),
+        test_soa("nacos.local.", 60),
+        60,
+    )
+}
+
 #[tokio::test]
 async fn handler_authority_nxdomain_maps_to_nxdomain() {
-    let chain = AuthorityChain::new(vec![(
-        "nacos".to_string(),
-        Arc::new(MockZoneHandler::new(
-            ZoneType::Primary,
-            "nacos.local.",
-            |_, _, _, _| {
-                LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-            },
-        )),
-    )]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), nxdomain_authority())]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("missing.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
@@ -392,11 +399,13 @@ async fn handler_authority_nxdomain_maps_to_nxdomain() {
 async fn handler_authority_name_exists_returns_nodata() {
     let chain = AuthorityChain::new(vec![(
         "nacos".to_string(),
-        Arc::new(MockZoneHandler::new(
-            ZoneType::Primary,
-            "nacos.local.",
-            |_, _, _, _| LookupControlFlow::Continue(Err(LookupError::NameExists)),
-        )),
+        authoritative_authority(
+            MockZoneHandler::new(ZoneType::Primary, "nacos.local.", |_, _, _, _| {
+                LookupControlFlow::Continue(Err(LookupError::NameExists))
+            }),
+            test_soa("nacos.local.", 60),
+            60,
+        ),
     )]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
@@ -411,16 +420,7 @@ async fn handler_authority_name_exists_returns_nodata() {
 
 #[tokio::test]
 async fn handler_authoritative_nxdomain_is_cached_for_xdp() {
-    let chain = AuthorityChain::new(vec![(
-        "nacos".to_string(),
-        Arc::new(MockZoneHandler::new(
-            ZoneType::Primary,
-            "nacos.local.",
-            |_, _, _, _| {
-                LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-            },
-        )),
-    )]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), nxdomain_authority())]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
     let handler = DoggyDnsHandler::new(
         vec![capture.clone() as Arc<dyn Middleware>],
@@ -483,7 +483,7 @@ fn soa_records(message: &Message) -> Vec<&Record> {
 #[tokio::test]
 async fn handler_authoritative_answer_sets_aa_and_clears_ra() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
@@ -501,7 +501,7 @@ async fn handler_authoritative_answer_sets_aa_and_clears_ra() {
 #[tokio::test]
 async fn handler_authoritative_nxdomain_sets_aa_and_carries_soa() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("missing.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
@@ -523,7 +523,7 @@ async fn handler_authoritative_nxdomain_sets_aa_and_carries_soa() {
 #[tokio::test]
 async fn handler_authoritative_nodata_sets_aa_and_carries_soa() {
     let authority = make_nacos_authority_with_ips(&["10.0.0.1"]);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::AAAA);
@@ -543,7 +543,7 @@ async fn handler_authoritative_nodata_sets_aa_and_carries_soa() {
 #[tokio::test]
 async fn handler_non_query_opcode_returns_notimp_and_echoes_opcode() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     for op_code in [
@@ -586,7 +586,7 @@ async fn handler_non_query_opcode_returns_notimp_and_echoes_opcode() {
 #[tokio::test]
 async fn handler_non_in_query_class_returns_refused() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     for query_class in [DNSClass::CH, DNSClass::HS, DNSClass::ANY] {
@@ -619,10 +619,45 @@ async fn handler_non_in_query_class_returns_refused() {
 }
 
 #[tokio::test]
+async fn transfer_queries_are_refused_before_the_chain() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        LookupControlFlow::Break(Err(LookupError::NameExists))
+    });
+    let chain = AuthorityChain::new(vec![(
+        "sql".to_string(),
+        authoritative_authority(mock, test_soa("example.com.", 60), 60),
+    )]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    for qtype in [RecordType::AXFR, RecordType::IXFR] {
+        let request = make_dns_request("example.com.", qtype);
+        let mock = CapturingHandler::new();
+        handler
+            .handle_request::<_, TokioTime>(&request, mock.clone())
+            .await;
+
+        assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
+        let message = mock.message().expect("response captured");
+        assert!(!message.metadata.authoritative);
+        assert!(message.answers.is_empty());
+        assert!(message.authorities.is_empty());
+    }
+
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "transfer queries must not reach the authority chain"
+    );
+}
+
+#[tokio::test]
 async fn forward_negative_soa_reaches_the_wire() {
     let chain = AuthorityChain::new(vec![(
         "forward".to_string(),
-        Arc::new(external_negative_soa(ResponseCode::NXDomain)),
+        external_authority(external_negative_soa(ResponseCode::NXDomain)),
     )]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
@@ -653,7 +688,7 @@ async fn forward_negative_soa_reaches_the_wire() {
 async fn forward_nodata_soa_reaches_the_wire() {
     let chain = AuthorityChain::new(vec![(
         "forward".to_string(),
-        Arc::new(external_negative_soa(ResponseCode::NoError)),
+        external_authority(external_negative_soa(ResponseCode::NoError)),
     )]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
@@ -676,7 +711,7 @@ async fn forward_nodata_soa_reaches_the_wire() {
 async fn handler_external_answer_sets_ra_and_clears_aa() {
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
-        Arc::new(MockZoneHandler::new(
+        external_authority(MockZoneHandler::new(
             ZoneType::External,
             ".",
             |name, _, _, _| {
@@ -707,9 +742,161 @@ async fn handler_external_answer_sets_ra_and_clears_aa() {
 }
 
 #[tokio::test]
+async fn handler_overlay_answer_sets_ra_and_clears_aa() {
+    let overlay = Arc::new(ZoneAuthority::overlay(Arc::new(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |name, _, _, _| {
+            let record = Record::from_rdata(
+                Name::from(name.clone()),
+                60,
+                RData::A(A(Ipv4Addr::new(198, 51, 100, 9))),
+            );
+            LookupControlFlow::Break(Ok(AuthLookup::answers(
+                LookupRecords::Section(vec![record]),
+                None,
+            )))
+        },
+    ))));
+    let chain = AuthorityChain::new(vec![("overlay".to_string(), overlay)]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("www.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response not captured");
+    assert!(!message.metadata.authoritative, "AA must be clear");
+    assert!(message.metadata.recursion_available, "RA must be set");
+    assert_eq!(message.answers.len(), 1);
+    assert_eq!(
+        message.answers[0].data,
+        RData::A(A(Ipv4Addr::new(198, 51, 100, 9)))
+    );
+}
+
+#[tokio::test]
+async fn handler_overlay_skip_falls_through_to_a_later_resolver() {
+    let overlay = Arc::new(ZoneAuthority::overlay(Arc::new(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |_, _, _, _| LookupControlFlow::Skip,
+    ))));
+    let resolver = external_authority(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |name, _, _, _| {
+            let record = Record::from_rdata(
+                Name::from(name.clone()),
+                60,
+                RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+            );
+            LookupControlFlow::Break(Ok(AuthLookup::answers(
+                LookupRecords::Section(vec![record]),
+                None,
+            )))
+        },
+    ));
+    let chain = AuthorityChain::new(vec![
+        ("overlay".to_string(), overlay),
+        ("forward".to_string(), resolver),
+    ]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("www.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response not captured");
+    assert!(!message.metadata.authoritative, "AA must be clear");
+    assert!(message.metadata.recursion_available, "RA must be set");
+    assert_eq!(message.answers.len(), 1);
+    assert_eq!(
+        message.answers[0].data,
+        RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+        "the resolver behind the overlay answers"
+    );
+}
+
+/// An overlay with no resolver behind it leaves every negative unanswered, and
+/// the all-skip chain is REFUSED — the documented consequence of configuring
+/// one without a fallthrough resolver.
+#[tokio::test]
+async fn handler_overlay_with_no_resolver_answers_refused() {
+    let overlay = Arc::new(ZoneAuthority::overlay(Arc::new(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |_, _, _, _| LookupControlFlow::Skip,
+    ))));
+    let chain = AuthorityChain::new(vec![("overlay".to_string(), overlay)]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("absent.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
+    let message = mock.message().expect("response not captured");
+    assert!(!message.metadata.authoritative, "AA must be clear");
+}
+
+/// A failed overlay is provisional, so a resolver behind it still answers; the
+/// response is the resolver's, with AA=0/RA=1.
+#[tokio::test]
+async fn handler_overlay_backend_failure_falls_through() {
+    let overlay = Arc::new(ZoneAuthority::overlay(Arc::new(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |_, _, _, _| {
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        },
+    ))));
+    let resolver = external_authority(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |name, _, _, _| {
+            let record = Record::from_rdata(
+                Name::from(name.clone()),
+                60,
+                RData::A(A(Ipv4Addr::new(203, 0, 113, 10))),
+            );
+            LookupControlFlow::Break(Ok(AuthLookup::answers(
+                LookupRecords::Section(vec![record]),
+                None,
+            )))
+        },
+    ));
+    let chain = AuthorityChain::new(vec![
+        ("overlay".to_string(), overlay),
+        ("forward".to_string(), resolver),
+    ]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("www.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response not captured");
+    assert!(!message.metadata.authoritative, "AA must be clear");
+    assert!(message.metadata.recursion_available, "RA must be set");
+    assert_eq!(
+        message.answers[0].data,
+        RData::A(A(Ipv4Addr::new(203, 0, 113, 10)))
+    );
+}
+
+#[tokio::test]
 async fn handler_apex_soa_query_returns_authoritative_soa_answer() {
     let authority = make_nacos_authority_with_hit();
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
     let request = make_dns_request("nacos.local.", RecordType::SOA);
@@ -786,7 +973,7 @@ async fn ask_type(handler: &DoggyDnsHandler, domain: &str, rtype: RecordType) ->
 fn rotating_answer_handler(records: Vec<Record>) -> DoggyDnsHandler {
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
-        Arc::new(MockZoneHandler::new(
+        external_authority(MockZoneHandler::new(
             ZoneType::External,
             ".",
             move |_, _, _, _| {
@@ -810,7 +997,7 @@ fn rotating_handler(
     xdp_enabled: bool,
 ) -> (DoggyDnsHandler, Arc<OutcomeCaptureMiddleware>) {
     let authority = make_nacos_authority_with_ips(&["10.0.0.1", "10.0.0.2", "10.0.0.3"]);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
     let handler = DoggyDnsHandler::new(
         vec![capture.clone() as Arc<dyn Middleware>],
@@ -903,7 +1090,7 @@ async fn rotated_cname_tail_reaches_the_xdp_cache_payload() {
     let target = Name::from_str("canonical.example.org.").expect("valid target");
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
-        Arc::new(MockZoneHandler::new(
+        external_authority(MockZoneHandler::new(
             ZoneType::External,
             ".",
             move |_, _, _, _| {
@@ -970,12 +1157,12 @@ async fn rotate_answers_cycles_the_cloned_record_path() {
     // Rotation lives at the one choke point every record path passes through.
     //
     // The fake authority keeps its records behind an `Arc` rather than an owned
-    // `Vec`: the `LookupRecords::Section` arm of `answer_records` does not
-    // match, so the records are collected by clone. `native` and `forward`
-    // return `AuthLookup::Resolved` instead, which the next test covers.
+    // `Vec`: that is a record-set shape, which `ExternalView` materializes by
+    // clone. `native` and `forward` return `AuthLookup::Resolved` instead, which
+    // the next test covers.
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
-        Arc::new(MockZoneHandler::new(
+        external_authority(MockZoneHandler::new(
             ZoneType::External,
             ".",
             |name, _, _, _| {
@@ -1021,7 +1208,7 @@ async fn rotate_answers_cycles_the_resolved_lookup_path() {
     // moves the start offset across that borrowed slice.
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
-        Arc::new(MockZoneHandler::new(
+        external_authority(MockZoneHandler::new(
             ZoneType::External,
             ".",
             |name, _, _, _| {
@@ -1186,7 +1373,7 @@ async fn rotate_answers_leaves_a_non_address_tail_and_the_cursor_alone() {
     );
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
-        Arc::new(MockZoneHandler::new(
+        external_authority(MockZoneHandler::new(
             ZoneType::External,
             ".",
             move |name, _, _, _| {
@@ -1280,4 +1467,209 @@ async fn rotate_answers_leaves_non_address_records_in_place() {
             "MX records must keep the authority's order"
         );
     }
+}
+
+// --- Referral and additionals ---
+
+/// An authority that delegates a subzone: an NS in the authority section plus
+/// glue in the additional section, and no answer. Only the error path reads
+/// `is_authoritative()`, so it cannot influence the AA flag a referral emits.
+struct ReferralHandler;
+
+#[async_trait::async_trait]
+impl AuthorityHandler for ReferralHandler {
+    async fn lookup(
+        &self,
+        _name: &LowerName,
+        _record_type: RecordType,
+        _request_info: Option<&RequestInfo<'_>>,
+        _options: LookupOptions,
+    ) -> LookupControlFlow<AuthorityResponse> {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
+            authorities: vec![Record::from_rdata(
+                Name::from_str("sub.example.com.").unwrap(),
+                60,
+                RData::NS(NS(Name::from_str("ns1.sub.example.com.").unwrap())),
+            )]
+            .into(),
+            additionals: vec![Record::from_rdata(
+                Name::from_str("ns1.sub.example.com.").unwrap(),
+                60,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 53))),
+            )]
+            .into(),
+        }))
+    }
+
+    fn is_authoritative(&self) -> bool {
+        false
+    }
+}
+
+/// A referral has to reach the wire in the two sections a client reads it from:
+/// NS in authority, glue in additional, no answer, and neither AA nor RA set
+/// (RFC 1034 §4.3.2 — AA belongs to the zone that owns the answer, not to the
+/// delegation). The same sections must survive into the XDP payload: a cache hit
+/// replays those bytes, so a payload that dropped the authority or additional
+/// section would serve a different message than the one that filled the entry.
+#[tokio::test]
+async fn referral_emits_authority_and_additional_without_aa() {
+    let chain = AuthorityChain::new(vec![(
+        "sql".to_string(),
+        Arc::new(ReferralHandler) as Arc<dyn AuthorityHandler>,
+    )]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    );
+
+    let request = make_dns_request("www.sub.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        !message.metadata.authoritative,
+        "referral is not authoritative"
+    );
+    assert!(
+        !message.metadata.recursion_available,
+        "referral is not recursive"
+    );
+    assert!(message.answers.is_empty());
+    assert_eq!(message.authorities.len(), 1);
+    assert_eq!(message.additionals.len(), 1);
+    assert_eq!(message.authorities[0].record_type(), RecordType::NS);
+    assert_eq!(message.additionals[0].record_type(), RecordType::A);
+
+    let outcome = capture.outcome().expect("outcome not captured");
+    let bytes = outcome
+        .response_bytes
+        .expect("a referral fits the XDP cache");
+    let cached = Message::from_vec(&bytes).expect("cached bytes must be a valid DNS message");
+    assert!(
+        cached.answers.is_empty(),
+        "the cached referral must not carry answers"
+    );
+    assert_eq!(
+        cached.authorities.len(),
+        1,
+        "the cached referral lost its NS record"
+    );
+    assert_eq!(cached.authorities[0].record_type(), RecordType::NS);
+    assert_eq!(
+        cached.additionals.len(),
+        1,
+        "the cached referral lost its glue"
+    );
+    assert_eq!(cached.additionals[0].record_type(), RecordType::A);
+    assert!(
+        !cached.metadata.authoritative,
+        "the cached referral must not set AA"
+    );
+    assert!(
+        !cached.metadata.recursion_available,
+        "the cached referral must not set RA"
+    );
+}
+
+/// An authoritative handler answering an MX with its mail server's glue as
+/// `additionals`. The adapter splits those out of the `AuthLookup` and the emit
+/// path has to carry them into the additional section; a loop that copied only
+/// the answer records would drop them. The XDP payload must carry the same two
+/// sections: a cache hit replays it instead of building a response again.
+fn mx_with_glue_handler() -> MockZoneHandler {
+    MockZoneHandler::new(ZoneType::Primary, "example.com.", |name, _, _, _| {
+        let mx = Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::MX(MX::new(10, Name::from_str("mail.example.com.").unwrap())),
+        );
+        let glue = Record::from_rdata(
+            Name::from_str("mail.example.com.").unwrap(),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 25))),
+        );
+        LookupControlFlow::Break(Ok(AuthLookup::answers(
+            LookupRecords::Section(vec![mx]),
+            Some(LookupRecords::Section(vec![glue])),
+        )))
+    })
+}
+
+#[tokio::test]
+async fn authoritative_answer_emits_additionals() {
+    let chain = AuthorityChain::new(vec![(
+        "sql".to_string(),
+        authoritative_authority(mx_with_glue_handler(), test_soa("example.com.", 60), 60),
+    )]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    );
+
+    let request = make_dns_request("example.com.", RecordType::MX);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response captured");
+    assert!(message.metadata.authoritative);
+    assert_eq!(message.answers.len(), 1);
+    assert_eq!(message.additionals.len(), 1);
+    assert_eq!(message.additionals[0].record_type(), RecordType::A);
+
+    let outcome = capture.outcome().expect("outcome not captured");
+    let bytes = outcome
+        .response_bytes
+        .expect("an MX answer with one glue record fits the XDP cache");
+    let cached = Message::from_vec(&bytes).expect("cached bytes must be a valid DNS message");
+    assert_eq!(cached.answers.len(), 1, "the cached answer lost its MX");
+    assert_eq!(cached.answers[0].record_type(), RecordType::MX);
+    assert_eq!(
+        cached.additionals.len(),
+        1,
+        "the cached answer lost its glue"
+    );
+    assert_eq!(cached.additionals[0].record_type(), RecordType::A);
+    assert!(
+        cached.metadata.authoritative,
+        "the cached answer must still set AA"
+    );
+}
+
+/// The same authority, the same query: with rotation off and the XDP cache out
+/// of the path, two responses must be identical byte for byte. Anything that
+/// leaked between requests — a cursor, a cached payload rebuilt differently
+/// from the sent response — would show up here.
+#[tokio::test]
+async fn repeated_responses_match_byte_for_byte() {
+    let chain = AuthorityChain::new(vec![(
+        "sql".to_string(),
+        authoritative_authority(mx_with_glue_handler(), test_soa("example.com.", 60), 60),
+    )]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let request = make_dns_request("example.com.", RecordType::MX);
+
+    let first = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, first.clone())
+        .await;
+    let second = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, second.clone())
+        .await;
+
+    assert_eq!(first.bytes(), second.bytes());
+    assert!(!first.bytes().is_empty());
 }
