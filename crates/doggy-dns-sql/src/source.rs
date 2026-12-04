@@ -290,7 +290,7 @@ fn is_dnssec_type(record_type: RecordType) -> bool {
 
 /// One in-zone name, in this order: a delegation cut (the NS call yields the
 /// referral, every name at or below it is routed by the lazy handler); all
-/// RRsets for `ANY`; an exact RRset of the queried type; an in-zone CNAME
+/// RRsets for `ANY`; the exact RRset of the queried type; an in-zone CNAME
 /// chased to the queried type; NODATA when the name exists without any of
 /// those; then wildcard synthesis — a synthesized CNAME is chased like an exact
 /// one — and NXDOMAIN when no wildcard matches.
@@ -328,6 +328,21 @@ async fn answer(
             additionals: [].into(),
         });
     }
+    // An exact RRset is the common answer, and trying it first removes two
+    // reads (`names_has` and the CNAME probe `chase_cname` starts with) from
+    // every positive hit; a chase or a miss pays one probe more instead. A node
+    // holding a CNAME must not hold anything else (RFC 1034 §3.6.2), so a
+    // compliant zone gets the same answer either way; only a non-canonical node
+    // now answers the queried type instead of its CNAME. The probe also answers
+    // a name whose `rrsets` rows exist without its `names` row: the writer
+    // contract requires that row, and `ANY`/chain lookups still key on it, so
+    // only non-conforming data sees this.
+    if record_type != RecordType::ANY
+        && let Some((rrset_id, ttl)) = load_rrset(conn, zone, name, record_type).await?
+    {
+        let answers = load_records(conn, rrset_id, name, ttl, record_type).await?;
+        return positive_answer(conn, zone, answers).await;
+    }
     // The apex exists even without a `names` row of its own: the `zones` row
     // makes it. Falling through to wildcard synthesis there would walk above
     // the zone and answer NXDOMAIN for every non-SOA type.
@@ -341,10 +356,6 @@ async fn answer(
             && let Some(response) = chase_cname(conn, zone, name, record_type).await?
         {
             return Ok(response);
-        }
-        if let Some((rrset_id, ttl)) = load_rrset(conn, zone, name, record_type).await? {
-            let answers = load_records(conn, rrset_id, name, ttl, record_type).await?;
-            return positive_answer(conn, zone, answers).await;
         }
         return Ok(negative(config, zone, ResponseCode::NoError));
     }
@@ -479,8 +490,7 @@ async fn chase_cname(
 
 /// Extends `answers` (the chain so far, possibly seeded by a wildcard-synthesized
 /// CNAME) from `current` to the queried type. Returns `false` only when the start
-/// name has no CNAME and nothing was added, so the caller answers the original
-/// question directly.
+/// name has no CNAME and nothing was added, so the caller answers `NODATA`.
 async fn chase_chain(
     conn: &mut SqliteConnection,
     zone: &ZoneRow,

@@ -185,13 +185,17 @@ also returns the serial the answer was derived from:
    stored `SOA` RRset is ignored with a `warn`;
 3. `ANY` → every RRset at the name; at the apex the synthesized `SOA` leads the
    answer, since the apex always exists;
-4. an in-zone `CNAME` chain is chased to the queried type (at most 8 links; a
+4. the exact queried type → that RRset plus in-bailiwick additionals for its
+   `MX`/`SRV`/`NS` targets (tried before the chain; a compliant node never
+   holds a CNAME beside other data, so the order only decides what a
+   non-canonical node answers. A name whose RRsets exist without its `names`
+   row also answers here — the writer contract requires the row, and `ANY`,
+   CNAME targets and NODATA still key on it);
+5. an in-zone `CNAME` chain is chased to the queried type (at most 8 links; a
    loop or the ninth link is an error → `SERVFAIL`). A target that exists without
    the type ends the chain with the CNAMEs alone, and a target outside the zone
    ends it with the link this zone owns; a `CNAME` query itself answers the link
    alone, because following it would answer something the client did not ask;
-5. the exact queried type → that RRset plus in-bailiwick additionals for its
-   `MX`/`SRV`/`NS` targets;
 6. the name exists but none of the above applied → `NODATA`;
 7. the name does not exist → wildcard synthesis from the closest encloser
    (address or CNAME, the latter chased like an exact one); no wildcard →

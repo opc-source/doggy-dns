@@ -54,18 +54,6 @@ const ALLOCATOR: &str = if cfg!(all(
 /// behind it.
 const BACKGROUND_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-/// Aborts the plugin background tasks when `async_main` returns, whatever it
-/// returns: a task must not outlive the authority chain it refreshes.
-struct TaskGuard(Vec<tokio::task::JoinHandle<()>>);
-
-impl Drop for TaskGuard {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
-    }
-}
-
 fn main() -> Result<()> {
     // Load config before initializing tracing so log format and OTLP settings
     // are available to the subscriber.
@@ -172,17 +160,16 @@ async fn async_main(
     );
 
     // Build authority chain from plugins. The watchers and the SQL authorities
-    // stay alive for the control plane's live signals, the cache handles go to
-    // the flush_cache admin, and the plugin refresh tasks are aborted when this
-    // function returns.
+    // stay alive for the control plane's live signals, and the cache handles go
+    // to the flush_cache admin. Refresh tasks hold only a `Weak`: dropping the
+    // authority ends them, and the management runtime stops being driven when
+    // this function returns.
     let plugins::AuthorityBuild {
         watchers,
         sql,
         chain,
         caches,
-        tasks,
     } = plugins::build_authority_chain(&config).await?;
-    let _tasks = TaskGuard(tasks);
 
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.

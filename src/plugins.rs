@@ -42,11 +42,10 @@ const DEFAULT_FORWARD_CACHE_SIZE: u64 = 1024;
 const DEFAULT_FORWARD_MIN_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_FORWARD_MAX_TTL: Duration = Duration::from_secs(600);
 
-/// Everything `build_authority_chain` produces, kept together because four
+/// Everything `build_authority_chain` produces, kept together because three
 /// consumers need a different part of it: the handler takes `chain`, the live
-/// state keeps `watchers` alive and renders the `sql` zones' stats, the cache
-/// admin flushes `caches`, and `tasks` holds the background refresh tasks the
-/// binary aborts on shutdown.
+/// state keeps `watchers` alive and renders the `sql` zones' stats, and the
+/// cache admin flushes `caches`.
 pub(crate) struct AuthorityBuild {
     pub(crate) watchers: Vec<(String, Arc<NacosServiceWatcher>)>,
     /// Each `sql` plugin's authority under its `sql[<index>][<origins>]` label,
@@ -55,7 +54,6 @@ pub(crate) struct AuthorityBuild {
     pub(crate) sql: Vec<(String, Arc<SqlAuthority>)>,
     pub(crate) chain: AuthorityChain,
     pub(crate) caches: Vec<(String, Arc<dyn CachePurge>)>,
-    pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<AuthorityBuild> {
@@ -63,7 +61,6 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
     let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::new();
     let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::new();
     let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::new();
-    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     if config.plugins.is_empty() {
         tracing::info!("no plugins configured, defaulting to forward");
@@ -86,7 +83,6 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
             sql,
             chain: AuthorityChain::new(handlers),
             caches,
-            tasks,
         });
     }
 
@@ -254,7 +250,9 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                         .await
                         .with_context(|| format!("plugins[{i}]"))?,
                 );
-                tasks.push(
+                // Nobody joins this handle: the task holds a `Weak` and stops
+                // once the authority is dropped.
+                drop(
                     authority
                         .spawn_refresh(Duration::from_secs(tuning.metadata_refresh_interval_secs)),
                 );
@@ -272,6 +270,5 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
         sql,
         chain: AuthorityChain::new(handlers),
         caches,
-        tasks,
     })
 }
