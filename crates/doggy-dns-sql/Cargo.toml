@@ -1,0 +1,27 @@
+[package]
+name = "doggy-dns-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+doggy-dns-plugin = { path = "../doggy-dns-plugin" }
+hickory-server = { workspace = true }
+hickory-proto = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+lru = { workspace = true }
+# Runtime query API only: no macros, so the crate needs no compile-time
+# database connection or macro expansion.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# The lazy handler needs a runtime (spawn), timers and sync primitives. The
+# workspace tokio enables `full`; this crate deliberately asks only for what it
+# uses so a downstream consumer of the SQL source does not inherit net/fs/proc.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync", "time", "test-util"] }

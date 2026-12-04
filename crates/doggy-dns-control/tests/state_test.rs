@@ -66,6 +66,7 @@ fn snapshots_from_applies_kind_defaults_and_order() {
 kind = "nacos"
 enabled = false
 nameservers = ["ns1.example.com."]
+authoritative = false
 
 [[plugins]]
 kind = "forward"
@@ -74,6 +75,12 @@ max_ttl = 600
 
 [[plugins]]
 kind = "native"
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite://user:secret@host/db"
+zones = ["example.com."]
+negative_cache_ttl_secs = 30
 "#;
     #[derive(serde::Deserialize)]
     struct Wrapper {
@@ -82,13 +89,14 @@ kind = "native"
     let parsed: Wrapper = toml::from_str(toml_str).unwrap();
     let snapshots = doggy_dns_control::snapshots_from(&parsed.plugins);
 
-    assert_eq!(snapshots.len(), 3);
+    assert_eq!(snapshots.len(), 4);
     assert_eq!(snapshots[0].order, 0);
     assert_eq!(snapshots[0].kind, "nacos");
     assert!(!snapshots[0].enabled);
     assert_eq!(
         detail_keys(&snapshots[0].details),
         [
+            "authoritative",
             "dnsZone",
             "group",
             "nameservers",
@@ -98,6 +106,7 @@ kind = "native"
         ],
         "nacos details keys"
     );
+    assert_eq!(snapshots[0].details["authoritative"], false);
     assert_eq!(snapshots[0].details["serverAddr"], "127.0.0.1:8848");
     assert_eq!(snapshots[0].details["namespace"], "public");
     assert_eq!(snapshots[0].details["group"], "DEFAULT_GROUP");
@@ -126,6 +135,36 @@ kind = "native"
     assert_eq!(snapshots[2].details["cacheSize"], 4096);
     assert_eq!(snapshots[2].details["minTtl"], 10);
     assert_eq!(snapshots[2].details["maxTtl"], 300);
+
+    assert_eq!(snapshots[3].order, 3);
+    assert_eq!(snapshots[3].kind, "sql");
+    assert_eq!(
+        detail_keys(&snapshots[3].details),
+        [
+            "authoritative",
+            "cacheSize",
+            "maxCacheBytes",
+            "maxConnections",
+            "maxInflightLookups",
+            "maxStaleSecs",
+            "metadataRefreshIntervalSecs",
+            "minCacheTtlSecs",
+            "negativeCacheTtlSecs",
+            "queryTimeoutSecs",
+            "zones",
+        ],
+        "sql details keys"
+    );
+    assert_eq!(snapshots[3].details["authoritative"], true);
+    assert_eq!(snapshots[3].details["zones"][0], "example.com.");
+    assert_eq!(snapshots[3].details["negativeCacheTtlSecs"], 30);
+    assert_eq!(snapshots[3].details["maxConnections"], 4);
+    assert_eq!(snapshots[3].details["queryTimeoutSecs"], 3);
+    assert!(
+        snapshots[3].details.get("databaseUrl").is_none(),
+        "the DSN can carry a password and is deliberately omitted: {}",
+        snapshots[3].details
+    );
 }
 
 #[test]

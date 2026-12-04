@@ -179,6 +179,13 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
+    // Only the standard QUERY opcode may be replayed: userspace answers NOTIFY,
+    // UPDATE, STATUS and reserved opcodes with NOTIMP, and a hit must not
+    // bypass that verdict.
+    if (flags >> 11) & 0x0F != 0 {
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+
     // Queries with an additional section (EDNS, TSIG) bypass the cache: entries
     // are keyed by name/type only, and their replies carry no OPT, so replaying
     // one to such a client would drop a record it asked for. Userspace refuses
@@ -222,6 +229,11 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
 
     let negative = entry.flags & FLAG_NEGATIVE != 0;
     let resp_len = entry.resp_len as usize;
+    // A negative entry is rebuilt from its header and the incoming question:
+    // replaying its stored authority section through the positive tail copy
+    // is rejected by the verifier on kernels where the merged scalar bounds
+    // cannot be related to the packet pointer. The SOA is therefore not
+    // replayed on a negative hit; userspace still emits it on every miss.
     let new_dns_len = if negative {
         DNS_HDR_LEN + question_len
     } else {
@@ -470,7 +482,7 @@ fn write_nxdomain(ctx: &XdpContext, dns: usize, end: usize, txid: u16) -> Result
     Ok(())
 }
 
-/// Copy the cached reply into the packet, keeping the query's transaction id
+/// Copy a cached reply into the packet, keeping the query's transaction id
 /// and question section intact.
 ///
 /// The cache key hashes lowercased wire bytes, so a hit matches any 0x20 case

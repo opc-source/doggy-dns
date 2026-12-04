@@ -67,6 +67,10 @@ jobs:
       # before the report step can silently emit nothing.
       - name: Report script tests
         run: python3 scripts/test_xdp_stress_report.py -v
+      - name: SQL fixture script tests
+        run: python3 scripts/test_generate_sql_zone_fixture.py
+      - name: SQL load-script tests
+        run: python3 scripts/test_sql_e2e_load.py
       - name: Install dnsperf
         uses: ./.github/actions/dnsperf-run
         with:

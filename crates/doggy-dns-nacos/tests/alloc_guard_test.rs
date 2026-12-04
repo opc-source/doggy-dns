@@ -10,6 +10,13 @@
 //! per-record answer `Name` are the sites a regression
 //! would grow; the count is the contract, not a sum of its parts.
 //!
+//! The same measurement runs through the hickory adapter
+//! (`NacosAuthority::into_authority()`), which is what the handler actually
+//! calls: it materializes the authoritative answer into `AuthorityResponse`'s
+//! `Arc<[Record]>`, so its hit budget is the plugin's plus that one copy, and
+//! each hop also pays its own boxed `AuthorityHandler::lookup` future (the miss
+//! path's only extra cost).
+//!
 //! Both measurements live in one test on purpose: libtest runs tests in a file
 //! concurrently, and a second thread allocating inside the measured window would
 //! make the count meaningless.
@@ -17,6 +24,7 @@
 use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
+use doggy_dns_plugin::authority::AuthorityHandler;
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::zone_handler::{LookupControlFlow, LookupOptions, ZoneHandler};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -83,9 +91,34 @@ fn measure(
     count
 }
 
+/// Count allocations made by one `AuthorityHandler::lookup` call — the adapter
+/// the authority chain reaches, including its materialization of the plugin
+/// answer into `AuthorityResponse`.
+///
+/// The runtime is passed in for the same reason as [`measure`]: building it
+/// allocates, and the counter is reset inside the window.
+fn measure_adapter(
+    query: &str,
+    runtime: &tokio::runtime::Runtime,
+    authority: &Arc<dyn AuthorityHandler>,
+    rtype: RecordType,
+) -> usize {
+    let lower = LowerName::from(Name::from_str(query).unwrap());
+    ALLOCS.store(0, Ordering::Relaxed);
+    let result = runtime.block_on(authority.lookup(&lower, rtype, None, LookupOptions::default()));
+    let count = ALLOCS.load(Ordering::Relaxed);
+    assert!(
+        matches!(result, LookupControlFlow::Break(Ok(_))),
+        "{query}: expected a Break result inside the zone"
+    );
+    count
+}
+
 #[test]
 fn hit_and_miss_paths_allocate_within_budget() {
-    let authority = authority();
+    // Named `plugin` because the bare `authority` name belongs to the helper
+    // that builds one.
+    let plugin = authority();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -96,13 +129,30 @@ fn hit_and_miss_paths_allocate_within_budget() {
     let hit = measure(
         "user-service.default_group.public.nacos.local.",
         &runtime,
-        &authority,
+        &plugin,
         RecordType::A,
     );
     let miss = measure(
         "unknown-svc.default_group.public.nacos.local.",
         &runtime,
-        &authority,
+        &plugin,
+        RecordType::A,
+    );
+
+    // The same two queries through the adapter the chain actually calls. The
+    // adapter is built before the window: the boxed `ZoneAuthority` and the
+    // apex SOA it carries are one-time costs, not per-query ones.
+    let adapter = authority().into_authority();
+    let adapter_hit = measure_adapter(
+        "user-service.default_group.public.nacos.local.",
+        &runtime,
+        &adapter,
+        RecordType::A,
+    );
+    let adapter_miss = measure_adapter(
+        "unknown-svc.default_group.public.nacos.local.",
+        &runtime,
+        &adapter,
         RecordType::A,
     );
 
@@ -126,5 +176,25 @@ fn hit_and_miss_paths_allocate_within_budget() {
     assert!(
         miss <= MISS_BUDGET,
         "miss path: {miss} allocations (budget {MISS_BUDGET}) - record the measured count"
+    );
+
+    // Measured: 7 allocations for the adapter's answering path and 2 for its
+    // in-zone miss. Both are the plugin's own count plus two adapter costs: the
+    // boxed future the outer `AuthorityHandler::lookup` allocates (one per hop,
+    // so the miss pays it too) and, on the hit, the `Arc<[Record]>`
+    // materialization of the answer (`AuthorityResponse::Answer` holds an
+    // `Arc<[Record]>`, so the split answer is copied once). Zero slack, same as
+    // the plugin budgets above.
+    const ADAPTER_HIT_BUDGET: usize = 7;
+    const ADAPTER_MISS_BUDGET: usize = 2;
+    assert!(
+        adapter_hit <= ADAPTER_HIT_BUDGET,
+        "adapter hit path: {adapter_hit} allocations (budget {ADAPTER_HIT_BUDGET}) \
+         - record the measured count"
+    );
+    assert!(
+        adapter_miss <= ADAPTER_MISS_BUDGET,
+        "adapter miss path: {adapter_miss} allocations (budget {ADAPTER_MISS_BUDGET}) \
+         - record the measured count"
     );
 }

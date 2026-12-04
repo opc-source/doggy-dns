@@ -13,7 +13,9 @@
 //! `ExternalAnswerHandler`, ...).
 
 use async_trait::async_trait;
+use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::RData;
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{DNSClass, LowerName, Name, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
@@ -248,6 +250,8 @@ impl ZoneHandler for MockZoneHandler {
 /// picks the verdict the negative reports (NXDomain or NoError for NODATA).
 pub fn external_negative_soa(response_code: ResponseCode) -> MockZoneHandler {
     MockZoneHandler::new(ZoneType::External, ".", move |_, _, _, _| {
+        // Typed `Record<SOA>`: `NoRecords::soa` rejects an untyped `Record`,
+        // which is why this cannot reuse `test_soa`'s `Record<RData>`.
         let soa = Record::from_rdata(
             Name::from_str("test.").unwrap(),
             60,
@@ -270,4 +274,39 @@ pub fn external_negative_soa(response_code: ResponseCode) -> MockZoneHandler {
             DnsError::NoRecordsFound(no_records),
         ))))
     })
+}
+
+/// A deterministic apex SOA for tests that need an authoritative adapter.
+pub fn test_soa(zone: &str, ttl: u32) -> Record {
+    let origin = Name::from_str(zone).expect("valid test zone");
+    let admin = Name::from_str(&format!("hostmaster.{zone}")).expect("valid admin name");
+    Record::from_rdata(
+        origin.clone(),
+        ttl,
+        RData::SOA(SOA::new(origin, admin, 1, 3600, 600, 86400, ttl)),
+    )
+}
+
+/// Wrap a hickory zone handler as an external (native/forward) authority.
+pub fn external_authority<Z>(handler: Z) -> Arc<dyn AuthorityHandler>
+where
+    Z: ZoneHandler + 'static,
+{
+    Arc::new(ZoneAuthority::external(Arc::new(handler)))
+}
+
+/// Wrap a hickory zone handler as a zone-owning authority.
+pub fn authoritative_authority<Z>(
+    handler: Z,
+    soa: Record,
+    negative_ttl: u32,
+) -> Arc<dyn AuthorityHandler>
+where
+    Z: ZoneHandler + 'static,
+{
+    Arc::new(ZoneAuthority::authoritative(
+        Arc::new(handler),
+        Arc::new(soa),
+        negative_ttl,
+    ))
 }

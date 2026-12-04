@@ -591,6 +591,26 @@ basic_auth = { username = "user", password = "top-secret-password" }
 }
 
 #[test]
+fn plugin_debug_redacts_database_url() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///var/lib/doggy-dns/secret-zones.db"
+zones = ["example.com."]
+"#;
+
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    let debug = format!("{:?}", config.plugins[0]);
+
+    assert!(!debug.contains("secret-zones.db"));
+    assert!(debug.contains("<redacted>"));
+}
+
+#[test]
 fn observability_base_endpoint_with_query_fails_validation() {
     let toml_str = r#"
 [server]
@@ -1099,6 +1119,79 @@ nameservers = ["ns1.example.com."]
 }
 
 #[test]
+fn plugin_authoritative_defaults_to_true() {
+    let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
+    assert!(config.plugins[0].authoritative);
+
+    let config: DoggyDnsConfig = toml::from_str(
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "native"
+enabled = true
+"#,
+    )
+    .expect("parse failed");
+    assert!(config.plugins[0].authoritative);
+}
+
+#[test]
+fn validate_accepts_authoritative_false_on_zone_owners() {
+    let config: DoggyDnsConfig =
+        toml::from_str(&nacos_plugin("authoritative = false")).expect("parse failed");
+    assert!(!config.plugins[0].authoritative);
+    validate_config(&config).expect("an overlay nacos plugin must validate");
+
+    let config: DoggyDnsConfig = toml::from_str(
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///var/lib/doggy-dns/zones.db"
+zones = ["example.com."]
+authoritative = false
+"#,
+    )
+    .expect("parse failed");
+    assert!(!config.plugins[0].authoritative);
+    validate_config(&config).expect("an overlay sql plugin must validate");
+}
+
+#[test]
+fn validate_rejects_authoritative_false_on_resolvers() {
+    for kind in ["native", "forward"] {
+        let extra = if kind == "forward" {
+            "upstream = [\"8.8.8.8:53\"]\n"
+        } else {
+            ""
+        };
+        let err = validation_error(&format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "{kind}"
+enabled = true
+{extra}authoritative = false
+"#
+        ));
+
+        assert!(
+            err.contains("only valid for a plugin that owns a DNS zone"),
+            "unexpected error for {kind}: {err}"
+        );
+    }
+}
+
+#[test]
 fn validate_forward_rejects_empty_upstream() {
     let err = validation_error(
         r#"
@@ -1313,9 +1406,274 @@ fn container_default_config_loads_with_no_environment() {
 
 #[test]
 fn plugin_kind_as_str_matches_the_config_spelling() {
-    for spelled in ["nacos", "native", "forward"] {
+    for spelled in ["nacos", "native", "forward", "sql"] {
         let config: doggy_dns_basic::PluginConfig =
             toml::from_str(&format!("kind = '{spelled}'")).expect("kind parses");
         assert_eq!(config.kind.as_str(), spelled);
     }
+}
+
+#[test]
+fn a_valid_sql_plugin_passes_validation() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
+zones = ["example.com.", "corp.internal."]
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    assert_eq!(config.plugins[0].kind, PluginKind::Sql);
+    validate_config(&config).unwrap();
+}
+
+#[test]
+fn sql_requires_a_database_url_and_zones() {
+    for toml_str in [
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+zones = ["example.com."]
+"#,
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+"#,
+    ] {
+        let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+        assert!(validate_config(&config).is_err());
+    }
+}
+
+/// sqlx treats any string as a SQLite filename, so another scheme's DSN would
+/// silently become a missing file and leave every zone unloaded at runtime.
+#[test]
+fn sql_database_url_must_be_sqlite_or_a_path() {
+    let config_for = |url: &str| {
+        let text = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "{url}"
+zones = ["example.com."]
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&text).unwrap();
+        config
+    };
+
+    for bad in ["postgres://user:pw@host/db", "sqlite://", "sqlite:"] {
+        assert!(
+            validate_config(&config_for(bad)).is_err(),
+            "{bad} must be rejected"
+        );
+    }
+    for good in [
+        "sqlite:///tmp/zones.db",
+        "sqlite:/tmp/zones.db",
+        "/var/lib/zones.db",
+        "zones.db",
+    ] {
+        validate_config(&config_for(good))
+            .unwrap_or_else(|error| panic!("{good} must be accepted: {error}"));
+    }
+}
+
+#[test]
+fn sql_rejects_duplicate_zones_and_nacos_fields() {
+    let duplicate = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com.", "Example.com"]
+"#;
+    let config: DoggyDnsConfig = toml::from_str(duplicate).unwrap();
+    assert!(validate_config(&config).is_err());
+
+    let nacos_field = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com."]
+dns_zone = "nacos.local"
+"#;
+    let config: DoggyDnsConfig = toml::from_str(nacos_field).unwrap();
+    assert!(validate_config(&config).is_err());
+}
+
+#[test]
+fn sql_rejects_apex_nameservers_and_invalid_zones() {
+    let nameservers = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com."]
+nameservers = ["ns1.example.com."]
+"#;
+    let config: DoggyDnsConfig = toml::from_str(nameservers).unwrap();
+    let error = validate_config(&config).expect_err("apex NS come from the database");
+    assert!(
+        error.to_string().contains("nameservers is only valid"),
+        "{error}"
+    );
+
+    for zone in ["", ".", "example..com", "bad zone."] {
+        let toml_str = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["{zone}"]
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).unwrap();
+        let error = validate_config(&config).expect_err(zone);
+        assert!(error.to_string().contains("zones[0]"), "{zone}: {error}");
+    }
+}
+
+#[test]
+fn sql_rejects_zero_valued_limits_but_allows_zero_min_cache_ttl() {
+    for field in [
+        "metadata_refresh_interval_secs",
+        "query_timeout_secs",
+        "max_stale_secs",
+        "max_connections",
+        "max_inflight_lookups",
+        "max_cache_bytes",
+        "negative_cache_ttl_secs",
+        "cache_size",
+    ] {
+        let toml_str = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com."]
+{field} = 0
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).unwrap();
+        let error = validate_config(&config).expect_err(field);
+        assert!(error.to_string().contains(field), "{field}: {error}");
+    }
+
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com"]
+min_cache_ttl_secs = 0
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    validate_config(&config).unwrap();
+}
+
+#[test]
+fn sql_rejects_timing_fields_above_u32_max() {
+    for field in [
+        "metadata_refresh_interval_secs",
+        "query_timeout_secs",
+        "max_stale_secs",
+        "min_cache_ttl_secs",
+    ] {
+        let toml_str = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com."]
+{field} = 4294967296
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).unwrap();
+        let error = validate_config(&config).expect_err(field);
+        assert!(error.to_string().contains(field), "{field}: {error}");
+    }
+}
+
+#[test]
+fn two_sql_plugins_may_share_a_zone() {
+    // A SQL plugin's duplicate check is scoped to its own `zones` list; only
+    // Nacos registers into the shared cross-plugin set, so the same zone in two
+    // SQL plugins passes validation and the chain resolves them in order.
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/a.db"
+zones = ["example.com."]
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/b.db"
+zones = ["example.com."]
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    validate_config(&config).expect("cross-plugin duplicate zones are not rejected");
+}
+
+#[test]
+fn sql_rejects_a_whitespace_only_database_url() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+[[plugins]]
+kind = "sql"
+database_url = "   "
+zones = ["example.com."]
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    let error = validate_config(&config).expect_err("whitespace is not a DSN");
+    assert!(error.to_string().contains("database_url"), "{error}");
+}
+
+#[test]
+fn sql_kind_owns_its_zone() {
+    let nacos: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'nacos'").unwrap();
+    let sql: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'sql'").unwrap();
+    let native: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'native'").unwrap();
+    let forward: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'forward'").unwrap();
+    assert!(nacos.kind.owns_zone());
+    assert!(sql.kind.owns_zone());
+    assert!(!native.kind.owns_zone());
+    assert!(!forward.kind.owns_zone());
 }

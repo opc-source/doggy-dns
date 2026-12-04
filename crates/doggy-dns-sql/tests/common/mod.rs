@@ -1,0 +1,148 @@
+//! Helpers shared by the SQL suites: a temp database built from `schema.sql`
+//! and the row inserts a zone writer would run. Each suite compiles its own
+//! copy (an integration test is its own crate), so the helpers a given suite
+//! does not call are dead there by design.
+#![allow(dead_code)]
+
+use doggy_dns_sql::rdata;
+use hickory_proto::rr::{LowerName, Name, RData, RecordType};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, SqliteConnection};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+/// A temp database file that applies the shipped schema on creation and removes
+/// itself on drop.
+pub struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    pub async fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "doggy-sql-test-{}-{}.db",
+            std::process::id(),
+            NEXT_DB.fetch_add(1, Ordering::Relaxed)
+        ));
+        create_database(&path).await.close().await.expect("close");
+        Self { path }
+    }
+
+    pub fn url(&self) -> String {
+        url_of(&self.path)
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn url_of(path: &Path) -> String {
+    format!("sqlite://{}", path.display())
+}
+
+/// Create the database file at `path` and apply the schema, returning the
+/// connection that did it.
+pub async fn create_database(path: &Path) -> SqliteConnection {
+    let options = SqliteConnectOptions::from_str(&url_of(path))
+        .expect("sqlite url")
+        .create_if_missing(true);
+    let mut conn = SqliteConnection::connect_with(&options)
+        .await
+        .expect("open temp db");
+    let schema: String = include_str!("../../schema.sql")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for statement in schema.split(';') {
+        let statement = statement.trim();
+        if !statement.is_empty() {
+            sqlx::query(statement)
+                .execute(&mut conn)
+                .await
+                .expect("schema");
+        }
+    }
+    conn
+}
+
+/// A read-write connection, the one a zone writer holds.
+pub async fn writer(url: &str) -> SqliteConnection {
+    SqliteConnection::connect(url).await.expect("writer")
+}
+
+pub async fn insert_zone(conn: &mut SqliteConnection, zone: &str, serial: i64) -> i64 {
+    sqlx::query(
+        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, \
+         soa_expire, soa_minimum, soa_ttl) \
+         VALUES (?1, ?2, ?3, ?4, 3600, 600, 86400, 60, 60)",
+    )
+    .bind(zone)
+    .bind(format!("ns1.{zone}"))
+    .bind(format!("admin.{zone}"))
+    .bind(serial)
+    .execute(&mut *conn)
+    .await
+    .expect("insert zone")
+    .last_insert_rowid()
+}
+
+/// Turn a zone into an overlay (`false`) or an authoritative owner (`true`).
+/// Inserting a zone defaults the column to 1, so most calls do not need this.
+pub async fn set_authoritative(conn: &mut SqliteConnection, zone_id: i64, authoritative: bool) {
+    sqlx::query("UPDATE zones SET authoritative = ?1 WHERE id = ?2")
+        .bind(i64::from(authoritative))
+        .bind(zone_id)
+        .execute(&mut *conn)
+        .await
+        .expect("set authoritative");
+}
+
+pub async fn insert_name(conn: &mut SqliteConnection, zone_id: i64, name: &str, cut: bool) {
+    sqlx::query("INSERT INTO names (zone_id, name, is_cut) VALUES (?1, ?2, ?3)")
+        .bind(zone_id)
+        .bind(name)
+        .bind(i64::from(cut))
+        .execute(&mut *conn)
+        .await
+        .expect("insert name");
+}
+
+pub async fn insert_rrset(
+    conn: &mut SqliteConnection,
+    zone_id: i64,
+    name: &str,
+    record_type: RecordType,
+    ttl: i64,
+    rdatas: &[RData],
+) {
+    let rrset_id =
+        sqlx::query("INSERT INTO rrsets (zone_id, name, record_type, ttl) VALUES (?1, ?2, ?3, ?4)")
+            .bind(zone_id)
+            .bind(name)
+            .bind(i64::from(u16::from(record_type)))
+            .bind(ttl)
+            .execute(&mut *conn)
+            .await
+            .expect("insert rrset")
+            .last_insert_rowid();
+    for (ordinal, rdata) in rdatas.iter().enumerate() {
+        sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata) VALUES (?1, ?2, ?3)")
+            .bind(rrset_id)
+            .bind(ordinal as i64)
+            .bind(rdata::encode(rdata).expect("encode rdata"))
+            .execute(&mut *conn)
+            .await
+            .expect("insert record");
+    }
+}
+
+pub fn lower(text: &str) -> LowerName {
+    LowerName::from(Name::from_str(text).expect("valid name"))
+}

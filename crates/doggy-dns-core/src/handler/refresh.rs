@@ -135,7 +135,9 @@ impl ResponseHandler for CapturingSink {
 /// Resolve one query through the full handler pipeline (middlewares included).
 ///
 /// The XDP cache middleware writes its entry before `handle_request` returns,
-/// so a completed call is also the cache overwrite.
+/// so a completed call is also the cache overwrite. The call goes through
+/// `emit`, so it also advances the process-wide rotation cursor: one extra turn
+/// on an admin path, harmless for live traffic.
 pub async fn resolve_in_process(
     handler: &DoggyDnsHandler,
     name: &Name,

@@ -6,7 +6,7 @@
 
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
-use doggy_dns_testutil::{MockZoneHandler, dns_request};
+use doggy_dns_testutil::{MockZoneHandler, authoritative_authority, dns_request, test_soa};
 use hickory_proto::op::{Edns, Message, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -30,7 +30,10 @@ fn handler_with_40_answers() -> DoggyDnsHandler {
             None,
         )))
     });
-    let chain = AuthorityChain::new(vec![("mock".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![(
+        "mock".to_string(),
+        authoritative_authority(authority, test_soa("example.", 60), 60),
+    )]);
     DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false))
 }
 

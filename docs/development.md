@@ -24,6 +24,14 @@ cargo tarpaulin --workspace --out Stdout       # Coverage quick summary
 # Nacos end-to-end (requires a standalone Nacos server; see "CI pipeline")
 DOGGY_NACOS_ADDR=127.0.0.1:8848 cargo test --test nacos_e2e_test -- --ignored --nocapture
 
+# SQL scale fixture (generated, gitignored; path must be absolute)
+python3 scripts/generate_sql_zone_fixture.py
+python3 scripts/test_generate_sql_zone_fixture.py --zones 2 --names 50
+DOGGY_SQL_FIXTURE=$PWD/target/sql-fixture/zones.db \
+    cargo test -p doggy-dns-sql --test sql_authority_test -- --ignored
+cargo build --release
+python3 scripts/sql_e2e_load.py --duration 30 --workers 4   # release binary e2e load (dnsperf)
+
 # Optional allocator (non-musl/non-MSVC targets; off by default; needs a C
 # toolchain and make, because jemalloc-sys runs configure+make). On arm64 Linux,
 # set JEMALLOC_SYS_WITH_LG_PAGE=16 when the build host's page size is smaller
@@ -178,12 +186,12 @@ Points worth knowing before reading a failure:
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
-| `crates/doggy-dns-basic/tests/config_test.rs` | 65 | Config parsing, defaults, validation (plugins/TLS/HTTPS/remote_config/observability/xdp/control plane, subscription filter, nameservers) |
+| `crates/doggy-dns-basic/tests/config_test.rs` | 79 | Config parsing, defaults, validation (plugins/TLS/HTTPS/remote_config/observability/xdp/control plane, subscription filter, nameservers, SQL `database_url` scheme) |
 | `crates/doggy-dns-basic/tests/env_test.rs` | 8 | `${ENV_VAR}` expansion across tables and arrays, malformed references |
 | `crates/doggy-dns-basic/tests/net_test.rs` | 8 | IPv4/IPv6 listen-address parsing, bracketed literals, rejects hostnames; forward upstream parsing (bare IP defaults to port 53, explicit port kept) |
 | `crates/doggy-dns-basic/tests/observability_backend_test.rs` | 1 | Which observability backends support profiles: `Vector` is the only one that does not |
 | `crates/doggy-dns-basic/tests/otlp_endpoint_test.rs` | 5 | OTLP base URL guard: rejects `/v1` and `/v1/<signal>` (trailing slash included), query strings and fragments; accepts surrounding whitespace and a trailing slash; caller supplies the message prefix |
-| `crates/doggy-dns-core/tests/handler_test.rs` | 33 | Handler pipeline: NoError, NXDomain, NODATA, ServFail, Refused (including all-skip and non-IN QCLASS), non-QUERY NOTIMP, middleware callbacks, EDNS OPT echo/DO and BADVERS (EDNS bypasses the XDP cache), AA/RA flags, SOA on negatives (apex and forwarded clamped copies to the wire), answer rotation (CNAME kept first, mixed A/AAAA tail, non-address tail cursor-neutral, MX untouched) |
+| `crates/doggy-dns-core/tests/handler_test.rs` | 41 | Handler pipeline: NoError, NXDomain, NODATA, ServFail, Refused (including all-skip, non-IN QCLASS and an overlay with no resolver), non-QUERY NOTIMP, middleware callbacks, EDNS OPT echo/DO and BADVERS (EDNS bypasses the XDP cache), AA/RA flags, SOA on negatives (apex and forwarded clamped copies to the wire), overlay positive and backend-failure fallthrough, answer rotation (CNAME kept first, mixed A/AAAA tail, non-address tail cursor-neutral, MX untouched) |
 | `crates/doggy-dns-core/tests/edns_wire_test.rs` | 1 | UDP round trip: an EDNS 1232 request gets OPT and fits 40 A records without TC; a plain request stays capped at 512 and truncates |
 | `crates/doggy-dns-core/tests/log_fields_test.rs` | 1 | The handler's rendered tracing fields: event authority keeps its quoted `&str` form, span authority/protocol/response-code keep their display forms |
 | `crates/doggy-dns-core/tests/middleware_test.rs` | 2 | Logging middleware: `before_request` continues, `after_request` completes |
@@ -193,15 +201,20 @@ Points worth knowing before reading a failure:
 | `crates/doggy-dns-nacos/tests/authority_test.rs` | 31 | Nacos authority: catalog hits and misses, dotted names, NOERROR/NXDOMAIN/NODATA, family filtering, zone boundaries, group and namespace labels, apex SOA/NS (MNAME follows the first nameserver), which queries consult the catalog |
 | `crates/doggy-dns-nacos/tests/mapping_test.rs` | 13 | Name-to-service-name mapping (zone boundaries, group and namespace labels, escaped labels), family-filtered record creation |
 | `crates/doggy-dns-nacos/tests/watcher_test.rs` | 20 | Service filter (defaults, anchoring, case, Unicode, invalid pattern), usable-instance parsing, failure-backoff window (opens, restarts, expires, reopens, lifts on success, covers exactly its backoff, lifts on a backwards clock step), the whole `entry_of` table (client cache, cache-first boot, server-first, cache-only) and `ever_confirmed`, a cache read answering only when it holds instances, the cache-read bound |
-| `crates/doggy-dns-plugin/tests/authority_chain_test.rs` | 20 | Chain resolution: empty, hit, authoritative miss, zone fallthrough, all-skip, Break, error, is_empty, apex-SOA caching, carried non-authoritative negative SOA |
+| `crates/doggy-dns-plugin/tests/authority_chain_test.rs` | 21 | Chain resolution: empty, hit, authoritative miss, zone fallthrough, all-skip, Break, error, is_empty, apex-SOA caching, carried non-authoritative negative SOA, per-zone error class |
+| `crates/doggy-dns-plugin/tests/zone_authority_test.rs` | 20 | The `ZoneAuthority` adapter: answers/additionals, NODATA and NXDOMAIN negatives, negative-SOA clamping, overlay skip/provisional/referral behaviour, external passthrough |
 | `crates/doggy-dns-plugin/tests/forward_test.rs` | 11 | Forward resolver: local mock upstream, configured port, validation, NXDOMAIN/NODATA/SERVFAIL mapping, clamped negative SOA carried out, underscore labels still forwarded |
 | `crates/doggy-dns-plugin/tests/naming_test.rs` | 2 | Shared transport/response-code naming: static `udp`/`tcp`, uppercase response-code mnemonics |
 | `crates/doggy-dns-plugin/tests/request_outcome_test.rs` | 2 | `RequestOutcome` construction: success, response bytes |
 | `crates/doggy-dns-plugin/tests/system_dns_test.rs` | 1 | Native resolver (requires network) |
 | `crates/doggy-dns-plugin/tests/wire_query_name_test.rs` | 2 | The wire-name handoff both fallback authorities use: label bytes survive, and the `&str` path's underscore rejection stays a premise |
 | `crates/doggy-dns-plugin/tests/zone_handler_test.rs` | 2 | The search handoff the three authorities share: `lookup` receives the request's name, type, forwarded options and request info; TSIG stays absent; a request without exactly one question skips |
-| `crates/doggy-dns-xdp/tests/*` | 50 + 17 ignored | Userspace cache/interface/middleware/stats; the ignored suite attaches XDP (root + Linux) and includes EDNS/non-IN class bypassing the cache |
-| `crates/doggy-dns-control/tests/*` | 27 | Control plane: HTTP contract, endpoint selection, token scoping, live signals, state snapshots, redaction |
+| `crates/doggy-dns-sql/tests/lazy_zone_test.rs` | 52 | `LazyZoneHandler` over a scripted `ZoneSource`: cache hits/eviction/byte budget, singleflight, serve-stale and backoff, serial/epoch invalidation (newer accepted, rollback refused), dropped-leader recovery, purge vs in-flight writes, cache purge, per-zone budgets, the overlay/owner mode carried by the metadata (positive, negative as a fall-through marker, shared marker, provisional failure, a mode flip) |
+| `crates/doggy-dns-sql/tests/sql_source_test.rs` | 29 | `SqlZoneSource` over a real SQLite file: exact RRsets, NODATA/NXDOMAIN, empty non-terminals, wildcards (address and CNAME), `ANY`, `CNAME` chains (zone stop, loop, 8 links vs 9, a target below a delegation), `MX`/`SRV`/`NS` in-bailiwick glue, delegation referral, negative TTL clamp, an apex with no `names` row, a DNSSEC row committed after load, metadata mode (`authoritative` default and `0`) |
+| `crates/doggy-dns-sql/tests/sql_authority_test.rs` | 22 + 1 ignored | `SqlAuthority`: suffix dispatch, missing zone aborts startup, unreachable database answers SERVFAIL and is installed later, per-zone modes from the database (mixed owner/overlay plugin, plugin-level default for unloaded zones, overlay referral), cache purge per zone, metadata refresh/epoch, `data_version` task lifetime, TTL caps, stats carry the metadata serial and mode; the ignored case drives the generated 100-zone fixture |
+| `crates/doggy-dns-sql/tests/sqlite_contract_test.rs` | 6 | The SQLite contract: the service connection is read-only, the `serial` CHECK rejects 2^32, `PRAGMA data_version` moves on another connection's commit (journal and WAL), names must be canonical, startup loads metadata without reading a corrupt RRset |
+| `crates/doggy-dns-xdp/tests/*` | 50 + 18 ignored | Userspace cache/interface/middleware/stats; the ignored suite attaches XDP (root + Linux) and includes EDNS/non-IN class bypassing the cache |
+| `crates/doggy-dns-control/tests/*` | 50 | Control plane: HTTP contract, endpoint selection, token scoping, live signals, state snapshots, redaction |
 | `tests/integration_test.rs` | 3 | End-to-end chain: Nacos hit, outside-zone fallthrough, in-zone miss stays authoritative |
 | `tests/runtime_smoke_test.rs` | 2 | Process-level topology (unix): the real binary boots (`/healthz` on the management runtime once every DNS socket is bound), Linux worker thread name `doggy-dns-worker-*`, SIGTERM drains gracefully, and a port held by the test makes the server exit non-zero with the startup error |
 | `tests/nacos_e2e_test.rs` | 10 ignored | Live Nacos: boot-time instances, push after start-up, last-instance deletion, in-zone NXDOMAIN, IPv4-only NODATA, `service_pattern` exclusion, unreachable Nacos answers SERVFAIL, a boot cache entry is answered and then converges on the server's current list, a start-up outage answers from the client's cache without waiting on the registry, the backoff window refuses without waiting |
@@ -211,6 +224,64 @@ network calls, and the Nacos unit tests use a fake catalog or a `DashMap` as
 the catalog (no Nacos server needed); only
 `tests/nacos_e2e_test.rs` requires a running server, which
 `.github/workflows/nacos-ci.yml` provides.
+
+The SQL tests build their own temp database from
+`crates/doggy-dns-sql/schema.sql` per test. The multi-zone scale case is
+`#[ignore]`d and reads a generated fixture instead of a committed one:
+
+```bash
+python3 scripts/generate_sql_zone_fixture.py        # target/sql-fixture/ (gitignored)
+python3 scripts/test_generate_sql_zone_fixture.py --zones 2 --names 50   # generator's own tests
+DOGGY_SQL_FIXTURE=$PWD/target/sql-fixture/zones.db \
+    cargo test -p doggy-dns-sql --test sql_authority_test -- --ignored
+```
+
+The path must be absolute (or at least correct from the crate directory): a test
+binary runs with its own package directory as the working directory, so
+`target/sql-fixture/zones.db` would resolve inside `crates/doggy-dns-sql`.
+The generator defaults to **100 zones and 1,000,000 names** (`--zones`,
+`--names`, `--seed` override); the ignored test samples 50 names at random from
+the whole table, so it exercises suffix dispatch and whichever per-zone caches
+those names land in rather than every row.
+The generator's output is reproducible: the same `--seed` gives the same
+manifest `sha256`, which is what `scripts/test_generate_sql_zone_fixture.py`
+checks alongside the per-zone counts.
+
+### SQL e2e load test
+
+`scripts/sql_e2e_load.py` starts the **release** binary on a temporary
+`kind = "sql"` config against that fixture and drives DNS traffic for a fixed
+duration:
+
+```bash
+cargo build --release
+python3 scripts/sql_e2e_load.py --duration 30 --workers 4 --window 32
+```
+
+It samples existing names plus the manifest's NXDOMAIN candidates from the
+authoritative zones (so both the positive and negative paths are hot), writes
+them to a dnsperf query file, and reports dnsperf's QPS, p50/p95/p99/p999/max
+latency, rcode counts, and the server's own per-zone deltas from `/readyz`
+(`hits`/`misses`/`staleHits`/`failures`/`rejectedInflight`). `--workers` sets
+the dnsperf clients and threads (`-c`/`-T`); `--window` is passed to `-q`
+(maximum outstanding requests). Overlay zones are not sampled: dnsperf reports aggregate
+RCODE counts, so a `REFUSED` cannot be attributed to its name. The generated
+config raises `cache_size`/`max_inflight_lookups`/`max_cache_bytes` for the
+100-zone fixture; override them with the matching flags.
+
+The run passes only when dnsperf completed queries, every response code is
+`NOERROR` or `NXDOMAIN`, the NXDOMAIN share matches the sampled share, no
+query was lost, and the server reported no source failures or in-flight
+rejections. The JSON report is written to `target/sql-e2e-report.json` by
+default. This is a manual run: its own unit tests (`scripts/test_sql_e2e_load.py`)
+run in CI. A recorded run on the default fixture, including a Podman
+userspace-vs-XDP A/B, is in
+[benchmarks/sql-load-report-2026-12-04.md](benchmarks/sql-load-report-2026-12-04.md).
+
+`--xdp` enables `[xdp]` on `lo` (needs root and a `--features xdp` build) and
+fails the run unless `/readyz` reports `xdp.attached`. Do not treat the SQL +
+XDP combination as a supported production configuration: a committed zone
+change is not invalidated in the kernel map.
 
 ## Benchmark structure
 
@@ -229,6 +300,7 @@ parameterize over `worker_threads` 1..4.
 |---------|---------|
 | [hickory-dns](https://github.com/hickory-dns/hickory-dns) | DNS server framework + resolver + protocol types |
 | [nacos-sdk](https://crates.io/crates/nacos-sdk) | Nacos service discovery and config client |
+| [sqlx](https://crates.io/crates/sqlx) | Runtime-only SQLite access for the `sql` zone source (no macros, no compile-time database) |
 | [tokio](https://tokio.rs) | Async runtime |
 | [dashmap](https://crates.io/crates/dashmap) | Concurrent hash map for service instance cache |
 | [rustls](https://crates.io/crates/rustls) | TLS implementation for DoT/DoH |

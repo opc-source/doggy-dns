@@ -16,6 +16,9 @@ const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
     "api_key",
     "apikey",
+    // A SQL DSN can carry a user and password (`sqlite://user:secret@host/db`,
+    // and every server-backed URL likewise), so the whole value is masked.
+    "database_url",
 ];
 
 fn is_sensitive(key: &str) -> bool {

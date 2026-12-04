@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+doggy-dns-plugin = { path = "../doggy-dns-plugin" }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 async-trait = { workspace = true }

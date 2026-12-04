@@ -101,6 +101,24 @@ port = 53
 }
 
 #[test]
+fn redacts_database_url_credentials() {
+    let input = r#"
+[[plugins]]
+kind = "sql"
+database_url = "sqlite://user:secret@host/db"
+zones = ["example.com."]
+"#;
+    let (out, redacted) = redact_toml(input).unwrap();
+    assert!(!out.contains("user:secret"), "got: {out}");
+    assert!(!out.contains("secret"), "got: {out}");
+    assert!(out.contains("example.com."), "got: {out}");
+    assert!(
+        redacted.iter().any(|k| k.ends_with(".database_url")),
+        "got: {redacted:?}"
+    );
+}
+
+#[test]
 fn a_string_array_under_a_sensitive_key_is_not_redacted() {
     // Pins the pre-existing rule the shared walker inherits: redaction keys off
     // a table entry's own key, and an array item carries none, so a sensitive

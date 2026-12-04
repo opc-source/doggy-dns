@@ -45,6 +45,18 @@ mod linux_tests {
         query_for(&Name::from_str(name).expect("valid name"), CACHED_ID)
     }
 
+    /// The same question under another opcode (NOTIFY/UPDATE/STATUS): the cache
+    /// key is name/type/class only, so only the kernel's opcode gate keeps it
+    /// from replaying a cached QUERY answer.
+    fn query_with_opcode(name: &str, id: u16, opcode: OpCode) -> Vec<u8> {
+        let mut message = Message::new(id, MessageType::Query, opcode);
+        let mut query = Query::new();
+        query.set_name(Name::from_str(name).expect("valid name"));
+        query.set_query_type(RecordType::A);
+        message.add_query(query);
+        message.to_vec().expect("serialize query")
+    }
+
     /// The same question with an OPT record, so the additional section is not
     /// empty and the cache must not answer it.
     fn query_bytes_with_edns(name: &str, id: u16) -> Vec<u8> {
@@ -266,6 +278,73 @@ mod linux_tests {
             snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
             0,
             "an EDNS query must not touch the cache counters: {snapshot:?}"
+        );
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn non_query_opcode_bypasses_the_cache() {
+        let port: u16 = 5547;
+        let pin = pin_path("opcode", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "opcode.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = compute_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            ResponseCode::NoError,
+            &cached,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+
+        // Control: the standard QUERY opcode is a cache hit.
+        socket
+            .send_to(&query_bytes(name), ("127.0.0.1", port))
+            .expect("send plain query");
+        assert_eq!(
+            recv_datagram(&socket).expect("plain query must hit the cache"),
+            cached,
+            "plain query must be served from the cache"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
+        assert_eq!(snapshot.hit, 1, "plain hit counter: {snapshot:?}");
+
+        // NOTIFY carries the same name/type/class, so only the opcode gate can
+        // keep it from replaying the cached QUERY answer.
+        let notify = query_with_opcode(name, 0x9998, OpCode::Notify);
+        socket
+            .send_to(&notify, ("127.0.0.1", port))
+            .expect("send NOTIFY");
+        assert_eq!(
+            recv_datagram(&listener).expect("a NOTIFY query was not passed to userspace"),
+            notify,
+            "the passed query must be untouched"
+        );
+        let snapshot = stats.snapshot().expect("read stats map");
+        assert_eq!(
+            snapshot.hit, 1,
+            "a non-QUERY opcode must not be answered from the cache: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
+            0,
+            "a non-QUERY opcode must not touch the cache counters: {snapshot:?}"
         );
 
         drop(cache);

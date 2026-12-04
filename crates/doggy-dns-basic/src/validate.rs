@@ -140,6 +140,12 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
             continue;
         }
         let label = format!("plugins[{index}] ({})", plugin.kind.as_str());
+        // Only a zone owner has names to overlay on; a resolver has no zone a
+        // non-authoritative mode could describe.
+        anyhow::ensure!(
+            plugin.authoritative || plugin.kind.owns_zone(),
+            "{label}.authoritative = false is only valid for a plugin that owns a DNS zone"
+        );
         if plugin.kind.owns_zone() {
             validate_nameservers(&label, &plugin.nameservers)?;
         } else {
@@ -185,6 +191,106 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
             PluginKind::Forward => {
                 validate_resolver_ttls(&label, plugin)?;
                 validate_upstream(&label, plugin)?;
+            }
+            PluginKind::Sql => {
+                // `owns_zone()` is true so the shared nameserver syntax check
+                // above ran, but a SQL zone's apex NS are rows in the database:
+                // accepting them here would publish two different apex NS sets.
+                anyhow::ensure!(
+                    plugin.nameservers.is_empty(),
+                    "{label}.nameservers is only valid for plugins that publish apex NS from config; SQL takes them from the database"
+                );
+                for (field, present) in [
+                    ("dns_zone", plugin.dns_zone.is_some()),
+                    ("server_addr", plugin.server_addr.is_some()),
+                    ("namespace", plugin.namespace.is_some()),
+                    ("group", plugin.group.is_some()),
+                    ("service_pattern", plugin.service_pattern.is_some()),
+                ] {
+                    anyhow::ensure!(!present, "{label}.{field} is only valid for a nacos plugin");
+                }
+                let url = plugin.database_url.as_deref().unwrap_or_default();
+                anyhow::ensure!(
+                    !url.trim().is_empty(),
+                    "{label}.database_url is required for an enabled sql plugin"
+                );
+                // sqlx treats any string as a SQLite filename, so another
+                // scheme's DSN would silently become a missing file and leave
+                // every zone unloaded. Reject it while the config is parsed.
+                match url
+                    .strip_prefix("sqlite://")
+                    .or_else(|| url.strip_prefix("sqlite:"))
+                {
+                    Some(rest) => anyhow::ensure!(
+                        !rest.trim().is_empty(),
+                        "{label}.database_url has no path after the sqlite: scheme"
+                    ),
+                    None => anyhow::ensure!(
+                        !url.contains("://"),
+                        "{label}.database_url must be a sqlite: URL or a file path"
+                    ),
+                }
+                anyhow::ensure!(!plugin.zones.is_empty(), "{label}.zones must not be empty");
+                let mut seen = HashSet::new();
+                for (index, zone) in plugin.zones.iter().enumerate() {
+                    let field = format!("{label}.zones[{index}]");
+                    let trimmed = zone.strip_suffix('.').unwrap_or(zone);
+                    validate_dns_name(&field, trimmed)?;
+                    anyhow::ensure!(
+                        seen.insert(trimmed.to_ascii_lowercase()),
+                        "{field} duplicates an earlier zone in this plugin"
+                    );
+                }
+                for (field, value) in [
+                    (
+                        "metadata_refresh_interval_secs",
+                        plugin.metadata_refresh_interval_secs,
+                    ),
+                    ("query_timeout_secs", plugin.query_timeout_secs),
+                    ("max_stale_secs", plugin.max_stale_secs),
+                ] {
+                    anyhow::ensure!(
+                        value.is_none_or(|value| value > 0),
+                        "{label}.{field} must be greater than 0"
+                    );
+                    anyhow::ensure!(
+                        value.is_none_or(|value| value <= u64::from(u32::MAX)),
+                        "{label}.{field} must be at most {} seconds",
+                        u32::MAX
+                    );
+                }
+                // Zero is the documented "no floor", but a value that large
+                // makes the cache's refresh deadline arithmetic overflow.
+                anyhow::ensure!(
+                    plugin
+                        .min_cache_ttl_secs
+                        .is_none_or(|value| value <= u64::from(u32::MAX)),
+                    "{label}.min_cache_ttl_secs must be at most {} seconds",
+                    u32::MAX
+                );
+                for (field, value) in [
+                    ("max_connections", plugin.max_connections.map(u64::from)),
+                    (
+                        "max_inflight_lookups",
+                        plugin.max_inflight_lookups.map(|v| v as u64),
+                    ),
+                    ("max_cache_bytes", plugin.max_cache_bytes),
+                ] {
+                    anyhow::ensure!(
+                        value.is_none_or(|value| value > 0),
+                        "{label}.{field} must be greater than 0"
+                    );
+                }
+                anyhow::ensure!(
+                    plugin.negative_cache_ttl_secs.is_none_or(|value| value > 0),
+                    "{label}.negative_cache_ttl_secs must be greater than 0"
+                );
+                // The per-zone split floors at one entry, so a zero would
+                // silently become a one-entry cache instead of disabling it.
+                anyhow::ensure!(
+                    plugin.cache_size > 0,
+                    "{label}.cache_size must be greater than 0"
+                );
             }
         }
     }

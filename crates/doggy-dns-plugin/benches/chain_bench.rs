@@ -40,7 +40,7 @@ fn bench_authority_chain_nacos_hit(c: &mut Criterion) {
         }],
     );
     let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), Arc::new(authority))]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority())]);
     let name = LowerName::from(Name::from_str("my-svc.DEFAULT_GROUP.public.nacos.local.").unwrap());
 
     let mut group = c.benchmark_group("authority_chain_nacos_hit");

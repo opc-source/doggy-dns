@@ -54,6 +54,18 @@ const ALLOCATOR: &str = if cfg!(all(
 /// behind it.
 const BACKGROUND_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// Aborts the plugin background tasks when `async_main` returns, whatever it
+/// returns: a task must not outlive the authority chain it refreshes.
+struct TaskGuard(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Load config before initializing tracing so log format and OTLP settings
     // are available to the subscriber.
@@ -159,16 +171,24 @@ async fn async_main(
         Duration::from_secs(config.observability.metrics.interval_secs.max(1)),
     );
 
-    // Build authority chain from plugins. The watchers stay alive for
-    // subscriptions and the control plane's live cache signals, and the cache
-    // handles go to the flush_cache admin.
-    let build = plugins::build_authority_chain(&config).await?;
+    // Build authority chain from plugins. The watchers and the SQL authorities
+    // stay alive for the control plane's live signals, the cache handles go to
+    // the flush_cache admin, and the plugin refresh tasks are aborted when this
+    // function returns.
+    let plugins::AuthorityBuild {
+        watchers,
+        sql,
+        chain,
+        caches,
+        tasks,
+    } = plugins::build_authority_chain(&config).await?;
+    let _tasks = TaskGuard(tasks);
 
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.
     let handler = Arc::new(DoggyDnsHandler::new(
         middlewares,
-        Arc::new(build.chain),
+        Arc::new(chain),
         xdp.enabled(),
         AnswerRotation::new(config.server.rotate_answers),
     ));
@@ -181,6 +201,12 @@ async fn async_main(
         tracing::warn!(
             "answer rotation applies to userspace answers only: an XDP cache hit replays the \
              order captured when the entry was written until its TTL expires"
+        );
+    }
+    if xdp.enabled() && !sql.is_empty() {
+        tracing::warn!(
+            "the XDP cache is not invalidated by SQL zone commits: a sql plugin's stale entries \
+             are replayed until their TTL expires; do not enable the fast path for sql zones"
         );
     }
 
@@ -197,9 +223,9 @@ async fn async_main(
     // process has not released it yet (non-fatal either way). The XDP
     // attach flag is fixed after startup — the manager lives as long as this
     // function and dropping it detaches the program.
-    let live = control_plane::build_live_state(&build.watchers, xdp.enabled());
+    let live = control_plane::build_live_state(&watchers, &sql, xdp.enabled());
     let cache_admin =
-        cache_admin::build_cache_admin(xdp.take_cache_purge(), build.caches, handler.clone());
+        cache_admin::build_cache_admin(xdp.take_cache_purge(), caches, handler.clone());
     let mcp_handle = control_plane::start_control_plane(
         &config,
         config_content,

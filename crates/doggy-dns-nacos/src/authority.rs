@@ -1,6 +1,7 @@
 use crate::mapping::{service_name_from_name, to_dns_records};
 use crate::watcher::CachedInstance;
 use async_trait::async_trait;
+use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{NS, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, TSigResponseContext};
@@ -123,6 +124,18 @@ impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
             LookupRecords::Section(records),
             None,
         )))
+    }
+
+    /// Wrap this zone handler in the plugin-level adapter, carrying the apex
+    /// SOA and TTL its negative answers need.
+    pub fn into_authority(self) -> Arc<dyn AuthorityHandler> {
+        let soa = Arc::new(self.apex_soa.clone());
+        let negative_ttl = self.ttl;
+        Arc::new(ZoneAuthority::authoritative(
+            Arc::new(self),
+            soa,
+            negative_ttl,
+        ))
     }
 }
 

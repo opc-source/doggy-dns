@@ -30,7 +30,10 @@ pub struct RequestOutcome {
     pub answers: usize,
     /// Raw DNS response wire format. `None` when XDP cache is disabled.
     pub response_bytes: Option<Vec<u8>>,
-    /// Minimum TTL across all answer RRs. `None` when XDP cache is disabled or no answers.
+    /// Minimum TTL across the answer, authority and additional RRs. `None` when
+    /// XDP cache is disabled, the response is negative, or every section is
+    /// empty. Authority and additionals count because a referral has no answer
+    /// records but still expires.
     pub min_answer_ttl: Option<u32>,
 }
 

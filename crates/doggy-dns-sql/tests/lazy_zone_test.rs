@@ -1,0 +1,1413 @@
+#![allow(clippy::disallowed_methods)]
+
+use async_trait::async_trait;
+use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_sql::lazy::{
+    LazyZoneConfig, LazyZoneHandler, LookupResult, ZoneMetadata, ZoneSource,
+};
+use hickory_proto::op::ResponseCode;
+use hickory_proto::rr::rdata::{A, NS, SOA};
+use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
+use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
+
+type ResponseFn = dyn Fn(&LowerName, RecordType) -> AuthorityResponse + Send + Sync;
+
+struct FakeSource {
+    lookups: AtomicUsize,
+    serial: AtomicU32,
+    failing: AtomicBool,
+    blocked: AtomicBool,
+    entered: AtomicUsize,
+    gate: tokio::sync::Semaphore,
+    metadata: ZoneMetadata,
+    response: Arc<ResponseFn>,
+    requests: std::sync::Mutex<Vec<(LowerName, RecordType)>>,
+}
+
+impl FakeSource {
+    fn new(
+        metadata: ZoneMetadata,
+        serial: u32,
+        response: impl Fn(&LowerName, RecordType) -> AuthorityResponse + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            lookups: AtomicUsize::new(0),
+            serial: AtomicU32::new(serial),
+            failing: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
+            entered: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+            metadata,
+            response: Arc::new(response),
+            requests: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::Relaxed)
+    }
+
+    fn set_serial(&self, serial: u32) {
+        self.serial.store(serial, Ordering::Relaxed);
+    }
+
+    fn set_failing(&self, failing: bool) {
+        self.failing.store(failing, Ordering::Relaxed);
+    }
+
+    fn set_blocked(&self, blocked: bool) {
+        self.blocked.store(blocked, Ordering::Relaxed);
+    }
+
+    fn entered(&self) -> usize {
+        self.entered.load(Ordering::Relaxed)
+    }
+
+    fn release(&self) {
+        self.gate.add_permits(16);
+    }
+
+    fn requests(&self) -> Vec<(LowerName, RecordType)> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+#[async_trait]
+impl ZoneSource for FakeSource {
+    async fn metadata(&self, _origin: &LowerName) -> anyhow::Result<Option<ZoneMetadata>> {
+        Ok(Some(self.metadata.clone()))
+    }
+
+    async fn lookup(
+        &self,
+        _origin: &LowerName,
+        name: &LowerName,
+        record_type: RecordType,
+    ) -> anyhow::Result<LookupResult> {
+        // Counted before the failure check: a failed attempt is still an attempt.
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        if self.failing.load(Ordering::Relaxed) {
+            anyhow::bail!("unavailable");
+        }
+        if self.blocked.load(Ordering::Relaxed) {
+            self.entered.fetch_add(1, Ordering::Relaxed);
+            let _ = self.gate.acquire().await;
+        }
+        self.requests
+            .lock()
+            .expect("requests lock")
+            .push((name.clone(), record_type));
+        Ok(LookupResult {
+            serial: self.serial.load(Ordering::Relaxed),
+            response: (self.response)(name, record_type),
+        })
+    }
+}
+
+struct FailingSource;
+
+#[async_trait]
+impl ZoneSource for FailingSource {
+    async fn metadata(&self, _origin: &LowerName) -> anyhow::Result<Option<ZoneMetadata>> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn lookup(
+        &self,
+        _origin: &LowerName,
+        _name: &LowerName,
+        _record_type: RecordType,
+    ) -> anyhow::Result<LookupResult> {
+        anyhow::bail!("unavailable")
+    }
+}
+
+fn name(text: &str) -> LowerName {
+    LowerName::from(Name::from_str(text).expect("valid name"))
+}
+
+fn a_record(owner: &str) -> Record {
+    Record::from_rdata(
+        Name::from_str(owner).expect("valid owner"),
+        60,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+    )
+}
+
+fn soa(zone: &str, ttl: u32) -> Record {
+    let origin = Name::from_str(zone).expect("valid zone");
+    let admin = Name::from_str(&format!("hostmaster.{zone}")).expect("valid admin");
+    Record::from_rdata(
+        origin.clone(),
+        ttl,
+        RData::SOA(SOA::new(origin, admin, 1, 3600, 600, 86400, ttl)),
+    )
+}
+
+fn metadata(zone: &str, serial: u32, cuts: &[&str]) -> ZoneMetadata {
+    metadata_with(zone, serial, cuts, true)
+}
+
+/// The same metadata with the DB column set to overlay (`authoritative = 0`).
+fn overlay_metadata(zone: &str, serial: u32, cuts: &[&str]) -> ZoneMetadata {
+    metadata_with(zone, serial, cuts, false)
+}
+
+fn metadata_with(zone: &str, serial: u32, cuts: &[&str], authoritative: bool) -> ZoneMetadata {
+    let soa = match &soa(zone, 60).data {
+        RData::SOA(data) => {
+            let mut data = data.clone();
+            data.serial = serial;
+            Record::from_rdata(
+                Name::from_str(zone).expect("valid zone"),
+                60,
+                RData::SOA(data),
+            )
+        }
+        _ => unreachable!("soa helper always returns SOA"),
+    };
+    ZoneMetadata {
+        soa,
+        cuts: Arc::new(cuts.iter().map(|cut| name(cut)).collect::<HashSet<_>>()),
+        authoritative,
+    }
+}
+
+fn answer(name: &LowerName, record_type: RecordType) -> AuthorityResponse {
+    if record_type == RecordType::A {
+        AuthorityResponse::Answer {
+            answers: vec![a_record(&name.to_string())].into(),
+            additionals: Vec::new().into(),
+        }
+    } else {
+        AuthorityResponse::Negative {
+            response_code: ResponseCode::NoError,
+            soa: Arc::new(soa("example.com.", 60)),
+            negative_ttl: 60,
+        }
+    }
+}
+
+fn referral() -> AuthorityResponse {
+    AuthorityResponse::Referral {
+        authorities: vec![Record::from_rdata(
+            Name::from_str("sub.example.com.").expect("valid cut"),
+            60,
+            RData::NS(NS(Name::from_str("ns1.sub.example.com.").expect("valid ns"))),
+        )]
+        .into(),
+        additionals: vec![a_record("ns1.sub.example.com.")].into(),
+    }
+}
+
+async fn lookup(
+    handler: &LazyZoneHandler,
+    qname: &str,
+    record_type: RecordType,
+) -> LookupControlFlow<AuthorityResponse> {
+    handler
+        .lookup(&name(qname), record_type, None, LookupOptions::default())
+        .await
+}
+
+#[tokio::test]
+async fn skips_names_outside_the_zone() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source,
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    assert!(matches!(
+        lookup(&handler, "www.other.com.", RecordType::A).await,
+        LookupControlFlow::Skip
+    ));
+}
+
+#[tokio::test]
+async fn answers_from_the_source() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
+            assert_eq!(answers.len(), 1);
+        }
+        other => panic!("expected an answer, got {other}"),
+    }
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test]
+async fn answers_nodata_from_the_source() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source,
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    match lookup(&handler, "www.example.com.", RecordType::AAAA).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
+            assert_eq!(response_code, ResponseCode::NoError);
+        }
+        other => panic!("expected NODATA, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn names_below_a_cut_get_a_referral() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+    assert!(matches!(
+        lookup(&handler, "www.sub.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+    ));
+    assert_eq!(
+        source.requests(),
+        vec![(name("sub.example.com."), RecordType::NS)]
+    );
+}
+
+#[tokio::test]
+async fn ds_at_a_cut_is_authoritative_nodata_without_the_source() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+    match lookup(&handler, "sub.example.com.", RecordType::DS).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
+            assert_eq!(response_code, ResponseCode::NoError);
+        }
+        other => panic!("expected NODATA, got {other}"),
+    }
+    assert_eq!(source.lookups(), 0);
+}
+
+#[tokio::test]
+async fn a_stale_serial_is_not_served() {
+    let source = FakeSource::new(metadata("example.com.", 7, &[]), 6, answer);
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source,
+        metadata("example.com.", 7, &[]),
+        LazyZoneConfig::default(),
+    );
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+#[tokio::test]
+async fn a_failing_source_answers_servfail() {
+    let source = Arc::new(FailingSource);
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source,
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+fn a_record_ttl(owner: &str, ttl: u32) -> Record {
+    Record::from_rdata(
+        Name::from_str(owner).expect("valid owner"),
+        ttl,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 2))),
+    )
+}
+
+fn handler_with(
+    source: Arc<FakeSource>,
+    zone_metadata: ZoneMetadata,
+    config: LazyZoneConfig,
+) -> LazyZoneHandler {
+    LazyZoneHandler::new(name("example.com."), source, zone_metadata, config)
+}
+
+#[tokio::test]
+async fn a_repeated_query_hits_the_cache() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test]
+async fn different_qtypes_are_different_entries() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    lookup(&handler, "www.example.com.", RecordType::AAAA).await;
+    assert_eq!(source.lookups(), 2);
+}
+
+#[tokio::test]
+async fn nxdomain_is_shared_across_qtypes() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |_, _| {
+        AuthorityResponse::Negative {
+            response_code: ResponseCode::NXDomain,
+            soa: Arc::new(soa("example.com.", 60)),
+            negative_ttl: 60,
+        }
+    });
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "missing.example.com.", RecordType::A).await;
+    lookup(&handler, "missing.example.com.", RecordType::AAAA).await;
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test]
+async fn nodata_is_per_type() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::AAAA).await;
+    lookup(&handler, "www.example.com.", RecordType::TXT).await;
+    assert_eq!(source.lookups(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ttl_zero_uses_the_min_cache_ttl() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |name, _| {
+        AuthorityResponse::Answer {
+            answers: vec![a_record_ttl(&name.to_string(), 0)].into(),
+            additionals: Vec::new().into(),
+        }
+    });
+    let config = LazyZoneConfig {
+        min_cache_ttl: Duration::from_secs(10),
+        ..LazyZoneConfig::default()
+    };
+    let handler = handler_with(source.clone(), metadata("example.com.", 1, &[]), config);
+
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1, "the 10s floor keeps the entry alive");
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2, "the floor expires after 10s");
+}
+
+#[tokio::test]
+async fn the_entry_cap_evicts_the_least_recently_used() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let config = LazyZoneConfig {
+        cache_size: 2,
+        ..LazyZoneConfig::default()
+    };
+    let handler = handler_with(source.clone(), metadata("example.com.", 1, &[]), config);
+    lookup(&handler, "a.example.com.", RecordType::A).await;
+    lookup(&handler, "b.example.com.", RecordType::A).await;
+    lookup(&handler, "a.example.com.", RecordType::A).await;
+    lookup(&handler, "c.example.com.", RecordType::A).await;
+    // LRU keeps `a` (touched second) and evicts `b`; FIFO would have evicted `a`.
+    lookup(&handler, "a.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 3, "a was not evicted when c arrived");
+}
+
+#[tokio::test]
+async fn the_byte_budget_is_enforced() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let config = LazyZoneConfig {
+        max_cache_bytes: 1,
+        ..LazyZoneConfig::default()
+    };
+    let handler = handler_with(source.clone(), metadata("example.com.", 1, &[]), config);
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(
+        source.lookups(),
+        2,
+        "an entry over the byte budget is evicted"
+    );
+}
+
+#[tokio::test]
+async fn a_referral_is_cached_by_cut_not_by_qname() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "a.sub.example.com.", RecordType::A).await;
+    lookup(&handler, "b.sub.example.com.", RecordType::AAAA).await;
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test]
+async fn ds_nodata_at_a_cut_is_cached() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "sub.example.com.", RecordType::DS).await;
+    lookup(&handler, "sub.example.com.", RecordType::DS).await;
+    assert_eq!(source.lookups(), 0);
+}
+
+#[tokio::test]
+async fn ds_nodata_at_a_cut_clamps_the_soa_ttl() {
+    // Record TTL 60, SOA MINIMUM 30: the carried SOA must be clamped to the
+    // negative TTL the entry also expires at.
+    let apex = Name::from_str("example.com.").expect("valid zone");
+    let soa = Record::from_rdata(
+        apex.clone(),
+        60,
+        RData::SOA(SOA::new(
+            apex,
+            Name::from_str("hostmaster.example.com.").expect("valid admin"),
+            1,
+            3600,
+            600,
+            86400,
+            30,
+        )),
+    );
+    let zone_metadata = ZoneMetadata {
+        soa,
+        cuts: Arc::new([name("sub.example.com.")].into_iter().collect()),
+        authoritative: true,
+    };
+    let source = FakeSource::new(zone_metadata.clone(), 1, |_, _| referral());
+    let handler = handler_with(source, zone_metadata, LazyZoneConfig::default());
+
+    match lookup(&handler, "sub.example.com.", RecordType::DS).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
+            negative_ttl, soa, ..
+        })) => {
+            assert_eq!(negative_ttl, 30);
+            assert_eq!(soa.ttl, 30);
+        }
+        other => panic!("expected NODATA, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn an_error_negative_is_not_cached() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |_, _| {
+        AuthorityResponse::Negative {
+            response_code: ResponseCode::ServFail,
+            soa: Arc::new(soa("example.com.", 60)),
+            negative_ttl: 60,
+        }
+    });
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    for expected in [1, 2] {
+        assert!(matches!(
+            lookup(&handler, "www.example.com.", RecordType::A).await,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+        assert_eq!(source.lookups(), expected, "an error must not be cached");
+    }
+}
+
+fn with_stale(source: Arc<FakeSource>, max_stale: Duration) -> LazyZoneHandler {
+    let config = LazyZoneConfig {
+        max_stale,
+        ..LazyZoneConfig::default()
+    };
+    handler_with(source, metadata("example.com.", 1, &[]), config)
+}
+
+fn one_second_answer(name: &LowerName, _: RecordType) -> AuthorityResponse {
+    AuthorityResponse::Answer {
+        answers: vec![a_record_ttl(&name.to_string(), 1)].into(),
+        additionals: Vec::new().into(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_entry_within_max_stale_is_served() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let handler = with_stale(source.clone(), Duration::from_secs(60));
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+
+    source.set_failing(true);
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("expected stale answer, got {other}"),
+    }
+    assert_eq!(source.lookups(), 2, "the expired entry attempted a refresh");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_beyond_max_stale_is_servfail() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let handler = with_stale(source.clone(), Duration::from_secs(5));
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    source.set_failing(true);
+
+    tokio::time::advance(Duration::from_secs(7)).await;
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        source.lookups(),
+        1,
+        "a rejected stale entry is not re-fetched"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_backs_off() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let handler = with_stale(source.clone(), Duration::from_secs(60));
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    source.set_failing(true);
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2);
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2, "inside the 1s backoff: no new attempt");
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 3, "after the backoff: one more attempt");
+}
+
+#[tokio::test]
+async fn a_greater_serial_advances_the_epoch_and_clears_the_cache() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1);
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    assert_eq!(handler.epoch(), 1);
+    assert_eq!(handler.metadata().serial(), 2);
+
+    // The source publishes the new serial together with the metadata refresh, so
+    // the refill passes `fetch_checked`'s serial validation.
+    source.set_serial(2);
+
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2, "the epoch bump cleared the cache");
+}
+
+#[tokio::test]
+async fn a_serial_rollback_is_rejected() {
+    let source = FakeSource::new(metadata("example.com.", 5, &[]), 5, answer);
+    let handler = handler_with(
+        source,
+        metadata("example.com.", 5, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 4, &[]))
+            .is_none()
+    );
+    assert_eq!(handler.epoch(), 0);
+    assert_eq!(handler.metadata().serial(), 5);
+}
+
+#[tokio::test]
+async fn an_equal_serial_is_a_noop() {
+    let source = FakeSource::new(metadata("example.com.", 3, &[]), 3, answer);
+    let handler = handler_with(
+        source,
+        metadata("example.com.", 3, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 3, &[]))
+            .is_none()
+    );
+    assert_eq!(handler.epoch(), 0);
+}
+
+#[tokio::test]
+async fn a_wrapping_serial_is_an_increase() {
+    let source = FakeSource::new(
+        metadata("example.com.", 0xFFFF_FFFF, &[]),
+        0xFFFF_FFFF,
+        answer,
+    );
+    let handler = handler_with(
+        source,
+        metadata("example.com.", 0xFFFF_FFFF, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 0, &[]))
+            .is_some()
+    );
+    assert_eq!(handler.epoch(), 1);
+}
+
+#[tokio::test]
+async fn a_half_range_serial_is_rejected() {
+    // Exactly 2^31 apart: RFC 1982 leaves the ordering undefined, so the old
+    // metadata stays like it does for a rollback.
+    let source = FakeSource::new(metadata("example.com.", 0, &[]), 0, answer);
+    let handler = handler_with(
+        source,
+        metadata("example.com.", 0, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    assert!(
+        handler
+            .apply_metadata(metadata("example.com.", 0x8000_0000, &[]))
+            .is_none()
+    );
+    assert_eq!(handler.epoch(), 0);
+    assert_eq!(handler.metadata().serial(), 0);
+}
+
+async fn wait_for(mut predicate: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if predicate() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition was not reached");
+}
+
+#[tokio::test]
+async fn concurrent_misses_share_one_source_call() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    source.set_blocked(true);
+    let handler = Arc::new(handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    ));
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let handler = Arc::clone(&handler);
+        tasks.push(tokio::spawn(async move {
+            lookup(&handler, "www.example.com.", RecordType::A).await
+        }));
+    }
+
+    wait_for(|| source.entered() == 1).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    source.release();
+
+    for task in tasks {
+        assert!(matches!(
+            task.await.expect("task"),
+            LookupControlFlow::Break(Ok(_))
+        ));
+    }
+    assert_eq!(source.lookups(), 1, "only the leader queried the source");
+}
+
+#[tokio::test]
+async fn the_inflight_limit_refuses_a_second_miss() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    source.set_blocked(true);
+    let config = LazyZoneConfig {
+        max_inflight_lookups: 1,
+        ..LazyZoneConfig::default()
+    };
+    let handler = Arc::new(handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        config,
+    ));
+
+    let first = {
+        let handler = Arc::clone(&handler);
+        tokio::spawn(async move { lookup(&handler, "www.example.com.", RecordType::A).await })
+    };
+    wait_for(|| source.entered() == 1).await;
+
+    assert!(matches!(
+        lookup(&handler, "other.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        handler.stats().rejected_inflight,
+        1,
+        "the second miss was refused, not queued"
+    );
+
+    source.release();
+    assert!(matches!(
+        first.await.expect("task"),
+        LookupControlFlow::Break(Ok(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_near_expiry_hit_refreshes_in_the_background() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |name, _| {
+        AuthorityResponse::Answer {
+            answers: vec![a_record_ttl(&name.to_string(), 10)].into(),
+            additionals: Vec::new().into(),
+        }
+    });
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1);
+
+    tokio::time::advance(Duration::from_secs(9)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    wait_for(|| source.lookups() == 2).await;
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2, "the refreshed entry is still fresh");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_background_refresh_keeps_the_entry() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |name, _| {
+        AuthorityResponse::Answer {
+            answers: vec![a_record_ttl(&name.to_string(), 10)].into(),
+            additionals: Vec::new().into(),
+        }
+    });
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+
+    source.set_failing(true);
+    tokio::time::advance(Duration::from_secs(9)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    wait_for(|| source.lookups() == 2).await;
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("expected the cached answer, got {other}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_breaks_the_referral_contract_is_refused_and_not_cached() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&broken);
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        move |name, rtype| {
+            if flag.load(Ordering::Relaxed) {
+                answer(name, rtype)
+            } else {
+                AuthorityResponse::Referral {
+                    authorities: vec![Record::from_rdata(
+                        Name::from_str("sub.example.com.").expect("valid cut"),
+                        1,
+                        RData::NS(NS(Name::from_str("ns1.sub.example.com.").expect("valid ns"))),
+                    )]
+                    .into(),
+                    additionals: vec![a_record_ttl("ns1.sub.example.com.", 1)].into(),
+                }
+            }
+        },
+    );
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+
+    lookup(&handler, "a.sub.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1);
+
+    broken.store(true, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    for expected in [2, 3] {
+        assert!(matches!(
+            lookup(&handler, "a.sub.example.com.", RecordType::A).await,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+        assert_eq!(
+            source.lookups(),
+            expected,
+            "the bad answer must not be cached"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_referral_misses_all_answer() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    source.set_blocked(true);
+    let handler = Arc::new(handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    ));
+
+    let mut tasks = Vec::new();
+    for qname in [
+        "a.sub.example.com.",
+        "b.sub.example.com.",
+        "c.sub.example.com.",
+    ] {
+        let handler = Arc::clone(&handler);
+        tasks.push(tokio::spawn(async move {
+            lookup(&handler, qname, RecordType::A).await
+        }));
+    }
+
+    wait_for(|| source.entered() == 1).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    source.release();
+
+    for task in tasks {
+        assert!(matches!(
+            task.await.expect("task"),
+            LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+        ));
+    }
+    assert_eq!(source.lookups(), 1, "followers reuse the leader's referral");
+}
+
+use doggy_dns_plugin::cache_purge::CachePurge;
+
+#[tokio::test]
+async fn clear_all_drops_every_entry() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    CachePurge::clear_all(&handler);
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2);
+}
+
+#[tokio::test]
+async fn clear_name_drops_only_that_name() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "a.example.com.", RecordType::A).await;
+    lookup(&handler, "b.example.com.", RecordType::A).await;
+
+    CachePurge::clear_name(
+        &handler,
+        &Name::from_str("a.example.com.").expect("valid name"),
+        &[RecordType::A],
+    );
+
+    lookup(&handler, "a.example.com.", RecordType::A).await;
+    lookup(&handler, "b.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 3, "only a was dropped");
+}
+
+#[tokio::test]
+async fn clear_name_under_a_cut_drops_the_referral() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "a.sub.example.com.", RecordType::A).await;
+
+    CachePurge::clear_name(
+        &handler,
+        &Name::from_str("a.sub.example.com.").expect("valid name"),
+        &[RecordType::A],
+    );
+
+    lookup(&handler, "a.sub.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2);
+}
+
+#[tokio::test]
+async fn stats_count_hits_and_misses() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+
+    let stats = handler.stats();
+    assert_eq!(stats.misses, 1);
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.entries, 1);
+    assert!(stats.bytes > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stats_count_rejected_stale() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let handler = with_stale(source.clone(), Duration::from_secs(5));
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+
+    assert_eq!(handler.stats().rejected_stale, 1);
+}
+
+#[tokio::test]
+async fn stats_count_cut_paths() {
+    let source = FakeSource::new(
+        metadata("example.com.", 1, &["sub.example.com."]),
+        1,
+        |_, _| referral(),
+    );
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &["sub.example.com."]),
+        LazyZoneConfig::default(),
+    );
+
+    // Cold referral miss, then a referral hit.
+    lookup(&handler, "a.sub.example.com.", RecordType::A).await;
+    lookup(&handler, "b.sub.example.com.", RecordType::A).await;
+    let stats = handler.stats();
+    assert_eq!(stats.misses, 1);
+    assert_eq!(stats.hits, 1);
+
+    // DS at the cut: first synthesized (miss), then served from cache (hit).
+    lookup(&handler, "sub.example.com.", RecordType::DS).await;
+    lookup(&handler, "sub.example.com.", RecordType::DS).await;
+    let stats = handler.stats();
+    assert_eq!(stats.misses, 2);
+    assert_eq!(stats.hits, 2);
+    assert_eq!(source.lookups(), 1, "DS at a cut never reaches the source");
+}
+
+#[tokio::test]
+async fn overlay_positive_returns_overlay_not_answer() {
+    let zone_metadata = overlay_metadata("example.com.", 1, &[]);
+    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
+    assert!(!handler.is_authoritative());
+    assert!(!handler.stats().authoritative);
+
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { answers, .. })) => {
+            assert_eq!(answers.len(), 1);
+        }
+        other => panic!("expected an overlay answer, got {other}"),
+    }
+    assert_eq!(source.lookups(), 1);
+}
+
+#[tokio::test]
+async fn overlay_negative_falls_through() {
+    let zone_metadata = overlay_metadata("example.com.", 1, &[]);
+    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
+
+    // `answer` returns NODATA for anything but A.
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::AAAA).await,
+        LookupControlFlow::Skip
+    ));
+}
+
+/// An overlay caches its negatives, but only as a fall-through marker: a
+/// repeated lookup skips again without asking the source, and the cached
+/// negative never reaches a client.
+#[tokio::test]
+async fn overlay_negative_hits_do_not_reach_clients() {
+    let zone_metadata = overlay_metadata("example.com.", 1, &[]);
+    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
+
+    // `answer` returns NODATA for anything but A.
+    for _ in 0..2 {
+        assert!(matches!(
+            lookup(&handler, "www.example.com.", RecordType::AAAA).await,
+            LookupControlFlow::Skip
+        ));
+    }
+    assert_eq!(
+        source.lookups(),
+        1,
+        "the second lookup read the cached fall-through marker"
+    );
+}
+
+/// The leader stores its negative, so a follower that wakes after it must read
+/// that entry and skip like the leader instead of answering `SERVFAIL`.
+#[tokio::test]
+async fn overlay_negatives_are_shared_by_singleflight() {
+    let zone_metadata = overlay_metadata("example.com.", 1, &[]);
+    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    source.set_blocked(true);
+    let handler = Arc::new(handler_with(
+        source.clone(),
+        zone_metadata,
+        LazyZoneConfig::default(),
+    ));
+
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let handler = Arc::clone(&handler);
+        tasks.push(tokio::spawn(async move {
+            lookup(&handler, "www.example.com.", RecordType::AAAA).await
+        }));
+    }
+
+    wait_for(|| source.entered() == 1).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    source.release();
+
+    for task in tasks {
+        assert!(matches!(task.await.expect("task"), LookupControlFlow::Skip));
+    }
+    assert_eq!(
+        source.lookups(),
+        1,
+        "the follower reused the leader's negative marker"
+    );
+}
+
+/// Negative caching is internal: a cached positive still breaks as `Overlay`
+/// on every hit.
+#[tokio::test]
+async fn overlay_positive_hits_stay_overlay() {
+    let zone_metadata = overlay_metadata("example.com.", 1, &[]);
+    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
+
+    for _ in 0..2 {
+        assert!(matches!(
+            lookup(&handler, "www.example.com.", RecordType::A).await,
+            LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. }))
+        ));
+    }
+    assert_eq!(source.lookups(), 1, "the positive entry is cached");
+}
+
+#[tokio::test]
+async fn overlay_source_failure_is_provisional() {
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        Arc::new(FailingSource),
+        overlay_metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+#[tokio::test]
+async fn overlay_referral_still_breaks() {
+    let zone_metadata = overlay_metadata("example.com.", 1, &["sub.example.com."]);
+    let source = FakeSource::new(zone_metadata.clone(), 1, |_, _| referral());
+    let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
+
+    assert!(matches!(
+        lookup(&handler, "www.sub.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+    ));
+}
+
+/// The mode travels with the metadata: a serial bump that flips the column
+/// changes the classification on the next lookup, config untouched.
+#[tokio::test]
+async fn applying_metadata_flips_the_mode_on_the_next_lookup() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    assert!(handler.is_authoritative());
+
+    assert!(
+        handler
+            .apply_metadata(overlay_metadata("example.com.", 2, &[]))
+            .is_some()
+    );
+    assert!(!handler.is_authoritative());
+    assert!(!handler.stats().authoritative);
+    source.set_serial(2);
+
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. })) => {}
+        other => panic!("expected an overlay answer after the flip, got {other}"),
+    }
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::AAAA).await,
+        LookupControlFlow::Skip
+    ));
+}
+
+#[tokio::test]
+async fn authoritative_negative_is_still_a_break() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    assert!(handler.is_authoritative());
+
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::AAAA).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { .. }))
+    ));
+}
+
+/// A writer's commit moves the source serial before the poll moves the cached
+/// metadata. The read is newer than the metadata, so it must answer instead of
+/// opening a SERVFAIL window on every cache miss.
+#[tokio::test]
+async fn a_newer_read_is_answered_instead_of_a_servfail_window() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    source.set_serial(2);
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("a newer read must answer, got {other}"),
+    }
+    assert_eq!(
+        handler.metadata().serial(),
+        1,
+        "metadata catches up on the poll, not inline"
+    );
+
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1, "the accepted answer was cached");
+}
+
+/// A read behind the cached serial is a rollback: it must not be served, and a
+/// miss after it answers SERVFAIL until the writer moves the serial forward.
+#[tokio::test]
+async fn a_rolled_back_serial_is_servfail() {
+    let source = FakeSource::new(metadata("example.com.", 5, &[]), 5, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 5, &[]),
+        LazyZoneConfig::default(),
+    );
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 1);
+
+    source.set_serial(4);
+    assert!(matches!(
+        lookup(&handler, "other.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(source.lookups(), 3, "two attempts, then SERVFAIL");
+}
+
+/// RFC 1982 leaves exactly 2^31 unorderable, so the lookup path must treat it
+/// like a rollback: retry once, then SERVFAIL. `apply_metadata` covers the
+/// refresh path; this pins `fetch_checked`.
+#[tokio::test]
+async fn a_half_range_serial_on_the_lookup_path_is_servfail() {
+    let source = FakeSource::new(metadata("example.com.", 0, &[]), 0, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 0, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    source.set_serial(0x8000_0000);
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        source.lookups(),
+        2,
+        "exactly 2^31 apart is ordered neither way"
+    );
+}
+
+/// Dropping a singleflight leader must remove its entry, so the next query for
+/// the same key starts a fresh fetch instead of waiting on a dead channel.
+#[tokio::test]
+async fn a_cancelled_leader_does_not_wedge_the_key() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    source.set_blocked(true);
+
+    let mut pending = Box::pin(lookup(&handler, "www.example.com.", RecordType::A));
+    let entered = async {
+        for _ in 0..10_000 {
+            if source.entered() > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the lookup never reached the source");
+    };
+    tokio::select! {
+        () = entered => {}
+        _ = &mut pending => panic!("the lookup must block on the source"),
+    }
+    drop(pending);
+
+    source.set_blocked(false);
+    match lookup(&handler, "www.example.com.", RecordType::A).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("a fresh lookup must not inherit the dropped flight, got {other}"),
+    }
+}
+
+/// `flush_cache` bumps the epoch, so a fetch that started before it answers but
+/// does not re-insert the entry the purge just dropped.
+#[tokio::test]
+async fn a_purge_is_not_undone_by_an_in_flight_lookup() {
+    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+    );
+    source.set_blocked(true);
+
+    let mut pending = Box::pin(lookup(&handler, "www.example.com.", RecordType::A));
+    let entered = async {
+        for _ in 0..10_000 {
+            if source.entered() > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the lookup never reached the source");
+    };
+    tokio::select! {
+        () = entered => {}
+        _ = &mut pending => panic!("the lookup must block on the source"),
+    }
+
+    CachePurge::clear_all(&handler);
+    source.set_blocked(false);
+    source.release();
+    match pending.await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. })) => {}
+        other => panic!("the in-flight lookup still answers, got {other}"),
+    }
+
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(
+        source.lookups(),
+        2,
+        "the purged key must not have been re-inserted"
+    );
+}
