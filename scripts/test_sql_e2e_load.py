@@ -76,6 +76,21 @@ class ConfigTest(unittest.TestCase):
             'pin_path = "/sys/fs/bpf/doggy-sql-e2e-1/dns_cache"', with_xdp
         )
 
+    def test_render_config_observability_section(self):
+        plain = load.render_config(1, 2, Path("/tmp/z.db"), ["a."], 1, 1, 1, 1)
+        self.assertIn("[observability]\nenabled = false", plain)
+        text = load.render_config(
+            1, 2, Path("/tmp/z.db"), ["a."], 1, 1, 1, 1,
+            observability_endpoint="http://127.0.0.1:5080/api/default",
+            observability_interval=7,
+        )
+        self.assertIn('backend = "openobserve"', text)
+        self.assertIn('endpoint = "http://127.0.0.1:5080/api/default"', text)
+        self.assertIn("interval_secs = 7", text)
+        self.assertIn("per_zone_sql = true", text)
+        self.assertIn('username = "${OO_USER}"', text)
+        self.assertIn('password = "${OO_PASS}"', text)
+
 
 class SamplingTest(unittest.TestCase):
     def test_samples_existing_names_and_nxdomain_candidates(self):

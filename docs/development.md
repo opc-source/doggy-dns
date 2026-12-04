@@ -268,6 +268,9 @@ the dnsperf clients and threads (`-c`/`-T`); `--window` is passed to `-q`
 RCODE counts, so a `REFUSED` cannot be attributed to its name. The generated
 config raises `cache_size`/`max_inflight_lookups`/`max_cache_bytes` for the
 100-zone fixture; override them with the matching flags.
+`--observability-endpoint http://127.0.0.1:5080/api/default` turns on OTLP
+metrics (credentials from `OO_USER`/`OO_PASS`), so the `sql.*` series land in
+the backend; `--observability-interval` sets the export period.
 
 The run passes only when dnsperf completed queries, every response code is
 `NOERROR` or `NXDOMAIN`, the NXDOMAIN share matches the sampled share, no
