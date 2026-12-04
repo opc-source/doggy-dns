@@ -23,14 +23,15 @@ A Rust-based service discovery DNS server built on [hickory-dns](https://github.
           +---------+---------+           +-------------+-------------+
           |                   |           |             |             |
           v                   v           v             v             v
-      Logging            Metrics        Nacos         Native       Forward
-    Middleware          Middleware    Authority     Authority      Authority
+      Logging            Metrics        Nacos         Native       Forward        SQL
+    Middleware          Middleware    Authority     Authority      Authority     Authority
 ```
 
-Queries pass the middleware chain, then the authority chain (first non-`Skip`
-handler wins; all-skip answers `REFUSED`), then the middleware chain again on
-the way out. Details — dependency graph, plugin axes, Nacos integration,
-protocol ports, log events — in [docs/architecture.md](docs/architecture.md).
+Queries pass the middleware chain, then the authority chain (the first `Break`
+wins; a `Continue` is kept only as a fallback, and an all-`Skip` chain answers
+`REFUSED`), then the middleware chain again on the way out. Details — dependency
+graph, plugin axes, Nacos integration, protocol ports, log events — in
+[docs/architecture.md](docs/architecture.md).
 
 ```
 doggy-dns/                    # Binary entrypoint
@@ -39,8 +40,10 @@ doggy-dns/                    # Binary entrypoint
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
     doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
     doggy-dns-nacos/          # Nacos service discovery backend
+    doggy-dns-sql/            # Read-only SQLite zone source, lazy per-zone handler, SQL authority
     doggy-dns-observability/  # OTLP logs/metrics/traces/profiles export
     doggy-dns-control/            # Node-side service control plane (MCP tools + health probes)
+    doggy-dns-testutil/       # Dev-only wire builder, capturing handler and zone mocks
     doggy-dns-xdp/            # Optional XDP kernel fast path (feature = "xdp", Linux only)
   xdp/                        # eBPF program (separate workspace, target bpfel-unknown-none)
 ```
@@ -49,6 +52,12 @@ doggy-dns/                    # Binary entrypoint
 
 - **Service discovery**: Nacos (`<service>.<group>.<namespace>.<zone>.`), OS
   system resolver, and explicit upstream forwarding, chained by config order.
+- **Authoritative SQL zones**: `kind = "sql"` serves zones from a read-only
+  SQLite file (wildcards, CNAME chasing, delegations with glue, negative TTLs),
+  with a bounded per-zone cache, singleflight, serve-stale, and serial-driven
+  invalidation. A zone can be an **overlay** (`zones.authoritative = 0`) that
+  hijacks the names it knows and leaves the rest to later plugins.
+  → [docs/configuration.md](docs/configuration.md#sql-zones)
 - **Protocols**: UDP/TCP on the configured port; DoT (853) and DoH (443,
   `/dns-query`) when `[server.tls]` / `[server.https]` are enabled.
 - **OTLP observability**: logs/metrics/traces on by default, CPU profiles opt-in;
@@ -128,7 +137,8 @@ cargo tarpaulin --config tarpaulin.toml
 - [ ] Kubernetes service discovery (`kube-rs` / `k8s-openapi`)
 - [ ] etcd backend (`etcd-rs`)
 - [ ] Redis backend (`redis-rs`)
-- [ ] Database backend (`sqlx`)
+- [ ] Database backends beyond SQLite (`sqlx`: PostgreSQL/MySQL)
+- [x] SQLite zone source (`sqlx`; `kind = "sql"`, read-only)
 - [ ] Config hot-reload via Nacos config service (watcher implemented, wiring pending)
 - [x] OTLP/gRPC export (HTTP/protobuf is supported today)
 - [x] Multi-target OTLP fan-out (use a Collector/Vector today)

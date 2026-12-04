@@ -86,7 +86,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
     | USERSPACE doggy-dns (cargo feature "xdp")                            |
     |                                                                      |
     |   UDP :port -> middleware chain -> AuthorityChain                    |
-    |                                   (nacos / native / forward)         |
+    |                                   (nacos / native / forward / sql)   |
     |   XdpCacheMiddleware.after_request -> DNS_CACHE.insert               |
     |       NoError entry : min answer TTL                                 |
     |       NXDomain entry: negative_ttl                                   |
@@ -133,6 +133,10 @@ diagram leaves out:
   bits still set.
 - Freshness uses `expires_at` against `bpf_ktime_get_ns`, the same monotonic
   clock userspace timestamps with.
+- **Do not enable the fast path for SQL zones.** Nothing in the SQL path
+  invalidates the kernel map, so a committed zone change can be answered from
+  the XDP cache until the entry's TTL expires; keep `xdp.enabled = false` when a
+  `kind = "sql"` plugin is configured.
 - Queries with a non-zero ARCOUNT (EDNS, TSIG) are passed to userspace before
   the cache lookup: entries carry no OPT, so replaying one would drop a record
   the client asked for. Userspace refuses to store those replies for the same
@@ -140,16 +144,28 @@ diagram leaves out:
 - Queries whose class is not `IN` are also passed to userspace, which answers
   `REFUSED`. This keeps a non-IN entry written by an older build out of the
   replay path even when the pinned map survives the upgrade.
-- Positive replies keep the incoming query's transaction ID and question
-  untouched — the question's case included — and overwrite the cached header
+- Only the standard `QUERY` opcode is replayed. `NOTIFY`, `UPDATE`, `STATUS`
+  and reserved opcodes are passed to userspace, which answers `NOTIMP`; a hit
+  must not bypass that verdict.
+- Cached positive replies keep the incoming query's transaction ID and question
+  untouched (the question's case included) and overwrite the cached header
   words at offsets 2..12. The tail is copied from the cached reply at
   `12 + question_len` through `resp_len` in 16-byte chunks (two `u64` moves)
-  with a length and bounds check per chunk, capped at 512 bytes. A NODATA
-  positive ends exactly at the question, so it has no tail. A cached reply
-  shorter than the live question can only be another name's entry under a hash
-  collision — copying it would leave `QDCOUNT=1` above a truncated question —
-  so it is rejected with a warning and the query is passed, as is any length
-  outside [17, 512].
+  with a length and bounds check per chunk, capped at 512 bytes. A NoError
+  negative without an SOA (native's `NameExists`) ends exactly at the question,
+  so it has no tail; a NODATA that carries the zone SOA is stored and replayed
+  with it. A cached reply shorter than the live question can only be another
+  name's entry under a hash collision — copying it would leave `QDCOUNT=1`
+  above a truncated question — so it is rejected with a warning and the query
+  is passed, as is any length outside [17, 512].
+- A negative hit is rebuilt from the query's own header and question: it keeps
+  the query's RD bit, sets QR and NXDOMAIN (RCODE 3), and emits no authority
+  section. Its flags are rebuilt as QR|RD|RCODE, so AA and RA are 0 on a hit
+  even when the miss was an authoritative NXDOMAIN. Replaying the stored SOA
+  through the positive tail copy is rejected by the verifier on some kernels
+  (the merged scalar bounds cannot be related to the packet pointer), so a
+  negative hit drops the SOA the miss carried. This is a known limitation;
+  userspace still emits it on every miss.
 - Header rewrite swaps the MAC, IP addresses and ports with `u32`/`u16` moves
   (the 6-byte MAC takes one `u32` and one `u16`), fixes IP total length and UDP
   length, and updates the IPv4 checksum incrementally (RFC 1624).
@@ -180,7 +196,8 @@ diagram leaves out:
 - **`XdpCacheMiddleware`** is appended to the middleware chain on success. In
   `after_request` it caches only `NoError` and `NXDomain` responses that carry
   the serialized reply: positive entries expire at the minimum TTL across the
-  answer records, negative entries at `negative_ttl`. Expiry uses
+  answer, authority and additional sections, negative entries at
+  `negative_ttl`. Expiry uses
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
   clock. A cache write failure is logged and the request still succeeds.
 - **Stats**: the program counts `hit` / `negative_hit` / `miss` / `expired` /

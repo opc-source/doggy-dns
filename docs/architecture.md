@@ -4,15 +4,18 @@ Part of [README](../README.md).
 
 ## Crate dependency graph
 
-- `doggy-dns` (binary) -> `doggy-dns-core`, `doggy-dns-plugin`, `doggy-dns-nacos`, `doggy-dns-observability`, `doggy-dns-control`
+- `doggy-dns` (binary) -> `doggy-dns-core`, `doggy-dns-plugin`, `doggy-dns-nacos`, `doggy-dns-sql`, `doggy-dns-observability`, `doggy-dns-control`
 - `doggy-dns-core` -> `doggy-dns-basic`, `doggy-dns-plugin`
 - `doggy-dns-nacos` -> `doggy-dns-basic`, `doggy-dns-plugin`
+- `doggy-dns-sql` -> `doggy-dns-plugin` (SQLite zone source, lazy per-zone cache and
+  `SqlAuthority`, wired into the binary as `kind = "sql"`)
 - `doggy-dns-observability` -> `doggy-dns-basic`, `doggy-dns-plugin`
 - `doggy-dns-control` -> `doggy-dns-basic`
 - `doggy-dns-basic` is the config leaf crate (no internal deps)
 - `doggy-dns-plugin` is the leaf crate (no internal deps)
 - `doggy-dns-testutil` is dev-only (`publish = false`): shared test scaffolding used
-  by test targets and benches; no product crate depends on it
+  by test targets and benches. It depends on `doggy-dns-plugin`, which takes it
+  back as a dev-dependency, so no product build sees the edge
 
 ## Request flow
 
@@ -20,11 +23,16 @@ Part of [README](../README.md).
    `UPDATE`, `STATUS` and reserved opcodes are answered `NOTIMP` before any
    middleware or authority runs, and the response echoes the request's opcode.
 2. **Middleware chain** runs `before_request()` on each middleware in order. If any returns `ShortCircuit`, the request is refused immediately.
-3. **Authority chain** iterates handlers sequentially. Only `IN` class queries
-   reach it: CHAOS, HESIOD, ANY and other classes are answered `REFUSED` once
-   the request has been parsed. Each handler returns one of:
+3. **Authority chain** iterates plugin-level handlers sequentially. Each entry is
+   one `AuthorityHandler` -- a whole plugin, which may own several zones (a SQL
+   plugin does, one `LazyZoneHandler` per configured origin). Only `IN` class
+   queries reach it: CHAOS,
+   HESIOD, ANY and other classes are answered `REFUSED` once the request has been
+   parsed, and `AXFR`/`IXFR` are answered `REFUSED` the same way, before any
+   authority is asked, so no handler can turn a transfer into `NODATA` or a
+   partial answer. Each handler returns one of:
    - `Skip` -- does not handle this query, try the next handler
-   - `Break(Ok(records))` -- final answer, return it
+   - `Break(Ok(AuthorityResponse))` -- final answer, return it (see step 5)
    - `Break(Err(e))` -- final failure; the lookup error maps to `NXDOMAIN`
      (`ResponseCode::NXDomain`, or a carried `NoRecordsFound` with that code),
      `NODATA` (`NameExists`, or `NoRecordsFound` with `NoError`), or `SERVFAIL`
@@ -32,20 +40,50 @@ Part of [README](../README.md).
    - `Continue` -- provisional: the first one is kept as a fallback while later
      handlers are tried, and returned only if none breaks. External backends use
      `Continue(SERVFAIL)` for a failed lookup, so native → forward fallback
-     works without turning an outage into `NXDOMAIN`.
+     works without turning an outage into `NXDOMAIN`; a non-authoritative
+     overlay keeps only a backend failure provisional the same way — its
+     negatives are `Skip`, not provisional (covered below).
 4. If all handlers skip and no provisional result exists, the response is
    `REFUSED`: the server is not authoritative for the name and will not claim it
    does not exist. `REFUSED` carries no SOA and is never XDP-cached.
-5. **Response flags and negative caching**: answers from a zone-owning handler
-   (`ZoneType::Primary`) set `AA`, clear `RA`, and carry the zone apex `SOA`
-   in negative responses so downstream resolvers can cache them (RFC 2308).
-   External handlers (forward/native) clear `AA` and set `RA`.
-   `forward` negatives instead carry the upstream's own SOA copy with its TTL
-   (record and RDATA MINIMUM) clamped to the plugin's `max_ttl`, so downstream
-   negative caching runs on our window; an upstream negative without an SOA
-   emits none, and `native`'s negatives stay `Skip` by design. Requests carrying
-   EDNS get an OPT record echoed (version 0, the requestor's payload size and DO
-   bit); an unsupported EDNS version is answered `BADVERS` before resolution.
+5. **Response model, flags and negative caching**: a successful result is an
+   `AuthorityResponse`, and its variant states the `AA`/`RA` pair:
+   - `Answer { answers, additionals }` -- `AA=1`, `RA=0`; both record sets reach
+     the wire, so an `MX` keeps the glue it returned.
+   - `Negative { response_code, soa, .. }` -- `AA=1`, `RA=0`, `NXDOMAIN` or
+     `NODATA`. The SOA is part of the result, fixed when the adapter was built,
+     so a negative costs no second lookup and cannot be assembled from a newer
+     zone serial (RFC 2308). For `nacos` that is the zone apex SOA; for `sql` it
+     is the zone's row, re-read with the metadata.
+   - `Referral { authorities, additionals }` -- `AA=0`, `RA=0`: a delegation is
+     neither an answer nor an authoritative negative, so the `NS` set lands in
+     the authority section and its glue in the additional section.
+   - `Overlay { answers, additionals }` -- `AA=0`, `RA=1`: a non-authoritative
+     zone owner (a `nacos` plugin with `authoritative = false`, or a `sql` zone
+     whose `zones.authoritative` column is `0`) answered a
+     name it knows. Only an overlay's positive answer reaches this variant;
+     referrals stay `Referral`, and an overlay's `NXDOMAIN`/`NODATA`/empty
+     answer is a `Skip`, so a later resolver answers it. A SQL overlay caches
+     those negatives internally (they are correct data) but never answers from
+     them: the entry only marks a fall-through and is shared by concurrent and
+     later lookups, so the source is not re-read until the entry expires or the
+     zone epoch moves. A Nacos overlay has no response cache at all, so every
+     unknown name re-enters the chain. A backend failure is a provisional
+     `Continue(SERVFAIL)`.
+     This is why an overlay implies a resolver after it in the chain.
+   - `External(AuthLookup)` -- `AA=0`, `RA=1`: a native/forward answer, kept in
+     hickory's own shape so a `Resolved` lookup is still read in place.
+
+   The `Err` channel keeps its lookup errors and has no variant to read a class
+   from, so `AuthorityHandler::is_authoritative_for(name)` decides `AA`/`RA` for
+   an error response (its default forwards to the plugin-level
+   `is_authoritative()`). A `forward` negative arrives there as a `NoRecordsFound` error
+   carrying the upstream's own SOA copy, with its TTL (record and RDATA MINIMUM)
+   clamped to the plugin's `max_ttl`, so downstream negative caching runs on our
+   window; an upstream negative without an SOA emits none, and `native`'s
+   negatives stay `Skip` by design. Requests carrying EDNS get an OPT record
+   echoed (version 0, the requestor's payload size and DO bit); an unsupported
+   EDNS version is answered `BADVERS` before resolution.
 6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,
@@ -64,7 +102,20 @@ Part of [README](../README.md).
 | Layer | Trait | Purpose | Implementations |
 |-------|-------|---------|-----------------|
 | Middleware | `Middleware` | Cross-cutting concerns | `LoggingMiddleware`, OTel metrics in `doggy-dns-observability` |
-| Authority | `ZoneHandler` | DNS data sources | `NacosAuthority`, `NativeAuthority`, `ForwardAuthority` |
+| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NacosAuthority`, `NativeAuthority`, `ForwardAuthority`; `SqlAuthority` (its own entry, several zones) |
+
+All three resolver/registry kinds answer through hickory's `ZoneHandler`;
+`ZoneAuthority` is the adapter that turns one into a chain entry and supplies what
+the plugin-level result needs: the apex SOA (and the negative TTL carried alongside
+it) for a zone owner, `AA=0`/`RA=1` for an external resolver.
+`NacosAuthority::into_authority()` is the zone-owning wrapper,
+`ZoneAuthority::external()` the resolver-backed one and `ZoneAuthority::overlay()`
+the non-authoritative zone owner (`authoritative = false`: no SOA, positives and
+referrals break, negatives fall through). `SqlAuthority` implements
+`AuthorityHandler` directly, because one entry serves several zones and the adapter
+is per zone; each `LazyZoneHandler` takes its mode from its own zone's
+`zones.authoritative` column, and the plugin-level default only covers a zone
+whose metadata has not loaded.
 
 **Authority plugins:**
 
@@ -73,6 +124,7 @@ Part of [README](../README.md).
 | `nacos` | Resolves service names from the Nacos client's naming cache. Format: `<service>.<group>.<namespace>.<zone>.` |
 | `native` | Resolves using the OS system resolver (`/etc/resolv.conf`) |
 | `forward` | Resolves using explicit upstream DNS servers. Accepts `IP` or `IP:port` (port defaults to 53) and uses the configured port for both UDP and TCP |
+| `sql` | Serves authoritative zones from a read-only SQLite database; see [SQL zones](#sql-zones) |
 
 Plugins are evaluated in the order defined in the `[[plugins]]` config array. The first handler that returns `Break` wins; a `Continue` is kept as a fallback in case no later handler breaks.
 
@@ -85,6 +137,107 @@ arrives with an SOA is answered with that SOA, TTL-clamped. An upstream
 used only if none does.
 `NativeAuthority` skips `NXDOMAIN`/`NODATA` so a later `forward` can answer, and
 answers `Continue(SERVFAIL)` when the resolver itself fails.
+
+## SQL zones
+
+`doggy-dns-sql` serves authoritative zones from a read-only SQLite database. One
+`kind = "sql"` plugin is one chain entry (`SqlAuthority`) owning every zone it
+lists; each zone is its own `LazyZoneHandler` with its own cache and singleflight
+group, and the plugin-level `cache_size`/`max_cache_bytes`/`max_inflight_lookups`
+are totals divided evenly across them (`LazyZoneConfig::split`, at least one unit
+each). The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
+`0` = overlay) travels in the zone's metadata, so one plugin can hold an
+authoritative zone beside an overlay one. `[[plugins]].authoritative` is only the
+default for a configured zone whose metadata is not loaded (database unavailable
+at startup): authoritative breaks on that `SERVFAIL`, overlay keeps it
+provisional. It also supplies the AA bit of an error outcome, because the `Err`
+channel carries no class; answers follow the per-zone column.
+
+```text
+query ──▶ SqlAuthority::lookup
+          │  longest configured suffix decides the owner (config order is irrelevant)
+          ├─ zone not loaded yet ─────────────────────────────▶ SERVFAIL
+          └─ LazyZoneHandler (one per zone)
+               ├─ at/below a delegation cut (from metadata) ──▶ referral: cached per cut,
+               │                                                  source read on a miss
+               ├─ cache hit, key = NXDOMAIN | NODATA(name,type) | positive(name,type)
+               │     fresh ─▶ answer from the entry
+               │     expired but within max_stale ─▶ refresh it, or serve it stale
+               │                                     when the source cannot answer
+               │     past max_stale ─▶ SERVFAIL
+               └─ miss ─▶ singleflight leader ─▶ SqlZoneSource::lookup
+                                                 (one read transaction)
+                         ─▶ serial must not lag the metadata serial
+                            (a newer read answers); a rollback or a 2^31
+                            difference retries once, then SERVFAIL
+                         ─▶ answer cached under the epoch it was validated against
+```
+
+**What the source answers**, in this order, all from one read transaction that
+also returns the serial the answer was derived from:
+
+1. the name is a delegation cut and the query is `NS` → `Referral` (`AA=0`): the
+   cut's `NS` RRset plus glue for its in-zone targets. Every name at or below the
+   cut is routed here, so the parent never serves its own copy of a child record;
+2. `SOA` at the apex → the record synthesized from the `zones` row (owner = the
+   origin, TTL = the row's `soa_ttl`). That row is the only SOA source, so a
+   stored `SOA` RRset is ignored with a `warn`;
+3. `ANY` → every RRset at the name; at the apex the synthesized `SOA` leads the
+   answer, since the apex always exists;
+4. an in-zone `CNAME` chain is chased to the queried type (at most 8 links; a
+   loop or the ninth link is an error → `SERVFAIL`). A target that exists without
+   the type ends the chain with the CNAMEs alone, and a target outside the zone
+   ends it with the link this zone owns; a `CNAME` query itself answers the link
+   alone, because following it would answer something the client did not ask;
+5. the exact queried type → that RRset plus in-bailiwick additionals for its
+   `MX`/`SRV`/`NS` targets;
+6. the name exists but none of the above applied → `NODATA`;
+7. the name does not exist → wildcard synthesis from the closest encloser
+   (address or CNAME, the latter chased like an exact one); no wildcard →
+   `NXDOMAIN`.
+
+`NXDOMAIN`/`NODATA` carry the zone's SOA, whose TTL is
+`min(negative_cache_ttl_secs, SOA TTL, SOA MINIMUM)` — with the cap unset (the
+default) that is `min(SOA TTL, SOA MINIMUM)` — so the wire TTL and the cache
+entry expire together. Requests for `DS` at a cut are answered `NODATA` from
+metadata without a source read, since the parent owns that name but this phase
+serves no DNSSEC RRsets: a zone containing `DS`, `RRSIG`, `NSEC`, `DNSKEY`,
+`NSEC3` or `NSEC3PARAM` RRsets is refused at load, so the process does not start
+for it, and the refresh task logs and skips it. A signature row committed after
+load makes DNSSEC-type and `ANY` lookups in that zone answer `SERVFAIL` until
+the next poll refuses it.
+
+**Metadata and refresh.** Startup reads each configured zone's row (SOA) and cut
+list, each read bounded by `query_timeout_secs`; a **missing** zone row is a
+configuration error and aborts startup, while an **unreadable** database is not: the zones stay configured but unloaded, answer
+`SERVFAIL`, and are installed by the refresh task once the database answers (the
+same task installs a zone whose row appears later). The refresh task polls
+`PRAGMA data_version` on one dedicated connection — the counter is per connection,
+so a new connection refreshes unconditionally on its first round — and re-reads
+every zone's metadata in **one** transaction when the counter moves, so one round
+sees one database snapshot. A round that fails (error or `query_timeout_secs`
+timeout) does not consume the version and is retried on the next poll over a fresh
+connection.
+
+A serial that moved **up** (RFC 1982) advances that zone's epoch and clears its
+cache, so no entry outlives the data it was derived from; the metadata carries the
+zone's mode too, so a serial bump that flips `zones.authoritative` takes effect on
+the next lookup. An unchanged serial
+changes nothing. A serial that went **backwards**, or differs by exactly 2^31
+(where RFC 1982 leaves the comparison undefined), is refused with a `warn` and the
+old metadata stays — the write contract in
+[configuration.md](configuration.md#sql-zones). A zone whose row disappears has
+its handler removed, so it answers `SERVFAIL` rather than serving a decommissioned
+zone. One lookup is bounded at 128 RRsets per name, 1024 records per RRset, 4096
+records for an `ANY` and 32 additional targets; names are stored lowercase and
+dot-terminated, which the schema enforces.
+
+**Caches and the fast path.** `flush_cache` purges these per-zone caches like the
+resolver caches (`SqlAuthority` implements `CachePurge`). The XDP cache has no
+invalidation hook for a committed change, so keep the fast path off for
+SQL-served zones; the in-process refresh strategy re-resolves through the same
+chain, so it repopulates them. Answer rotation applies as it does to every other
+authority.
 
 ## Nacos integration
 

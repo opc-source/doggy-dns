@@ -52,7 +52,8 @@ doggy-dns (binary)
   │     └── doggy-dns-basic
   ├── doggy-dns-basic           (TOML config types, load & validate, wall-clock helpers — serde/toml/anyhow only)
   ├── doggy-dns-plugin          (traits, authority chain, built-in authorities — leaf crate)
-  ├── doggy-dns-testutil        (dev-only: wire builder, capturing response handler, zone mocks; publish = false, no crate depends on it in a product build)
+  ├── doggy-dns-testutil        (dev-only: wire builder, capturing response handler, zone mocks; publish = false, depends on doggy-dns-plugin, which takes it back as a dev-dependency — no product build sees the edge)
+  ├── doggy-dns-sql             (SQLite zone source: read-only `SqlZoneSource`, per-zone `LazyZoneHandler` + cache, `SqlAuthority`; wired into the binary as `kind = "sql"`, one entry per plugin however many zones it lists; deps: `doggy-dns-plugin`)
   └── doggy-dns-xdp (optional, feature = "xdp")
         ├── doggy-dns-basic
         ├── doggy-dns-plugin
@@ -75,11 +76,55 @@ unsupported EDNS version is answered `BADVERS` before resolution. Because cache
 entries carry no OPT, queries with any additional section (EDNS, TSIG) bypass
 the XDP cache. Only `IN` class data is served: CHAOS, HESIOD, ANY and other
 classes are answered `REFUSED` before the authority chain, and non-IN queries
-bypass the XDP cache.
+bypass the XDP cache. `AXFR` and `IXFR` are answered `REFUSED` at the same point —
+after the middleware chain and the class check, before the authority chain — so
+no authority can answer a transfer with `NODATA` or a partial zone.
+The eBPF fast path applies the same gates before it replays: QR=0, QDCOUNT=1,
+ARCOUNT=0, opcode `QUERY` and class `IN`. A positive hit copies the stored reply
+verbatim; a negative hit is rebuilt from the query's header and question and
+does not replay the stored authority SOA (verifier constraint, documented in
+`docs/xdp.md`).
 
-**AuthorityChain** iterates `Vec<(String, Arc<dyn ZoneHandler>)>` in order. Each handler returns `Skip` (try next), `Continue` (provisional), or `Break` (final, stop). The first `Break` wins; if none breaks, the first `Continue` is the fallback; an all-`Skip` chain answers `REFUSED`. Negatives answered by a handler carry an SOA: the zone apex for an authoritative handler, the upstream's clamped copy (≤ `max_ttl`) for `forward` when upstream carries one; `native`'s `Skip` drops its negatives, and with no provisional result the chain answers `REFUSED` with no SOA, by design. Authorities use `Break` for definitive answers — including authoritative NXDOMAIN/NODATA and a forwarder's upstream verdict. Only a failed external backend returns `Continue(SERVFAIL)`, so `native` can fall back to `forward` while an outage still answers `SERVFAIL` when nothing else does. Returns a `ResolveResult` with `outcome` + `handler_name`; the handler maps outcomes to `NoError`, `NXDomain`, `Refused`, or `ServFail`.
+**AuthorityChain** iterates `Vec<(String, Arc<dyn AuthorityHandler>)>` in order; an entry is a whole plugin (possibly several zones: a `sql` plugin owns one `LazyZoneHandler` per configured origin), not a zone. Each handler returns `Skip` (try next), `Continue` (provisional), or `Break` (final, stop). The first `Break` wins; if none breaks, the first `Continue` is the fallback; an all-`Skip` chain answers `REFUSED`. A successful result is a `doggy_dns_plugin::response::AuthorityResponse`, whose variant carries the AA/RA pair: `Answer` (`AA=1`, `RA=0`, answers plus additionals), `Negative` (`AA=1`, `RA=0`, a `response_code` plus the SOA fixed when the adapter was built, so the chain never looks an SOA up a second time), `Referral` (`AA=0`, `RA=0`, `NS` in the authority section and glue in the additional one), `Overlay` (`AA=0`, `RA=1`, a non-authoritative zone owner's positive answer) and `External` (`AA=0`, `RA=1`, a native/forward `AuthLookup` kept in hickory's shape). Failures stay on `LookupControlFlow`'s `Err` channel, which has no variant to read a class from, so `AuthorityHandler::is_authoritative_for(name)` decides AA/RA there (its default forwards to the plugin-level `is_authoritative()`, and a handler that owns zones with different modes overrides it). Negatives: `nacos` answers `NXDOMAIN`/`NODATA` as `Negative` with its apex SOA; `forward`'s upstream negative arrives as a `NoRecordsFound` error carrying the upstream's copy (when upstream sends one), clamped (≤ `max_ttl`); `native`'s `Skip` drops its negatives, and with no provisional result the chain answers `REFUSED` with no SOA, by design. Authorities use `Break` for definitive answers — including authoritative NXDOMAIN/NODATA and a forwarder's upstream verdict. Only a failed external backend, or an **overlay** (below), returns `Continue(SERVFAIL)`, so `native` can fall back to `forward` while an outage still answers `SERVFAIL` when nothing else does. Returns a `ResolveResult` with `outcome` + `handler_name`; the handler maps outcomes to `NoError`, `NXDomain`, `Refused`, or `ServFail`.
+
+**Overlay mode.** A zone-owning plugin (`nacos`, `sql`) is authoritative unless it is configured as an overlay. For `nacos` that is `[[plugins]].authoritative = false`; for `sql` the mode is **per zone**, the `zones.authoritative` column (`0` = overlay, default `1`), and the plugin-level flag is only the default for a configured zone whose metadata has not loaded. An overlay answers the names it knows and leaves the rest to the plugins after it: a positive (or a SQL referral) still `Break`s, but `NXDOMAIN`/`NODATA`/empty answers `Skip`, and a backend failure is `Continue(SERVFAIL)` rather than a verdict. Its positives are `AA=0`/`RA=1` (`AuthorityResponse::Overlay`), and it never answers from the negative cache. A Nacos overlay keeps no response cache, so every unknown name re-enters the chain; a SQL overlay caches the negative only as a fall-through marker shared by concurrent and later lookups (the source is not re-read until the entry expires or the epoch moves), and every unknown name still goes through the rest of the chain. An overlay therefore implies a resolver (`forward`/`native`) after it — with none, an unknown name ends the chain as `REFUSED`. `native`/`forward` reject `authoritative = false` in validation. A zone's mode travels in its metadata, so flipping the column takes effect with the next serial bump like any other zone change.
 
 **Middleware** trait (`plugin.rs`): `before_request()` returns `Continue` or `ShortCircuit`; `after_request()` receives elapsed time plus the final outcome (response code, authority, answer count).
+
+**SQL zones** (`kind = "sql"`, `doggy-dns-sql`) answer through a read-only SQLite
+database and take no `ZoneAuthority` adapter: `SqlAuthority` is its own chain entry.
+It dispatches on the longest *configured* suffix (config order is irrelevant) to a
+per-zone `LazyZoneHandler` — its own bounded cache plus singleflight, with
+`cache_size`/`max_cache_bytes`/`max_inflight_lookups` treated as plugin totals and
+`LazyZoneConfig::split` across the zones — and a configured zone whose metadata is
+not loaded answers `SERVFAIL` rather than `NXDOMAIN` (as a `Continue`, not a
+`Break`, when the plugin-level default is overlay). Each zone's mode is its own
+`zones.authoritative` column, read with the metadata, so one plugin can hold an
+authoritative zone beside an overlay one; the plugin-level `authoritative` only
+covers a configured zone whose metadata is not loaded. A cache miss reads
+`SqlZoneSource` under `query_timeout_secs`, one read transaction per lookup; a
+read carrying a serial **newer** than the cached metadata is accepted (the writer
+committed before the poll, and the next poll's epoch bump clears what it cached),
+while a rollback or an exact 2^31 difference is retried once and then answers
+`SERVFAIL`. Startup reads **metadata only** (the `zones` row's SOA plus the
+`is_cut` names): a configured zone with no `zones` row aborts startup, an
+unreadable database does not — the zones stay configured but unloaded and
+`spawn_refresh` installs them once the database answers. That task polls
+`PRAGMA data_version` on one dedicated connection (per-connection counter, so a new
+connection refreshes once unconditionally) and re-reads every zone's metadata in a
+single transaction when it moves; a failed or timed-out round does not consume the
+version and is retried on the next poll. A serial that moved up (RFC 1982)
+advances the zone's epoch and clears its cache; the metadata carries the zone's
+mode too, so a serial bump that flips `zones.authoritative` changes the
+classification on the next lookup; a rollback, or a difference of
+exactly 2^31, keeps the old metadata with a `warn`. A zone whose `zones` row
+disappears has its handler removed, so it answers `SERVFAIL` instead of serving
+a decommissioned zone. The source bounds one lookup at 128 RRsets per name,
+1024 records per RRset, 4096 records for an `ANY` and 32 additional targets
+(glue beyond the cap is dropped), rejects non-canonical (mixed-case or
+dot-less) names in the schema, and re-checks for DNSSEC rows on DNSSEC/`ANY`
+lookups so a signature committed after load fails closed. The XDP cache is not
+invalidated by a commit, so do not enable the fast path for SQL zones.
 
 ### Authority Plugin Types
 
@@ -88,8 +133,9 @@ bypass the XDP cache.
 | `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<group>.<ns>.<zone>` from the Nacos client's naming cache; apex SOA/NS come from config |
 | `native` | `NativeAuthority` | doggy-dns-plugin | Forwards to OS system resolver (/etc/resolv.conf) |
 | `forward` | `ForwardAuthority` | doggy-dns-plugin | Forwards to explicit upstream servers (e.g., 8.8.8.8) |
+| `sql` | `SqlAuthority` | doggy-dns-sql | Serves authoritative zones from a read-only SQLite database; SOA/NS are rows, and one entry owns every listed zone |
 
-All implement hickory's `ZoneHandler` trait. Plugins are evaluated in `[[plugins]]` config order; the first `Break` wins, while a `Continue` is kept only as a fallback.
+The first three implement hickory's `ZoneHandler` and reach the chain through the `ZoneAuthority` adapter: `NacosAuthority::into_authority()` wraps a zone owner with its apex SOA (the SOA every `Negative` carries), `ZoneAuthority::external()` wraps the two resolvers as `AA=0`/`RA=1` authorities and `ZoneAuthority::overlay()` wraps a non-authoritative zone owner (`authoritative = false`: no SOA; positives and referrals break, negatives skip, a failure is provisional). `SqlAuthority` implements `AuthorityHandler` directly (the adapter is per zone, and it serves several), and carries each zone's SOA row in its metadata, so its `Negative` is just as fixed; each `LazyZoneHandler` reads its mode from the zone metadata (`zones.authoritative`) and applies the same overlay rules, while `SqlAuthority`'s own `is_authoritative()` is the plugin-level default: it decides an unloaded zone's `SERVFAIL`, and `is_authoritative_for(name)` reports the owning zone's mode for the AA bit of an error outcome (the `Err` channel carries no class), so both answers and error classes follow the DB column whenever the zone is loaded. Plugins are evaluated in `[[plugins]]` config order; the first `Break` wins, while a `Continue` is kept only as a fallback.
 
 ### Nacos Integration Flow
 
@@ -198,7 +244,8 @@ when a query reads the list; the authority never lowercases or re-parses per que
 the handler receives a `LowerName`. Only `A`/`AAAA` record types are served, filtered
 by query type. The authority owns its whole zone: unknown services return
 authoritative `NXDOMAIN` and missing families/types return `NODATA` instead of falling
-through to later plugins.
+through to later plugins. With `authoritative = false` it is an overlay instead:
+those negatives `Skip` so a later resolver answers them.
 
 ### Answer Rotation
 
@@ -216,27 +263,36 @@ final name, so an adjacent same-type run of another owner only appears in
 non-compliant upstream data. An answer whose last record is not an address — a
 trailing `RRSIG` in a signed response, for example — does not rotate at all.
 A tail shorter than two records does not rotate and does not advance the cursor.
-The cursor is shared by every name and query type. Rotation is applied in
-`DoggyDnsHandler` right after `answer_records`, before the response and the XDP
-cache payload are built, so all three authorities share one behaviour and
-negative answers are untouched. Rotation returns the tail's start and an offset
-into it, and the emit path replays that as three borrowed slices, so it moves and
-clones nothing — an `AuthLookup::Resolved` answer (native/forward) is read in
-place. `doggy-dns-nacos`'s `alloc_guard_test` budgets one `authority.lookup`
-call, which runs upstream of rotation and so cannot move. Every non-rotation
-handler test builds its handler with
+The cursor is shared by every name and query type. Rotation is applied at the
+top of `DoggyDnsHandler`'s `emit`, on the borrowed answer slice, before the
+response and the XDP cache payload are built, so all three authorities share one
+behaviour and negative answers are untouched. Rotation returns the tail's start
+and an offset into it, and the emit path replays that as three borrowed slices,
+so it moves and clones nothing — an `AuthLookup::Resolved` answer
+(native/forward) is read in place. One copy still sits upstream of it: the
+adapter materializes each non-empty authoritative section into its
+`Arc<[Record]>` (`AuthorityResponse::Answer`), so an authoritative positive
+answer pays one allocation and a record copy per non-empty section before
+rotation sees it (spec §5.2 mandates the `Arc<[Record]>`).
+`doggy-dns-nacos`'s `alloc_guard_test` budgets one `authority.lookup` call,
+which runs upstream of rotation and so cannot move; it pins both shapes of that
+call — the plugin's own `ZoneHandler::lookup` and the `into_authority()`
+adapter's `AuthorityHandler::lookup` (two allocations higher on a hit — the
+materialization plus the outer boxed future — and one higher on a miss — the
+boxed future).
+Every non-rotation handler test builds its handler with
 `AnswerRotation::new(false)`, so order-sensitive assertions — including the
 `wire_golden_test` bytes — stay pinned to the authority's own order; if a
 rotation change moves those bytes, it changed the response, not the expectation.
 The rotation itself is proven by tests that share one handler across several
-queries and assert the whole answer sequence: on (the `nacos` move path, the
-record-set clone path, and the borrowed `AuthLookup::Resolved` path), off,
-reaching the XDP cache payload rather than only the sent response (including a
-tail that starts after a `CNAME`), a `CNAME` staying first while only its target
-addresses rotate, a mixed `A`/`AAAA` tail rotating as one, a non-address tail
-that neither rotates nor advances the cursor, and `MX` order left alone. With
-XDP enabled a cache hit replays the order captured when the entry was written
-until its TTL expires (rotation then only spreads misses).
+queries and assert the whole answer sequence: on (the adapter's materialization
+path, the record-set clone path, and the borrowed `AuthLookup::Resolved` path),
+off, reaching the XDP cache payload rather than only the sent response
+(including a tail that starts after a `CNAME`), a `CNAME` staying first while
+only its target addresses rotate, a mixed `A`/`AAAA` tail rotating as one, a
+non-address tail that neither rotates nor advances the cursor, and `MX` order
+left alone. With XDP enabled a cache hit replays the order captured when the
+entry was written until its TTL expires (rotation then only spreads misses).
 
 ### Server (`core/server.rs`)
 
@@ -269,14 +325,32 @@ An instance list is replaced wholesale, never mutated in place (the Nacos client
 
 ## Configuration
 
-TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` (`doggy_dns_basic`): `DoggyDnsConfig`, `ServerConfig`, `PluginConfig` (flat — fields per kind), `PluginKind` enum (`Nacos`, `Native`, `Forward`). `doggy-dns-core` re-exports the module as `config`.
+TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` (`doggy_dns_basic`): `DoggyDnsConfig`, `ServerConfig`, `PluginConfig` (flat — fields per kind, plus `authoritative` defaulting to `true`), `PluginKind` enum (`Nacos`, `Native`, `Forward`, `Sql`). `doggy-dns-core` re-exports the module as `config`.
 
-`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
+`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; `authoritative = false` only on a plugin that owns a DNS zone, so `native`/`forward` reject it; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port; SQL `database_url` present, non-empty unique `zones` with valid names, no Nacos-only field and the SQL limits above zero when given — the URL is parsed when the plugin is built), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
 
 ## Test Conventions
 
 - Integration tests in `tests/` and `crates/*/tests/` (not inline `#[cfg(test)]` modules)
 - Forward/native tests make real network calls
 - Nacos tests use a fake catalog or a DashMap as the catalog (no Nacos server needed)
+- SQL tests build a temp SQLite file from `crates/doggy-dns-sql/schema.sql` per test; the multi-zone scale test is `#[ignore]`d and reads a generated fixture instead of a committed one:
+  ```bash
+  python3 scripts/generate_sql_zone_fixture.py          # target/sql-fixture/ (gitignored)
+  python3 scripts/test_generate_sql_zone_fixture.py --zones 2 --names 50   # manifest check
+  DOGGY_SQL_FIXTURE=$PWD/target/sql-fixture/zones.db \
+      cargo test -p doggy-dns-sql --test sql_authority_test -- --ignored
+  ```
+  the path has to be absolute: a test binary runs with its own package directory
+  as the working directory, so `target/...` would resolve inside the crate
+- The SQL e2e load test starts the release binary against that fixture and
+  drives dnsperf for a fixed duration:
+  `python3 scripts/sql_e2e_load.py --duration 30 --workers 4` (manual; its own
+  unit tests run in CI via `scripts/test_sql_e2e_load.py`). It samples existing
+  names plus the fixture's NXDOMAIN candidates from authoritative zones and
+  fails on an unexpected RCODE, an NXDOMAIN share that misses the sampled
+  share, lost queries, or server-reported source failures and in-flight
+  rejections. `--xdp` enables the fast path on `lo` (root + `--features xdp`
+  build) and requires `/readyz` to report `xdp.attached`.
 - Benchmarks in `crates/*/benches/` using criterion 0.8, parameterized over worker_threads 1..4
 - Benchmark output starts with "running 0 tests" (from default harness) — this is normal, criterion results follow

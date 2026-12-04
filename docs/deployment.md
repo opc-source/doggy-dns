@@ -36,7 +36,7 @@ The runtime base is glibc Debian rather than a musl or distroless image because
                           │                                │  hit: replay reply,
                           ▼                                │  redirect, no copy
                     authority chain                        ▼
-                    (nacos/native/forward)           miss: map → :53 socket
+                    (nacos/native/forward/sql)       miss: map → :53 socket
                           ▼                                      │
                       response                                   ▼
                                                           doggy-dns (root)

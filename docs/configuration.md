@@ -75,8 +75,28 @@ dns_zone = "nacos.local"
 # apex NS queries at NODATA.
 nameservers = ["ns1.example.com.", "ns2.example.com."]
 ttl = 6
+#authoritative = true   # default true. false makes this an overlay: see
+#                       # "Non-authoritative overlay zones" below.
 # Omit service_pattern for the built-in bare-application-name rule. Setting it to
 # "[A-Za-z0-9_-]+" selects the same names but takes the regex path.
+
+# Optional: zones read from SQLite. See "SQL zones" below.
+#[[plugins]]
+#kind = "sql"
+#enabled = false
+#database_url = "sqlite:///var/lib/doggy-dns/zones.db"
+#zones = ["example.com.", "internal.example.com."]
+#authoritative = true                 # plugin-level default, used only while a zone's metadata is unloaded;
+#                                     # the per-zone zones.authoritative column decides once it loads (see below)
+#metadata_refresh_interval_secs = 5   # default 5
+#query_timeout_secs = 3               # default 3
+#max_connections = 4                  # default 4
+#max_inflight_lookups = 256           # default 256
+#cache_size = 65536                   # default 4096, split across the plugin's zones
+#max_cache_bytes = 268435456          # default 256 MiB
+#max_stale_secs = 3600                # default 3600
+#min_cache_ttl_secs = 0               # default 0
+#negative_cache_ttl_secs = 300        # unset by default: no cap beyond the SOA's own
 
 [[plugins]]
 kind = "native"
@@ -194,12 +214,153 @@ Only a trailing run of address records rotates: an answer whose last record is
 something else — a trailing `RRSIG`, for example — is left in the authority's
 order.
 
-Rotation happens in the handler, so `nacos`, `native` and `forward` all get it,
-and it never touches a single-record answer, a `NODATA`, an `NXDOMAIN` or the
+Rotation happens in the handler, so `nacos`, `native`, `forward` and `sql` all get
+it, and it never touches a single-record answer, a `NODATA`, an `NXDOMAIN` or the
 apex `SOA`. With the XDP fast path enabled the kernel answers a cache hit
 without consulting userspace again, so a hit replays the order that was captured
 when the entry was written until its TTL expires; startup logs one `warn` when
 both settings are on. See [xdp.md](xdp.md#limitations--notes).
+
+## SQL zones
+
+`kind = "sql"` serves zones whose data lives in a SQLite database:
+the `zones` row carries the SOA and the zone's mode (`authoritative`, `0`/`1`,
+default `1`), `names` holds each name and its delegation flag,
+`rrsets`/`records` hold the RDATA as hickory wire blobs (schema:
+`crates/doggy-dns-sql/schema.sql`). The plugin owns the zones it lists, and each
+zone carries its own mode: an authoritative zone answers an unknown name inside
+it with `NXDOMAIN` instead of falling through to `native`/`forward`, while a zone
+whose row has `authoritative = 0` is an overlay and a negative falls through
+(see "Non-authoritative overlay zones"). Routing inside the plugin is by the
+longest configured suffix, so the order of the `[[plugins]]` entry's `zones`
+does not matter.
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `database_url` | required | SQLite URL (`sqlite:` or `sqlite://`) or a plain file path. Any other `scheme://` is rejected when the config is parsed — sqlx would otherwise treat the DSN as a filename and leave every zone unloaded. Opened read-only |
+| `zones` | required | Origins this plugin serves. Non-empty, unique; **every** listed zone must have a `zones` row at startup |
+| `authoritative` | `true` | Plugin-level default, used only for a configured zone whose metadata is not loaded (database unavailable at startup). Once loaded, each zone's own `zones.authoritative` column decides; see "Non-authoritative overlay zones" |
+| `metadata_refresh_interval_secs` | 5 | How often `PRAGMA data_version` is polled; a moved counter re-reads every zone's SOA and cut list |
+| `query_timeout_secs` | 3 | Bound on one source read, including the retry after a serial change |
+| `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for `PRAGMA data_version` |
+| `max_inflight_lookups` | 256 | Plugin total; split evenly across the plugin's zones (at least one each). This bounds queued lookups; the connection pool is the real database concurrency limit |
+| `cache_size` | 4096 | Entries, plugin total, split across zones. The default comes from the resolver field, so a multi-zone plugin should set it |
+| `max_cache_bytes` | 268435456 | Bytes, plugin total, split across zones |
+| `max_stale_secs` | 3600 | How long an expired entry may still be served when the database cannot answer; past it the query is `SERVFAIL` |
+| `min_cache_ttl_secs` | 0 | Floor on a positive entry's lifetime |
+| `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
+
+`nameservers`, `dns_zone`, `server_addr`, `namespace`, `group` and
+`service_pattern` are Nacos fields: validation rejects them on a SQL plugin,
+because the apex `NS`/`SOA` are database rows, not config.
+
+**Read-only access.** The service opens the database with SQLite's read-only flag
+itself, so `?mode=ro` in the URL is redundant and `?mode=rwc` will not make it
+write. Point `database_url` at a file the service account may only read, and give
+the writer its own account: the process never needs write permission on the
+database. A write attempted on the service's connection is rejected by SQLite
+(covered by `crates/doggy-dns-sql/tests/sqlite_contract_test.rs`).
+
+If the zone database is in WAL mode, SQLite reads it through the `-wal` and
+`-shm` companion files the *writer* keeps beside the database. A read-only
+reader still has to **write** to the `-shm` file (it holds the read-mark
+bookkeeping SQLite needs to see a consistent snapshot), so the service account
+needs write permission on the `-shm` file itself, not just read access to it;
+the database and `-wal` stay read-only. Checkpointing the WAL fully before a
+restart, or a rollback-journal database, avoids the shared-memory file
+altogether and leaves the reader with plain read access.
+
+**Provisioning and backup.** The service never creates or migrates the schema:
+apply `crates/doggy-dns-sql/schema.sql` with the writer's tooling before starting
+it, and apply later changes there too. Back the file up with SQLite's backup API,
+or checkpoint the WAL first (`PRAGMA wal_checkpoint(TRUNCATE)`); a copy of
+`zones.db` alone can miss committed pages still in `-wal`.
+
+**The writer's contract.** A committed change reaches queries only after the
+next metadata poll, and only when the zone's serial moved up:
+
+- *Bump the serial on every change.* The refresh task polls `PRAGMA data_version`,
+  which moves on any commit, then re-reads every zone's SOA and cut list. A serial
+  that went **up** advances that zone's epoch and clears its cache, so the next
+  query reads the new rows. An unchanged serial changes nothing; a serial that went
+  **backwards** — or differs by exactly 2^31, where RFC 1982 leaves the comparison
+  undefined — is refused with a `warn` and the previous metadata stays, so bump
+  forward, never reset. A mode flip (`zones.authoritative` `1` → `0` or back) is a
+  zone change like any other: bump the serial with it, or the refresh keeps the old
+  metadata and the zone keeps its old mode.
+- *Keep one increment below 2^31.* Serials are compared with RFC 1982 serial
+  arithmetic, which only orders values less than 2^31 apart; the schema's `CHECK`
+  bounds a single stored value to `0..=4294967295`.
+- *Write no DNSSEC RRsets.* This phase serves unsigned zones only: a zone
+  holding `DS`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3` or `NSEC3PARAM` rows is
+  refused at load — startup fails for it, and the refresh task logs and skips it.
+  A signature row committed while the process runs makes every DNSSEC-type and
+  `ANY` lookup in that zone answer `SERVFAIL` until the next poll refuses it.
+- *Store canonical names.* `zones.name`, `names.name` and `rrsets.name` must be
+  lowercase and dot-terminated; the schema's `CHECK` rejects anything else.
+  Lookups bind `LowerName`, so a mixed-case row could never match — and a
+  mixed-case cut would fail the referral contract on every query.
+- *Stay inside the per-lookup caps.* One lookup reads at most 128 RRsets per
+  name, 1024 records per RRset and 4096 records for an `ANY`; past that the query
+  answers `SERVFAIL`. Glue is attached for at most 32 additional targets, and the
+  rest are dropped.
+
+`metadata_refresh_interval_secs` is the upper bound on how long a committed
+write takes to matter for a **new** name; answers already cached keep serving
+until their TTL, and a poll that sees a moved `data_version` but an unchanged
+serial changes nothing. A lookup whose read carries a serial **newer** than the
+cached metadata answers, so a commit does not open a `SERVFAIL` window between
+writes; a read that carries a **rollback** (or a 2^31 difference) answers
+`SERVFAIL` until the writer moves the serial forward. `flush_cache` purges these
+per-zone caches like the resolver ones.
+
+**Startup.** A listed zone with no `zones` row aborts startup: the config claims a
+zone the database does not hold. An unreadable database does not: the zones start
+configured but unloaded, every query inside them answers `SERVFAIL` (never
+`NXDOMAIN`) — as a provisional `Continue` when the plugin-level `authoritative` is
+`false`, so a later resolver can answer — and the refresh task installs them as
+soon as the database answers.
+
+**Keep XDP off for these zones.** Nothing in the SQL path invalidates the kernel
+cache, so a committed change can be answered from the XDP map until its TTL
+expires. `[server] rotate_answers` does apply (see "Answer rotation").
+
+**Not served.** DNSSEC records are not synthesized or validated, and `AXFR`/`IXFR`
+are answered `REFUSED` for every plugin (see "Validation" and
+[architecture.md](architecture.md#sql-zones)).
+
+## Non-authoritative overlay zones
+
+Zone-owning plugins (`nacos`, `sql`) are authoritative by default. An **overlay**
+— `authoritative = false` on `nacos`, `zones.authoritative = 0` on a `sql` zone —
+answers the names it knows and leaves everything else to the plugins listed after
+it. For `sql` the switch is **per zone**, so one plugin can hold an authoritative
+zone beside an overlay one; the plugin-level `authoritative` is only the default
+for a configured zone whose metadata is not loaded yet. Nacos keeps the
+plugin-level flag because one plugin serves one zone.
+
+| Result | Authoritative (default) | Overlay |
+|--------|-------------------------|-----------------------------------|
+| Positive answer | `AA=1`, `RA=0`, `Break` | `AA=0`, `RA=1`, `Break` |
+| Referral (SQL delegation) | `AA=0`, `RA=0`, `Break` | `AA=0`, `RA=0`, `Break` |
+| `NXDOMAIN` / `NODATA` / empty | `AA=1`, `RA=0`, `Break` | `Skip` — the next plugin answers |
+| Backend failure | `Break(SERVFAIL)` | `Continue(SERVFAIL)` — a later resolver may answer; if none does, `SERVFAIL` |
+
+Because an overlay breaks on positives but skips on negatives, it **requires a
+resolver behind it** — normally a `forward` (or `native`) plugin listed after
+it. Without one, an unknown name inside the overlay's zone reaches the end of
+the chain and is answered `REFUSED`, not `NXDOMAIN`. An overlay response is
+`AA=0`/`RA=1` on the wire, so a client sees a recursive answer, and the overlay
+never answers from its negative cache. A Nacos overlay keeps no response cache,
+so every unknown name re-enters the chain. A SQL overlay caches the negative as
+correct data, but the entry only marks a fall-through: concurrent and later
+lookups share it, so the source is not re-read until the entry expires or the
+zone epoch moves. Every query for an unknown name still goes through the rest
+of the chain.
+
+`authoritative = false` is rejected on `native` and `forward`, which own no DNS
+zone (validation error: "only valid for a plugin that owns a DNS zone").
+`nacos` and `sql` accept both values.
 
 ## Nacos subscription
 
@@ -327,8 +488,13 @@ present, Nacos `server_addr`/`namespace`/`group`/`dns_zone` present with a
 syntactically valid and unique zone, optional `nameservers` syntactically valid,
 unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
 regex syntax is judged when the plugin is built, which aborts startup before any
-Nacos connection), `min_ttl <= max_ttl` for native/forward, and forward
-`upstream` entries parse as IP or IP:port; observability signal
+Nacos connection), `authoritative = false` only on a plugin that owns a DNS zone
+(nacos/sql), `min_ttl <= max_ttl` for native/forward, forward
+`upstream` entries parse as IP or IP:port, SQL `database_url` present with a
+non-empty unique `zones` list (each a valid name) and no Nacos-only field,
+`cache_size > 0`, and every other SQL limit above zero when given
+(`min_cache_ttl_secs` defaults to 0 and is allowed; the URL itself is parsed
+when the plugin is built); observability signal
 ranges, profile duration/frequency, log level and endpoint format;
 `xdp.cache_size > 0`, `xdp.negative_ttl > 0` and `xdp.attach_mode` is `auto` or
 `manual` when the fast path is enabled; `control.listen_addr` is a valid IP
@@ -347,14 +513,17 @@ resets the log filter of every enabled output (see
 [observability.md](observability.md#runtime-log-level)). `flush_cache` purges
 the DNS response caches: pass `names` (optionally `record_types`, default
 `A/AAAA`, case-sensitive) or `all = true`. `strategy = "clear"` (default)
-removes entries resolver-first then XDP; `strategy = "refresh"` (requires
+removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
 `names`) re-resolves each (name, type) in process to overwrite the entries.
-Nacos' naming cache is not a response cache and is not touched. The Bearer
+Both reach a `sql` plugin's per-zone caches as well as the `native`/`forward`
+resolver caches. Nacos' naming cache is not a response cache and is not touched. The Bearer
 token guards this endpoint only. `healthz` is a
 trivial liveness probe and `readyz` reports live runtime signals (per-zone Nacos
-subscribed-name count, XDP attach state); both are plain GET, never require auth
-and always answer 200 — `readyz` is a report, not a verdict, so deciding what
-counts as "not ready" stays with the operator or doggy-dns-console. Full
+subscribed-name count, each `sql` plugin's per-zone stats — origin, serial,
+epoch, cache size and counters — and the XDP attach state); both are plain GET,
+never require auth and always answer 200 — `readyz` is a report, not a verdict,
+so deciding what counts as "not ready" stays with the operator or
+doggy-dns-console. Full
 contract: [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md).
 
 A restart overlaps its predecessor on the DNS port, because every DNS socket
