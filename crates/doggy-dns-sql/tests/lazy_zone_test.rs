@@ -90,7 +90,6 @@ impl ZoneSource for FakeSource {
         _origin: &LowerName,
         name: &LowerName,
         record_type: RecordType,
-        _options: LookupOptions,
     ) -> anyhow::Result<LookupResult> {
         // Counted before the failure check: a failed attempt is still an attempt.
         self.lookups.fetch_add(1, Ordering::Relaxed);
@@ -125,7 +124,6 @@ impl ZoneSource for FailingSource {
         _origin: &LowerName,
         _name: &LowerName,
         _record_type: RecordType,
-        _options: LookupOptions,
     ) -> anyhow::Result<LookupResult> {
         anyhow::bail!("unavailable")
     }
@@ -446,14 +444,17 @@ async fn ttl_zero_uses_the_min_cache_ttl() {
 async fn the_entry_cap_evicts_the_least_recently_used() {
     let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
     let config = LazyZoneConfig {
-        cache_size: 1,
+        cache_size: 2,
         ..LazyZoneConfig::default()
     };
     let handler = handler_with(source.clone(), metadata("example.com.", 1, &[]), config);
     lookup(&handler, "a.example.com.", RecordType::A).await;
     lookup(&handler, "b.example.com.", RecordType::A).await;
     lookup(&handler, "a.example.com.", RecordType::A).await;
-    assert_eq!(source.lookups(), 3, "a was evicted when b was inserted");
+    lookup(&handler, "c.example.com.", RecordType::A).await;
+    // LRU keeps `a` (touched second) and evicts `b`; FIFO would have evicted `a`.
+    lookup(&handler, "a.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 3, "a was not evicted when c arrived");
 }
 
 #[tokio::test]
@@ -808,6 +809,11 @@ async fn the_inflight_limit_refuses_a_second_miss() {
         lookup(&handler, "other.example.com.", RecordType::A).await,
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     ));
+    assert_eq!(
+        handler.stats().rejected_inflight,
+        1,
+        "the second miss was refused, not queued"
+    );
 
     source.release();
     assert!(matches!(
@@ -1302,6 +1308,30 @@ async fn a_rolled_back_serial_is_servfail() {
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     ));
     assert_eq!(source.lookups(), 3, "two attempts, then SERVFAIL");
+}
+
+/// RFC 1982 leaves exactly 2^31 unorderable, so the lookup path must treat it
+/// like a rollback: retry once, then SERVFAIL. `apply_metadata` covers the
+/// refresh path; this pins `fetch_checked`.
+#[tokio::test]
+async fn a_half_range_serial_on_the_lookup_path_is_servfail() {
+    let source = FakeSource::new(metadata("example.com.", 0, &[]), 0, answer);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 0, &[]),
+        LazyZoneConfig::default(),
+    );
+
+    source.set_serial(0x8000_0000);
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        source.lookups(),
+        2,
+        "exactly 2^31 apart is ordered neither way"
+    );
 }
 
 /// Dropping a singleflight leader must remove its entry, so the next query for

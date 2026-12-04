@@ -7,7 +7,6 @@ use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, CNAME, MX, NS, SOA, TXT};
 use hickory_proto::rr::{Name, RData, RecordType};
-use hickory_server::zone_handler::LookupOptions;
 use sqlx::Connection;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -17,12 +16,7 @@ use common::*;
 
 async fn lookup(source: &SqlZoneSource, qname: &str, rtype: RecordType) -> LookupResult {
     source
-        .lookup(
-            &lower("example.com."),
-            &lower(qname),
-            rtype,
-            LookupOptions::default(),
-        )
+        .lookup(&lower("example.com."), &lower(qname), rtype)
         .await
         .expect("lookup")
 }
@@ -401,7 +395,6 @@ async fn a_cname_loop_is_an_error() {
             &lower("example.com."),
             &lower("a.example.com."),
             RecordType::A,
-            LookupOptions::default(),
         )
         .await;
     match result {
@@ -783,7 +776,6 @@ async fn a_cut_returns_a_referral_with_glue() {
             &lower("example.com."),
             &lower("sub.example.com."),
             RecordType::NS,
-            LookupOptions::default(),
         )
         .await
         .expect("lookup");
@@ -1000,7 +992,6 @@ async fn a_cname_chain_longer_than_eight_links_is_an_error() {
             &lower("example.com."),
             &lower("n0.example.com."),
             RecordType::A,
-            LookupOptions::default(),
         )
         .await;
     match result {
@@ -1141,7 +1132,6 @@ async fn a_dnssec_rrset_committed_after_load_fails_closed() {
                 &lower("example.com."),
                 &lower("www.example.com."),
                 record_type,
-                LookupOptions::default(),
             )
             .await;
         let error = match result {

@@ -16,8 +16,8 @@ pub(crate) struct Flights<K> {
     map: Arc<Mutex<HashMap<K, watch::Sender<FlightState>>>>,
 }
 
-impl<K> Default for Flights<K> {
-    fn default() -> Self {
+impl<K> Flights<K> {
+    pub(crate) fn new() -> Self {
         Self {
             map: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -25,10 +25,6 @@ impl<K> Default for Flights<K> {
 }
 
 impl<K: Eq + Hash + Clone> Flights<K> {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     pub(crate) fn in_flight(&self, key: &K) -> bool {
         self.map
             .lock()

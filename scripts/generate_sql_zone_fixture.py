@@ -132,11 +132,10 @@ def rdata_caa(flags, tag, value):
 class ZoneWriter:
     """Collects one zone's rows, then inserts them in four batches."""
 
-    def __init__(self, rng, conn, zone_id, origin, next_rrset):
+    def __init__(self, rng, conn, zone_id, next_rrset):
         self.rng = rng
         self.conn = conn
         self.zone_id = zone_id
-        self.origin = origin
         self.next_rrset = next_rrset
         self.names = {}
         self.rrsets = []
@@ -177,7 +176,7 @@ class ZoneWriter:
 
 def build_zone(rng, conn, zone_id, origin, host_count, next_rrset, authoritative):
     """Write one zone's rows and return the next free RRset id."""
-    writer = ZoneWriter(rng, conn, zone_id, origin, next_rrset)
+    writer = ZoneWriter(rng, conn, zone_id, next_rrset)
     serial = rng.randrange(1, 2**31)
     soa_ttl = 3600
     conn.execute(
@@ -343,7 +342,7 @@ def zone_counts(conn, zone_id):
     return {"names": names, "rrsets": rrsets, "records": records}
 
 
-def host_counts(rng, zones, names, max_zone_names):
+def host_counts(zones, names, max_zone_names):
     """How many host names each zone gets, by class weight and total budget."""
     if zones <= 0:
         return []
@@ -374,7 +373,7 @@ def generate(out_dir, seed, zones, names, max_zone_names):
         conn.executescript("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")
         conn.executescript(SCHEMA_PATH.read_text())
         conn.execute("BEGIN")
-        counts = host_counts(rng, zones, names, max_zone_names)
+        counts = host_counts(zones, names, max_zone_names)
         next_rrset = 1
         zone_entries = []
         for index in range(zones):

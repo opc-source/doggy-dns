@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use doggy_dns_core::config::{DoggyDnsConfig, PluginKind, load_config};
+use doggy_dns_core::config::{DoggyDnsConfig, load_config};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::middleware::logging::LoggingMiddleware;
 use doggy_dns_observability::Observability;
@@ -203,12 +203,7 @@ async fn async_main(
              order captured when the entry was written until its TTL expires"
         );
     }
-    if xdp.enabled()
-        && config
-            .plugins
-            .iter()
-            .any(|plugin| plugin.enabled && plugin.kind == PluginKind::Sql)
-    {
+    if xdp.enabled() && !sql.is_empty() {
         tracing::warn!(
             "the XDP cache is not invalidated by SQL zone commits: a sql plugin's stale entries \
              are replayed until their TTL expires; do not enable the fast path for sql zones"

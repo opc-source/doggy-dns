@@ -174,10 +174,6 @@ async fn single_handler_miss_is_authoritative_nxdomain() {
             ..
         }))
     ));
-    assert!(
-        result.authoritative,
-        "Nacos zone must answer authoritatively"
-    );
     assert_eq!(result.handler_name.as_deref(), Some("nacos"));
 }
 
@@ -286,6 +282,10 @@ async fn break_error_propagated_with_handler_name() {
     let result = chain.resolve(&name, RecordType::A, None).await;
 
     assert!(matches!(result.outcome, LookupControlFlow::Break(Err(_))));
+    assert!(
+        result.authoritative,
+        "an error from a zone owner carries AA"
+    );
     assert_eq!(result.handler_name.as_deref(), Some("error-handler"));
 }
 
@@ -306,10 +306,6 @@ async fn authoritative_negative_carries_apex_soa() {
         LowerName::from(Name::from_str("missing.default_group.public.nacos.local.").unwrap());
     let result = chain.resolve(&name, RecordType::A, None).await;
 
-    assert!(
-        result.authoritative,
-        "Nacos zone must answer authoritatively"
-    );
     let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) = result.outcome
     else {
         panic!("a miss in the zone must be an authoritative negative");

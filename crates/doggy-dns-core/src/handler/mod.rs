@@ -68,7 +68,6 @@ pub(crate) enum ResponseClass {
 struct Sections<'a> {
     class: ResponseClass,
     response_code: ResponseCode,
-    negative: bool,
     answers: &'a [Record],
     authorities: &'a [Record],
     additionals: &'a [Record],
@@ -132,7 +131,6 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Authoritative,
                     response_code: ResponseCode::NoError,
-                    negative: false,
                     answers: &answers,
                     authorities: &[],
                     additionals: &additionals,
@@ -146,7 +144,6 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Authoritative,
                     response_code,
-                    negative: true,
                     answers: &[],
                     authorities: &[],
                     additionals: &[],
@@ -161,7 +158,6 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Referral,
                     response_code: ResponseCode::NoError,
-                    negative: false,
                     answers: &[],
                     authorities: &authorities,
                     additionals: &additionals,
@@ -176,7 +172,6 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Recursive,
                     response_code: ResponseCode::NoError,
-                    negative: false,
                     answers: &answers,
                     authorities: &[],
                     additionals: &additionals,
@@ -190,7 +185,6 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Recursive,
                     response_code: ResponseCode::NoError,
-                    negative: false,
                     answers,
                     authorities,
                     additionals,
@@ -213,11 +207,13 @@ impl DoggyDnsHandler {
     ) -> (ResponseInfo, RequestOutcome) {
         let (tail_start, offset) = self.rotation.turn(sections.answers);
         let answer_count = sections.answers.len();
+        // A negative is the only variant that carries an SOA.
+        let negative = sections.soa.is_some();
         let edns = response_edns(request);
         let metadata = response_metadata(request, sections.response_code, sections.class);
 
         let resp_bytes = if self.xdp_enabled {
-            if sections.negative {
+            if negative {
                 // Only NXDOMAIN/NODATA are cacheable negatives; a negative
                 // variant carrying any other code must stay out of the cache.
                 if matches!(
@@ -251,7 +247,7 @@ impl DoggyDnsHandler {
             None
         };
 
-        let min_ttl = if self.xdp_enabled && !sections.negative {
+        let min_ttl = if self.xdp_enabled && !negative {
             min_ttl_from_sections(sections)
         } else {
             None
@@ -268,7 +264,7 @@ impl DoggyDnsHandler {
 
         match response_handle.send_response(response).await {
             Ok(info) => {
-                if sections.negative {
+                if negative {
                     log_negative(ctx, sections.response_code);
                 } else {
                     tracing::info!(
@@ -283,7 +279,7 @@ impl DoggyDnsHandler {
                     );
                 }
 
-                let outcome = if sections.negative {
+                let outcome = if negative {
                     let mut outcome = RequestOutcome::authority_error(
                         sections.response_code,
                         ctx.authority_owned(),

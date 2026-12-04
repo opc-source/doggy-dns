@@ -12,7 +12,6 @@ use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
-use hickory_server::zone_handler::LookupOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Acquire, Row, SqliteConnection, SqlitePool};
 use std::collections::HashSet;
@@ -178,7 +177,6 @@ impl ZoneSource for SqlZoneSource {
         origin: &LowerName,
         name: &LowerName,
         record_type: RecordType,
-        _options: LookupOptions,
     ) -> Result<LookupResult> {
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;

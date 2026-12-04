@@ -295,15 +295,6 @@ where
     Arc::new(ZoneAuthority::external(Arc::new(handler)))
 }
 
-/// Wrap a hickory zone handler as a non-authoritative overlay: positives and
-/// referrals break, negatives fall through, a backend failure stays provisional.
-pub fn overlay_authority<Z>(handler: Z) -> Arc<dyn AuthorityHandler>
-where
-    Z: ZoneHandler + 'static,
-{
-    Arc::new(ZoneAuthority::overlay(Arc::new(handler)))
-}
-
 /// Wrap a hickory zone handler as a zone-owning authority.
 pub fn authoritative_authority<Z>(
     handler: Z,

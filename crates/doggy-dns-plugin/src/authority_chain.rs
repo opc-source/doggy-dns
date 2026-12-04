@@ -10,8 +10,8 @@ pub struct ResolveResult {
     pub outcome: LookupControlFlow<AuthorityResponse, LookupError>,
     /// Name of the handler that produced the result, or `None` if all skipped.
     pub handler_name: Option<Arc<str>>,
-    /// Whether the responding (or provisional) handler owns its zone. Only the
-    /// error path still needs it: successful responses carry AA/RA themselves.
+    /// Whether a *failed* result should carry AA. Only the error path reads it
+    /// (successful responses carry their own AA/RA); it is `false` on `Ok`.
     pub authoritative: bool,
 }
 
@@ -69,11 +69,16 @@ impl AuthorityChain {
 
             match result {
                 LookupControlFlow::Skip => continue,
-                result @ LookupControlFlow::Break(_) => {
+                LookupControlFlow::Break(outcome) => {
+                    // A successful variant carries its own class; only an `Err`
+                    // needs the handler to supply AA, so skip the zone lookup
+                    // on every ordinary answer.
+                    let authoritative =
+                        outcome.is_err() && entry.handler.is_authoritative_for(name);
                     return ResolveResult {
-                        outcome: result,
+                        outcome: LookupControlFlow::Break(outcome),
                         handler_name: Some(Arc::clone(&entry.name)),
-                        authoritative: entry.handler.is_authoritative_for(name),
+                        authoritative,
                     };
                 }
                 // A provisional answer is a fallback, not a verdict.
@@ -86,11 +91,15 @@ impl AuthorityChain {
         }
 
         match deferred {
-            Some((entry, outcome)) => ResolveResult {
-                outcome,
-                handler_name: Some(Arc::clone(&entry.name)),
-                authoritative: entry.handler.is_authoritative_for(name),
-            },
+            Some((entry, outcome)) => {
+                let authoritative = matches!(outcome, LookupControlFlow::Continue(Err(_)))
+                    && entry.handler.is_authoritative_for(name);
+                ResolveResult {
+                    outcome,
+                    handler_name: Some(Arc::clone(&entry.name)),
+                    authoritative,
+                }
+            }
             None => ResolveResult {
                 outcome: LookupControlFlow::Skip,
                 handler_name: None,

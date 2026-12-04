@@ -105,7 +105,6 @@ pub trait ZoneSource: Send + Sync {
         origin: &LowerName,
         name: &LowerName,
         record_type: RecordType,
-        options: LookupOptions,
     ) -> anyhow::Result<LookupResult>;
 }
 
@@ -430,19 +429,14 @@ impl LazyZoneHandler {
     }
 
     /// Drop every entry derived from a cut whose source answer violated the
-    /// referral contract: the referral itself and the NS entries `store_response`
-    /// may have written for it.
+    /// referral contract: the referral itself, plus anything cached at the cut
+    /// (unreachable through `resolve`, which routes cut names to `referral`).
     fn clear_cut_entries(&self, cut: &LowerName) {
-        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
-        cache.remove(&CacheKey::Referral { cut: cut.clone() });
-        cache.remove(&CacheKey::Positive {
-            name: cut.clone(),
-            qtype: RecordType::NS,
-        });
-        cache.remove(&CacheKey::NoData {
-            name: cut.clone(),
-            qtype: RecordType::NS,
-        });
+        self.inner
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .clear_name(cut, &[]);
     }
 
     /// Read an entry without judging its freshness; `handle_entry` and the DS
@@ -512,14 +506,9 @@ impl LazyZoneHandler {
 
     fn mark_failure(&self, key: &CacheKey, entry: &CachedEntry) {
         let failures = entry.failures.saturating_add(1);
-        let updated = CachedEntry {
-            value: entry.value.clone(),
-            expires_at: entry.expires_at,
-            refresh_at: entry.refresh_at,
-            next_attempt_at: Instant::now() + backoff(failures),
-            failures,
-            epoch: entry.epoch,
-        };
+        let mut updated = entry.clone();
+        updated.next_attempt_at = Instant::now() + backoff(failures);
+        updated.failures = failures;
         // Same epoch guard as `store_response`: a purge or metadata bump that
         // lands between the caller's `peek` and this insert must not leave an
         // invisible entry charging bytes under a dead epoch.
@@ -799,12 +788,10 @@ impl LazyZoneHandler {
         if remaining.is_zero() {
             return Err(ResponseCode::ServFail);
         }
-        let lookup = self.inner.source.lookup(
-            &self.inner.origin,
-            name,
-            record_type,
-            LookupOptions::default(),
-        );
+        let lookup = self
+            .inner
+            .source
+            .lookup(&self.inner.origin, name, record_type);
         match tokio::time::timeout(remaining, lookup).await {
             Err(_) => {
                 self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);

@@ -6,7 +6,6 @@ parsing, the `/readyz` aggregation, config rendering, and name sampling from a
 synthetic database.
 """
 
-import json
 import sqlite3
 import sys
 import tempfile
@@ -134,9 +133,41 @@ class SamplingTest(unittest.TestCase):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.1", port))
 
-    def test_free_port_avoids_an_allocated_port(self):
-        used = {load.free_port()}
-        self.assertNotIn(load.free_port(used), used)
+    def test_same_seed_samples_the_same_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "zones.db"
+            conn = sqlite3.connect(fixture)
+            conn.execute(
+                "CREATE TABLE zones (id INTEGER PRIMARY KEY, authoritative INTEGER NOT NULL DEFAULT 1)"
+            )
+            conn.execute("INSERT INTO zones VALUES (1, 1)")
+            conn.execute("CREATE TABLE names (zone_id INTEGER, name TEXT, is_cut INTEGER)")
+            conn.executemany(
+                "INSERT INTO names VALUES (?, ?, 0)",
+                [(1, f"n{index}.example.com.") for index in range(20)],
+            )
+            conn.commit()
+            conn.close()
+
+            manifest = {
+                "zones": [
+                    {
+                        "origin": "example.com.",
+                        "authoritative": True,
+                        "nxdomain_candidates": [],
+                    }
+                ]
+            }
+            first = [
+                name
+                for name, _, _ in load.sample_queries(fixture, manifest, 5, seed=11)
+            ]
+            second = [
+                name
+                for name, _, _ in load.sample_queries(fixture, manifest, 5, seed=11)
+            ]
+            self.assertEqual(first, second, "a seed must replay the same sample")
+            self.assertEqual(len(first), 5)
 
 
 class DnsperfTest(unittest.TestCase):

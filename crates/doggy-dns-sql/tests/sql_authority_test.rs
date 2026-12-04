@@ -12,7 +12,7 @@ use doggy_dns_sql::rdata;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, NS};
-use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use sqlx::{Connection, SqliteConnection};
 use std::net::Ipv4Addr;
@@ -542,6 +542,20 @@ async fn a_mixed_plugin_applies_each_zone_mode_from_the_database() {
             .collect()
     };
     assert_eq!(modes, vec![true, false], "stats carry each zone's DB mode");
+    // The AA bit of a *failed* lookup is the owning zone's, not the plugin
+    // default: a mixed plugin must not report the overlay zone as authoritative.
+    assert!(
+        authority.is_authoritative_for(&LowerName::from(
+            Name::from_str("www.example.com.").expect("owner name")
+        )),
+        "the authoritative zone's error carries AA"
+    );
+    assert!(
+        !authority.is_authoritative_for(&LowerName::from(
+            Name::from_str("www.example.org.").expect("overlay name")
+        )),
+        "the overlay zone's error does not carry AA"
+    );
 
     // Positive answers are answers in both modes.
     assert_eq!(
@@ -562,6 +576,33 @@ async fn a_mixed_plugin_applies_each_zone_mode_from_the_database() {
     assert!(matches!(
         query(&authority, "absent.example.org.", RecordType::A).await,
         LookupControlFlow::Skip
+    ));
+}
+
+/// A configured zone whose `zones` row disappears stops answering as soon as a
+/// refresh round sees it, instead of serving a decommissioned zone.
+#[tokio::test]
+async fn a_decommissioned_zone_is_dropped_on_the_next_refresh() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    assert_eq!(authority.stats().len(), 1);
+
+    sqlx::query("DELETE FROM zones WHERE name = ?1")
+        .bind("example.com.")
+        .execute(&mut conn)
+        .await
+        .expect("delete zone");
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("the round commits");
+
+    assert!(authority.stats().is_empty(), "the handler is removed");
+    assert!(matches!(
+        query(&authority, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     ));
 }
 
@@ -1006,7 +1047,7 @@ async fn the_scale_fixture_answers_random_names_from_every_zone() {
             LookupControlFlow::Break(Ok(_)) => {
                 cacheable.get_or_insert(name);
             }
-            LookupControlFlow::Break(Err(_)) => {}
+            LookupControlFlow::Break(Err(_)) if authoritative => {}
             LookupControlFlow::Skip | LookupControlFlow::Continue(_) if !authoritative => {}
             other => panic!("{name} was not decided by the authority: {other}"),
         }

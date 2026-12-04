@@ -239,7 +239,7 @@ fn clamp_negative_soa(soa: &Record, negative_ttl: u32) -> Record {
     clamped
 }
 
-/// Split an authoritative lookup into answers and additionals, moving the
+/// Split an authoritative lookup into answers and additionals, moving each
 /// `Section` vector when the handler produced one.
 ///
 /// An external handler never reaches this: it is wrapped by
@@ -249,7 +249,10 @@ fn clamp_negative_soa(soa: &Record, negative_ttl: u32) -> Record {
 fn split_lookup(mut lookup: AuthLookup) -> (Vec<Record>, Vec<Record>) {
     let additionals = lookup
         .take_additionals()
-        .map(|records| records.iter().cloned().collect())
+        .map(|records| match records {
+            LookupRecords::Section(records) => records,
+            other => other.iter().cloned().collect(),
+        })
         .unwrap_or_default();
     let answers = match lookup {
         AuthLookup::Records {

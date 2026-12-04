@@ -103,8 +103,8 @@ def parse_dnsperf(text):
     }
     buckets = [
         (float(upper), int(count))
-        for _, upper, count in re.findall(
-            r"^\s*([\d.]+) - ([\d.]+):\s+(\d+)$", text, re.MULTILINE
+        for upper, count in re.findall(
+            r"^\s*[\d.]+ - ([\d.]+):\s+(\d+)$", text, re.MULTILINE
         )
     ]
     percentiles = histogram_percentiles(buckets)
@@ -232,11 +232,14 @@ def sample_queries(fixture, manifest, limit, seed):
     uri = f"file:{fixture}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
+        # A seeded permutation of `rowid` rather than ORDER BY RANDOM(): the
+        # same --seed must sample the same names, or a red run cannot be replayed.
+        order_seed = rng.randrange(1, 2**31)
         rows = conn.execute(
             "SELECT n.name FROM names n JOIN zones z ON n.zone_id = z.id "
             "WHERE n.name NOT LIKE '*.%' AND z.authoritative = 1 "
-            "ORDER BY RANDOM() LIMIT ?",
-            (limit,),
+            "ORDER BY (n.rowid * 1103515245 + ?1) & 2147483647 LIMIT ?2",
+            (order_seed, limit),
         ).fetchall()
     finally:
         conn.close()
@@ -300,7 +303,7 @@ def read_readyz(control_port):
         return json.loads(response.read().decode())
 
 
-def run_dnsperf(binary, port, queries_path, duration, clients, threads, window, output_path):
+def run_dnsperf(binary, port, queries_path, duration, workers, window, output_path):
     command = [
         binary,
         "-s", "127.0.0.1",
@@ -308,8 +311,8 @@ def run_dnsperf(binary, port, queries_path, duration, clients, threads, window, 
         "-d", str(queries_path),
         "-n", "1000000",
         "-l", str(duration),
-        "-c", str(clients),
-        "-T", str(threads),
+        "-c", str(workers),
+        "-T", str(workers),
         "-q", str(window),
         "-O", "latency-histogram",
     ]
@@ -333,7 +336,7 @@ def main(argv):
     parser.add_argument("--workers", type=int, default=4,
                         help="dnsperf clients and client threads")
     parser.add_argument("--window", type=int, default=32,
-                        help="total outstanding queries = workers x window")
+                        help="value for dnsperf -q (maximum outstanding requests)")
     parser.add_argument("--dnsperf", default="dnsperf", help="dnsperf binary")
     parser.add_argument("--warmup", type=float, default=2.0,
                         help="warm-up seconds before the measured pass")
@@ -391,8 +394,8 @@ def main(argv):
     queries_path = workdir / "queries.txt"
     queries_path.write_text("\n".join(dnsperf_query_lines(queries)) + "\n")
     print(f"fixture: {fixture} ({manifest.get('totals', {})})")
-    print(f"queries: {len(queries)} sampled; {len(zones)} zones; dnsperf clients="
-          f"{args.workers}, {args.workers * args.window} outstanding, {args.duration}s")
+    print(f"queries: {len(queries)} sampled; {len(zones)} zones; dnsperf "
+          f"-c {args.workers} -T {args.workers} -q {args.window}, {args.duration}s")
 
     env = dict(os.environ)
     env.setdefault("RUST_LOG", "warn")
@@ -407,7 +410,7 @@ def main(argv):
                 warm = run_dnsperf(
                     args.dnsperf, dns_port, queries_path,
                     max(1, int(round(args.warmup))),
-                    args.workers, args.workers, args.workers * args.window,
+                    args.workers, args.window,
                     workdir / "dnsperf-warmup.txt",
                 )
                 if warm.returncode != 0:
@@ -416,7 +419,11 @@ def main(argv):
                           file=sys.stderr)
                     return 2
 
-            before_snapshot = read_readyz(control_port)
+            try:
+                before_snapshot = read_readyz(control_port)
+            except OSError as error:
+                print(f"the server stopped answering /readyz: {error}", file=sys.stderr)
+                return 2
             before = aggregate_sql_signals(before_snapshot)
             xdp_attached = bool(
                 before_snapshot.get("signals", {}).get("xdp", {}).get("attached")
@@ -426,7 +433,7 @@ def main(argv):
             measured = run_dnsperf(
                 args.dnsperf, dns_port, queries_path,
                 max(1, int(round(args.duration))),
-                args.workers, args.workers, args.workers * args.window,
+                args.workers, args.window,
                 measured_path,
             )
             parsed = parse_dnsperf(measured_path.read_text())

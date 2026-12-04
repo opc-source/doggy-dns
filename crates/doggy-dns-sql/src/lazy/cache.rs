@@ -82,6 +82,9 @@ impl CachedValue {
 #[derive(Clone)]
 pub(crate) struct CachedEntry {
     pub(crate) value: CachedValue,
+    /// `value.bytes()`, computed once: a purge or an eviction must not re-encode
+    /// every cached record to learn its size.
+    pub(crate) bytes: usize,
     pub(crate) expires_at: Instant,
     /// When a fresh entry becomes eligible for a background refresh: four fifths
     /// of its TTL after it was stored.
@@ -97,8 +100,10 @@ pub(crate) struct CachedEntry {
 
 impl CachedEntry {
     pub(crate) fn new(value: CachedValue, ttl: Duration, now: Instant, epoch: u64) -> Self {
+        let bytes = value.bytes();
         Self {
             value,
+            bytes,
             expires_at: now + ttl,
             refresh_at: now + ttl * 4 / 5,
             next_attempt_at: now,
@@ -134,21 +139,21 @@ impl BoundedCache {
     }
 
     pub(crate) fn insert(&mut self, key: CacheKey, entry: CachedEntry) {
-        self.bytes += entry.value.bytes();
+        self.bytes += entry.bytes;
         if let Some((_, replaced)) = self.map.push(key, entry) {
-            self.bytes = self.bytes.saturating_sub(replaced.value.bytes());
+            self.bytes = self.bytes.saturating_sub(replaced.bytes);
         }
         while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
             let Some((_, evicted)) = self.map.pop_lru() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(evicted.value.bytes());
+            self.bytes = self.bytes.saturating_sub(evicted.bytes);
         }
     }
 
     pub(crate) fn remove(&mut self, key: &CacheKey) {
         if let Some(removed) = self.map.pop(key) {
-            self.bytes = self.bytes.saturating_sub(removed.value.bytes());
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
         }
     }
 
@@ -159,7 +164,7 @@ impl BoundedCache {
 
     pub(crate) fn clear_name(&mut self, name: &LowerName, types: &[RecordType]) {
         self.map.retain(|key, _| !key_matches(key, name, types));
-        self.bytes = self.map.iter().map(|(_, entry)| entry.value.bytes()).sum();
+        self.bytes = self.map.iter().map(|(_, entry)| entry.bytes).sum();
     }
 
     pub(crate) fn len(&self) -> usize {
