@@ -85,12 +85,39 @@ namespace = "public"
 group = "DEFAULT_GROUP"
 dns_zone = "nacos.local"
 ttl = 6
+#authoritative = true  # default true. false makes this an overlay: answers the
+#                       # names it knows (AA=0, RA=1) and lets every negative fall
+#                       # through to a later native/forward plugin.
 #service_pattern = "[A-Za-z0-9_-]+"  # Whole-name regex selecting which services
 #                                     # may reach Nacos. The default keeps bare
 #                                     # application names, so dotted, non-ASCII
 #                                     # and "group@@service" names stay out.
 #                                     # Rejected names answer NXDOMAIN. Each name's
 #                                     # first query confirms it with the server.
+
+# SQLite zone source (optional; disabled here). The zones and their SOA live in
+# the database, so this plugin takes no nameservers, no dns_zone and no ttl.
+# Read-only access, the serials the writer must keep and the cache/model rules:
+# docs/configuration.md#sql-zones.
+#[[plugins]]
+#kind = "sql"
+#enabled = false
+#database_url = "sqlite:///var/lib/doggy-dns/zones.db"  # opened read-only
+# Routing picks the longest configured suffix, so this list's order does not
+# matter; every listed zone must have a `zones` row.
+#zones = ["example.com.", "internal.example.com."]
+#authoritative = true                 # plugin-level default, used only while a zone's metadata is
+#                                     # unloaded; each zone's zones.authoritative column (0/1, default 1)
+#                                     # decides once it loads (0 = overlay on a later resolver)
+#metadata_refresh_interval_secs = 5   # PRAGMA data_version poll; default 5
+#query_timeout_secs = 3               # per-lookup bound; default 3
+#max_connections = 4                  # pool size; default 4
+#max_inflight_lookups = 256           # plugin total, split across zones; default 256
+#cache_size = 65536                   # entries, plugin total, split across zones; default 4096
+#max_cache_bytes = 268435456          # plugin total bytes; default 256 MiB
+#max_stale_secs = 3600                # serve-stale window; default 3600
+#min_cache_ttl_secs = 0               # floor on a positive entry's lifetime; default 0
+#negative_cache_ttl_secs = 300        # cap on NXDOMAIN/NODATA TTL and entry; unset = no cap
 
 [[plugins]]
 kind = "native"

@@ -94,6 +94,7 @@ struct NacosDetails {
     dns_zone: String,
     nameservers: Vec<String>,
     ttl: u32,
+    authoritative: bool,
 }
 
 #[derive(Serialize)]
@@ -113,6 +114,27 @@ struct ForwardDetails {
     max_ttl: u32,
 }
 
+/// The database URL is deliberately omitted: it can carry a password.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlDetails {
+    zones: Vec<String>,
+    metadata_refresh_interval_secs: u64,
+    query_timeout_secs: u64,
+    max_connections: u32,
+    max_inflight_lookups: usize,
+    cache_size: u32,
+    max_cache_bytes: u64,
+    max_stale_secs: u64,
+    min_cache_ttl_secs: u64,
+    negative_cache_ttl_secs: Option<u32>,
+    /// The plugin-level default (`[[plugins]].authoritative`), used only for a
+    /// configured zone whose metadata is not loaded. A loaded zone's mode is
+    /// its own `zones.authoritative` column and is reported per zone in the
+    /// live signal, not here.
+    authoritative: bool,
+}
+
 /// Untagged so `details` stays a plain object with exactly the kind's keys.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -120,6 +142,7 @@ enum PluginDetails {
     Nacos(NacosDetails),
     Native(NativeDetails),
     Forward(ForwardDetails),
+    Sql(SqlDetails),
 }
 
 impl PluginSnapshot {
@@ -149,6 +172,7 @@ impl PluginSnapshot {
                     .to_string(),
                 nameservers: p.nameservers.clone(),
                 ttl: p.ttl,
+                authoritative: p.authoritative,
             }),
             PluginKind::Native => PluginDetails::Native(NativeDetails {
                 cache_size: p.cache_size,
@@ -161,6 +185,22 @@ impl PluginSnapshot {
                 min_ttl: p.min_ttl,
                 max_ttl: p.max_ttl,
             }),
+            PluginKind::Sql => {
+                let tuning = p.sql_tuning();
+                PluginDetails::Sql(SqlDetails {
+                    zones: p.zones.clone(),
+                    metadata_refresh_interval_secs: tuning.metadata_refresh_interval_secs,
+                    query_timeout_secs: tuning.query_timeout_secs,
+                    max_connections: tuning.max_connections,
+                    max_inflight_lookups: tuning.max_inflight_lookups,
+                    cache_size: tuning.cache_size,
+                    max_cache_bytes: tuning.max_cache_bytes,
+                    max_stale_secs: tuning.max_stale_secs,
+                    min_cache_ttl_secs: tuning.min_cache_ttl_secs,
+                    negative_cache_ttl_secs: tuning.negative_cache_ttl_secs,
+                    authoritative: p.authoritative,
+                })
+            }
         };
         Self {
             order,

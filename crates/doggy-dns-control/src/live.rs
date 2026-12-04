@@ -19,6 +19,41 @@ struct XdpSignal {
     attached: bool,
 }
 
+/// One loaded SQL zone's cache and refresh stats. Neutral by design: the
+/// control plane renders whatever the binary hands it and cannot depend on
+/// `doggy-dns-sql` to learn the shape.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlZoneSignal {
+    pub origin: String,
+    pub serial: u32,
+    /// Whether this zone is an authoritative owner or an overlay, read from the
+    /// zone's own `zones.authoritative` column.
+    pub authoritative: bool,
+    pub epoch: u64,
+    pub entries: usize,
+    pub bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub stale_hits: u64,
+    pub refreshes: u64,
+    pub failures: u64,
+    pub rejected_stale: u64,
+    /// Lookups refused because the zone's in-flight limit was reached.
+    pub rejected_inflight: u64,
+    /// Lookups currently holding an in-flight permit.
+    pub in_flight: usize,
+}
+
+/// One SQL plugin's signal: every loaded zone, sorted by origin by the caller
+/// so the render is stable. A configured zone whose metadata has not loaded yet
+/// simply has no entry; an empty list is an empty `zones` array, not a failure —
+/// `/readyz` reports, it does not judge.
+#[derive(Serialize)]
+pub struct SqlSignal {
+    pub zones: Vec<SqlZoneSignal>,
+}
+
 /// Whole-snapshot envelope. The signals are keyed by registered name, so this
 /// is the one object whose keys are not statically known; a `BTreeMap` keeps
 /// the emitted order stable (sorted by name, as the hand-built map was — that
@@ -82,6 +117,20 @@ impl LiveState {
                 attached: attached(),
             })
             .expect("xdp signal is serializable")
+        });
+    }
+
+    /// Signal for one `sql` plugin: `{"zones": [...]}`.
+    ///
+    /// The caller passes the plugin's chain name (`sql[<index>][<origins>]`),
+    /// which is unique per plugin and deliberately not namespaced further.
+    pub fn register_sql(
+        &mut self,
+        name: impl Into<String>,
+        probe: impl Fn() -> SqlSignal + Send + Sync + 'static,
+    ) {
+        self.register(name, move || {
+            serde_json::to_value(probe()).expect("sql signal is serializable")
         });
     }
 

@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_control::live::LiveState;
+use doggy_dns_control::live::{LiveState, SqlSignal, SqlZoneSignal};
 
 /// The zone signal reports one thing: how many names this process subscribed.
 /// Instance data lives in the Nacos client's cache, so there is no cache size
@@ -34,4 +34,85 @@ fn xdp_signal_reports_attach_state() {
 
     let snapshot = live.snapshot();
     assert_eq!(snapshot["signals"]["xdp"]["attached"], true);
+}
+
+/// A SQL plugin's signal carries each loaded zone's counters under camelCase
+/// keys, so the typed structs and the README's rendered shape cannot drift.
+#[test]
+fn sql_signal_reports_every_zone_under_camel_case_keys() {
+    let mut live = LiveState::new();
+    live.register_sql("sql[0][example.com.,example.org.]", || SqlSignal {
+        zones: vec![
+            SqlZoneSignal {
+                origin: "example.com.".to_string(),
+                serial: 7,
+                authoritative: true,
+                epoch: 2,
+                entries: 3,
+                bytes: 1234,
+                hits: 11,
+                misses: 5,
+                stale_hits: 2,
+                refreshes: 1,
+                failures: 4,
+                rejected_stale: 6,
+                rejected_inflight: 0,
+                in_flight: 0,
+            },
+            SqlZoneSignal {
+                origin: "example.org.".to_string(),
+                serial: 9,
+                authoritative: false,
+                epoch: 0,
+                entries: 1,
+                bytes: 10,
+                hits: 0,
+                misses: 1,
+                stale_hits: 0,
+                refreshes: 0,
+                failures: 0,
+                rejected_stale: 0,
+                rejected_inflight: 0,
+                in_flight: 0,
+            },
+        ],
+    });
+
+    let snapshot = live.snapshot();
+    let zone = &snapshot["signals"]["sql[0][example.com.,example.org.]"]["zones"][0];
+    assert_eq!(zone["origin"], "example.com.");
+    assert_eq!(zone["serial"], 7);
+    assert_eq!(zone["authoritative"], true, "an owner zone");
+    assert_eq!(zone["epoch"], 2);
+    assert_eq!(zone["entries"], 3);
+    assert_eq!(zone["bytes"], 1234);
+    assert_eq!(zone["hits"], 11);
+    assert_eq!(zone["misses"], 5);
+    assert_eq!(zone["staleHits"], 2, "snake_case fields render camelCase");
+    assert_eq!(zone["refreshes"], 1);
+    assert_eq!(zone["failures"], 4);
+    assert_eq!(zone["rejectedStale"], 6);
+    assert!(
+        zone.get("stale_hits").is_none(),
+        "the rendered zone carries no snake_case key"
+    );
+    let overlay = &snapshot["signals"]["sql[0][example.com.,example.org.]"]["zones"][1];
+    assert_eq!(
+        overlay["authoritative"], false,
+        "the per-zone mode comes from the database, not the plugin"
+    );
+}
+
+/// A plugin whose database has not answered yet has no loaded zone: the signal
+/// renders an empty array rather than failing or inventing a placeholder.
+#[test]
+fn sql_signal_with_no_loaded_zone_renders_an_empty_list() {
+    let mut live = LiveState::new();
+    live.register_sql("sql[0][example.com.]", || SqlSignal { zones: Vec::new() });
+
+    let snapshot = live.snapshot();
+    assert_eq!(
+        snapshot["signals"]["sql[0][example.com.]"]["zones"],
+        serde_json::json!([])
+    );
 }

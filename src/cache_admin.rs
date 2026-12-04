@@ -1,5 +1,6 @@
-//! The cache admin the `flush_cache` tool calls: XDP purge seam, resolver
-//! purge layers, and the in-process refresh that overwrites XDP entries.
+//! The cache admin the `flush_cache` tool calls: XDP purge seam, the plugins'
+//! own cache layers (forward/native resolvers, and a `sql` plugin's per-zone
+//! caches), and the in-process refresh that overwrites XDP entries.
 
 use async_trait::async_trait;
 use doggy_dns_control::cache_control::{
@@ -36,8 +37,10 @@ struct Caches {
     /// `None` when the fast path is off or its map handle could not be
     /// duplicated; the other layers still flush.
     xdp: Option<Arc<dyn XdpCachePurge>>,
-    /// The forward/native authorities that keep a hickory cache, by label.
-    resolvers: Vec<(String, Arc<dyn CachePurge>)>,
+    /// Every plugin that keeps a response cache of its own, by label: the
+    /// `native`/`forward` resolvers' hickory cache and the per-zone caches of a
+    /// `sql` plugin are all just layers here.
+    layers: Vec<(String, Arc<dyn CachePurge>)>,
     /// Shared with the DNS runtime, so a refresh resolves through the same
     /// chain — and the same cache — queries use.
     handler: Arc<DoggyDnsHandler>,
@@ -45,12 +48,12 @@ struct Caches {
 
 pub(crate) fn build_cache_admin(
     xdp: Option<Arc<dyn XdpCachePurge>>,
-    resolvers: Vec<(String, Arc<dyn CachePurge>)>,
+    layers: Vec<(String, Arc<dyn CachePurge>)>,
     handler: Arc<DoggyDnsHandler>,
 ) -> Arc<dyn CacheAdmin> {
     Arc::new(Caches {
         xdp,
-        resolvers,
+        layers,
         handler,
     })
 }
@@ -113,24 +116,25 @@ async fn purge_off_thread(
 
 impl Caches {
     fn ensure_layers(&self) -> Result<(), CacheAdminError> {
-        if self.xdp.is_none() && self.resolvers.is_empty() {
+        if self.xdp.is_none() && self.layers.is_empty() {
             return Err(CacheAdminError::Internal(
-                "no cache layer is configured (XDP disabled and no forward/native plugin)"
+                "no cache layer is configured (XDP disabled and no plugin with a response cache: \
+                 forward, native or sql)"
                     .to_string(),
             ));
         }
         Ok(())
     }
 
-    /// Run the resolver layers for every name, returning their labels.
+    /// Run the plugin cache layers for every name, returning their labels.
     ///
-    /// Resolver first: a miss in the window must not refill XDP from a stale
-    /// hickory cache.
-    fn clear_resolvers(&self, names: &[Name], record_types: &[RecordType]) -> Vec<String> {
-        let mut labels = Vec::with_capacity(self.resolvers.len());
-        for (label, resolver) in &self.resolvers {
+    /// Layers first: a miss in the window must not refill XDP from a cache
+    /// this purge was meant to clear.
+    fn clear_layers(&self, names: &[Name], record_types: &[RecordType]) -> Vec<String> {
+        let mut labels = Vec::with_capacity(self.layers.len());
+        for (label, layer) in &self.layers {
             for name in names {
-                resolver.clear_name(name, record_types);
+                layer.clear_name(name, record_types);
             }
             labels.push(label.clone());
         }
@@ -191,9 +195,9 @@ impl Caches {
 impl CacheAdmin for Caches {
     async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError> {
         self.ensure_layers()?;
-        let mut resolvers_flushed = Vec::with_capacity(self.resolvers.len());
-        for (label, resolver) in &self.resolvers {
-            resolver.clear_all();
+        let mut resolvers_flushed = Vec::with_capacity(self.layers.len());
+        for (label, layer) in &self.layers {
+            layer.clear_all();
             resolvers_flushed.push(label.clone());
         }
         let xdp_entries_removed = match &self.xdp {
@@ -231,7 +235,7 @@ impl CacheAdmin for Caches {
             }
         }
         let mut errors = Vec::new();
-        let resolvers_flushed = self.clear_resolvers(&names, &record_types);
+        let resolvers_flushed = self.clear_layers(&names, &record_types);
         let (xdp_entries_removed, refreshed) = match strategy {
             FlushStrategy::Clear => {
                 let removed = match &self.xdp {

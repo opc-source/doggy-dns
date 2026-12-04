@@ -22,7 +22,7 @@ other AI-powered management tools, and as a Kubernetes probe target.
   purges the DNS response caches (same annotations). The other four tools are
   read-only, and the current filters ride along in `get_runtime_status`.
 - **Non-fatal** — if the control plane port is already in use, the DNS server continues running and the bind is retried every 10s until the port frees (see `BIND_RETRY_INTERVAL`). The control port is deliberately *not* in the `SO_REUSEPORT` group the DNS sockets join: two processes answering `/readyz` for one node would look like two instances.
-- **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`) with `"***"`.
+- **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`, `database_url`) with `"***"`. A SQL plugin's `database_url` is a DSN that can carry a user and password, so the whole value is masked rather than its parts.
 - **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it.
 - **Discovery** — the node publishes `doggy_dns.ip_addr` and `doggy_dns.control.port` OTel resource attributes so doggy-dns-console can join `http://{ip_addr}:{control_port}/mcp` and discover instances without static configuration.
 
@@ -103,7 +103,8 @@ Returns all configured DNS authority plugins in evaluation order.
         "group": "DEFAULT_GROUP",
         "dnsZone": "nacos.local",
         "nameservers": ["ns1.example.com."],
-        "ttl": 6
+        "ttl": 6,
+        "authoritative": true
       }
     },
     {
@@ -169,6 +170,26 @@ Returns live runtime signals sampled at call time — the same `signals` object
     "nacos.nacos.local": {
       "subscribedServices": 42
     },
+    "sql[0][example.com.]": {
+      "zones": [
+        {
+          "origin": "example.com.",
+          "serial": 1,
+          "authoritative": true,
+          "epoch": 0,
+          "entries": 1,
+          "bytes": 123,
+          "hits": 0,
+          "misses": 1,
+          "staleHits": 0,
+          "refreshes": 0,
+          "failures": 0,
+          "rejectedStale": 0,
+          "rejectedInflight": 0,
+          "inFlight": 0
+        }
+      ]
+    },
     "xdp": {
       "attached": true
     }
@@ -182,7 +203,18 @@ Returns live runtime signals sampled at call time — the same `signals` object
 
 `subscribedServices` counts the names doggy-dns has subscribed; instance data
 lives in the Nacos client's cache, so the control plane reports no cache size
-or push timestamp. `xdp.attached` is only reported by builds with the fast path
+or push timestamp. A `sql` signal is registered by the binary per SQL plugin
+under that plugin's chain name, `sql[<index>][<origins>]`: the `[[plugins]]`
+index keeps two plugins listing the same origins apart, and no extra prefix is
+added. Its zones are sorted by origin, and a configured zone that is not loaded
+yet — the database has not answered — has no entry rather than a placeholder.
+`authoritative` is each zone's own `zones.authoritative` column (`true` = owner,
+`false` = overlay), not the plugin-level default. `rejectedInflight` counts
+lookups refused because the zone's `max_inflight_lookups` was already reached,
+and `inFlight` is how many hold a permit at snapshot time. The `details` object
+of a `sql` plugin in `list_plugins` lists its zones and limits and deliberately
+omits `database_url`.
+`xdp.attached` is only reported by builds with the fast path
 wired in; the flag is fixed after startup because dropping the manager detaches
 the program.
 
