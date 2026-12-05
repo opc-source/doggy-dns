@@ -406,7 +406,7 @@ async fn a_cname_loop_is_an_error() {
         ("b.example.com.", "a.example.com."),
     ] {
         insert_name(&mut conn, zone_id, name, false).await;
-        insert_cname(&mut conn, zone_id, &name, &target).await;
+        insert_cname(&mut conn, zone_id, name, target).await;
     }
     conn.close().await.expect("close");
 

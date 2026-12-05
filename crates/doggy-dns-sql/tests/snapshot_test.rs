@@ -430,6 +430,38 @@ async fn a_corrupt_record_fails_the_snapshot_load() {
     assert!(is_invalid_zone(&error), "{error:#}");
 }
 
+/// A `record_type` outside `u16` is bad data, not a transient read failure: it
+/// must classify as an invalid zone so a build is not retried forever.
+#[tokio::test]
+async fn an_out_of_range_record_type_is_an_invalid_zone() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "bad.example.com.", false).await;
+    sqlx::query(
+        "INSERT INTO rrsets (zone_id, name, record_type, ttl) \
+         VALUES (?1, 'bad.example.com.', 70000, 60)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await
+    .expect("insert rrset");
+    sqlx::query(
+        "INSERT INTO records (rrset_id, ordinal, rdata) \
+         VALUES (last_insert_rowid(), 0, x'C0000201')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert record");
+    conn.close().await.expect("close");
+
+    let error = match source(&db.url()).snapshot(&lower("example.com.")).await {
+        Err(error) => error,
+        Ok(_) => panic!("a record_type above u16 must be refused"),
+    };
+    assert!(is_invalid_zone(&error), "{error:#}");
+}
+
 #[tokio::test]
 async fn a_signed_zone_is_refused_at_snapshot_load() {
     let db = TempDb::new().await;

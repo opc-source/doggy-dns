@@ -4,6 +4,9 @@
 //! does not call are dead there by design.
 #![allow(dead_code)]
 
+pub mod backend;
+pub mod suite;
+
 use doggy_dns_sql::rdata;
 use hickory_proto::rr::rdata::{A, CNAME};
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
@@ -48,6 +51,21 @@ pub fn url_of(path: &Path) -> String {
     format!("sqlite://{}", path.display())
 }
 
+/// The statements of a schema file: `--` comment lines dropped, split on `;`,
+/// trimmed and with the empty pieces gone.
+pub fn schema_statements(schema_sql: &str) -> Vec<String> {
+    schema_sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 /// Create the database file at `path` and apply the schema, returning the
 /// connection that did it.
 pub async fn create_database(path: &Path) -> SqliteConnection {
@@ -57,19 +75,11 @@ pub async fn create_database(path: &Path) -> SqliteConnection {
     let mut conn = SqliteConnection::connect_with(&options)
         .await
         .expect("open temp db");
-    let schema: String = include_str!("../../schema.sql")
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for statement in schema.split(';') {
-        let statement = statement.trim();
-        if !statement.is_empty() {
-            sqlx::query(statement)
-                .execute(&mut conn)
-                .await
-                .expect("schema");
-        }
+    for statement in schema_statements(include_str!("../../schema.sql")) {
+        sqlx::query(&statement)
+            .execute(&mut conn)
+            .await
+            .expect("schema");
     }
     conn
 }

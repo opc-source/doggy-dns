@@ -1,19 +1,26 @@
-//! Plugin-level handler over one or more SQLite zones.
+//! Plugin-level handler over one or more SQL zones.
 //!
 //! Every configured zone is either a lazy [`LazyZoneHandler`] with its own cache
 //! and singleflight group, or a [`SnapshotZoneHandler`] holding the whole zone
 //! in memory. This handler only routes a query to the owner of the longest
 //! configured suffix, refreshes the zones together and fans cache purges out.
+//! The backend behind the source is one of SQLite, PostgreSQL or MySQL; nothing
+//! here depends on which, beyond the [`SqlBackend`] seam.
 
 mod handler;
+mod poll;
 mod refresh;
+mod retry;
+mod wrapper;
 
-pub(crate) use handler::ZoneHandler;
+pub(crate) use handler::{ZoneHandler, classify};
+pub use wrapper::SqlAuthority;
 
+use crate::backend::SqlBackend;
 use crate::lazy::{LazyZoneConfig, LazyZoneHandler};
 use crate::snapshot::SnapshotZoneHandler;
 use crate::source::{
-    LoadedZone, SqlSourceConfig, SqlZoneSource, ZoneSnapshot, is_permanent_zone_error,
+    GenericSource, LoadedZone, SqlSourceConfig, ZoneSnapshot, is_permanent_zone_error,
 };
 use crate::{SourceHealth, ZoneMetadata, ZoneStats};
 use doggy_dns_plugin::authority::AuthorityHandler;
@@ -23,9 +30,11 @@ use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+use retry::BuildRetries;
+use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -42,12 +51,17 @@ pub(super) const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// snapshot) and the refresh task retries it.
 pub(super) const SNAPSHOT_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub struct SqlAuthority {
-    source: Arc<SqlZoneSource>,
+/// The backend-typed handler. The public [`SqlAuthority`] owns one variant of
+/// these, picked from the source at build time.
+pub(crate) struct Inner<DB: SqlBackend> {
+    source: Arc<GenericSource<DB>>,
     /// Every configured origin, whether or not its handler is loaded yet: the
     /// suffix walk routes on config, not on the handlers that happen to exist.
     /// Ordered so a refresh round visits the zones in a stable order.
     configured: BTreeSet<LowerName>,
+    /// `configured` as the names a backend's change probe asks for: PostgreSQL
+    /// reads these `zones` rows and compares them, a SQLite poll ignores them.
+    configured_names: Vec<String>,
     zones: RwLock<HashMap<LowerName, Arc<ZoneHandler>>>,
     /// The plugin-level budgets already divided across the zones served
     /// lazily at startup; a zone whose mode startup could not read counts as
@@ -64,21 +78,13 @@ pub struct SqlAuthority {
     /// Failed refresh rounds (a read that errored or timed out), for `/readyz`
     /// and the `sql.refresh.failures` counter.
     refresh_failures: AtomicU64,
-    /// When the `PRAGMA data_version` poll last answered; `None` while it never
-    /// has. Its age is the poller's liveness signal, independent of writes.
+    /// When the change probe last answered; `None` while it never has. Its age
+    /// is the poller's liveness signal, independent of writes.
     last_poll: RwLock<Option<Instant>>,
     /// Snapshot builds that failed for one target serial. The next attempt is
     /// delayed, so a zone that cannot build (over its budget, or a busy
     /// connection) does not rebuild every poll and starve the zones after it.
-    build_retries: Mutex<HashMap<LowerName, BuildRetry>>,
-}
-
-struct BuildRetry {
-    /// The serial the failed attempt was building; a newer serial retries
-    /// immediately instead of waiting out the backoff.
-    serial: u32,
-    failures: u8,
-    next_attempt: Instant,
+    build_retries: BuildRetries,
 }
 
 /// One loaded zone's stats plus how long since its metadata was read.
@@ -91,31 +97,46 @@ pub struct SqlZoneSnapshot {
 
 /// A plugin's point-in-time view: every loaded zone, the configured count (so a
 /// zone that never loaded is visible), the failed-round count and how long ago
-/// the `data_version` poll last answered.
+/// the change probe last answered.
 #[derive(Clone, Debug)]
 pub struct SqlSnapshot {
     pub configured: usize,
     pub refresh_failures: u64,
     pub poll_age: Option<Duration>,
     /// Whether the source was down when `snapshot()` captured this view. The live
-    /// flag lives in `SqlAuthority::source_health`; this field is never updated
-    /// in place.
+    /// flag lives on the backend-typed `Inner`; this field is a copy, never
+    /// updated in place.
     pub source_down: bool,
     pub zones: Vec<SqlZoneSnapshot>,
 }
 
-impl SqlAuthority {
+impl<DB> Inner<DB>
+where
+    DB: SqlBackend,
+    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    for<'a> &'a str: Encode<'a, DB>,
+    for<'a> &'a str: ColumnIndex<DB::Row>,
+    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
+    for<'a> String: Decode<'a, DB>,
+    for<'a> Vec<u8>: Decode<'a, DB>,
+    i64: Type<DB>,
+    String: Type<DB>,
+    Vec<u8>: Type<DB>,
+    str: Type<DB>,
+{
     /// Load every configured zone's metadata. A zone row that is missing is a
     /// configuration error; an unreadable database is not — the zones load
     /// empty and answer SERVFAIL until the refresh task reaches them.
-    pub async fn build(
-        source: Arc<SqlZoneSource>,
+    pub(crate) async fn build(
+        source: Arc<GenericSource<DB>>,
         origins: Vec<LowerName>,
         config: LazyZoneConfig,
         source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
         let configured: BTreeSet<LowerName> = origins.iter().cloned().collect();
+        let configured_names: Vec<String> = origins.iter().map(ToString::to_string).collect();
         let mut loaded = Vec::with_capacity(origins.len());
         let mut unavailable = false;
         // Startup shares the management runtime with the control plane, so a
@@ -154,13 +175,14 @@ impl SqlAuthority {
         let authority = Self {
             source,
             configured,
+            configured_names,
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
             zone_config: config.split(lazy_zones),
             source_health,
             default_authoritative,
             refresh_failures: AtomicU64::new(0),
             last_poll: RwLock::new(None),
-            build_retries: Mutex::new(HashMap::new()),
+            build_retries: BuildRetries::new(),
         };
         for (origin, zone) in loaded {
             match zone {
@@ -204,7 +226,11 @@ impl SqlAuthority {
                 Arc::new(ZoneHandler::Lazy(Arc::new(handler))),
             );
     }
+}
 
+/// The rest needs no read-layer bounds: it routes on config and the handlers
+/// already installed.
+impl<DB: SqlBackend> Inner<DB> {
     fn install_snapshot(&self, origin: &LowerName, snapshot: ZoneSnapshot) {
         let handler = SnapshotZoneHandler::new(
             snapshot,
@@ -283,7 +309,7 @@ impl SqlAuthority {
 }
 
 #[async_trait::async_trait]
-impl AuthorityHandler for SqlAuthority {
+impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
     async fn lookup(
         &self,
         name: &LowerName,
@@ -302,17 +328,12 @@ impl AuthorityHandler for SqlAuthority {
             }
             // Configured but not loaded: the database has not answered yet, so
             // neither an answer nor NXDOMAIN would be truthful. The zone's own
-            // mode is not known either, so the plugin-level default decides:
-            // an overlay keeps the failure provisional, so a later resolver
-            // can answer.
-            None => {
-                let error = LookupError::ResponseCode(ResponseCode::ServFail);
-                if self.default_authoritative {
-                    LookupControlFlow::Break(Err(error))
-                } else {
-                    LookupControlFlow::Continue(Err(error))
-                }
-            }
+            // mode is not known either, so the plugin-level default classifies
+            // the failure.
+            None => classify(
+                self.default_authoritative,
+                Err(LookupError::ResponseCode(ResponseCode::ServFail)),
+            ),
         }
     }
 
@@ -334,7 +355,7 @@ impl AuthorityHandler for SqlAuthority {
     }
 }
 
-impl CachePurge for SqlAuthority {
+impl<DB: SqlBackend> CachePurge for Inner<DB> {
     fn clear_all(&self) {
         let zones = self
             .zones

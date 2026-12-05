@@ -1,0 +1,371 @@
+//! Backend detection and the per-database connect/poll seam.
+
+use anyhow::{Context, Result};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
+use sqlx::pool::PoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments, Row, Type};
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    Postgres,
+    MySql,
+}
+
+impl Backend {
+    /// The schemes and the "a remote scheme needs `//`" rule are also enforced
+    /// by `validate_config` in `doggy-dns-basic`; change both together.
+    pub fn from_url(url: &str) -> Result<Self> {
+        if url.starts_with("sqlite:") {
+            return Ok(Self::Sqlite);
+        }
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            return Ok(Self::Postgres);
+        }
+        if url.starts_with("mysql://") {
+            return Ok(Self::MySql);
+        }
+        anyhow::ensure!(
+            !url.contains("://")
+                && !url.starts_with("postgres:")
+                && !url.starts_with("postgresql:")
+                && !url.starts_with("mysql:"),
+            "database_url must be a sqlite: URL, a file path, a postgres:// URL \
+             or a mysql:// URL"
+        );
+        Ok(Self::Sqlite)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+            Self::MySql => "mysql",
+        }
+    }
+}
+
+/// One configured zone's row as the backend's change probe reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManifestEntry {
+    pub(crate) name: String,
+    pub(crate) serial: i64,
+    pub(crate) authoritative: i64,
+    pub(crate) load_mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Probe {
+    SqliteVersion(i64),
+    Manifest(Vec<ManifestEntry>),
+}
+
+/// Read every configured zone's `zones` row in one statement. A backend whose
+/// change signal is per connection (SQLite's `PRAGMA data_version`) compares it
+/// instead; a backend with no such counter (PostgreSQL, MySQL) reads the rows it
+/// cares about and compares them.
+pub(crate) async fn manifest<DB>(
+    conn: &mut DB::Connection,
+    configured: &[String],
+) -> Result<Vec<ManifestEntry>>
+where
+    DB: SqlBackend,
+    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    for<'a> &'a str: Encode<'a, DB>,
+    for<'a> &'a str: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB>,
+    for<'a> String: Decode<'a, DB>,
+    i64: Type<DB>,
+    String: Type<DB>,
+    str: Type<DB>,
+{
+    if configured.is_empty() {
+        // `IN ()` is not valid SQL on either backend.
+        return Ok(Vec::new());
+    }
+    // `render_sql` writes one placeholder per gap between two segments, so
+    // `n + 1` segments hold exactly `n` placeholders. The head and tail carry
+    // the statement; the extension adds the gap after each configured name but
+    // the first, which is spelled out rather than a `resize` — a resize
+    // truncates when the list is longer than the count it is given, and the
+    // bind loop below must fill exactly these gaps in the same order.
+    let mut segments = Vec::with_capacity(configured.len() + 1);
+    segments.push("SELECT name, soa_serial, authoritative, load_mode FROM zones WHERE name IN (");
+    segments.extend(configured.iter().skip(1).map(|_| ", "));
+    segments.push(") ORDER BY name");
+    let sql = render_sql::<DB>(&segments);
+    let mut query = sqlx::query::<DB>(&sql);
+    for name in configured {
+        query = query.bind(name.as_str());
+    }
+    let rows = query.fetch_all(&mut *conn).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(ManifestEntry {
+            name: row.try_get("name")?,
+            serial: row.try_get("soa_serial")?,
+            authoritative: row.try_get("authoritative")?,
+            load_mode: row.try_get("load_mode")?,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) trait SqlBackend: Database {
+    /// Append the placeholder for bind `index` (1-based) to `out`. SQLite writes
+    /// one `?` per bind and ignores the index; a backend with numbered
+    /// placeholders writes `$index`.
+    fn push_placeholder(index: usize, out: &mut String);
+
+    fn connect_options(url: &str) -> Result<<Self::Connection as Connection>::Options>;
+
+    /// The pool a source reads through. The default is an unconfigured pool;
+    /// a backend whose sessions need setting up overrides it.
+    fn pool_options() -> PoolOptions<Self> {
+        PoolOptions::new()
+    }
+
+    /// Whether the session on `conn` is read-only, as the server itself reports
+    /// it. The options that ask for read-only are not proof that the server
+    /// accepted the request — a pool's `after_connect` runs per connection and
+    /// a startup probe reads only what it is given — so the contract test asks
+    /// the session. Not `Send`: no caller moves this future across tasks.
+    async fn session_read_only(conn: &mut Self::Connection) -> Result<bool>;
+
+    /// Prepare one connection before it is used. The pool calls this from
+    /// `after_connect`; the refresh loop calls it on its own dedicated
+    /// connection, so a backend whose session settings matter on that
+    /// connection too does not depend on the pool. The default does nothing.
+    fn configure_connection(
+        _conn: &mut Self::Connection,
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Open one connection outside a pool with [`Self::configure_connection`]
+    /// applied, because the pool's `after_connect` never runs for it. The
+    /// refresh loop's dedicated connection and the read-only probe share this
+    /// path, so a backend cannot forget the setup on one of them.
+    fn connect_dedicated(
+        options: &<Self::Connection as Connection>::Options,
+    ) -> impl std::future::Future<Output = Result<Self::Connection>> + Send {
+        async move {
+            let mut conn = <Self::Connection as Connection>::connect_with(options).await?;
+            Self::configure_connection(&mut conn)
+                .await
+                .context("session setup failed")?;
+            Ok(conn)
+        }
+    }
+
+    /// The change probe the refresh loop polls. `configured` is every configured
+    /// zone's name, for a backend whose change signal is the rows themselves;
+    /// a per-connection signal ignores it. Its future is `Send` because the
+    /// loop runs on the shared management runtime.
+    fn probe(
+        conn: &mut Self::Connection,
+        configured: &[String],
+    ) -> impl std::future::Future<Output = Result<Probe>> + Send;
+}
+
+/// Render one statement for `DB` from its literal segments, one placeholder
+/// between each pair.
+///
+/// Invariant: `segments.len()` is one more than the number of values the caller
+/// then binds — every gap between two segments is exactly one placeholder and
+/// every placeholder is filled by exactly one `.bind(...)` on the rendered
+/// statement. The SQL text and the bind list are therefore written once, next
+/// to each other, and cannot drift apart.
+pub(crate) fn render_sql<DB: SqlBackend>(segments: &[&str]) -> String {
+    // Every segment but the last is followed by one placeholder, and the
+    // placeholders are at most a few bytes each (`?`, `$n`).
+    debug_assert!(
+        !segments.is_empty(),
+        "render_sql needs at least one literal segment"
+    );
+    let literals: usize = segments.iter().map(|segment| segment.len()).sum();
+    let mut sql = String::with_capacity(literals + segments.len() * 4);
+    sql.push_str(segments[0]);
+    for (index, segment) in segments[1..].iter().enumerate() {
+        DB::push_placeholder(index + 1, &mut sql);
+        sql.push_str(segment);
+    }
+    sql
+}
+
+impl SqlBackend for sqlx::Sqlite {
+    fn push_placeholder(_index: usize, out: &mut String) {
+        out.push('?');
+    }
+
+    fn connect_options(url: &str) -> Result<<Self::Connection as Connection>::Options> {
+        Ok(SqliteConnectOptions::from_str(url)?
+            // `read_only` is an open flag; `query_only` is the interpreter-level
+            // guard on the same connection, and it is what
+            // `SqlBackend::session_read_only` can observe (`PRAGMA query_only`
+            // stays 0 on a connection that was merely opened read-only).
+            .read_only(true)
+            .pragma("query_only", "true"))
+    }
+
+    /// SQLite reports the interpreter-level guard, which `connect_options`
+    /// turns on for every connection built from them.
+    async fn session_read_only(conn: &mut Self::Connection) -> Result<bool> {
+        let enabled: i64 = sqlx::query_scalar("PRAGMA query_only")
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(enabled == 1)
+    }
+
+    // An `async fn` in a trait cannot promise a `Send` future, and the refresh
+    // loop spawns the probe on the shared management runtime.
+    #[allow(clippy::manual_async_fn)]
+    fn probe(
+        conn: &mut Self::Connection,
+        _configured: &[String],
+    ) -> impl std::future::Future<Output = Result<Probe>> + Send {
+        async move {
+            let version = sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+                .fetch_one(&mut *conn)
+                .await?;
+            Ok(Probe::SqliteVersion(version))
+        }
+    }
+}
+
+/// sqlx seeds PostgreSQL's options from the libpq environment
+/// (`PgConnectOptions::new_without_pgpass`), so these four are read before the
+/// URL is applied and then silently overridden by the forced `Disable`. No DSN
+/// can ask for TLS — validation rejects that — but the environment can, so the
+/// ignored request is logged once per source instead of staying invisible.
+fn warn_ignored_pg_ssl_env() {
+    let requested: Vec<String> = ["PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = std::env::var(name).ok()?;
+            let off = name == "PGSSLMODE" && value.eq_ignore_ascii_case("disable");
+            (!value.is_empty() && !off).then(|| format!("{name}={value}"))
+        })
+        .collect();
+    if !requested.is_empty() {
+        tracing::warn!(
+            variables = %requested.join(", "),
+            "TLS is not supported by this build; ignoring PostgreSQL TLS environment variables"
+        );
+    }
+}
+
+impl SqlBackend for sqlx::Postgres {
+    fn push_placeholder(index: usize, out: &mut String) {
+        use std::fmt::Write;
+        write!(out, "${index}").expect("writing to a String cannot fail");
+    }
+
+    /// PostgreSQL's change feed is server-wide, so the poll compares the
+    /// configured zones' rows instead of a per-connection counter. The session
+    /// is read-only at repeatable read, so a poll cannot write. There is no
+    /// `statement_timeout` here: these options also build the dedicated refresh
+    /// connection, and startup snapshot builds run on pool connections, both of
+    /// which are budgeted well beyond one lookup; the client-side query timeout
+    /// and the connection discard remain the bound, as on SQLite. TLS is off
+    /// because this build carries no TLS features.
+    fn connect_options(url: &str) -> Result<<Self::Connection as Connection>::Options> {
+        warn_ignored_pg_ssl_env();
+        Ok(PgConnectOptions::from_str(url)?
+            .ssl_mode(PgSslMode::Disable)
+            .options([
+                ("default_transaction_read_only", "on".to_string()),
+                // sqlx does not escape this value and PostgreSQL splits the
+                // startup `options` string on whitespace, so the space must be
+                // written as a backslash escape.
+                (
+                    "default_transaction_isolation",
+                    "repeatable\\ read".to_string(),
+                ),
+            ]))
+    }
+
+    /// The session default `connect_options` asked for: every transaction this
+    /// connection opens starts read-only unless it says otherwise.
+    async fn session_read_only(conn: &mut Self::Connection) -> Result<bool> {
+        let value: String = sqlx::query_scalar("SHOW transaction_read_only")
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(value == "on")
+    }
+
+    // Same reason as the SQLite impl: the refresh loop needs a `Send` future.
+    #[allow(clippy::manual_async_fn)]
+    fn probe(
+        conn: &mut Self::Connection,
+        configured: &[String],
+    ) -> impl std::future::Future<Output = Result<Probe>> + Send {
+        async move { Ok(Probe::Manifest(manifest::<Self>(conn, configured).await?)) }
+    }
+}
+
+impl SqlBackend for sqlx::MySql {
+    fn push_placeholder(_index: usize, out: &mut String) {
+        out.push('?');
+    }
+
+    /// MySQL has no server-wide change counter either, so the poll compares the
+    /// configured zones' rows like PostgreSQL. TLS is off because this build
+    /// carries no TLS features.
+    fn connect_options(url: &str) -> Result<<Self::Connection as Connection>::Options> {
+        Ok(MySqlConnectOptions::from_str(url)?.ssl_mode(MySqlSslMode::Disabled))
+    }
+
+    /// The source only reads, so every pooled connection is read-only. The
+    /// session setup itself lives in [`SqlBackend::configure_connection`],
+    /// because the refresh loop's dedicated connection is opened from
+    /// `connect_options` and never passes through the pool. No statement limits
+    /// are set: the pool also serves whole-zone snapshot builds, which are
+    /// budgeted far beyond one lookup, so the client-side query timeout and the
+    /// connection discard remain the bound (as on SQLite and PostgreSQL).
+    fn pool_options() -> PoolOptions<Self> {
+        MySqlPoolOptions::new().after_connect(|conn, _meta| {
+            Box::pin(async move { Self::configure_connection(&mut *conn).await })
+        })
+    }
+
+    /// MySQL is not read-only by default, so every connection is put in
+    /// read-only session mode: the source only reads, and this is what keeps a
+    /// bug from writing. The session setting is the whole statement, so no
+    /// value is interpolated.
+    // Same reason as the SQLite impl: the caller needs a `Send` future.
+    #[allow(clippy::manual_async_fn)]
+    fn configure_connection(
+        conn: &mut Self::Connection,
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send {
+        async move {
+            sqlx::query("SET SESSION TRANSACTION READ ONLY")
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+    }
+
+    // Same reason as the SQLite impl: the refresh loop needs a `Send` future.
+    #[allow(clippy::manual_async_fn)]
+    fn probe(
+        conn: &mut Self::Connection,
+        configured: &[String],
+    ) -> impl std::future::Future<Output = Result<Probe>> + Send {
+        async move { Ok(Probe::Manifest(manifest::<Self>(conn, configured).await?)) }
+    }
+
+    /// Read back the session setting [`SqlBackend::configure_connection`] makes
+    /// on every pooled connection; a pool whose `after_connect` never ran — or
+    /// whose statement failed — reports `0` here.
+    async fn session_read_only(conn: &mut Self::Connection) -> Result<bool> {
+        let enabled: i64 = sqlx::query_scalar("SELECT @@session.transaction_read_only")
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok(enabled == 1)
+    }
+}

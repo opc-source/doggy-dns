@@ -215,6 +215,7 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                     )
                     .with_context(|| format!("plugins[{i}].database_url"))?,
                 );
+                let backend = source.backend();
                 let origins = plugin
                     .zones
                     .iter()
@@ -267,7 +268,7 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                     authority
                         .spawn_refresh(Duration::from_secs(tuning.metadata_refresh_interval_secs)),
                 );
-                tracing::info!(plugin = %name, "loaded plugin");
+                tracing::info!(plugin = %name, backend = backend.as_str(), "loaded plugin");
                 handlers.push((name.clone(), authority.clone()));
                 sql.push((name.clone(), Arc::clone(&authority)));
                 caches.push((name, authority));

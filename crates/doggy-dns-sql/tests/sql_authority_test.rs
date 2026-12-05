@@ -508,7 +508,7 @@ async fn a_late_database_is_installed_by_the_refresh_round() {
     .await;
 
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("refresh installs the zone");
 
@@ -697,7 +697,7 @@ async fn a_decommissioned_zone_is_dropped_on_the_next_refresh() {
         .await
         .expect("delete zone");
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("the round commits");
 
@@ -738,7 +738,7 @@ async fn the_snapshot_reports_configured_loaded_and_metadata_age() {
         .await
         .expect("delete zone");
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("the round commits");
 
@@ -936,7 +936,7 @@ async fn refresh_metadata_advances_the_epoch_and_reads_the_new_data() {
     set_serial(&mut conn, "example.com.", 2).await;
     set_a(&mut conn, "www.example.com.", Ipv4Addr::new(9, 9, 9, 9)).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("refresh");
 
@@ -948,7 +948,7 @@ async fn refresh_metadata_advances_the_epoch_and_reads_the_new_data() {
     );
 
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("second refresh");
     assert_eq!(
@@ -1401,7 +1401,7 @@ async fn a_serial_bump_rebuilds_the_snapshot() {
     set_a(&mut conn, "www.example.com.", Ipv4Addr::new(192, 0, 2, 2)).await;
     set_serial(&mut conn, "example.com.", 2).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("refresh round");
 
@@ -1430,7 +1430,7 @@ async fn a_failed_snapshot_rebuild_keeps_the_old_snapshot() {
         .expect("corrupt the record");
     set_serial(&mut conn, "example.com.", 2).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("a permanent build error is not a failed round");
 
@@ -1449,7 +1449,7 @@ async fn a_failed_snapshot_rebuild_keeps_the_old_snapshot() {
     // The permanent error backs off by serial too: another round does not
     // re-read and re-fail the zone.
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("the retry is held by its backoff");
     let stats = snapshot_stats_of(&authority, "example.com.");
@@ -1473,7 +1473,7 @@ async fn a_failed_flip_to_snapshot_keeps_lazy_with_the_new_metadata() {
     set_load_mode(&mut conn, zone, "snapshot").await;
     set_serial(&mut conn, "example.com.", 2).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("a permanent build error is not a failed round");
 
@@ -1508,7 +1508,7 @@ async fn a_transiently_failed_flip_is_retried_after_the_backoff() {
     set_load_mode(&mut conn, zone, "snapshot").await;
     set_serial(&mut conn, "example.com.", 2).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect_err("a transient build error fails the round");
     assert_eq!(
@@ -1522,7 +1522,7 @@ async fn a_transiently_failed_flip_is_retried_after_the_backoff() {
         .await
         .expect("restore records");
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("a build inside its backoff is skipped, not failed");
     assert_eq!(
@@ -1537,7 +1537,7 @@ async fn a_transiently_failed_flip_is_retried_after_the_backoff() {
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("the pending flip builds after its backoff");
     assert_eq!(
@@ -1590,7 +1590,7 @@ async fn a_zone_metadata_error_does_not_drop_another_zones_build() {
     assert!(authority.snapshot().source_down);
 
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect_err("the metadata error fails the round");
     assert!(
@@ -1638,7 +1638,7 @@ async fn every_zone_failing_still_proves_the_source_answered() {
     assert!(authority.snapshot().source_down);
 
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect_err("the zone-local error fails the round");
     assert!(
@@ -1661,7 +1661,7 @@ async fn a_load_mode_flip_on_a_serial_bump_replaces_the_handler() {
     set_load_mode(&mut conn, zone, "snapshot").await;
     set_serial(&mut conn, "example.com.", 2).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("refresh round");
     let stats = snapshot_stats_of(&authority, "example.com.");
@@ -1678,7 +1678,7 @@ async fn a_load_mode_flip_on_a_serial_bump_replaces_the_handler() {
     set_load_mode(&mut conn, zone, "lazy").await;
     set_serial(&mut conn, "example.com.", 3).await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("refresh round");
     let stats = stats_of(&authority, "example.com.");
@@ -1741,7 +1741,7 @@ async fn a_late_database_installs_a_snapshot_zone() {
     .await;
     set_load_mode(&mut conn, zone, "snapshot").await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("the first round installs the zone");
 
@@ -1778,7 +1778,7 @@ async fn an_invalid_metadata_row_keeps_the_previous_metadata() {
         .await
         .expect("corrupt the mname");
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("an invalid zone row is a data condition, not a round failure");
     assert!(
@@ -1801,7 +1801,7 @@ async fn an_invalid_metadata_row_keeps_the_previous_metadata() {
         .await
         .expect("fix the mname");
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("the fixed row refreshes");
     assert_eq!(
@@ -1823,7 +1823,7 @@ async fn a_mode_flip_without_a_serial_bump_keeps_the_handler() {
 
     set_load_mode(&mut conn, zone, "snapshot").await;
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("a mode change without a serial move is not a failed round");
 
@@ -1911,7 +1911,7 @@ async fn a_dnssec_row_after_the_snapshot_load_drops_the_handler() {
         .await
         .expect("insert the signature rrset");
     authority
-        .refresh_metadata(&mut conn)
+        .refresh_metadata_sqlite(&mut conn)
         .await
         .expect("a signed zone is skipped, not a failed round");
 

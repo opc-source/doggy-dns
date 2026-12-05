@@ -40,7 +40,7 @@ doggy-dns/                    # Binary entrypoint
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
     doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
     doggy-dns-nacos/          # Nacos service discovery backend
-    doggy-dns-sql/            # Read-only SQLite zones: lazy per-zone cache or in-memory snapshot
+    doggy-dns-sql/            # Read-only SQL zones: SQLite, PostgreSQL, MySQL; lazy or snapshot
     doggy-dns-observability/  # OTLP logs/metrics/traces/profiles export
     doggy-dns-control/            # Node-side service control plane (MCP tools + health probes)
     doggy-dns-testutil/       # Dev-only wire builder, capturing handler and zone mocks
@@ -53,14 +53,15 @@ doggy-dns/                    # Binary entrypoint
 - **Service discovery**: Nacos (`<service>.<group>.<namespace>.<zone>.`), OS
   system resolver, and explicit upstream forwarding, chained by config order.
 - **Authoritative SQL zones**: `kind = "sql"` serves zones from a read-only
-  SQLite file (wildcards, CNAME chasing, delegations with glue, negative TTLs),
+  SQL database (SQLite, PostgreSQL 15+, MySQL 8.4, picked by `database_url`;
+  wildcards, CNAME chasing, delegations with glue, negative TTLs),
   with a bounded per-zone cache, singleflight, serve-stale, and serial-driven
   invalidation, or with `zones.load_mode = 'snapshot'` as a whole zone loaded
   into memory and refreshed when its serial moves, when an unloaded zone is
   installed, or on a backoff retry. A zone can be an
   **overlay** (`zones.authoritative = 0`) that hijacks the names it knows and
   leaves the rest to later plugins.
-  → [docs/configuration.md](docs/configuration.md#sql-zones)
+  → [docs/sql-zones.md](docs/sql-zones.md)
 - **Protocols**: UDP/TCP on the configured port; DoT (853) and DoH (443,
   `/dns-query`) when `[server.tls]` / `[server.https]` are enabled.
 - **OTLP observability**: logs/metrics/traces on by default, CPU profiles opt-in;
@@ -127,6 +128,7 @@ cargo tarpaulin --config tarpaulin.toml
 |-----|----------|
 | [docs/architecture.md](docs/architecture.md) | Dependency graph, request flow, plugins, Nacos, protocols, log events |
 | [docs/configuration.md](docs/configuration.md) | Full TOML reference, validation rules, MCP |
+| [docs/sql-zones.md](docs/sql-zones.md) | SQL zones: schemas, read-only access, writer contract, availability |
 | [docs/observability.md](docs/observability.md) | OTLP signals, backend presets, metrics/traces/profiles, troubleshooting |
 | [docs/xdp.md](docs/xdp.md) | XDP kernel fast path: build, enable, how it works, limits |
 | [docs/benchmarks/allocator-ab.md](docs/benchmarks/allocator-ab.md) | Local system-vs-jemalloc A/B: method, numbers, caveats |
@@ -140,8 +142,7 @@ cargo tarpaulin --config tarpaulin.toml
 - [ ] Kubernetes service discovery (`kube-rs` / `k8s-openapi`)
 - [ ] etcd backend (`etcd-rs`)
 - [ ] Redis backend (`redis-rs`)
-- [ ] Database backends beyond SQLite (`sqlx`: PostgreSQL/MySQL)
-- [x] SQLite zone source (`sqlx`; `kind = "sql"`, read-only)
+- [x] SQL zone sources via SQLite, PostgreSQL and MySQL (`sqlx`; `kind = "sql"`, read-only)
 - [ ] Config hot-reload via Nacos config service (watcher implemented, wiring pending)
 - [x] OTLP/gRPC export (HTTP/protobuf is supported today)
 - [x] Multi-target OTLP fan-out (use a Collector/Vector today)

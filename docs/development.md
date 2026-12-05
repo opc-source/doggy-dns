@@ -32,6 +32,22 @@ DOGGY_SQL_FIXTURE=$PWD/target/sql-fixture/zones.db \
 cargo build --release
 python3 scripts/sql_e2e_load.py --duration 30 --workers 4   # release binary e2e load (dnsperf)
 
+# PostgreSQL + MySQL backend suites (Podman compose)
+podman compose -f scripts/sql-backends-compose.yml up -d
+# Without a compose provider, run the two images directly instead and wait
+# until they accept connections (`podman exec doggy-sql-pg pg_isready -U
+# doggy`, `podman exec doggy-sql-mysql mysqladmin ping -uroot -pdoggy`):
+#   podman run -d --name doggy-sql-pg -e POSTGRES_USER=doggy \
+#       -e POSTGRES_PASSWORD=doggy -e POSTGRES_DB=doggy -p 5432:5432 postgres:15
+#   podman run -d --name doggy-sql-mysql -e MYSQL_ROOT_PASSWORD=doggy \
+#       -p 3306:3306 mysql:8.4
+DOGGY_TEST_PG_URL=postgres://doggy:doggy@127.0.0.1:5432/doggy \
+DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
+    cargo test -p doggy-dns-sql --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture
+podman compose -f scripts/sql-backends-compose.yml down -v
+# Direct containers keep the per-run test schemas/databases until removed:
+#   podman rm -f doggy-sql-pg doggy-sql-mysql
+
 # Optional allocator (non-musl/non-MSVC targets; off by default; needs a C
 # toolchain and make, because jemalloc-sys runs configure+make). On arm64 Linux,
 # set JEMALLOC_SYS_WITH_LG_PAGE=16 when the build host's page size is smaller
@@ -186,7 +202,7 @@ Points worth knowing before reading a failure:
 
 | Test File | Tests | Description |
 |-----------|-------|-------------|
-| `crates/doggy-dns-basic/tests/config_test.rs` | 79 | Config parsing, defaults, validation (plugins/TLS/HTTPS/remote_config/observability/xdp/control plane, subscription filter, nameservers, SQL `database_url` scheme) |
+| `crates/doggy-dns-basic/tests/config_test.rs` | 81 | Config parsing, defaults, validation (plugins/TLS/HTTPS/remote_config/observability/xdp/control plane, subscription filter, nameservers, SQL `database_url` scheme, required database path, refusal of a TLS-requesting DSN) |
 | `crates/doggy-dns-basic/tests/env_test.rs` | 8 | `${ENV_VAR}` expansion across tables and arrays, malformed references |
 | `crates/doggy-dns-basic/tests/net_test.rs` | 8 | IPv4/IPv6 listen-address parsing, bracketed literals, rejects hostnames; forward upstream parsing (bare IP defaults to port 53, explicit port kept) |
 | `crates/doggy-dns-basic/tests/observability_backend_test.rs` | 1 | Which observability backends support profiles: `Vector` is the only one that does not |
@@ -209,11 +225,14 @@ Points worth knowing before reading a failure:
 | `crates/doggy-dns-plugin/tests/system_dns_test.rs` | 1 | Native resolver (requires network) |
 | `crates/doggy-dns-plugin/tests/wire_query_name_test.rs` | 2 | The wire-name handoff both fallback authorities use: label bytes survive, and the `&str` path's underscore rejection stays a premise |
 | `crates/doggy-dns-plugin/tests/zone_handler_test.rs` | 2 | The search handoff the three authorities share: `lookup` receives the request's name, type, forwarded options and request info; TSIG stays absent; a request without exactly one question skips |
+| `crates/doggy-dns-sql/tests/backend_test.rs` | 5 | `Backend::from_url`: a bare path and a `sqlite:` URL are SQLite, `postgres://`/`postgresql://` and `mysql://` select their backends, another `scheme://` is rejected, and a remote scheme written without `//` is refused instead of opening a same-named file |
 | `crates/doggy-dns-sql/tests/lazy_zone_test.rs` | 60 | `LazyZoneHandler` over a scripted `ZoneSource`: cache hits/eviction/byte budget, singleflight, serve-stale and backoff, serial/epoch invalidation (newer accepted, rollback refused), dropped-leader recovery, purge vs in-flight writes, cache purge, per-zone budgets, the overlay/owner mode carried by the metadata (positive, negative as a fall-through marker, shared marker, provisional failure, a mode flip) |
 | `crates/doggy-dns-sql/tests/sql_source_test.rs` | 31 | `SqlZoneSource` over a real SQLite file: exact RRsets, NODATA/NXDOMAIN, empty non-terminals, wildcards (address and CNAME), `ANY`, `CNAME` chains (zone stop, loop, 8 links vs 9, a target below a delegation), `MX`/`SRV`/`NS` in-bailiwick glue, delegation referral, negative TTL clamp, an apex with no `names` row, a DNSSEC row committed after load, metadata mode (`authoritative` default and `0`) |
 | `crates/doggy-dns-sql/tests/sql_authority_test.rs` | 41 + 1 ignored | `SqlAuthority`: suffix dispatch, missing zone aborts startup, unreachable database answers SERVFAIL and is installed later, per-zone modes from the database (mixed owner/overlay plugin, plugin-level default for unloaded zones, overlay referral), cache purge per zone, metadata refresh/epoch, snapshot rebuild and failed-rebuild fallback, a failed flip keeping lazy with the new serial, an invalid metadata row and a mode switch without a serial move keeping the handler, an oversized RRset, a later DNSSEC row dropping it, `data_version` task lifetime, TTL caps, stats carry the metadata serial and mode; the ignored case drives the generated 100-zone fixture |
-| `crates/doggy-dns-sql/tests/snapshot_test.rs` | 11 | Snapshot loading: lazy/snapshot answer parity, cut routing (a referral at/below the cut, DS NODATA, the handler's `Break`), wildcard parity, a corrupt record and a signed zone refused at load, cache purges ignored, a name outside the zone skipped, the negative-TTL cap, `load_mode` read from the column |
-| `crates/doggy-dns-sql/tests/sqlite_contract_test.rs` | 10 | The SQLite contract: the service connection is read-only, the `serial` CHECK rejects 2^32, `PRAGMA data_version` moves on another connection's commit (journal and WAL), names must be canonical, startup loads metadata without reading a corrupt RRset and refuses an invalid row, a name-only lookup uses its index |
+| `crates/doggy-dns-sql/tests/snapshot_test.rs` | 12 | Snapshot loading: lazy/snapshot answer parity, cut routing (a referral at/below the cut, DS NODATA, the handler's `Break`), wildcard parity, a corrupt record and a signed zone refused at load, an out-of-range record type treated as an invalid zone (no endless rebuild), cache purges ignored, a name outside the zone skipped, the negative-TTL cap, `load_mode` read from the column |
+| `crates/doggy-dns-sql/tests/sqlite_contract_test.rs` | 10 | The SQLite contract: the source's pooled and dedicated sessions are read-only, the `serial` CHECK rejects 2^32, `PRAGMA data_version` moves on another connection's commit (journal and WAL), names must be canonical, startup loads metadata without reading a corrupt RRset and refuses an invalid row, a name-only lookup uses its index |
+| `crates/doggy-dns-sql/tests/sql_multi_backend_test.rs` | 12 ignored (6 per backend) | The contract against live PostgreSQL 15 and MySQL 8.4: the schema rejects non-canonical names, a serial above 2^32 - 1 is rejected by the named `zones_soa_serial_check`, an exact answer, accented names stay distinct, the serial upper bound round-trips, and the source's pooled and dedicated sessions are read-only; a case skips when its `DOGGY_TEST_PG_URL`/`DOGGY_TEST_MYSQL_URL` is unset locally, while an unset URL fails under CI |
+| `crates/doggy-dns-sql/tests/sql_backend_lifecycle_test.rs` | 8 ignored (4 per backend) | What a zone writer's change does to a running authority over the same live backends: a snapshot zone rebuilds on a serial bump, the manifest poller sees a bump, an `authoritative` flip moves the zone to overlay, and a deleted `zones` row answers `SERVFAIL`; a case skips when its `DOGGY_TEST_PG_URL`/`DOGGY_TEST_MYSQL_URL` is unset locally, while an unset URL fails under CI |
 | `crates/doggy-dns-xdp/tests/*` | 50 + 18 ignored | Userspace cache/interface/middleware/stats; the ignored suite attaches XDP (root + Linux) and includes EDNS/non-IN class bypassing the cache |
 | `crates/doggy-dns-control/tests/*` | 50 | Control plane: HTTP contract, endpoint selection, token scoping, live signals, state snapshots, redaction |
 | `tests/integration_test.rs` | 3 | End-to-end chain: Nacos hit, outside-zone fallthrough, in-zone miss stays authoritative |
@@ -247,6 +266,19 @@ those names land in rather than every row.
 The generator's output is reproducible: the same `--seed` gives the same
 manifest `sha256`, which is what `scripts/test_generate_sql_zone_fixture.py`
 checks alongside the per-zone counts.
+
+The PostgreSQL/MySQL contract suite is `#[ignore]`d too, so a workspace-wide
+`cargo test --workspace` never needs a database server. The cases are split over
+two files — `sql_multi_backend_test.rs` (6 per backend) and
+`sql_backend_lifecycle_test.rs` (4 per backend) — sharing `tests/common/suite.rs`,
+so each backend runs 10 cases and the pair runs 20 in total; a case without its
+URL set reports a skip locally, while the suite fails under CI where a silently
+skipped case would look like a pass.
+`.github/workflows/sql-backends-ci.yml` starts PostgreSQL 15 and MySQL 8.4
+service containers and runs both `sql_multi_backend_test.rs` and
+`sql_backend_lifecycle_test.rs`;
+`scripts/sql-backends-compose.yml` is the local equivalent (see the command
+list above).
 
 ### SQL e2e load test
 
@@ -328,7 +360,7 @@ parameterize over `worker_threads` 1..4.
 |---------|---------|
 | [hickory-dns](https://github.com/hickory-dns/hickory-dns) | DNS server framework + resolver + protocol types |
 | [nacos-sdk](https://crates.io/crates/nacos-sdk) | Nacos service discovery and config client |
-| [sqlx](https://crates.io/crates/sqlx) | Runtime-only SQLite access for the `sql` zone source (no macros, no compile-time database) |
+| [sqlx](https://crates.io/crates/sqlx) | Runtime-only SQL access (SQLite, PostgreSQL, MySQL) for the `sql` zone source (no macros, no compile-time database) |
 | [tokio](https://tokio.rs) | Async runtime |
 | [dashmap](https://crates.io/crates/dashmap) | Concurrent hash map for service instance cache |
 | [rustls](https://crates.io/crates/rustls) | TLS implementation for DoT/DoH |

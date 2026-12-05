@@ -1,0 +1,186 @@
+//! The public, backend-erased entry point over [`Inner`].
+
+use super::{Inner, SqlSnapshot};
+use crate::SourceHealth;
+use crate::backend::Backend;
+use crate::lazy::LazyZoneConfig;
+use crate::source::{SourceInner, SqlZoneSource};
+use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::cache_purge::CachePurge;
+use doggy_dns_plugin::response::AuthorityResponse;
+use hickory_proto::rr::{LowerName, Name, RecordType};
+use hickory_server::server::RequestInfo;
+use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One plugin's SQL zones, opaque over the backend its source read from. The
+/// backend is chosen once, at [`SqlZoneSource::connect`]; every caller above
+/// this type sees the same [`AuthorityHandler`] contract.
+pub struct SqlAuthority {
+    inner: AuthorityInner,
+}
+
+enum AuthorityInner {
+    Sqlite(Arc<Inner<sqlx::Sqlite>>),
+    Postgres(Arc<Inner<sqlx::Postgres>>),
+    MySql(Arc<Inner<sqlx::MySql>>),
+}
+
+/// Run one expression against whichever backend's [`Inner`] this authority owns.
+///
+/// A plain `match` cannot return the reference: the variants are `Inner<DB>` of
+/// different `DB`. Expanding the body inside each arm keeps the call site
+/// backend-neutral while every arm type-checks against its own backend.
+macro_rules! on_inner {
+    ($self:expr, $inner:ident => $body:expr) => {
+        match &$self.inner {
+            AuthorityInner::Sqlite($inner) => $body,
+            AuthorityInner::Postgres($inner) => $body,
+            AuthorityInner::MySql($inner) => $body,
+        }
+    };
+}
+
+/// Build the backend-typed [`Inner`] for one arm of [`SqlAuthority::build`].
+///
+/// Each arm names the backend, the sqlx driver whose `Inner` it builds and the
+/// build's values, so the source's own backend selects the `Inner` it can
+/// serve. A source of another backend is reported as an error rather than
+/// panicking; the two enums are built together, so it cannot happen.
+macro_rules! build_inner {
+    ($source:expr, $backend:ident, $driver:ty, $origins:expr, $config:expr, $health:expr, $default:expr) => {{
+        let backend_source = match &$source.inner {
+            SourceInner::$backend(generic) => Arc::clone(generic),
+            _ => anyhow::bail!(concat!(
+                "the source is not a ",
+                stringify!($backend),
+                " source"
+            )),
+        };
+        let inner =
+            Inner::<$driver>::build(backend_source, $origins, $config, $health, $default).await?;
+        Ok(Self {
+            inner: AuthorityInner::$backend(Arc::new(inner)),
+        })
+    }};
+}
+
+impl SqlAuthority {
+    /// Load every configured zone's metadata through the source's backend: the
+    /// source's arm is destructured inside [`build_inner!`], so the `Inner` that
+    /// is built is always the one its backend-typed `GenericSource` needs.
+    pub async fn build(
+        source: Arc<SqlZoneSource>,
+        origins: Vec<LowerName>,
+        config: LazyZoneConfig,
+        source_health: Arc<SourceHealth>,
+        default_authoritative: bool,
+    ) -> anyhow::Result<Self> {
+        match source.backend() {
+            Backend::Sqlite => build_inner!(
+                source,
+                Sqlite,
+                sqlx::Sqlite,
+                origins,
+                config,
+                source_health,
+                default_authoritative
+            ),
+            Backend::Postgres => build_inner!(
+                source,
+                Postgres,
+                sqlx::Postgres,
+                origins,
+                config,
+                source_health,
+                default_authoritative
+            ),
+            Backend::MySql => build_inner!(
+                source,
+                MySql,
+                sqlx::MySql,
+                origins,
+                config,
+                source_health,
+                default_authoritative
+            ),
+        }
+    }
+
+    pub fn snapshot(&self) -> SqlSnapshot {
+        on_inner!(self, inner => inner.snapshot())
+    }
+
+    pub fn spawn_refresh(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        on_inner!(self, inner => inner.spawn_refresh(interval))
+    }
+
+    /// The SQLite-only refresh helper used by the SQLite suites.
+    pub async fn refresh_metadata_sqlite(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> anyhow::Result<()> {
+        match &self.inner {
+            AuthorityInner::Sqlite(inner) => inner.refresh_metadata(conn).await,
+            _ => anyhow::bail!("not a sqlite authority"),
+        }
+    }
+
+    /// The PostgreSQL equivalent of [`Self::refresh_metadata_sqlite`]: one
+    /// metadata round on the caller's connection, without the poller's budgets.
+    pub async fn refresh_metadata_postgres(
+        &self,
+        conn: &mut sqlx::postgres::PgConnection,
+    ) -> anyhow::Result<()> {
+        match &self.inner {
+            AuthorityInner::Postgres(inner) => inner.refresh_metadata(conn).await,
+            _ => anyhow::bail!("not a postgres authority"),
+        }
+    }
+
+    /// The MySQL equivalent of [`Self::refresh_metadata_sqlite`]: one metadata
+    /// round on the caller's connection, without the poller's budgets.
+    pub async fn refresh_metadata_mysql(
+        &self,
+        conn: &mut sqlx::MySqlConnection,
+    ) -> anyhow::Result<()> {
+        match &self.inner {
+            AuthorityInner::MySql(inner) => inner.refresh_metadata(conn).await,
+            _ => anyhow::bail!("not a mysql authority"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthorityHandler for SqlAuthority {
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        request_info: Option<&RequestInfo<'_>>,
+        options: LookupOptions,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        on_inner!(self, inner => inner
+            .lookup(name, record_type, request_info, options)
+            .await)
+    }
+
+    fn is_authoritative(&self) -> bool {
+        on_inner!(self, inner => inner.is_authoritative())
+    }
+
+    fn is_authoritative_for(&self, name: &LowerName) -> bool {
+        on_inner!(self, inner => inner.is_authoritative_for(name))
+    }
+}
+
+impl CachePurge for SqlAuthority {
+    fn clear_all(&self) {
+        on_inner!(self, inner => inner.clear_all())
+    }
+
+    fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
+        on_inner!(self, inner => inner.clear_name(name, record_types))
+    }
+}

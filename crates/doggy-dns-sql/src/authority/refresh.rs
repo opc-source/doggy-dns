@@ -1,16 +1,14 @@
-//! Metadata polling, refresh rounds and snapshot rebuilds for `SqlAuthority`.
+//! Metadata rounds and snapshot rebuilds for [`Inner`], run by the poller.
 
-use super::{BuildRetry, METADATA_READ_TIMEOUT, SNAPSHOT_BUILD_TIMEOUT, SqlAuthority, ZoneHandler};
+use super::{Inner, ZoneHandler};
+use crate::backend::SqlBackend;
 use crate::source::{is_invalid_zone, is_permanent_zone_error, is_signed_zone};
 use crate::{LoadMode, ZoneMetadata};
 use hickory_proto::rr::{LowerName, SerialNumber};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::{ColumnIndex, Connection, Decode, Encode, Executor, IntoArguments, Type};
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tracing::{info, warn};
 
 /// A snapshot build collected by the metadata phase, run after it commits.
@@ -38,15 +36,11 @@ enum BuildOutcome {
 
 /// Why a round did not complete. A zone-local failure leaves the connection
 /// usable, so the poll retries on it; only a lost connection is replaced.
-struct RefreshFailure {
-    error: anyhow::Error,
+pub(super) struct RefreshFailure {
+    pub(super) error: anyhow::Error,
     /// The connection cannot serve the retry; the poll redials.
-    connection_lost: bool,
+    pub(super) connection_lost: bool,
 }
-
-/// One `PRAGMA data_version` read: a stalled poll would otherwise park the
-/// management runtime the control plane shares. Not the metadata budget.
-const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The metadata phase's result: the builds to run and the zone-local read
 /// errors that make the round retry.
@@ -55,7 +49,21 @@ struct MetadataRound {
     failure: Option<anyhow::Error>,
 }
 
-impl SqlAuthority {
+impl<DB> Inner<DB>
+where
+    DB: SqlBackend,
+    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    for<'a> &'a str: Encode<'a, DB>,
+    for<'a> &'a str: ColumnIndex<DB::Row>,
+    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
+    for<'a> String: Decode<'a, DB>,
+    for<'a> Vec<u8>: Decode<'a, DB>,
+    i64: Type<DB>,
+    String: Type<DB>,
+    Vec<u8>: Type<DB>,
+    str: Type<DB>,
+{
     /// Re-read every configured zone's metadata on `conn`. The metadata phase is
     /// one read transaction across every zone, so a writer committing between
     /// two zones cannot leave half the zones on the old serial. Snapshot builds
@@ -64,11 +72,11 @@ impl SqlAuthority {
     ///
     /// A round that failed for any zone returns `Err`, even though the other
     /// zones were applied, the transaction committed and their builds ran: the
-    /// caller keeps its `data_version` baseline and retries the round, and a
+    /// caller keeps its probe baseline and retries the round, and a
     /// zone that has not been refreshed yet must not look like it has. A
     /// configured zone whose row is gone (`Ok(None)`) is a configuration
     /// problem, not a read failure, so it stays a warning.
-    pub async fn refresh_metadata(&self, conn: &mut SqliteConnection) -> anyhow::Result<()> {
+    pub async fn refresh_metadata(&self, conn: &mut DB::Connection) -> anyhow::Result<()> {
         self.refresh(conn, None, None)
             .await
             .map_err(|failure| failure.error)
@@ -77,9 +85,9 @@ impl SqlAuthority {
     /// One refresh: a metadata transaction, then one read transaction per
     /// snapshot build. `refresh_round` bounds the phases separately; tests call
     /// `refresh_metadata` and get the same work without the budgets.
-    async fn refresh(
+    pub(super) async fn refresh(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut DB::Connection,
         metadata_timeout: Option<Duration>,
         build_timeout: Option<Duration>,
     ) -> Result<(), RefreshFailure> {
@@ -133,12 +141,12 @@ impl SqlAuthority {
                 None => build.await,
             };
             match result {
-                BuildOutcome::Settled => self.clear_build_retry(&origin),
+                BuildOutcome::Settled => self.build_retries.clear_build_retry(&origin),
                 BuildOutcome::Permanent => {
                     // The data cannot clear by waiting, but the writer may fix it
                     // without a serial bump; the backoff keeps an unrelated write
                     // from re-reading the zone on every round.
-                    self.record_build_retry(&origin, serial);
+                    self.build_retries.record_build_retry(&origin, serial);
                 }
                 BuildOutcome::Failed {
                     error,
@@ -147,7 +155,7 @@ impl SqlAuthority {
                     // One zone's build must not starve the zones after it: the
                     // round reports the failure (so it is retried), but the
                     // zone backs off instead of rebuilding every poll.
-                    self.record_build_retry(&origin, serial);
+                    self.build_retries.record_build_retry(&origin, serial);
                     warn!(
                         zone = %origin,
                         error = %error,
@@ -167,7 +175,8 @@ impl SqlAuthority {
                                 .and_then(ZoneHandler::as_lazy)
                                 .is_some()
                             {
-                                self.record_build_retry(&dropped.origin, dropped.serial);
+                                self.build_retries
+                                    .record_build_retry(&dropped.origin, dropped.serial);
                             }
                         }
                         connection_lost = true;
@@ -192,9 +201,9 @@ impl SqlAuthority {
     }
 
     /// Queue a build unless this serial is backing off. The one gate, so the
-    /// four queue sites cannot drift on when a retry is allowed; `retry_due`
-    /// runs the round again at the backoff deadline, so a skipped build does
-    /// not need `data_version` to move.
+    /// four queue sites cannot drift on when a retry is allowed;
+    /// `BuildRetries::retry_due` runs the round again at the backoff deadline,
+    /// so a skipped build does not need the probe to move.
     fn queue_build(
         &self,
         round: &mut MetadataRound,
@@ -202,7 +211,7 @@ impl SqlAuthority {
         previous: Option<Arc<ZoneHandler>>,
         serial: u32,
     ) {
-        if self.build_allowed(origin, serial) {
+        if self.build_retries.build_allowed(origin, serial) {
             round.pending.push(PendingBuild {
                 origin: origin.clone(),
                 previous,
@@ -211,78 +220,12 @@ impl SqlAuthority {
         }
     }
 
-    /// Whether any zone's build backoff has expired. The poll runs a round at
-    /// that deadline even when `data_version` has not moved, so a build skipped
-    /// while backing off is retried without waiting for an unrelated write.
-    fn retry_due(&self) -> bool {
-        let now = Instant::now();
-        self.build_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .any(|retry| retry.next_attempt <= now)
-    }
-
-    /// Whether a build for exactly this origin and serial failed and has not
-    /// been cleared by a later success.
-    fn build_retry_pending(&self, origin: &LowerName, serial: u32) -> bool {
-        self.build_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(origin)
-            .is_some_and(|retry| retry.serial == serial)
-    }
-
-    /// Whether a build for this origin and serial is due. A newer serial is
-    /// always due; the same serial waits out its backoff.
-    fn build_allowed(&self, origin: &LowerName, serial: u32) -> bool {
-        let retries = self
-            .build_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match retries.get(origin) {
-            Some(retry) => retry.serial != serial || Instant::now() >= retry.next_attempt,
-            None => true,
-        }
-    }
-
-    /// Delay the next attempt at this serial: 30 s, then 60, 120, 240, capped
-    /// at 300. A poll interval shorter than the delay therefore skips the zone
-    /// for a few rounds, which lets the zones behind it build.
-    fn record_build_retry(&self, origin: &LowerName, serial: u32) {
-        let mut retries = self
-            .build_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let failures = match retries.get(origin) {
-            Some(retry) if retry.serial == serial => retry.failures.saturating_add(1),
-            _ => 1,
-        };
-        let exponent = failures.saturating_sub(1).min(4);
-        let delay = Duration::from_secs((30u64 << exponent).min(300));
-        retries.insert(
-            origin.clone(),
-            BuildRetry {
-                serial,
-                failures,
-                next_attempt: Instant::now() + delay,
-            },
-        );
-    }
-
-    fn clear_build_retry(&self, origin: &LowerName) {
-        self.build_retries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(origin);
-    }
-
     /// The metadata phase: one read transaction across every configured zone.
     /// Lazy updates apply immediately; snapshot builds are collected and run
     /// after the commit, each in its own shorter-lived transaction.
     async fn apply_metadata_round(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut DB::Connection,
     ) -> anyhow::Result<MetadataRound> {
         let mut tx = match conn.begin().await {
             Ok(tx) => tx,
@@ -323,9 +266,9 @@ impl SqlAuthority {
                 // previous answer is still the best one this process has.
                 Err(error) if is_invalid_zone(&error) => {
                     // The data cannot clear by waiting, so a build would fail
-                    // the same way; a writer's fix moves `data_version` and
+                    // the same way; a writer's fix moves the probe and
                     // triggers the next round.
-                    self.clear_build_retry(origin);
+                    self.build_retries.clear_build_retry(origin);
                     warn!(zone = %origin, error = %error, "invalid zone data; keeping the previous metadata");
                 }
                 Err(error) => {
@@ -357,7 +300,7 @@ impl SqlAuthority {
             match metadata.load_mode {
                 LoadMode::Lazy => {
                     // A lazy handler has no snapshot build to wait for.
-                    self.clear_build_retry(origin);
+                    self.build_retries.clear_build_retry(origin);
                     self.install_lazy(origin, metadata);
                     info!(zone = %origin, "zone metadata loaded");
                 }
@@ -373,10 +316,10 @@ impl SqlAuthority {
         let advanced = order == Some(CmpOrdering::Greater);
         if mode == metadata.load_mode {
             // Only a snapshot behind its metadata has a build to wait for;
-            // every other retry entry is stale and would keep `retry_due`
-            // true forever.
+            // every other retry entry is stale and would keep
+            // `self.build_retries.retry_due()` true forever.
             if !(mode == LoadMode::Snapshot && advanced) {
-                self.clear_build_retry(origin);
+                self.build_retries.clear_build_retry(origin);
             }
             match mode {
                 LoadMode::Lazy => {
@@ -417,13 +360,15 @@ impl SqlAuthority {
             // apart; the build itself is still gated by `queue_build`.
             if metadata.load_mode == LoadMode::Snapshot
                 && handler.as_lazy().is_some()
-                && self.build_retry_pending(origin, metadata.serial())
+                && self
+                    .build_retries
+                    .build_retry_pending(origin, metadata.serial())
             {
                 self.queue_build(round, origin, Some(handler), metadata.serial());
             } else {
                 // Without a serial move this row does not ask for a build, so
                 // an entry left by an earlier attempt is stale.
-                self.clear_build_retry(origin);
+                self.build_retries.clear_build_retry(origin);
                 warn!(
                     zone = %origin,
                     old = mode.as_str(),
@@ -435,7 +380,7 @@ impl SqlAuthority {
         }
         match metadata.load_mode {
             LoadMode::Lazy => {
-                self.clear_build_retry(origin);
+                self.build_retries.clear_build_retry(origin);
                 self.install_lazy(origin, metadata);
                 info!(zone = %origin, "zone load mode switched to lazy");
             }
@@ -457,7 +402,7 @@ impl SqlAuthority {
     /// the round so the next poll retries.
     async fn build_snapshot(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut DB::Connection,
         pending: PendingBuild,
     ) -> BuildOutcome {
         let origin = &pending.origin;
@@ -564,8 +509,8 @@ impl SqlAuthority {
                         handler.record_build_failure();
                     }
                     // A lazy handler keeps serving with the metadata it just
-                    // applied (the next poll sees no serial move); an unloaded
-                    // zone stays unloaded until a later bump retries.
+                    // applied; an unloaded zone stays unloaded until its retry
+                    // deadline runs another round. Neither needs a serial move.
                     None => {
                         let state = if previous.is_some() {
                             "zone stays lazy"
@@ -599,149 +544,7 @@ impl SqlAuthority {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(origin);
-        self.clear_build_retry(origin);
-    }
-
-    /// Poll `PRAGMA data_version` on one dedicated connection and refresh every
-    /// configured zone when it moves. The task holds only a `Weak`, so dropping
-    /// the authority ends it.
-    ///
-    /// `data_version` is a per-connection counter: it is only meaningful against
-    /// the connection it was read on, so a new connection drops the baseline and
-    /// its first round refreshes unconditionally. The baseline advances only
-    /// after a round *completed*; a failed or timed-out round leaves it behind,
-    /// so the next poll sees the unconsumed version and retries the same state
-    /// instead of waiting for an unrelated write. A build held back by its
-    /// backoff gets a round at the deadline, whether or not the version moved.
-    pub fn spawn_refresh(self: &Arc<Self>, interval: Duration) -> JoinHandle<()> {
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let Some(options) = weak
-                .upgrade()
-                .map(|authority| authority.source.options().clone())
-            else {
-                return;
-            };
-            loop {
-                let mut data_version: Option<i64> = None;
-                match SqliteConnection::connect_with(&options).await {
-                    Ok(mut conn) => loop {
-                        let version = tokio::time::timeout(
-                            POLL_TIMEOUT,
-                            sqlx::query_scalar::<_, i64>("PRAGMA data_version")
-                                .fetch_one(&mut conn),
-                        )
-                        .await;
-                        let mut redial = false;
-                        match version {
-                            Err(_) => {
-                                // A stalled read would otherwise park the
-                                // management runtime the control plane shares.
-                                if let Some(authority) = weak.upgrade() {
-                                    authority.mark_source_down();
-                                }
-                                warn!("data_version poll timed out");
-                                redial = true;
-                            }
-                            Ok(Ok(version)) => {
-                                let Some(authority) = weak.upgrade() else {
-                                    return;
-                                };
-                                // Stamp before the round: the poll answered, so
-                                // the poller is alive even if the round fails.
-                                *authority
-                                    .last_poll
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(Instant::now());
-                                if Some(version) != data_version || authority.retry_due() {
-                                    match authority.refresh_round(&mut conn).await {
-                                        Ok(()) => data_version = Some(version),
-                                        // A round that lost its connection can
-                                        // leave a statement open on it, so the
-                                        // retry starts on a fresh one; a
-                                        // zone-local failure retries on this one.
-                                        Err(failure) => redial = failure.connection_lost,
-                                    }
-                                } else {
-                                    // The poll answered and no round is due: the
-                                    // source is reachable. Marking up before a
-                                    // round would flap the health flag whenever
-                                    // that round keeps failing.
-                                    authority.mark_source_up();
-                                }
-                            }
-                            Ok(Err(error)) => {
-                                if let Some(authority) = weak.upgrade() {
-                                    authority.mark_source_down();
-                                }
-                                warn!(error = %error, "data_version poll failed");
-                                redial = true;
-                            }
-                        }
-                        if redial {
-                            break;
-                        }
-                        tokio::time::sleep(interval).await;
-                        if weak.upgrade().is_none() {
-                            return;
-                        }
-                    },
-                    Err(error) => {
-                        if let Some(authority) = weak.upgrade() {
-                            authority.mark_source_down();
-                        }
-                        warn!(error = %error, "metadata connection failed");
-                    }
-                }
-                // One pause per redial, so a persistent failure cannot spin the
-                // loop as fast as it can open connections.
-                tokio::time::sleep(interval).await;
-                if weak.upgrade().is_none() {
-                    return;
-                }
-            }
-        })
-    }
-
-    /// Move the live flag shared with the zone handlers. The snapshot field is
-    /// derived from it on the next `snapshot()` call.
-    pub(super) fn mark_source_down(&self) {
-        if self.source_health.mark_down() {
-            warn!("sql source unavailable; serving cached data");
-        }
-    }
-
-    fn mark_source_up(&self) {
-        if self.source_health.mark_up() {
-            info!("sql source available");
-        }
-    }
-
-    /// One refresh round bounded by the zone budgets, so a read that stalls
-    /// cannot park the only refresh loop. A failed round does not consume the
-    /// polled version; `connection_lost` tells the poll whether the retry needs
-    /// a new connection.
-    async fn refresh_round(&self, conn: &mut SqliteConnection) -> Result<(), RefreshFailure> {
-        let round = self
-            .refresh(
-                conn,
-                Some(METADATA_READ_TIMEOUT),
-                Some(SNAPSHOT_BUILD_TIMEOUT),
-            )
-            .await;
-        if let Err(failure) = &round {
-            // A begin/commit failure or a metadata timeout already marked the
-            // source down; a zone-local error or a slow build must not. The
-            // round is retried without consuming the polled version.
-            self.refresh_failures.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                error = %failure.error,
-                connection_lost = failure.connection_lost,
-                "metadata refresh failed; retrying on the next poll"
-            );
-        }
-        round
+        self.build_retries.clear_build_retry(origin);
     }
 }
 

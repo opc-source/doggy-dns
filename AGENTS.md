@@ -3,7 +3,8 @@
 This file provides guidance to AI Coding when working with code in this repository.
 
 Human-facing documentation lives in `README.md` and `docs/` (`architecture.md`,
-`configuration.md`, `observability.md`, `xdp.md`, `development.md`). The
+`configuration.md`, `observability.md`, `xdp.md`, `sql-zones.md`,
+`development.md`). The
 commands and conventions below mirror `docs/development.md`; when rules change,
 update both.
 
@@ -53,7 +54,7 @@ doggy-dns (binary)
   ├── doggy-dns-basic           (TOML config types, load & validate, wall-clock helpers — serde/toml/anyhow only)
   ├── doggy-dns-plugin          (traits, authority chain, built-in authorities — leaf crate)
   ├── doggy-dns-testutil        (dev-only: wire builder, capturing response handler, zone mocks; publish = false, depends on doggy-dns-plugin, which takes it back as a dev-dependency — no product build sees the edge)
-  ├── doggy-dns-sql             (SQLite zone source: read-only `SqlZoneSource`, per-zone lazy handler + cache or in-memory `ZoneSnapshot`, `SqlAuthority`; wired into the binary as `kind = "sql"`, one entry per plugin however many zones it lists; deps: `doggy-dns-plugin`)
+  ├── doggy-dns-sql             (read-only SQL zone source over SQLite/PostgreSQL/MySQL; per-zone lazy handler + cache or in-memory `ZoneSnapshot`, `SqlAuthority`; wired into the binary as `kind = "sql"`, one entry per plugin however many zones it lists; deps: `doggy-dns-plugin`)
   └── doggy-dns-xdp (optional, feature = "xdp")
         ├── doggy-dns-basic
         ├── doggy-dns-plugin
@@ -91,8 +92,11 @@ does not replay the stored authority SOA (verifier constraint, documented in
 
 **Middleware** trait (`plugin.rs`): `before_request()` returns `Continue` or `ShortCircuit`; `after_request()` receives elapsed time plus the final outcome (response code, authority, answer count).
 
-**SQL zones** (`kind = "sql"`, `doggy-dns-sql`) answer through a read-only SQLite
-database and take no `ZoneAuthority` adapter: `SqlAuthority` is its own chain entry.
+**SQL zones** (`kind = "sql"`, `doggy-dns-sql`) answer through a read-only SQL
+database (SQLite, PostgreSQL, MySQL) and take no `ZoneAuthority` adapter:
+`SqlAuthority` is its own chain entry. `database_url` picks the backend; the
+schema files, read-only connection rules, TLS stance and the `query_timeout_secs`
+bound are in [docs/sql-zones.md](docs/sql-zones.md).
 It dispatches on the longest *configured* suffix (config order is irrelevant) to a
 per-zone handler chosen by `zones.load_mode`: a `LazyZoneHandler` (its own bounded
 cache plus singleflight, with `cache_size`/`max_cache_bytes`/`max_inflight_lookups`
@@ -111,14 +115,16 @@ committed before the poll, and the next poll retires what it cached),
 while a rollback or an exact 2^31 difference is retried once and then answers
 `SERVFAIL`. A lazy zone's startup reads **metadata only** (the `zones` row's SOA
 plus the `is_cut` names); a snapshot zone reads the whole zone in one transaction
-and answers only from memory, with SQLite touched at build/refresh time. A
+and answers only from memory, with the database touched at build/refresh time. A
 configured zone with no `zones` row aborts startup, an unreadable database does
 not — the zones stay configured but unloaded and `spawn_refresh` installs them
-once the database answers. That task polls
-`PRAGMA data_version` on one dedicated connection (per-connection counter, so a new
-connection refreshes once unconditionally) and re-reads every zone's metadata in a
-single transaction when it moves; a failed or timed-out round does not consume the
-version and is retried on the next poll. A serial that moved up (RFC 1982)
+once the database answers. That task runs a change probe — `PRAGMA data_version`
+on SQLite, a manifest `SELECT` of the configured `zones` rows on
+PostgreSQL/MySQL, where a data change without a serial bump is therefore
+invisible — on one dedicated connection (a new connection has no baseline, so
+its first round refreshes unconditionally) and re-reads every zone's metadata in
+a single transaction when the probe moves; a failed or timed-out round does not
+consume the signal and is retried on the next poll. A serial that moved up (RFC 1982)
 advances the zone's epoch and retires the previous generation instead of
 clearing it; that retired generation is read only when the current one misses
 and the source cannot answer, and a second bump drops the older one. Retired
@@ -130,28 +136,26 @@ move; a failed rebuild keeps the previous snapshot, a signed zone drops the
 handler (`SERVFAIL`) while another unrepresentable row keeps the previous
 snapshot, and a `load_mode` flip on a serial move replaces the handler with the
 other variant — snapshot→lazy immediately, lazy→snapshot once its build
-succeeds (a failed flip leaves the lazy handler on the new serial). A refresh
-round gives its metadata read a 30-second budget and each snapshot build a
-300-second one; a failed build backs off by serial (30 s doubling to 300 s), so
+succeeds (a failed flip leaves the lazy handler on the new serial). A failed
+build backs off by serial (30 s doubling to 300 s), so
 one zone that cannot build does not starve the zones behind it. A zone-local
 build failure does not stop the other builds; a build that times out or loses
 its connection ends the round (the remaining builds retry on the next poll over
 a fresh connection), and a begin/commit failure marks the source down. The poll
-runs a round at that deadline even when no write moved the version, and a
+runs a round at that deadline even when no change signal moved, and a
 zone-local metadata error does not drop the other zones' builds. Snapshot size
-has no configurable cap; the
-build reports records and estimated bytes through `sql.snapshot.*` and
-`/readyz`, so capacity is an operational alert. Statistics are mode-typed: a
-lazy zone reports only the cache/source block, a snapshot zone only the snapshot
-footprint/build block, and `/readyz` nests exactly one of `lazy`/`snapshot`. A
+has no configurable cap; builds report records and bytes via `sql.snapshot.*`
+and `/readyz`. Statistics are mode-typed: lazy reports cache/source, snapshot
+reports footprint/build, and `/readyz` nests exactly one of `lazy`/`snapshot`. A
 rollback, or a difference of exactly 2^31, keeps the old metadata with a
-`warn`. A zone whose `zones` row disappears has its handler removed, so it
-answers `SERVFAIL` instead of serving a decommissioned zone. The source bounds
+`warn`. Deleting a zone's `zones` row decommissions it: the handler is removed
+and the zone answers `SERVFAIL` instead of serving a decommissioned zone
+(remove the child rows with the row on SQLite, where foreign keys are off). The source bounds
 one lookup at 128 RRsets per name, 1024 records per RRset, 4096 records for an
 `ANY` and 32 additional targets (glue beyond the cap is dropped), rejects
-non-canonical (mixed-case or dot-less) names in the schema, and re-checks for
-DNSSEC rows on DNSSEC/`ANY` lookups so a signature committed after load fails
-closed. The refresh task also marks a plugin-level source-health flag down on a
+non-canonical (mixed-case or dot-less) names in the schema (a `CHECK` on every
+backend), and re-checks for DNSSEC rows on DNSSEC/`ANY` lookups so a signature
+committed after load fails closed. The refresh task also marks a plugin-level source-health flag down on a
 failed poll, startup metadata read, metadata round timeout or commit (a single
 zone's schema/data error is not an outage); while it is down, current
 and retired entries keep serving without the `max_stale_secs` bound, and a
@@ -168,7 +172,7 @@ the fast path for SQL zones.
 | `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<group>.<ns>.<zone>` from the Nacos client's naming cache; apex SOA/NS come from config |
 | `native` | `NativeAuthority` | doggy-dns-plugin | Forwards to OS system resolver (/etc/resolv.conf) |
 | `forward` | `ForwardAuthority` | doggy-dns-plugin | Forwards to explicit upstream servers (e.g., 8.8.8.8) |
-| `sql` | `SqlAuthority` | doggy-dns-sql | Serves authoritative zones from a read-only SQLite database; SOA/NS are rows, and one entry owns every listed zone |
+| `sql` | `SqlAuthority` | doggy-dns-sql | Serves authoritative zones from a read-only SQL database (SQLite/PostgreSQL/MySQL); SOA/NS are rows, and one entry owns every listed zone |
 
 The first three implement hickory's `ZoneHandler` and reach the chain through the `ZoneAuthority` adapter: `NacosAuthority::into_authority()` wraps a zone owner with its apex SOA (the SOA every `Negative` carries), `ZoneAuthority::external()` wraps the two resolvers as `AA=0`/`RA=1` authorities and `ZoneAuthority::overlay()` wraps a non-authoritative zone owner (`authoritative = false`: no SOA; positives and referrals break, negatives skip, a failure is provisional). `SqlAuthority` implements `AuthorityHandler` directly (the adapter is per zone, and it serves several), and carries each zone's SOA row in its metadata, so its `Negative` is just as fixed; each zone handler (lazy or snapshot) reads its mode from the zone metadata (`zones.authoritative`) and applies the same overlay rules, while `SqlAuthority`'s own `is_authoritative()` is the plugin-level default: it decides an unloaded zone's `SERVFAIL`, and `is_authoritative_for(name)` reports the owning zone's mode for the AA bit of an error outcome (the `Err` channel carries no class), so both answers and error classes follow the DB column whenever the zone is loaded. Plugins are evaluated in `[[plugins]]` config order; the first `Break` wins, while a `Continue` is kept only as a fallback.
 
@@ -362,14 +366,14 @@ An instance list is replaced wholesale, never mutated in place (the Nacos client
 
 TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` (`doggy_dns_basic`): `DoggyDnsConfig`, `ServerConfig`, `PluginConfig` (flat — fields per kind, plus `authoritative` defaulting to `true`), `PluginKind` enum (`Nacos`, `Native`, `Forward`, `Sql`). `doggy-dns-core` re-exports the module as `config`.
 
-`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; `authoritative = false` only on a plugin that owns a DNS zone, so `native`/`forward` reject it; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port; SQL `database_url` present, non-empty unique `zones` with valid names, no Nacos-only field and the SQL limits above zero when given — the scheme is checked here and sqlx opens the file when the plugin is built), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
+`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; `authoritative = false` only on a plugin that owns a DNS zone, so `native`/`forward` reject it; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port; SQL `database_url` present, non-empty unique `zones` with valid names, no Nacos-only field and the SQL limits above zero when given — the scheme, the PostgreSQL/MySQL database path and the TLS stance are checked here and sqlx opens the database when the plugin is built), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
 
 ## Test Conventions
 
 - Integration tests in `tests/` and `crates/*/tests/` (not inline `#[cfg(test)]` modules)
 - Forward/native tests make real network calls
 - Nacos tests use a fake catalog or a DashMap as the catalog (no Nacos server needed)
-- SQL tests build a temp SQLite file from `crates/doggy-dns-sql/schema.sql` per test; the multi-zone scale test is `#[ignore]`d and reads a generated fixture instead of a committed one:
+- SQL tests build a temp SQLite file from `crates/doggy-dns-sql/schema.sql` per test (the backend suites use `schema.postgres.sql`/`schema.mysql.sql`); the multi-zone scale test is `#[ignore]`d and reads a generated fixture instead of a committed one:
   ```bash
   python3 scripts/generate_sql_zone_fixture.py          # target/sql-fixture/ (gitignored)
   python3 scripts/test_generate_sql_zone_fixture.py --zones 2 --names 50   # manifest check
@@ -378,6 +382,19 @@ TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` 
   ```
   the path has to be absolute: a test binary runs with its own package directory
   as the working directory, so `target/...` would resolve inside the crate
+- The PostgreSQL/MySQL cases live in
+  `crates/doggy-dns-sql/tests/sql_multi_backend_test.rs` and
+  `crates/doggy-dns-sql/tests/sql_backend_lifecycle_test.rs`: every case is
+  `#[ignore]`d and skips when its `DOGGY_TEST_PG_URL`/`DOGGY_TEST_MYSQL_URL` is
+  unset locally (under CI an unset URL fails instead), so `cargo test
+  --workspace` needs no database server. The two files share the cases in
+  `tests/common/suite.rs`: 6 contract cases in the first file and 4 lifecycle
+  cases in the second, so 10 per backend and 20 in total.
+  `.github/workflows/sql-backends-ci.yml` starts PostgreSQL 15 and MySQL 8.4
+  service containers; locally,
+  `podman compose -f scripts/sql-backends-compose.yml up -d` provides the same
+  two, or the two images run directly when no compose provider is installed
+  (see `docs/development.md`)
 - The SQL e2e load test starts the release binary against that fixture and
   drives dnsperf for a fixed duration:
   `python3 scripts/sql_e2e_load.py --duration 30 --workers 4` (manual; its own

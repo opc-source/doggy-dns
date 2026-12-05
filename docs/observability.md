@@ -329,11 +329,12 @@ reports the totals so far, and a total that goes backwards (a rebuilt zone
 handler) is reported as its new total, so the restarted counter does not stall.
 The plugin total is the sum of the per-zone increments, so a zone that
 disappears cannot add the remaining total again. Gauges are point-in-time;
-`sql.zone.age` takes the stalest zone and grows until the next commit is read
+`sql.zone.age` takes the stalest zone and grows until the next change is read
 or snapshot rebuilt (a static database looks old by design); the
 `sql.zone.load_mode` label separates the two. `sql.zones{sql.state="unloaded"}`
-exposes a zone that is not loading; `sql.poll.age` is the poller heartbeat — it
-only grows while the `PRAGMA data_version` read keeps failing, so a database
+exposes a zone that is not loading; `sql.poll.age` is the change-probe
+heartbeat (`PRAGMA data_version` on SQLite, a manifest query on
+PostgreSQL/MySQL) — it only grows while that probe keeps failing, so a database
 that stops answering trips it while a static one does not.
 `sql.refresh.failures` counts metadata rounds that failed, including a round
 that failed only because a snapshot build did — so it overlaps

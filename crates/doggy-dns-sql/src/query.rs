@@ -11,6 +11,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::warn;
 
+/// The limits one answer is derived under. `Default` is the test configuration;
+/// a plugin builds this from its `[[plugins]]` limits (`negative_cache_ttl_secs`
+/// is the only field today).
 #[derive(Clone, Copy, Default)]
 pub struct SqlSourceConfig {
     pub negative_ttl_cap: Option<u32>,
@@ -119,9 +122,13 @@ pub(crate) async fn answer<S: ZoneStore>(
     name: &LowerName,
     record_type: RecordType,
 ) -> Result<AuthorityResponse> {
-    // Spec §8.4: signatures committed after load must fail closed until the
-    // refresh task refuses the zone, not be served as ordinary data. A snapshot
-    // checks this when it is built, so its store always answers `false`.
+    // Spec §8.4: signatures committed after load must fail closed, not be
+    // served as ordinary data. A lazy zone re-reads this on every DNSSEC/`ANY`
+    // source read, so a cache miss answers `SERVFAIL` while the rows exist (a
+    // cached answer, a stale one within `max_stale_secs` included, keeps
+    // serving until it is evicted); a snapshot checks only
+    // when it is built, so its store always answers `false` and the rows stay
+    // invisible until a serial bump rebuilds it.
     if (record_type == RecordType::ANY || is_dnssec_type(record_type)) && store.has_dnssec().await?
     {
         return Err(anyhow::Error::new(SignedZoneError {
