@@ -80,15 +80,19 @@ ttl = 6
 # Omit service_pattern for the built-in bare-application-name rule. Setting it to
 # "[A-Za-z0-9_-]+" selects the same names but takes the regex path.
 
-# Optional: zones read from SQLite. See "SQL zones" below.
+# Optional: zones read from a SQL database (SQLite/PostgreSQL/MySQL). See
+# "SQL zones" below.
 #[[plugins]]
 #kind = "sql"
 #enabled = false
+# Pick one DSN: SQLite (opened read-only), PostgreSQL, or MySQL 8.4 LTS.
 #database_url = "sqlite:///var/lib/doggy-dns/zones.db"
+#database_url = "postgres://doggy:doggy@127.0.0.1:5432/doggy"
+#database_url = "mysql://doggy:doggy@127.0.0.1:3306/doggy"
 #zones = ["example.com.", "internal.example.com."]
 #authoritative = true                 # plugin-level default, used only while a zone's metadata is unloaded;
 #                                     # the per-zone zones.authoritative column decides once it loads (see below)
-#metadata_refresh_interval_secs = 5   # default 5
+#metadata_refresh_interval_secs = 5   # change-probe interval; default 5
 #query_timeout_secs = 3               # default 3
 #max_connections = 4                  # default 4
 #max_inflight_lookups = 256           # default 256, split across the plugin's lazy zones
@@ -223,34 +227,34 @@ both settings are on. See [xdp.md](xdp.md#limitations--notes).
 
 ## SQL zones
 
-`kind = "sql"` serves zones whose data lives in a SQLite database:
-the `zones` row carries the SOA and the zone's mode (`authoritative`, `0`/`1`,
-default `1`) plus its load mode (`load_mode`, `lazy` by default or `snapshot`),
-`names` holds each name and its delegation flag,
-`rrsets`/`records` hold the RDATA as hickory wire blobs (schema:
-`crates/doggy-dns-sql/schema.sql`). The plugin owns the zones it lists, and each
-zone carries its own mode: an authoritative zone answers an unknown name inside
-it with `NXDOMAIN` instead of falling through to `native`/`forward`, while a zone
-whose row has `authoritative = 0` is an overlay and a negative falls through
-(see "Non-authoritative overlay zones"). Routing inside the plugin is by the
-longest configured suffix, so the order of the `[[plugins]]` entry's `zones`
+`kind = "sql"` serves zones whose data lives in a SQL database: SQLite,
+PostgreSQL 15+ or MySQL 8.4, chosen per plugin by `database_url`. The `zones`
+row carries the SOA and the zone's mode (`authoritative`, `0`/`1`, default `1`)
+plus its load mode (`load_mode`, `lazy` by default or `snapshot`), `names` holds
+each name and its delegation flag, and `rrsets`/`records` hold the RDATA as
+hickory wire blobs. The plugin owns the zones it lists, and each zone carries
+its own mode: an authoritative zone answers an unknown
+name inside it with `NXDOMAIN` instead of falling through to `native`/`forward`,
+while a zone whose row has `authoritative = 0` is an overlay and a negative falls
+through (see "Non-authoritative overlay zones"). Routing inside the plugin is by
+the longest configured suffix, so the order of the `[[plugins]]` entry's `zones`
 does not matter. `zones.load_mode` selects how the zone is read: `lazy` reads
-SQLite on a cache miss, `snapshot` loads the whole zone into memory at startup
-and whenever its serial moves, so queries never touch the database. A load-mode
-flip is a zone change like any other and needs a serial bump.
+the database on a cache miss, `snapshot` loads the whole zone into memory at
+startup and whenever its serial moves, so queries never touch the database. A
+load-mode flip is a zone change like any other and needs a serial bump.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `database_url` | required | SQLite URL (`sqlite:` or `sqlite://`) or a plain file path. Any other `scheme://` is rejected when the config is parsed — sqlx would otherwise treat the DSN as a filename and leave every zone unloaded. Opened read-only |
+| `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path or one that asks for TLS. Opened read-only |
 | `zones` | required | Origins this plugin serves. Non-empty, unique; **every** listed zone must have a `zones` row at startup |
 | `authoritative` | `true` | Plugin-level default, used only for a configured zone whose metadata is not loaded (database unavailable at startup). Once loaded, each zone's own `zones.authoritative` column decides; see "Non-authoritative overlay zones" |
-| `metadata_refresh_interval_secs` | 5 | How often `PRAGMA data_version` is polled; a moved counter re-reads every zone's SOA and cut list, and rebuilds a snapshot zone whose serial moved |
+| `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of the configured zones' serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA and cut list, and rebuilds a snapshot zone whose serial moved |
 | `query_timeout_secs` | 3 | Bound on one lookup source read, including the retry after a serial change. A metadata round gets 30 s and a snapshot build 300 s; both are internal, not configurable |
-| `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for `PRAGMA data_version` |
+| `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for the change probe |
 | `max_inflight_lookups` | 256 | Plugin total; split evenly across the plugin's lazy zones (at least one each); a snapshot zone takes no share and a zone not loaded at startup counts as lazy. A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
 | `cache_size` | 4096 | Entries, plugin total, split across the plugin's lazy zones (a snapshot zone takes no share; a zone not loaded at startup counts as lazy). The default comes from the resolver field, so a multi-zone plugin should set it |
 | `max_cache_bytes` | 268435456 | Bytes, plugin total, split across the plugin's lazy zones (same shares) |
-| `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see "Availability during a source outage" |
+| `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see [sql-zones.md](sql-zones.md#availability-during-a-source-outage) |
 | `min_cache_ttl_secs` | 0 | Floor on a positive or referral entry's lifetime |
 | `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
 
@@ -258,78 +262,12 @@ flip is a zone change like any other and needs a serial bump.
 `service_pattern` are Nacos fields: validation rejects them on a SQL plugin,
 because the apex `NS`/`SOA` are database rows, not config.
 
-**Read-only access.** The service opens the file read-only itself, so `?mode=ro`
-is redundant and `?mode=rwc` cannot make it write. Point `database_url` at a file
-the service account may only read; the writer uses its own account. In WAL mode
-the reader still writes the `-shm` file, so that file needs write permission —
-or checkpoint the WAL / use a rollback journal and keep plain read access.
-
-**Provisioning and backup.** The service never creates or migrates the schema:
-apply `crates/doggy-dns-sql/schema.sql` before starting it. Back up with SQLite's
-backup API or checkpoint the WAL first (`PRAGMA wal_checkpoint(TRUNCATE)`); a copy
-of `zones.db` alone can miss pages still in `-wal`.
-
-A row carrying an unknown `load_mode` is invalid data: a refresh round keeps the
-zone's previous metadata and logs a warning, while startup aborts.
-
-**The writer's contract.** A committed change reaches queries after the next
-poll, and only when the serial moved up.
-
-- *Bump the serial forward on every change*, including a `zones.authoritative`
-  or `load_mode` flip. An unchanged serial changes nothing; a rollback or a 2^31
-  difference is refused with a `warn` and the old metadata stays.
-- *Keep one increment below 2^31*: RFC 1982 arithmetic only orders values less
-  than 2^31 apart (the schema bounds a value to `0..=4294967295`).
-- *Write no DNSSEC RRsets.* A zone holding `DS`/`RRSIG`/`NSEC`/`DNSKEY`/`NSEC3`/
-  `NSEC3PARAM` rows is refused at load; a signature committed while running makes
-  that zone's DNSSEC and `ANY` lookups `SERVFAIL` until the next poll refuses it.
-- *Store canonical names.* `zones.name`, `names.name` and `rrsets.name` must be
-  lowercase and dot-terminated (the schema `CHECK` enforces it; lookups bind
-  `LowerName`).
-- *Stay inside the per-lookup caps.* 128 RRsets per name, 1024 records per RRset,
-  4096 records for `ANY`; past that the query answers `SERVFAIL`. Glue covers at
-  most 32 targets.
-
-A lookup whose read carries a serial newer than the cached metadata answers, so a
-commit opens no `SERVFAIL` window; a rollback answers `SERVFAIL` unless the
-retired generation has a positive or referral answer. `flush_cache` purges both
-generations.
-
-**Availability during a source outage.** The source is down when a
-`data_version` poll, the startup metadata read, a metadata round timeout or a
-commit fails (a single zone's schema/data error is not an outage). While down,
-both generations keep serving, `max_stale_secs` is suspended, and a current miss
-falls back to the retired generation without waiting on the database. Retired
-negatives are never served. A never-cached name and a never-loaded zone still
-answer `SERVFAIL` until the database answers. Both generations share the
-`cache_size`/`max_cache_bytes` budget; recovery resumes the normal bound.
-
-**Snapshot zones.** With `load_mode = 'snapshot'` the whole zone is loaded in one
-read transaction at startup and rebuilt in one when its serial moves forward.
-The answer algorithm is the lazy one, but queries read only memory. A failed
-rebuild keeps the previous snapshot, counts `sql.snapshot.build_failures` and
-backs off by serial (30 s doubling to 300 s); a zone-local failure does not stop
-the other builds, while a build timeout or lost connection ends the round and a
-begin/commit failure marks the source down. A corrupt record or signed zone
-fails startup for that zone. Builds run serially before DNS starts (300 s each),
-there is no size cap, and `sql.snapshot.records`/`bytes` plus `/readyz` report
-the footprint; a rebuild peaks near twice the reported size (plus intermediates).
-A DNSSEC row committed after load is caught by the next poll at the latest.
-`flush_cache` has nothing to purge, and the XDP fast path stays off.
-
-**Startup.** A listed zone with no `zones` row aborts startup. An unreadable
-database does not: the zones start configured but unloaded, answer `SERVFAIL`
-(never `NXDOMAIN`; a provisional `Continue` for an overlay), and the refresh task
-installs them once the database answers. A lazy zone reads only metadata; a
-snapshot zone reads the whole zone.
-
-**Keep XDP off for these zones.** Nothing in the SQL path invalidates the kernel
-cache, so a committed change can be answered from the XDP map until its TTL
-expires. `[server] rotate_answers` does apply (see "Answer rotation").
-
 **Not served.** DNSSEC records are not synthesized or validated, and `AXFR`/`IXFR`
 are answered `REFUSED` for every plugin (see "Validation" and
 [architecture.md](architecture.md#sql-zones)).
+
+Schemas, read-only access, the writer contract and availability:
+[sql-zones.md](sql-zones.md).
 
 ## Non-authoritative overlay zones
 
@@ -496,8 +434,9 @@ Nacos connection), `authoritative = false` only on a plugin that owns a DNS zone
 `upstream` entries parse as IP or IP:port, SQL `database_url` present with a
 non-empty unique `zones` list (each a valid name) and no Nacos-only field,
 `cache_size > 0`, and every other SQL limit above zero when given
-(`min_cache_ttl_secs` defaults to 0 and is allowed; the scheme is checked
-here, and sqlx opens the file when the plugin is built); observability signal
+(`min_cache_ttl_secs` defaults to 0 and is allowed; the scheme and the
+PostgreSQL/MySQL database path and TLS stance are checked here, and sqlx opens
+the database when the plugin is built); observability signal
 ranges, profile duration/frequency, log level and endpoint format;
 `xdp.cache_size > 0`, `xdp.negative_ttl > 0` and `xdp.attach_mode` is `auto` or
 `manual` when the fast path is enabled; `control.listen_addr` is a valid IP

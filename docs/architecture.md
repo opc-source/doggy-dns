@@ -7,8 +7,9 @@ Part of [README](../README.md).
 - `doggy-dns` (binary) -> `doggy-dns-core`, `doggy-dns-plugin`, `doggy-dns-nacos`, `doggy-dns-sql`, `doggy-dns-observability`, `doggy-dns-control`
 - `doggy-dns-core` -> `doggy-dns-basic`, `doggy-dns-plugin`
 - `doggy-dns-nacos` -> `doggy-dns-basic`, `doggy-dns-plugin`
-- `doggy-dns-sql` -> `doggy-dns-plugin` (SQLite zone source, lazy per-zone cache and
-  `SqlAuthority`, wired into the binary as `kind = "sql"`)
+- `doggy-dns-sql` -> `doggy-dns-plugin` (SQL zone source over SQLite/PostgreSQL/MySQL,
+  lazy per-zone cache or in-memory snapshot and `SqlAuthority`, wired into the
+  binary as `kind = "sql"`)
 - `doggy-dns-observability` -> `doggy-dns-basic`, `doggy-dns-plugin`
 - `doggy-dns-control` -> `doggy-dns-basic`
 - `doggy-dns-basic` is the config leaf crate (no internal deps)
@@ -127,7 +128,7 @@ zone whose metadata has not loaded.
 | `nacos` | Resolves service names from the Nacos client's naming cache. Format: `<service>.<group>.<namespace>.<zone>.` |
 | `native` | Resolves using the OS system resolver (`/etc/resolv.conf`) |
 | `forward` | Resolves using explicit upstream DNS servers. Accepts `IP` or `IP:port` (port defaults to 53) and uses the configured port for both UDP and TCP |
-| `sql` | Serves authoritative zones from a read-only SQLite database; see [SQL zones](#sql-zones) |
+| `sql` | Serves authoritative zones from a read-only SQL database (SQLite/PostgreSQL/MySQL); see [SQL zones](#sql-zones) |
 
 Plugins are evaluated in the order defined in the `[[plugins]]` config array. The first handler that returns `Break` wins; a `Continue` is kept as a fallback in case no later handler breaks.
 
@@ -143,27 +144,29 @@ answers `Continue(SERVFAIL)` when the resolver itself fails.
 
 ## SQL zones
 
-`doggy-dns-sql` serves authoritative zones from a read-only SQLite database. One
-`kind = "sql"` plugin is one chain entry (`SqlAuthority`) owning every zone it
-lists; each zone is its own handler — a `LazyZoneHandler` with its own cache and
-singleflight group, or a `SnapshotZoneHandler` holding the zone in memory — and
-the plugin-level `cache_size`/`max_cache_bytes`/`max_inflight_lookups`
-are totals divided evenly across the lazy zones it serves at startup
-(`LazyZoneConfig::split`, at least one unit each); a zone not loaded at startup
-counts as lazy, and a `snapshot` zone takes no share. The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
+`doggy-dns-sql` serves authoritative zones from a read-only SQL database —
+SQLite, PostgreSQL 15+ or MySQL 8.4, chosen per plugin by `database_url`;
+[sql-zones.md](sql-zones.md) covers the schemas, connection rules and the writer
+contract. One `kind = "sql"` plugin is one chain entry (`SqlAuthority`) owning
+every zone it lists; each zone is its own handler — a `LazyZoneHandler` with
+its own cache and singleflight group, or a `SnapshotZoneHandler` holding the
+zone in memory — and the plugin-level `cache_size`/`max_cache_bytes`/
+`max_inflight_lookups` are totals divided evenly across the lazy zones it
+serves at startup (`LazyZoneConfig::split`, at least one unit each); a zone
+not loaded at startup counts as lazy, and a `snapshot` zone takes no share.
+The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
 `0` = overlay) travels in the zone's metadata, so one plugin can hold an
 authoritative zone beside an overlay one. `zones.load_mode` is per zone too: a
 `snapshot` zone replaces the lazy branch below with a full in-memory
-`ZoneSnapshot`; queries read only that snapshot, and SQLite is read only at
-startup, when the poll sees a forward serial move, when an unloaded zone is
-installed, and on a backoff retry. The two modes share the
-same answer algorithm, so wildcard, CNAME, delegation, glue and negative
-semantics do not fork. `[[plugins]].authoritative` is only the
-default for a configured zone whose metadata is not loaded (database unavailable
-at startup): authoritative breaks on that `SERVFAIL`, overlay keeps it
-provisional. On the `Err` channel — which carries no class — AA follows the
-owning zone's column once it is loaded, and this default only while it is not;
-answers follow the per-zone column.
+`ZoneSnapshot`; queries read only that snapshot, and the database is read only
+at startup, when the poll sees a forward serial move, when an unloaded zone is
+installed, and on a backoff retry. The two modes share the same answer
+algorithm, so wildcard, CNAME, delegation, glue and negative semantics do not
+fork. `[[plugins]].authoritative` is only the default for a configured zone
+whose metadata is not loaded (database unavailable at startup): authoritative
+breaks on that `SERVFAIL`, overlay keeps it provisional. On the `Err` channel —
+which carries no class — AA follows the owning zone's column once it is loaded,
+and this default only while it is not; answers follow the per-zone column.
 
 ```text
 query ──▶ SqlAuthority::lookup
@@ -222,8 +225,10 @@ metadata without a source read, since the parent owns that name but this phase
 serves no DNSSEC RRsets: a zone containing `DS`, `RRSIG`, `NSEC`, `DNSKEY`,
 `NSEC3` or `NSEC3PARAM` RRsets is refused at load, so the process does not start
 for it, and the refresh task logs and skips it. A signature row committed after
-load makes DNSSEC-type and `ANY` lookups in that zone answer `SERVFAIL` until
-the next poll refuses it.
+load makes a DNSSEC-type or `ANY` lookup that reaches the source answer
+`SERVFAIL` while the rows exist (a cached answer, stale ones within
+`max_stale_secs` included, keeps serving until it is evicted; a snapshot zone
+sees them only on its next rebuild).
 
 **Metadata and refresh.** Startup reads each configured zone's row (SOA) and cut
 list, each read bounded by a 30-second metadata budget (`query_timeout_secs`
@@ -236,20 +241,23 @@ keeps the previous snapshot. A signed zone is refused outright — startup fails
 and a refresh drops the handler so queries answer `SERVFAIL` — while another
 unrepresentable row keeps the previous snapshot. Snapshot size is
 unbounded by config: the build reports records and estimated bytes so capacity
-alerts come from monitoring. The refresh task polls
-`PRAGMA data_version` on one dedicated connection — the counter is per connection,
-so a new connection refreshes unconditionally on its first round — and re-reads
-every zone's metadata in **one** transaction when the counter moves, so one round
+alerts come from monitoring. The refresh task polls the change signal on one
+dedicated connection — `PRAGMA data_version` on SQLite, whose counter is per
+connection, or a manifest `SELECT` of the configured `zones` rows (serial and
+mode) on PostgreSQL/MySQL, where only a serial bump is a change — and re-reads
+every zone's metadata in **one** transaction when the signal moves, so one round
 sees one database snapshot; a snapshot build then runs in its own transaction
-with a 300-second budget. A failed build backs off by serial (30 s doubling to
-300 s), so one large or broken zone cannot starve the zones behind it. A
-zone-local build failure does not stop the other builds; a build that times out
+with a 300-second budget. A connection holds no baseline until a round
+completes, so a new connection (or a redial) refreshes unconditionally on its
+first round. A failed build backs off by serial (30 s doubling to 300 s), so
+one large or broken zone cannot starve the zones behind it. A zone-local build
+failure does not stop the other builds; a build that times out
 or loses its connection ends the round (the remaining builds retry on the next
 poll over a fresh connection) and a begin/commit failure marks the source down.
-The poll runs a round at the backoff deadline even without a new write, and a
-zone-local metadata error keeps the other zones' builds rather than dropping
+The poll runs a round at the backoff deadline even without a change signal, and
+a zone-local metadata error keeps the other zones' builds rather than dropping
 them. A round that fails (error, a failed build or the 30-second metadata
-timeout) does not consume the version and is retried on the next poll — over a
+timeout) does not consume the signal and is retried on the next poll — over a
 fresh connection only when the round lost this one.
 
 A serial that moved **up** (RFC 1982) advances that zone's epoch and retires the
@@ -263,13 +271,13 @@ carries the zone's mode too, so a serial bump that flips
 unchanged serial changes nothing. A serial that went **backwards**, or differs
 by exactly 2^31 (where RFC 1982 leaves the comparison undefined), is refused
 with a `warn` and the old metadata stays — the write contract in
-[configuration.md](configuration.md#sql-zones). A zone whose row disappears has
+[sql-zones.md](sql-zones.md). A zone whose row disappears has
 its handler removed, so it answers `SERVFAIL` rather than serving a decommissioned
 zone. One lookup is bounded at 128 RRsets per name, 1024 records per RRset, 4096
 records for an `ANY` and 32 additional targets; names are stored lowercase and
 dot-terminated, which the schema enforces.
 
-The refresh task marks the plugin's source down when a `data_version` poll, the
+The refresh task marks the plugin's source down when a change-signal poll, the
 startup metadata read, a metadata round timeout or a commit fails (a single
 zone's schema/data error is not an outage). While it is down, current and
 retired entries keep serving without the `max_stale_secs` bound,
