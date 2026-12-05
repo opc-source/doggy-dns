@@ -1,0 +1,51 @@
+name: Scripts (sql)
+
+# Unit suites for the SQL tooling scripts. They need no database server and no
+# cargo build, so they run only when the scripts themselves change rather than
+# on every pull request.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/generate_sql_zone_fixture.py'
+      - 'scripts/test_generate_sql_zone_fixture.py'
+      - 'scripts/sql_e2e_load.py'
+      - 'scripts/test_sql_e2e_load.py'
+      # The fixture generator writes through this schema, so a schema change
+      # must re-run the drift check.
+      - 'crates/doggy-dns-sql/schema.sql'
+      # test_sql_e2e_load.py pins the /readyz `sql` JSON shape (camelCase
+      # counters, lazy/snapshot blocks), which these crates produce.
+      - 'crates/doggy-dns-sql/src/**'
+      - 'crates/doggy-dns-control/src/**'
+      - '.github/workflows/scripts-sql-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/generate_sql_zone_fixture.py'
+      - 'scripts/test_generate_sql_zone_fixture.py'
+      - 'scripts/sql_e2e_load.py'
+      - 'scripts/test_sql_e2e_load.py'
+      - 'crates/doggy-dns-sql/schema.sql'
+      - 'crates/doggy-dns-sql/src/**'
+      - 'crates/doggy-dns-control/src/**'
+      - '.github/workflows/scripts-sql-ci.yml'
+
+jobs:
+  fixture:
+    name: Zone fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run suite
+        run: python3 scripts/test_generate_sql_zone_fixture.py
+  load:
+    name: Load harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run suite
+        run: python3 scripts/test_sql_e2e_load.py

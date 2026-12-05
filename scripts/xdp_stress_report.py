@@ -81,7 +81,7 @@ def format_report(userspace, xdp):
 
 
 def format_single(run):
-    """Render one dnsperf run. Used by the userspace performance job, where
+    """Render one dnsperf run. Used by the Perf E2E workflow, where
     there is no second mode to compare against; the committed baseline in
     docs/benchmarks/userspace-baseline.md is the comparison instead."""
     if run is None:

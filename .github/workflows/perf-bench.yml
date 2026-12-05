@@ -1,0 +1,130 @@
+name: Perf bench (reusable)
+
+# One component benchmark, compared base (main) vs PR on the same runner.
+# perf-bench-ci.yml calls this three times, once per bench, and deliberately
+# runs unfiltered on every PR to main and every push to main.
+#
+# Comparison design mirrors xdp-ci.yml: the base run is a plain --save-baseline,
+# which fully overwrites target/criterion/<id>/base/ in THIS worktree, so the PR
+# run never reads cache-restored baseline artifacts. A push to main has no PR to
+# compare against and just keeps a fresh baseline.
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Cargo package that owns the benchmark.
+        required: true
+        type: string
+      bench:
+        description: Benchmark target (cargo bench --bench).
+        required: true
+        type: string
+      label:
+        description: Human-readable benchmark label used in the reports.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: Bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run benchmark (base)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -o pipefail
+          git checkout origin/main
+          rm -rf target/criterion
+          cargo bench -p "$PACKAGE" --bench "$BENCH" -- --save-baseline base | tee /tmp/bench-base.txt
+        env:
+          PACKAGE: ${{ inputs.package }}
+          BENCH: ${{ inputs.bench }}
+      - name: Checkout PR head
+        if: github.event_name == 'pull_request'
+        run: git checkout "$HEAD_SHA"
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # Lenient on purpose: a bench ID that is new or renamed on the PR side has
+      # no data under `base`, and plain `--baseline base` panics when one is
+      # missing. Lenient runs it uncompared instead, which is what a report-only
+      # job wants.
+      - name: Run benchmark (PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -o pipefail
+          cargo bench -p "$PACKAGE" --bench "$BENCH" -- --baseline-lenient base | tee /tmp/bench-pr.txt
+        env:
+          PACKAGE: ${{ inputs.package }}
+          BENCH: ${{ inputs.bench }}
+      - name: Run benchmark (main)
+        if: github.event_name != 'pull_request'
+        run: |
+          set -o pipefail
+          rm -rf target/criterion
+          cargo bench -p "$PACKAGE" --bench "$BENCH" -- --save-baseline base | tee /tmp/bench-main.txt
+        env:
+          PACKAGE: ${{ inputs.package }}
+          BENCH: ${{ inputs.bench }}
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## Perf bench — ${BENCH_LABEL} (report-only)"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo '### Base (main)'
+              echo '```'
+              cat /tmp/bench-base.txt 2>/dev/null || echo "benchmark did not run"
+              echo '```'
+              echo '### PR (change lines compare against base)'
+              echo '```'
+              cat /tmp/bench-pr.txt 2>/dev/null || echo "benchmark did not run"
+              echo '```'
+            else
+              echo '### Main'
+              echo '```'
+              cat /tmp/bench-main.txt 2>/dev/null || echo "benchmark did not run"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          BENCH_LABEL: ${{ inputs.label }}
+      # A push to main has no issue/PR to comment on, and fork PRs get a
+      # read-only token, so only same-repo PRs can be commented on. Both files
+      # can legitimately be absent: this is a report-only job.
+      - name: Assemble PR comment body
+        if: |
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          {
+            printf '## Perf bench — %s (PR vs main)\n\n```\n' "$BENCH_LABEL"
+            if [ -f /tmp/bench-pr.txt ]; then
+              cat /tmp/bench-pr.txt
+            else
+              printf '_/tmp/bench-pr.txt was not produced by this run_\n'
+            fi
+            printf '\n```\n'
+          } > /tmp/comment-body.md
+        env:
+          BENCH_LABEL: ${{ inputs.label }}
+      - name: Post PR comment
+        if: |
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/pr-comment
+        with:
+          body-file: /tmp/comment-body.md
