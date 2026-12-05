@@ -3,9 +3,8 @@
 use async_trait::async_trait;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_sql::lazy::{
-    LazyZoneConfig, LazyZoneHandler, LookupResult, SourceHealth, ZoneMetadata, ZoneSource,
-};
+use doggy_dns_sql::lazy::{LazyZoneConfig, LazyZoneHandler};
+use doggy_dns_sql::{LoadMode, LookupResult, SourceHealth, ZoneMetadata, ZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, NS, SOA};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
@@ -26,14 +25,12 @@ struct FakeSource {
     blocked: AtomicBool,
     entered: AtomicUsize,
     gate: tokio::sync::Semaphore,
-    metadata: ZoneMetadata,
     response: Arc<ResponseFn>,
     requests: std::sync::Mutex<Vec<(LowerName, RecordType)>>,
 }
 
 impl FakeSource {
     fn new(
-        metadata: ZoneMetadata,
         serial: u32,
         response: impl Fn(&LowerName, RecordType) -> AuthorityResponse + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -44,7 +41,6 @@ impl FakeSource {
             blocked: AtomicBool::new(false),
             entered: AtomicUsize::new(0),
             gate: tokio::sync::Semaphore::new(0),
-            metadata,
             response: Arc::new(response),
             requests: std::sync::Mutex::new(Vec::new()),
         })
@@ -81,10 +77,6 @@ impl FakeSource {
 
 #[async_trait]
 impl ZoneSource for FakeSource {
-    async fn metadata(&self, _origin: &LowerName) -> anyhow::Result<Option<ZoneMetadata>> {
-        Ok(Some(self.metadata.clone()))
-    }
-
     async fn lookup(
         &self,
         _origin: &LowerName,
@@ -115,10 +107,6 @@ struct FailingSource;
 
 #[async_trait]
 impl ZoneSource for FailingSource {
-    async fn metadata(&self, _origin: &LowerName) -> anyhow::Result<Option<ZoneMetadata>> {
-        anyhow::bail!("unavailable")
-    }
-
     async fn lookup(
         &self,
         _origin: &LowerName,
@@ -161,23 +149,19 @@ fn overlay_metadata(zone: &str, serial: u32, cuts: &[&str]) -> ZoneMetadata {
 }
 
 fn metadata_with(zone: &str, serial: u32, cuts: &[&str], authoritative: bool) -> ZoneMetadata {
-    let soa = match &soa(zone, 60).data {
-        RData::SOA(data) => {
-            let mut data = data.clone();
-            data.serial = serial;
-            Record::from_rdata(
-                Name::from_str(zone).expect("valid zone"),
-                60,
-                RData::SOA(data),
-            )
-        }
+    let mut soa = match &soa(zone, 60).data {
+        RData::SOA(data) => data.clone(),
         _ => unreachable!("soa helper always returns SOA"),
     };
-    ZoneMetadata {
+    soa.serial = serial;
+    ZoneMetadata::new(
+        Name::from_str(zone).expect("valid zone"),
+        60,
         soa,
-        cuts: Arc::new(cuts.iter().map(|cut| name(cut)).collect::<HashSet<_>>()),
+        Arc::new(cuts.iter().map(|cut| name(cut)).collect::<HashSet<_>>()),
         authoritative,
-    }
+        LoadMode::Lazy,
+    )
 }
 
 fn answer(name: &LowerName, record_type: RecordType) -> AuthorityResponse {
@@ -219,7 +203,7 @@ async fn lookup(
 
 #[tokio::test]
 async fn skips_names_outside_the_zone() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = LazyZoneHandler::new(
         name("example.com."),
         source,
@@ -235,7 +219,7 @@ async fn skips_names_outside_the_zone() {
 
 #[tokio::test]
 async fn answers_from_the_source() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = LazyZoneHandler::new(
         name("example.com."),
         source.clone(),
@@ -254,7 +238,7 @@ async fn answers_from_the_source() {
 
 #[tokio::test]
 async fn answers_nodata_from_the_source() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = LazyZoneHandler::new(
         name("example.com."),
         source,
@@ -272,11 +256,7 @@ async fn answers_nodata_from_the_source() {
 
 #[tokio::test]
 async fn names_below_a_cut_get_a_referral() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = LazyZoneHandler::new(
         name("example.com."),
         source.clone(),
@@ -296,11 +276,7 @@ async fn names_below_a_cut_get_a_referral() {
 
 #[tokio::test]
 async fn ds_at_a_cut_is_authoritative_nodata_without_the_source() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = LazyZoneHandler::new(
         name("example.com."),
         source.clone(),
@@ -319,7 +295,7 @@ async fn ds_at_a_cut_is_authoritative_nodata_without_the_source() {
 
 #[tokio::test]
 async fn a_stale_serial_is_not_served() {
-    let source = FakeSource::new(metadata("example.com.", 7, &[]), 6, answer);
+    let source = FakeSource::new(6, answer);
     let handler = LazyZoneHandler::new(
         name("example.com."),
         source,
@@ -390,7 +366,7 @@ fn default_handler(source: &Arc<FakeSource>) -> LazyZoneHandler {
 
 #[tokio::test]
 async fn a_repeated_query_hits_the_cache() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     lookup(&handler, "www.example.com.", RecordType::A).await;
@@ -399,7 +375,7 @@ async fn a_repeated_query_hits_the_cache() {
 
 #[tokio::test]
 async fn different_qtypes_are_different_entries() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     lookup(&handler, "www.example.com.", RecordType::AAAA).await;
@@ -408,12 +384,10 @@ async fn different_qtypes_are_different_entries() {
 
 #[tokio::test]
 async fn nxdomain_is_shared_across_qtypes() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |_, _| {
-        AuthorityResponse::Negative {
-            response_code: ResponseCode::NXDomain,
-            soa: Arc::new(soa("example.com.", 60)),
-            negative_ttl: 60,
-        }
+    let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
+        response_code: ResponseCode::NXDomain,
+        soa: Arc::new(soa("example.com.", 60)),
+        negative_ttl: 60,
     });
     let handler = default_handler(&source);
     lookup(&handler, "missing.example.com.", RecordType::A).await;
@@ -423,7 +397,7 @@ async fn nxdomain_is_shared_across_qtypes() {
 
 #[tokio::test]
 async fn nodata_is_per_type() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::AAAA).await;
     lookup(&handler, "www.example.com.", RecordType::TXT).await;
@@ -432,11 +406,9 @@ async fn nodata_is_per_type() {
 
 #[tokio::test(start_paused = true)]
 async fn ttl_zero_uses_the_min_cache_ttl() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |name, _| {
-        AuthorityResponse::Answer {
-            answers: vec![a_record_ttl(&name.to_string(), 0)].into(),
-            additionals: Vec::new().into(),
-        }
+    let source = FakeSource::new(1, |name, _| AuthorityResponse::Answer {
+        answers: vec![a_record_ttl(&name.to_string(), 0)].into(),
+        additionals: Vec::new().into(),
     });
     let config = LazyZoneConfig {
         min_cache_ttl: Duration::from_secs(10),
@@ -456,7 +428,7 @@ async fn ttl_zero_uses_the_min_cache_ttl() {
 
 #[tokio::test]
 async fn the_entry_cap_evicts_the_least_recently_used() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let config = LazyZoneConfig {
         cache_size: 2,
         ..LazyZoneConfig::default()
@@ -473,7 +445,7 @@ async fn the_entry_cap_evicts_the_least_recently_used() {
 
 #[tokio::test]
 async fn the_byte_budget_is_enforced() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let config = LazyZoneConfig {
         max_cache_bytes: 1,
         ..LazyZoneConfig::default()
@@ -490,11 +462,7 @@ async fn the_byte_budget_is_enforced() {
 
 #[tokio::test]
 async fn a_referral_is_cached_by_cut_not_by_qname() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
@@ -507,11 +475,7 @@ async fn a_referral_is_cached_by_cut_not_by_qname() {
 
 #[tokio::test]
 async fn ds_nodata_at_a_cut_is_cached() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
@@ -527,25 +491,24 @@ async fn ds_nodata_at_a_cut_clamps_the_soa_ttl() {
     // Record TTL 60, SOA MINIMUM 30: the carried SOA must be clamped to the
     // negative TTL the entry also expires at.
     let apex = Name::from_str("example.com.").expect("valid zone");
-    let soa = Record::from_rdata(
+    let soa = SOA::new(
         apex.clone(),
-        60,
-        RData::SOA(SOA::new(
-            apex,
-            Name::from_str("hostmaster.example.com.").expect("valid admin"),
-            1,
-            3600,
-            600,
-            86400,
-            30,
-        )),
+        Name::from_str("hostmaster.example.com.").expect("valid admin"),
+        1,
+        3600,
+        600,
+        86400,
+        30,
     );
-    let zone_metadata = ZoneMetadata {
+    let zone_metadata = ZoneMetadata::new(
+        apex,
+        60,
         soa,
-        cuts: Arc::new([name("sub.example.com.")].into_iter().collect()),
-        authoritative: true,
-    };
-    let source = FakeSource::new(zone_metadata.clone(), 1, |_, _| referral());
+        Arc::new([name("sub.example.com.")].into_iter().collect()),
+        true,
+        LoadMode::Lazy,
+    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = handler_with(source, zone_metadata, LazyZoneConfig::default());
 
     match lookup(&handler, "sub.example.com.", RecordType::DS).await {
@@ -561,12 +524,10 @@ async fn ds_nodata_at_a_cut_clamps_the_soa_ttl() {
 
 #[tokio::test]
 async fn an_error_negative_is_not_cached() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |_, _| {
-        AuthorityResponse::Negative {
-            response_code: ResponseCode::ServFail,
-            soa: Arc::new(soa("example.com.", 60)),
-            negative_ttl: 60,
-        }
+    let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
+        response_code: ResponseCode::ServFail,
+        soa: Arc::new(soa("example.com.", 60)),
+        negative_ttl: 60,
     });
     let handler = default_handler(&source);
 
@@ -596,7 +557,7 @@ fn one_second_answer(name: &LowerName, _: RecordType) -> AuthorityResponse {
 
 #[tokio::test(start_paused = true)]
 async fn an_expired_entry_within_max_stale_is_served() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let source = FakeSource::new(1, one_second_answer);
     let handler = with_stale(source.clone(), Duration::from_secs(60));
     lookup(&handler, "www.example.com.", RecordType::A).await;
 
@@ -612,7 +573,7 @@ async fn an_expired_entry_within_max_stale_is_served() {
 
 #[tokio::test(start_paused = true)]
 async fn stale_beyond_max_stale_is_servfail() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let source = FakeSource::new(1, one_second_answer);
     let handler = with_stale(source.clone(), Duration::from_secs(5));
     lookup(&handler, "www.example.com.", RecordType::A).await;
     source.set_failing(true);
@@ -631,7 +592,7 @@ async fn stale_beyond_max_stale_is_servfail() {
 
 #[tokio::test(start_paused = true)]
 async fn a_down_source_serves_stale_beyond_max_stale() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let source = FakeSource::new(1, one_second_answer);
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(
         Arc::clone(&source),
@@ -657,7 +618,7 @@ async fn a_down_source_serves_stale_beyond_max_stale() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_refresh_backs_off() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let source = FakeSource::new(1, one_second_answer);
     let handler = with_stale(source.clone(), Duration::from_secs(60));
     lookup(&handler, "www.example.com.", RecordType::A).await;
     source.set_failing(true);
@@ -677,7 +638,7 @@ async fn a_failed_refresh_backs_off() {
 
 #[tokio::test]
 async fn a_greater_serial_retires_the_previous_generation() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     assert_eq!(source.lookups(), 1);
@@ -688,7 +649,7 @@ async fn a_greater_serial_retires_the_previous_generation() {
             .is_some()
     );
     assert_eq!(handler.epoch(), 1);
-    assert_eq!(handler.metadata().serial(), 2);
+    assert_eq!(handler.serial(), 2);
     let stats = handler.stats();
     assert_eq!(stats.entries, 1, "the bump must not clear the cache");
     assert_eq!(stats.retired_entries, 1);
@@ -710,7 +671,7 @@ async fn a_greater_serial_retires_the_previous_generation() {
 
 #[tokio::test]
 async fn a_down_source_serves_the_retired_generation_after_a_bump() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(
         Arc::clone(&source),
@@ -743,12 +704,10 @@ async fn a_down_source_serves_the_retired_generation_after_a_bump() {
 
 #[tokio::test]
 async fn a_down_source_does_not_serve_a_retired_nxdomain() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |_, _| {
-        AuthorityResponse::Negative {
-            response_code: ResponseCode::NXDomain,
-            soa: Arc::new(soa("example.com.", 60)),
-            negative_ttl: 60,
-        }
+    let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
+        response_code: ResponseCode::NXDomain,
+        soa: Arc::new(soa("example.com.", 60)),
+        negative_ttl: 60,
     });
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(
@@ -787,7 +746,7 @@ async fn a_down_source_does_not_serve_a_retired_nxdomain() {
 
 #[tokio::test]
 async fn a_down_source_does_not_hit_the_source_on_a_cold_miss() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let health = Arc::new(SourceHealth::default());
     health.mark_down();
     let handler = handler_with_health(
@@ -806,7 +765,7 @@ async fn a_down_source_does_not_hit_the_source_on_a_cold_miss() {
 
 #[tokio::test]
 async fn a_second_bump_drops_the_older_generation() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(
         Arc::clone(&source),
@@ -850,11 +809,7 @@ async fn a_second_bump_drops_the_older_generation() {
 
 #[tokio::test]
 async fn a_down_source_serves_a_retired_referral() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(
         Arc::clone(&source),
@@ -882,7 +837,7 @@ async fn a_down_source_serves_a_retired_referral() {
 
 #[tokio::test]
 async fn flush_cache_clears_the_retired_generation() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(
         Arc::clone(&source),
@@ -910,7 +865,7 @@ async fn flush_cache_clears_the_retired_generation() {
 
 #[tokio::test(start_paused = true)]
 async fn a_healthy_source_bounds_the_retired_fallback() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let source = FakeSource::new(1, one_second_answer);
     let handler = handler_with(
         Arc::clone(&source),
         metadata("example.com.", 1, &[]),
@@ -942,7 +897,7 @@ async fn a_healthy_source_bounds_the_retired_fallback() {
 
 #[tokio::test]
 async fn a_serial_rollback_is_rejected() {
-    let source = FakeSource::new(metadata("example.com.", 5, &[]), 5, answer);
+    let source = FakeSource::new(5, answer);
     let handler = handler_with(
         source,
         metadata("example.com.", 5, &[]),
@@ -955,12 +910,12 @@ async fn a_serial_rollback_is_rejected() {
             .is_none()
     );
     assert_eq!(handler.epoch(), 0);
-    assert_eq!(handler.metadata().serial(), 5);
+    assert_eq!(handler.serial(), 5);
 }
 
 #[tokio::test]
 async fn an_equal_serial_is_a_noop() {
-    let source = FakeSource::new(metadata("example.com.", 3, &[]), 3, answer);
+    let source = FakeSource::new(3, answer);
     let handler = handler_with(
         source,
         metadata("example.com.", 3, &[]),
@@ -977,11 +932,7 @@ async fn an_equal_serial_is_a_noop() {
 
 #[tokio::test]
 async fn a_wrapping_serial_is_an_increase() {
-    let source = FakeSource::new(
-        metadata("example.com.", 0xFFFF_FFFF, &[]),
-        0xFFFF_FFFF,
-        answer,
-    );
+    let source = FakeSource::new(0xFFFF_FFFF, answer);
     let handler = handler_with(
         source,
         metadata("example.com.", 0xFFFF_FFFF, &[]),
@@ -1000,7 +951,7 @@ async fn a_wrapping_serial_is_an_increase() {
 async fn a_half_range_serial_is_rejected() {
     // Exactly 2^31 apart: RFC 1982 leaves the ordering undefined, so the old
     // metadata stays like it does for a rollback.
-    let source = FakeSource::new(metadata("example.com.", 0, &[]), 0, answer);
+    let source = FakeSource::new(0, answer);
     let handler = handler_with(
         source,
         metadata("example.com.", 0, &[]),
@@ -1013,7 +964,7 @@ async fn a_half_range_serial_is_rejected() {
             .is_none()
     );
     assert_eq!(handler.epoch(), 0);
-    assert_eq!(handler.metadata().serial(), 0);
+    assert_eq!(handler.serial(), 0);
 }
 
 async fn wait_for(mut predicate: impl FnMut() -> bool) {
@@ -1028,7 +979,7 @@ async fn wait_for(mut predicate: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn concurrent_misses_share_one_source_call() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     source.set_blocked(true);
     let handler = Arc::new(handler_with(
         source.clone(),
@@ -1061,7 +1012,7 @@ async fn concurrent_misses_share_one_source_call() {
 
 #[tokio::test]
 async fn the_inflight_limit_refuses_a_second_miss() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     source.set_blocked(true);
     let config = LazyZoneConfig {
         max_inflight_lookups: 1,
@@ -1098,11 +1049,9 @@ async fn the_inflight_limit_refuses_a_second_miss() {
 
 #[tokio::test(start_paused = true)]
 async fn a_near_expiry_hit_refreshes_in_the_background() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |name, _| {
-        AuthorityResponse::Answer {
-            answers: vec![a_record_ttl(&name.to_string(), 10)].into(),
-            additionals: Vec::new().into(),
-        }
+    let source = FakeSource::new(1, |name, _| AuthorityResponse::Answer {
+        answers: vec![a_record_ttl(&name.to_string(), 10)].into(),
+        additionals: Vec::new().into(),
     });
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
@@ -1119,11 +1068,9 @@ async fn a_near_expiry_hit_refreshes_in_the_background() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_background_refresh_keeps_the_entry() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, |name, _| {
-        AuthorityResponse::Answer {
-            answers: vec![a_record_ttl(&name.to_string(), 10)].into(),
-            additionals: Vec::new().into(),
-        }
+    let source = FakeSource::new(1, |name, _| AuthorityResponse::Answer {
+        answers: vec![a_record_ttl(&name.to_string(), 10)].into(),
+        additionals: Vec::new().into(),
     });
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
@@ -1142,25 +1089,21 @@ async fn a_failed_background_refresh_keeps_the_entry() {
 async fn a_refresh_that_breaks_the_referral_contract_is_refused_and_not_cached() {
     let broken = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&broken);
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        move |name, rtype| {
-            if flag.load(Ordering::Relaxed) {
-                answer(name, rtype)
-            } else {
-                AuthorityResponse::Referral {
-                    authorities: vec![Record::from_rdata(
-                        Name::from_str("sub.example.com.").expect("valid cut"),
-                        1,
-                        RData::NS(NS(Name::from_str("ns1.sub.example.com.").expect("valid ns"))),
-                    )]
-                    .into(),
-                    additionals: vec![a_record_ttl("ns1.sub.example.com.", 1)].into(),
-                }
+    let source = FakeSource::new(1, move |name, rtype| {
+        if flag.load(Ordering::Relaxed) {
+            answer(name, rtype)
+        } else {
+            AuthorityResponse::Referral {
+                authorities: vec![Record::from_rdata(
+                    Name::from_str("sub.example.com.").expect("valid cut"),
+                    1,
+                    RData::NS(NS(Name::from_str("ns1.sub.example.com.").expect("valid ns"))),
+                )]
+                .into(),
+                additionals: vec![a_record_ttl("ns1.sub.example.com.", 1)].into(),
             }
-        },
-    );
+        }
+    });
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
@@ -1188,11 +1131,7 @@ async fn a_refresh_that_breaks_the_referral_contract_is_refused_and_not_cached()
 
 #[tokio::test]
 async fn concurrent_referral_misses_all_answer() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     source.set_blocked(true);
     let handler = Arc::new(handler_with(
         source.clone(),
@@ -1231,7 +1170,7 @@ use doggy_dns_plugin::cache_purge::CachePurge;
 
 #[tokio::test]
 async fn clear_all_drops_every_entry() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     CachePurge::clear_all(&handler);
@@ -1241,7 +1180,7 @@ async fn clear_all_drops_every_entry() {
 
 #[tokio::test]
 async fn clear_name_drops_only_that_name() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "a.example.com.", RecordType::A).await;
     lookup(&handler, "b.example.com.", RecordType::A).await;
@@ -1259,11 +1198,7 @@ async fn clear_name_drops_only_that_name() {
 
 #[tokio::test]
 async fn clear_name_under_a_cut_drops_the_referral() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
@@ -1283,7 +1218,7 @@ async fn clear_name_under_a_cut_drops_the_referral() {
 
 #[tokio::test]
 async fn stats_count_hits_and_misses() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     lookup(&handler, "www.example.com.", RecordType::A).await;
     lookup(&handler, "www.example.com.", RecordType::A).await;
@@ -1297,7 +1232,7 @@ async fn stats_count_hits_and_misses() {
 
 #[tokio::test(start_paused = true)]
 async fn stats_count_rejected_stale() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, one_second_answer);
+    let source = FakeSource::new(1, one_second_answer);
     let handler = with_stale(source.clone(), Duration::from_secs(5));
     lookup(&handler, "www.example.com.", RecordType::A).await;
     tokio::time::advance(Duration::from_secs(7)).await;
@@ -1308,11 +1243,7 @@ async fn stats_count_rejected_stale() {
 
 #[tokio::test]
 async fn stats_count_cut_paths() {
-    let source = FakeSource::new(
-        metadata("example.com.", 1, &["sub.example.com."]),
-        1,
-        |_, _| referral(),
-    );
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 1, &["sub.example.com."]),
@@ -1338,7 +1269,7 @@ async fn stats_count_cut_paths() {
 #[tokio::test]
 async fn overlay_positive_returns_overlay_not_answer() {
     let zone_metadata = overlay_metadata("example.com.", 1, &[]);
-    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
     assert!(!handler.is_authoritative());
     assert!(!handler.stats().authoritative);
@@ -1355,7 +1286,7 @@ async fn overlay_positive_returns_overlay_not_answer() {
 #[tokio::test]
 async fn overlay_negative_falls_through() {
     let zone_metadata = overlay_metadata("example.com.", 1, &[]);
-    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
 
     // `answer` returns NODATA for anything but A.
@@ -1371,7 +1302,7 @@ async fn overlay_negative_falls_through() {
 #[tokio::test]
 async fn overlay_negative_hits_do_not_reach_clients() {
     let zone_metadata = overlay_metadata("example.com.", 1, &[]);
-    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
 
     // `answer` returns NODATA for anything but A.
@@ -1393,7 +1324,7 @@ async fn overlay_negative_hits_do_not_reach_clients() {
 #[tokio::test]
 async fn overlay_negatives_are_shared_by_singleflight() {
     let zone_metadata = overlay_metadata("example.com.", 1, &[]);
-    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let source = FakeSource::new(1, answer);
     source.set_blocked(true);
     let handler = Arc::new(handler_with(
         source.clone(),
@@ -1430,7 +1361,7 @@ async fn overlay_negatives_are_shared_by_singleflight() {
 #[tokio::test]
 async fn overlay_positive_hits_stay_overlay() {
     let zone_metadata = overlay_metadata("example.com.", 1, &[]);
-    let source = FakeSource::new(zone_metadata.clone(), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
 
     for _ in 0..2 {
@@ -1461,7 +1392,7 @@ async fn overlay_source_failure_is_provisional() {
 #[tokio::test]
 async fn overlay_referral_still_breaks() {
     let zone_metadata = overlay_metadata("example.com.", 1, &["sub.example.com."]);
-    let source = FakeSource::new(zone_metadata.clone(), 1, |_, _| referral());
+    let source = FakeSource::new(1, |_, _| referral());
     let handler = handler_with(source.clone(), zone_metadata, LazyZoneConfig::default());
 
     assert!(matches!(
@@ -1474,7 +1405,7 @@ async fn overlay_referral_still_breaks() {
 /// changes the classification on the next lookup, config untouched.
 #[tokio::test]
 async fn applying_metadata_flips_the_mode_on_the_next_lookup() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     assert!(handler.is_authoritative());
 
@@ -1499,7 +1430,7 @@ async fn applying_metadata_flips_the_mode_on_the_next_lookup() {
 
 #[tokio::test]
 async fn authoritative_negative_is_still_a_break() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     assert!(handler.is_authoritative());
 
@@ -1514,7 +1445,7 @@ async fn authoritative_negative_is_still_a_break() {
 /// opening a SERVFAIL window on every cache miss.
 #[tokio::test]
 async fn a_newer_read_is_answered_instead_of_a_servfail_window() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
 
     source.set_serial(2);
@@ -1523,7 +1454,7 @@ async fn a_newer_read_is_answered_instead_of_a_servfail_window() {
         other => panic!("a newer read must answer, got {other}"),
     }
     assert_eq!(
-        handler.metadata().serial(),
+        handler.serial(),
         1,
         "metadata catches up on the poll, not inline"
     );
@@ -1536,7 +1467,7 @@ async fn a_newer_read_is_answered_instead_of_a_servfail_window() {
 /// miss after it answers SERVFAIL until the writer moves the serial forward.
 #[tokio::test]
 async fn a_rolled_back_serial_is_servfail() {
-    let source = FakeSource::new(metadata("example.com.", 5, &[]), 5, answer);
+    let source = FakeSource::new(5, answer);
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 5, &[]),
@@ -1558,7 +1489,7 @@ async fn a_rolled_back_serial_is_servfail() {
 /// refresh path; this pins `fetch_checked`.
 #[tokio::test]
 async fn a_half_range_serial_on_the_lookup_path_is_servfail() {
-    let source = FakeSource::new(metadata("example.com.", 0, &[]), 0, answer);
+    let source = FakeSource::new(0, answer);
     let handler = handler_with(
         source.clone(),
         metadata("example.com.", 0, &[]),
@@ -1581,7 +1512,7 @@ async fn a_half_range_serial_on_the_lookup_path_is_servfail() {
 /// the same key starts a fresh fetch instead of waiting on a dead channel.
 #[tokio::test]
 async fn a_cancelled_leader_does_not_wedge_the_key() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     source.set_blocked(true);
 
@@ -1603,7 +1534,7 @@ async fn a_cancelled_leader_does_not_wedge_the_key() {
 /// does not re-insert the entry the purge just dropped.
 #[tokio::test]
 async fn a_purge_is_not_undone_by_an_in_flight_lookup() {
-    let source = FakeSource::new(metadata("example.com.", 1, &[]), 1, answer);
+    let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);
     source.set_blocked(true);
 

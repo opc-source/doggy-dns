@@ -13,8 +13,9 @@ use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
+use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
-use doggy_dns_sql::lazy::{LazyZoneConfig, SourceHealth};
+use doggy_dns_sql::lazy::LazyZoneConfig;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_server::proto::rr::{LowerName, Name};
 use std::net::SocketAddr;
@@ -204,13 +205,16 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
             PluginKind::Sql => {
                 let url = plugin.database_url.as_deref().unwrap_or_default();
                 let tuning = plugin.sql_tuning();
-                let source = Arc::new(SqlZoneSource::connect(
-                    url,
-                    tuning.max_connections,
-                    SqlSourceConfig {
-                        negative_ttl_cap: tuning.negative_cache_ttl_secs,
-                    },
-                )?);
+                let source = Arc::new(
+                    SqlZoneSource::connect(
+                        url,
+                        tuning.max_connections,
+                        SqlSourceConfig {
+                            negative_ttl_cap: tuning.negative_cache_ttl_secs,
+                        },
+                    )
+                    .with_context(|| format!("plugins[{i}].database_url"))?,
+                );
                 let origins = plugin
                     .zones
                     .iter()

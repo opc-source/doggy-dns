@@ -2,12 +2,14 @@
 
 use crate::sql_metrics::SqlSnapshotStore;
 use doggy_dns_control::cache_control::CacheAdmin;
-use doggy_dns_control::live::{LiveState, SqlSignal, SqlZoneSignal};
+use doggy_dns_control::live::{
+    LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
+};
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_nacos::watcher::NacosServiceWatcher;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
-use doggy_dns_sql::SqlSnapshot;
+use doggy_dns_sql::{SqlSnapshot, ZoneStats};
 use std::sync::Arc;
 
 /// Register the live runtime signals the control plane reports: one per
@@ -48,26 +50,49 @@ fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
     let zones = snapshot
         .zones
         .iter()
-        .map(|zone| SqlZoneSignal {
-            origin: zone.origin.to_string(),
-            serial: zone.stats.serial,
-            authoritative: zone.stats.authoritative,
-            epoch: zone.stats.epoch,
-            metadata_age_secs: zone.metadata_age.as_secs(),
-            entries: zone.stats.entries,
-            bytes: zone.stats.bytes,
-            retired_entries: zone.stats.retired_entries,
-            retired_bytes: zone.stats.retired_bytes,
-            hits: zone.stats.hits,
-            misses: zone.stats.misses,
-            stale_hits: zone.stats.stale_hits,
-            outage_stale_hits: zone.stats.outage_stale_hits,
-            retired_hits: zone.stats.retired_hits,
-            refreshes: zone.stats.refreshes,
-            failures: zone.stats.failures,
-            rejected_stale: zone.stats.rejected_stale,
-            rejected_inflight: zone.stats.rejected_inflight,
-            in_flight: zone.stats.in_flight,
+        .map(|zone| {
+            let (lazy, snapshot) = match &zone.stats {
+                ZoneStats::Lazy(stats) => (
+                    Some(LazyZoneSignal {
+                        entries: stats.entries,
+                        bytes: stats.bytes,
+                        retired_entries: stats.retired_entries,
+                        retired_bytes: stats.retired_bytes,
+                        hits: stats.hits,
+                        misses: stats.misses,
+                        stale_hits: stats.stale_hits,
+                        outage_stale_hits: stats.outage_stale_hits,
+                        retired_hits: stats.retired_hits,
+                        refreshes: stats.refreshes,
+                        failures: stats.failures,
+                        rejected_stale: stats.rejected_stale,
+                        rejected_inflight: stats.rejected_inflight,
+                        in_flight: stats.in_flight,
+                    }),
+                    None,
+                ),
+                ZoneStats::Snapshot(stats) => (
+                    None,
+                    Some(SnapshotZoneSignal {
+                        records: stats.records,
+                        bytes: stats.bytes,
+                        builds: stats.builds,
+                        build_failures: stats.build_failures,
+                        lookups: stats.lookups,
+                        lookup_failures: stats.lookup_failures,
+                    }),
+                ),
+            };
+            SqlZoneSignal {
+                origin: zone.origin.to_string(),
+                serial: zone.stats.serial(),
+                authoritative: zone.stats.authoritative(),
+                mode: zone.stats.mode().as_str().to_string(),
+                epoch: zone.stats.epoch(),
+                metadata_age_secs: zone.metadata_age.as_secs(),
+                lazy,
+                snapshot,
+            }
         })
         .collect();
     SqlSignal {

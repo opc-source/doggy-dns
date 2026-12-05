@@ -106,6 +106,17 @@ pub async fn set_authoritative(conn: &mut SqliteConnection, zone_id: i64, author
         .expect("set authoritative");
 }
 
+/// Switch a zone between `lazy` and `snapshot`; the writer must bump the serial
+/// with it, exactly like a mode flip of `authoritative`.
+pub async fn set_load_mode(conn: &mut SqliteConnection, zone_id: i64, mode: &str) {
+    sqlx::query("UPDATE zones SET load_mode = ?1 WHERE id = ?2")
+        .bind(mode)
+        .bind(zone_id)
+        .execute(&mut *conn)
+        .await
+        .expect("set load mode");
+}
+
 pub async fn insert_name(conn: &mut SqliteConnection, zone_id: i64, name: &str, cut: bool) {
     sqlx::query("INSERT INTO names (zone_id, name, is_cut) VALUES (?1, ?2, ?3)")
         .bind(zone_id)

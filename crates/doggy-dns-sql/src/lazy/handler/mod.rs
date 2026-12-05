@@ -1,0 +1,438 @@
+//! Lazy single-zone handler: cache, singleflight and source refresh.
+
+mod fetch;
+mod resolve;
+
+use super::cache::{BoundedCache, CacheKey, CachedValue, min_ttl};
+use super::config::LazyZoneConfig;
+use super::flight::Flights;
+use crate::health::SourceHealth;
+use crate::stats::LazyZoneStats;
+use crate::{ZoneMetadata, ZoneSource};
+use async_trait::async_trait;
+use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::cache_purge::CachePurge;
+use doggy_dns_plugin::response::AuthorityResponse;
+use hickory_proto::op::ResponseCode;
+use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, SerialNumber};
+use hickory_server::server::RequestInfo;
+use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+use std::cmp::Ordering as CmpOrdering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use tracing::warn;
+
+#[derive(Clone)]
+pub struct LazyZoneHandler {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    origin: LowerName,
+    source: Arc<dyn ZoneSource>,
+    config: LazyZoneConfig,
+    /// Shared by every zone of one SQL plugin; the refresh task moves it.
+    health: Arc<SourceHealth>,
+    state: RwLock<State>,
+    cache: Mutex<BoundedCache>,
+    flights: Flights<FlightKey>,
+    permits: Semaphore,
+    stats: Stats,
+}
+
+/// Monotonic counters for one lazy zone, read without the cache lock.
+#[derive(Default)]
+struct Stats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    stale_hits: AtomicU64,
+    outage_stale_hits: AtomicU64,
+    retired_hits: AtomicU64,
+    refreshes: AtomicU64,
+    failures: AtomicU64,
+    rejected_stale: AtomicU64,
+    rejected_inflight: AtomicU64,
+}
+
+/// What one singleflight deduplicates: a query, or the NS lookup at a cut.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FlightKey {
+    Query { name: LowerName, qtype: RecordType },
+    Referral { cut: LowerName },
+}
+
+struct State {
+    metadata: ZoneMetadata,
+    epoch: u64,
+    /// The generation retired by the latest serial move. It is kept only as a
+    /// fallback when the current generation misses and the source cannot answer.
+    retired_epoch: Option<u64>,
+    /// When this zone's metadata was last read successfully, for the age gauge.
+    loaded_at: Instant,
+}
+
+impl LazyZoneHandler {
+    pub fn new(
+        origin: LowerName,
+        source: Arc<dyn ZoneSource>,
+        metadata: ZoneMetadata,
+        config: LazyZoneConfig,
+        health: Arc<SourceHealth>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                cache: Mutex::new(BoundedCache::new(config.cache_size, config.max_cache_bytes)),
+                flights: Flights::new(),
+                permits: Semaphore::new(config.max_inflight_lookups),
+                stats: Stats::default(),
+                origin,
+                source,
+                config,
+                health,
+                state: RwLock::new(State {
+                    metadata,
+                    epoch: 0,
+                    retired_epoch: None,
+                    loaded_at: Instant::now(),
+                }),
+            }),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.state.read().expect("state lock poisoned").epoch
+    }
+
+    pub fn serial(&self) -> u32 {
+        self.inner
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .metadata
+            .serial()
+    }
+
+    /// Snapshot the counters and the cache's size. The serial, the mode and the
+    /// epoch are read under one state guard, released before the cache lock is
+    /// taken, so this probe never nests the two locks. The cache insert paths
+    /// (`store_response`, `mark_failure`) take the state guard first; no path
+    /// takes the two locks in the other order.
+    pub fn stats(&self) -> LazyZoneStats {
+        self.stats_with_age().0
+    }
+
+    /// The same snapshot plus how long since the zone's metadata was read.
+    pub fn stats_with_age(&self) -> (LazyZoneStats, Duration) {
+        // A poisoned lock must not turn the unauthenticated readiness probe
+        // into a panic: these values are read-only, so the guard is usable.
+        let (serial, authoritative, epoch, retired_epoch, age) = {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.metadata.serial(),
+                state.metadata.authoritative,
+                state.epoch,
+                state.retired_epoch,
+                Instant::now().saturating_duration_since(state.loaded_at),
+            )
+        };
+        let cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (retired_entries, retired_bytes) =
+            retired_epoch.map_or((0, 0), |retired| cache.stats_for_epoch(retired));
+        let stats = LazyZoneStats {
+            serial,
+            authoritative,
+            epoch,
+            entries: cache.len(),
+            bytes: cache.bytes(),
+            retired_entries,
+            retired_bytes,
+            hits: self.inner.stats.hits.load(Ordering::Relaxed),
+            misses: self.inner.stats.misses.load(Ordering::Relaxed),
+            stale_hits: self.inner.stats.stale_hits.load(Ordering::Relaxed),
+            outage_stale_hits: self.inner.stats.outage_stale_hits.load(Ordering::Relaxed),
+            retired_hits: self.inner.stats.retired_hits.load(Ordering::Relaxed),
+            refreshes: self.inner.stats.refreshes.load(Ordering::Relaxed),
+            failures: self.inner.stats.failures.load(Ordering::Relaxed),
+            rejected_stale: self.inner.stats.rejected_stale.load(Ordering::Relaxed),
+            rejected_inflight: self.inner.stats.rejected_inflight.load(Ordering::Relaxed),
+            in_flight: self
+                .inner
+                .config
+                .max_inflight_lookups
+                .saturating_sub(self.inner.permits.available_permits()),
+        };
+        (stats, age)
+    }
+
+    /// Whether the current metadata makes the zone an authoritative owner.
+    /// Read per lookup rather than stored in the config: the mode is a `zones`
+    /// column, so it moves with the metadata.
+    pub(crate) fn authoritative(&self) -> bool {
+        self.inner
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .metadata
+            .authoritative
+    }
+
+    /// Apply refreshed metadata. Returns the `(old, new)` serial pair when the
+    /// epoch advanced (and the previous generation was retired). Rollbacks and
+    /// the RFC 1982 half-range keep the old metadata.
+    ///
+    /// The mode travels with the metadata: a serial that moved and flipped
+    /// `authoritative` takes effect on the next lookup (and the epoch bump
+    /// drops the entries cached under the old mode).
+    pub fn apply_metadata(&self, metadata: ZoneMetadata) -> Option<(u32, u32)> {
+        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let old = state.metadata.serial();
+        match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
+            Some(CmpOrdering::Greater) => {
+                let new = metadata.serial();
+                let old_epoch = state.epoch;
+                state.metadata = metadata;
+                state.epoch += 1;
+                state.retired_epoch = Some(old_epoch);
+                state.loaded_at = Instant::now();
+                drop(state);
+                // Keep exactly one generation: the one just retired. Anything
+                // older is dropped so repeated updates cannot grow the cache.
+                self.inner
+                    .cache
+                    .lock()
+                    .expect("cache lock poisoned")
+                    .retain_epoch(old_epoch);
+                Some((old, new))
+            }
+            Some(CmpOrdering::Equal) => {
+                // An unchanged serial still proves the database answered.
+                state.loaded_at = Instant::now();
+                None
+            }
+            Some(CmpOrdering::Less) => {
+                warn!(
+                    old,
+                    new = metadata.serial(),
+                    "zone serial went backwards; keeping metadata"
+                );
+                // The read succeeded even though its serial was refused; the
+                // age gauge tracks the read, not the accepted update.
+                state.loaded_at = Instant::now();
+                None
+            }
+            None => {
+                warn!(
+                    old,
+                    new = metadata.serial(),
+                    "zone serial differs by 2^31; RFC 1982 undefined; keeping metadata"
+                );
+                state.loaded_at = Instant::now();
+                None
+            }
+        }
+    }
+
+    fn nearest_cut(&self, name: &LowerName) -> Option<LowerName> {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        crate::query::nearest_cut(&state.metadata.cuts, &self.inner.origin, name)
+    }
+
+    /// Snapshot the metadata and the epoch in one state read, so an entry
+    /// derived from this metadata is stamped with the epoch it was read under.
+    fn metadata_and_epoch(&self) -> (ZoneMetadata, u64) {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        (state.metadata.clone(), state.epoch)
+    }
+
+    /// The synthesized DS-at-cut NODATA. The carried SOA is clamped to the
+    /// negative TTL — and to the configured cap, exactly as `store_response`
+    /// clamps the entry — so the wire TTL and the cache expiry agree.
+    fn apex_nodata(&self, metadata: &ZoneMetadata) -> AuthorityResponse {
+        let mut soa = metadata.soa.clone();
+        let mut negative_ttl = negative_ttl(&soa);
+        if let Some(cap) = self.inner.config.negative_ttl_cap {
+            negative_ttl = negative_ttl.min(cap);
+        }
+        soa.ttl = negative_ttl;
+        AuthorityResponse::Negative {
+            response_code: ResponseCode::NoError,
+            soa: Arc::new(soa),
+            negative_ttl,
+        }
+    }
+}
+
+/// The cache key, value and TTL for a response. `External` is never cached,
+/// and neither is `Overlay`: the source only ever produces `Answer`, so the
+/// overlay variant is finalized by the `AuthorityHandler` wrapper after the
+/// response was stored, if at all.
+fn cached_form(
+    name: &LowerName,
+    record_type: RecordType,
+    response: &AuthorityResponse,
+) -> Option<(CacheKey, CachedValue, Option<u32>)> {
+    match response {
+        AuthorityResponse::Answer {
+            answers,
+            additionals,
+        } => Some((
+            CacheKey::Positive {
+                name: name.clone(),
+                qtype: record_type,
+            },
+            CachedValue::Positive {
+                answers: Arc::clone(answers),
+                additionals: Arc::clone(additionals),
+            },
+            min_ttl(answers)
+                .into_iter()
+                .chain(min_ttl(additionals))
+                .min(),
+        )),
+        AuthorityResponse::Negative {
+            response_code,
+            soa,
+            negative_ttl,
+        } => {
+            let key = if *response_code == ResponseCode::NXDomain {
+                CacheKey::NxDomain { name: name.clone() }
+            } else {
+                CacheKey::NoData {
+                    name: name.clone(),
+                    qtype: record_type,
+                }
+            };
+            Some((
+                key,
+                CachedValue::Negative {
+                    response_code: *response_code,
+                    soa: Arc::clone(soa),
+                    negative_ttl: *negative_ttl,
+                },
+                Some(*negative_ttl),
+            ))
+        }
+        AuthorityResponse::Referral {
+            authorities,
+            additionals,
+        } => Some((
+            CacheKey::Referral { cut: name.clone() },
+            CachedValue::Referral {
+                authorities: Arc::clone(authorities),
+                additionals: Arc::clone(additionals),
+            },
+            min_ttl(authorities)
+                .into_iter()
+                .chain(min_ttl(additionals))
+                .min(),
+        )),
+        AuthorityResponse::External(_) => None,
+        AuthorityResponse::Overlay { .. } => None,
+    }
+}
+
+fn negative_ttl(soa: &Record) -> u32 {
+    match &soa.data {
+        RData::SOA(data) => data.minimum.min(soa.ttl),
+        _ => soa.ttl,
+    }
+}
+
+/// Exponential backoff after `failures` consecutive refresh failures: 1s, 2s,
+/// 4s, 8s, 16s, then 30s (capped at 1 << 5 == 32).
+fn backoff(failures: u8) -> Duration {
+    let exponent = failures.saturating_sub(1).min(5);
+    Duration::from_secs((1u64 << exponent).min(30))
+}
+
+#[async_trait]
+impl AuthorityHandler for LazyZoneHandler {
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        _request_info: Option<&RequestInfo<'_>>,
+        _options: LookupOptions,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        if !self.inner.origin.zone_of(name) {
+            return LookupControlFlow::Skip;
+        }
+        let deadline = Instant::now() + self.inner.config.query_timeout;
+        let outcome = self.resolve(name, record_type, deadline).await;
+        // Read the mode after the resolve: a serial bump that flips
+        // `zones.authoritative` while the source was reading must classify this
+        // answer under the new mode, not the one the lookup started with.
+        let authoritative = self.authoritative();
+        match outcome {
+            Ok(response) if authoritative => LookupControlFlow::Break(Ok(response)),
+            // An overlay is not the zone owner: a positive or referral still
+            // wins over later plugins, while a negative is left to them. That
+            // holds for a negative served from the overlay's own cache too:
+            // the entry is a fall-through marker, not an answer. The source
+            // never emits `External`, so that arm is unreachable.
+            Ok(AuthorityResponse::Answer {
+                answers,
+                additionals,
+            }) => LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
+                answers,
+                additionals,
+            })),
+            Ok(response @ AuthorityResponse::Referral { .. }) => {
+                LookupControlFlow::Break(Ok(response))
+            }
+            Ok(_) => LookupControlFlow::Skip,
+            Err(code) if authoritative => {
+                LookupControlFlow::Break(Err(LookupError::ResponseCode(code)))
+            }
+            // A backend failure is provisional in overlay mode, so a later
+            // resolver can answer; if none does, the chain still answers
+            // SERVFAIL from this fallback.
+            Err(code) => LookupControlFlow::Continue(Err(LookupError::ResponseCode(code))),
+        }
+    }
+
+    fn is_authoritative(&self) -> bool {
+        self.authoritative()
+    }
+}
+
+impl CachePurge for LazyZoneHandler {
+    fn clear_all(&self) {
+        // Bumping the epoch makes a fetch that was already in flight store its
+        // result under a dead epoch (`store_response` drops it), so a purge
+        // cannot be undone by a lookup that started before it.
+        {
+            let mut state = self.inner.state.write().expect("state lock poisoned");
+            state.epoch += 1;
+            state.retired_epoch = None;
+        }
+        self.inner
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .clear();
+    }
+
+    fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
+        // Per-name purge stays per-name: an in-flight leader may re-insert what
+        // it just read from the source, which is current data, not a stale copy
+        // of the entry being dropped.
+        let lower = LowerName::from(name.clone());
+        self.inner
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .clear_name(&lower, record_types);
+    }
+}

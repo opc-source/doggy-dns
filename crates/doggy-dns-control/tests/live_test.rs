@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_control::live::{LiveState, SqlSignal, SqlZoneSignal};
+use doggy_dns_control::live::{
+    LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
+};
 
 /// The zone signal reports one thing: how many names this process subscribed.
 /// Instance data lives in the Nacos client's cache, so there is no cache size
@@ -52,40 +54,44 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
                 origin: "example.com.".to_string(),
                 serial: 7,
                 authoritative: true,
+                mode: "snapshot".to_string(),
                 epoch: 2,
                 metadata_age_secs: 4,
-                entries: 3,
-                bytes: 1234,
-                retired_entries: 1,
-                retired_bytes: 99,
-                hits: 11,
-                misses: 5,
-                stale_hits: 2,
-                outage_stale_hits: 2,
-                retired_hits: 3,
-                refreshes: 1,
-                failures: 4,
-                rejected_stale: 6,
-                rejected_inflight: 0,
-                in_flight: 0,
+                lazy: None,
+                snapshot: Some(SnapshotZoneSignal {
+                    records: 42,
+                    bytes: 4096,
+                    builds: 2,
+                    build_failures: 1,
+                    lookups: 11,
+                    lookup_failures: 1,
+                }),
             },
             SqlZoneSignal {
                 origin: "example.org.".to_string(),
                 serial: 9,
                 authoritative: false,
+                mode: "lazy".to_string(),
                 epoch: 0,
                 metadata_age_secs: 0,
-                entries: 1,
-                bytes: 10,
-                hits: 0,
-                misses: 1,
-                stale_hits: 0,
-                refreshes: 0,
-                failures: 0,
-                rejected_stale: 0,
-                rejected_inflight: 0,
-                in_flight: 0,
-                ..Default::default()
+                lazy: Some(LazyZoneSignal {
+                    entries: 1,
+                    bytes: 10,
+                    retired_entries: 2,
+                    retired_bytes: 20,
+                    hits: 12,
+                    stale_hits: 3,
+                    outage_stale_hits: 1,
+                    retired_hits: 4,
+                    refreshes: 5,
+                    failures: 6,
+                    rejected_stale: 7,
+                    rejected_inflight: 8,
+                    in_flight: 9,
+                    misses: 1,
+                    ..Default::default()
+                }),
+                snapshot: None,
             },
         ],
     });
@@ -95,20 +101,24 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
     assert_eq!(zone["origin"], "example.com.");
     assert_eq!(zone["serial"], 7);
     assert_eq!(zone["authoritative"], true, "an owner zone");
+    assert_eq!(zone["mode"], "snapshot");
     assert_eq!(zone["epoch"], 2);
     assert_eq!(zone["metadataAgeSecs"], 4);
-    assert_eq!(zone["entries"], 3);
-    assert_eq!(zone["bytes"], 1234);
-    assert_eq!(zone["hits"], 11);
-    assert_eq!(zone["misses"], 5);
-    assert_eq!(zone["staleHits"], 2, "snake_case fields render camelCase");
-    assert_eq!(zone["outageStaleHits"], 2);
-    assert_eq!(zone["retiredHits"], 3);
-    assert_eq!(zone["retiredEntries"], 1);
-    assert_eq!(zone["retiredBytes"], 99);
-    assert_eq!(zone["refreshes"], 1);
-    assert_eq!(zone["failures"], 4);
-    assert_eq!(zone["rejectedStale"], 6);
+    assert!(
+        zone.get("lazy").is_none(),
+        "snapshot zones have no lazy block"
+    );
+    let snapshot_block = &zone["snapshot"];
+    assert_eq!(snapshot_block["records"], 42);
+    assert_eq!(snapshot_block["bytes"], 4096);
+    assert_eq!(snapshot_block["builds"], 2);
+    assert_eq!(snapshot_block["buildFailures"], 1);
+    assert_eq!(snapshot_block["lookups"], 11);
+    assert_eq!(snapshot_block["lookupFailures"], 1);
+    assert!(
+        snapshot_block.get("ageSecs").is_none(),
+        "snapshot age is the common metadataAgeSecs"
+    );
     assert!(
         zone.get("stale_hits").is_none(),
         "the rendered zone carries no snake_case key"
@@ -117,6 +127,29 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
     assert_eq!(
         overlay["authoritative"], false,
         "the per-zone mode comes from the database, not the plugin"
+    );
+    assert_eq!(overlay["mode"], "lazy");
+    assert!(
+        overlay.get("snapshot").is_none(),
+        "lazy zones have no snapshot block"
+    );
+    assert_eq!(overlay["lazy"]["entries"], 1);
+    assert_eq!(overlay["lazy"]["bytes"], 10);
+    assert_eq!(overlay["lazy"]["misses"], 1);
+    assert_eq!(overlay["lazy"]["retiredEntries"], 2);
+    assert_eq!(overlay["lazy"]["retiredBytes"], 20);
+    assert_eq!(overlay["lazy"]["hits"], 12);
+    assert_eq!(overlay["lazy"]["staleHits"], 3);
+    assert_eq!(overlay["lazy"]["outageStaleHits"], 1);
+    assert_eq!(overlay["lazy"]["retiredHits"], 4);
+    assert_eq!(overlay["lazy"]["refreshes"], 5);
+    assert_eq!(overlay["lazy"]["failures"], 6);
+    assert_eq!(overlay["lazy"]["rejectedStale"], 7);
+    assert_eq!(overlay["lazy"]["rejectedInflight"], 8);
+    assert_eq!(overlay["lazy"]["inFlight"], 9);
+    assert!(
+        overlay["lazy"].get("rejected_inflight").is_none(),
+        "the nested lazy block is camelCase too"
     );
     let signal = &snapshot["signals"]["sql[0][example.com.,example.org.]"];
     assert_eq!(signal["configured"], 2);

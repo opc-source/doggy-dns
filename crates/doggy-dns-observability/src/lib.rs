@@ -36,7 +36,7 @@ use tracing_subscriber::{Layer, Registry, fmt};
 pub use exposure::detect_hostname;
 pub use log_control::{LogLevelHandle, LogLevels};
 pub use metrics::{DnsMetrics, XdpMetrics};
-pub use sql_metrics::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneSample};
+pub use sql_metrics::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneMode, SqlZoneSample};
 
 /// Holds the OTel providers and the profile task. Drop (or call
 /// [`Observability::shutdown`]) flushes pending telemetry.

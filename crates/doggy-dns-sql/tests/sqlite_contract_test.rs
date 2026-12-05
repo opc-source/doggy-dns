@@ -3,20 +3,22 @@
 //! The SQLite contract the runtime depends on but cannot enforce itself: the
 //! service connection is read-only, the schema's `serial` CHECK keeps a value
 //! that fits in `u32`, `PRAGMA data_version` moves when another connection
-//! commits, and startup loads metadata without reading any RRset — so a corrupt
-//! record costs one lookup, not the whole zone.
+//! commits, and a lazy zone's startup loads metadata without reading any RRset
+//! — so a corrupt record costs one lookup, not the whole zone. A snapshot zone
+//! is the opposite by design: it reads the whole zone at startup.
 //!
 //! These read the database directly rather than through `SqlZoneSource`.
 
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
-use doggy_dns_sql::lazy::{LazyZoneConfig, SourceHealth};
-use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
+use doggy_dns_sql::lazy::LazyZoneConfig;
+use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::{Connection, Row, SqliteConnection};
 use std::sync::Arc;
 
 mod common;
@@ -52,6 +54,68 @@ async fn the_service_connection_is_read_only() {
         .await
         .expect("a read-only connection still reads");
     assert_eq!(zones, 0);
+}
+
+#[tokio::test]
+async fn the_load_mode_check_rejects_unknown_values() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+
+    let invalid = sqlx::query("UPDATE zones SET load_mode = 'eager' WHERE id = ?1")
+        .bind(zone_id)
+        .execute(&mut conn)
+        .await;
+    assert!(invalid.is_err(), "load_mode is lazy or snapshot");
+
+    // The CHECK bounds the column, it does not refuse it: the legal value the
+    // runtime reads is still stored.
+    set_load_mode(&mut conn, zone_id, "snapshot").await;
+    let stored: String = sqlx::query_scalar("SELECT load_mode FROM zones WHERE id = ?1")
+        .bind(zone_id)
+        .fetch_one(&mut conn)
+        .await
+        .expect("read load_mode");
+    assert_eq!(stored, "snapshot");
+}
+
+#[tokio::test]
+async fn a_snapshot_zone_reads_rrsets_at_startup() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "bad.example.com.", false).await;
+    set_load_mode(&mut conn, zone_id, "snapshot").await;
+    sqlx::query(
+        "INSERT INTO rrsets (zone_id, name, record_type, ttl) \
+         VALUES (?1, 'bad.example.com.', 1, 60)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await
+    .expect("insert rrset");
+    sqlx::query(
+        "INSERT INTO records (rrset_id, ordinal, rdata) VALUES (last_insert_rowid(), 0, x'00')",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert record");
+    conn.close().await.expect("close writer");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let result = SqlAuthority::build(
+        Arc::new(source),
+        vec![lower("example.com.")],
+        LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
+        true,
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("the snapshot read must reach the corrupt record"),
+        Err(error) => error,
+    };
+    assert!(is_invalid_zone(&error), "{error:#}");
 }
 
 #[tokio::test]
@@ -219,4 +283,73 @@ async fn the_schema_rejects_non_canonical_names() {
         assert!(result.is_err(), "{bad} must be rejected by the schema");
     }
     insert_name(&mut conn, zone_id, "www.example.com.", false).await;
+}
+
+async fn plan(conn: &mut SqliteConnection, sql: &str) -> String {
+    sqlx::query(sql)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("explain query plan")
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("detail").expect("plan detail"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The composite keys lead with `zone_id`, so `name = ?` alone cannot use them;
+/// the schema gives those lookups their own index instead of a table scan.
+#[tokio::test]
+async fn a_name_only_lookup_uses_a_dedicated_index() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+
+    let names = plan(
+        &mut conn,
+        "EXPLAIN QUERY PLAN SELECT zone_id FROM names WHERE name = 'x.'",
+    )
+    .await;
+    assert!(
+        names.contains("names_name"),
+        "a name-only names lookup searches its index: {names}"
+    );
+
+    let rrsets = plan(
+        &mut conn,
+        "EXPLAIN QUERY PLAN SELECT id FROM rrsets WHERE name = 'x.'",
+    )
+    .await;
+    assert!(
+        rrsets.contains("rrsets_name"),
+        "a name-only rrsets lookup searches its index: {rrsets}"
+    );
+}
+
+/// An invalid metadata row is a configuration error, not an availability one:
+/// startup refuses it instead of leaving the zone unloaded to retry forever.
+#[tokio::test]
+async fn startup_refuses_invalid_metadata() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    sqlx::query("UPDATE zones SET soa_mname = 'bad name' WHERE id = ?1")
+        .bind(zone_id)
+        .execute(&mut conn)
+        .await
+        .expect("corrupt the mname");
+    conn.close().await.expect("close writer");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let result = SqlAuthority::build(
+        Arc::new(source),
+        vec![lower("example.com.")],
+        LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
+        true,
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("a zone whose serial cannot be read must not load"),
+        Err(error) => error,
+    };
+    assert!(is_invalid_zone(&error), "{error:#}");
 }

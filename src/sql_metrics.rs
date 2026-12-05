@@ -1,7 +1,7 @@
 //! One SQL snapshot per interval, shared by `/readyz` and the OTLP recorder.
 
-use doggy_dns_observability::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneSample};
-use doggy_dns_sql::{SqlAuthority, SqlSnapshot};
+use doggy_dns_observability::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneMode, SqlZoneSample};
+use doggy_dns_sql::{SqlAuthority, SqlSnapshot, ZoneStats};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -99,27 +99,52 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
     let zones: Vec<SqlZoneSample> = snapshot
         .zones
         .iter()
-        .map(|zone| SqlZoneSample {
-            zone: zone.origin.to_string(),
-            counters: SqlCounters {
-                hits: zone.stats.hits,
-                misses: zone.stats.misses,
-                stale_hits: zone.stats.stale_hits,
-                outage_stale_hits: zone.stats.outage_stale_hits,
-                retired_hits: zone.stats.retired_hits,
-                refreshes: zone.stats.refreshes,
-                failures: zone.stats.failures,
-                rejected_stale: zone.stats.rejected_stale,
-                rejected_inflight: zone.stats.rejected_inflight,
-            },
-            gauges: SqlGauges {
-                entries: zone.stats.entries as u64,
-                bytes: zone.stats.bytes as u64,
-                retired_entries: zone.stats.retired_entries as u64,
-                retired_bytes: zone.stats.retired_bytes as u64,
-                in_flight: zone.stats.in_flight as u64,
-                metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
-            },
+        .map(|zone| {
+            let zone_name = zone.origin.to_string();
+            match &zone.stats {
+                ZoneStats::Lazy(stats) => SqlZoneSample {
+                    zone: zone_name,
+                    mode: SqlZoneMode::Lazy,
+                    counters: SqlCounters {
+                        lazy_hits: stats.hits,
+                        lazy_misses: stats.misses,
+                        lazy_stale_hits: stats.stale_hits,
+                        lazy_outage_stale_hits: stats.outage_stale_hits,
+                        lazy_retired_hits: stats.retired_hits,
+                        lazy_refreshes: stats.refreshes,
+                        lazy_failures: stats.failures,
+                        lazy_rejected_stale: stats.rejected_stale,
+                        lazy_rejected_inflight: stats.rejected_inflight,
+                        ..SqlCounters::default()
+                    },
+                    gauges: SqlGauges {
+                        lazy_entries: stats.entries as u64,
+                        lazy_bytes: stats.bytes as u64,
+                        lazy_retired_entries: stats.retired_entries as u64,
+                        lazy_retired_bytes: stats.retired_bytes as u64,
+                        lazy_in_flight: stats.in_flight as u64,
+                        metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
+                        ..SqlGauges::default()
+                    },
+                },
+                ZoneStats::Snapshot(stats) => SqlZoneSample {
+                    zone: zone_name,
+                    mode: SqlZoneMode::Snapshot,
+                    counters: SqlCounters {
+                        snapshot_builds: stats.builds,
+                        snapshot_build_failures: stats.build_failures,
+                        snapshot_lookups: stats.lookups,
+                        snapshot_lookup_failures: stats.lookup_failures,
+                        ..SqlCounters::default()
+                    },
+                    gauges: SqlGauges {
+                        snapshot_records: stats.records as u64,
+                        snapshot_bytes: stats.bytes as u64,
+                        metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
+                        ..SqlGauges::default()
+                    },
+                },
+            }
         })
         .collect();
     metrics.record_plugin(label, &zones, per_zone);
