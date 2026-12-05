@@ -13,15 +13,26 @@ positive and negative paths are exercised:
     cargo build --release
     python3 scripts/generate_sql_zone_fixture.py
     python3 scripts/sql_e2e_load.py --duration 12 --workers 4
+    python3 scripts/sql_e2e_load.py --duration 12 --workers 4 --load-mode snapshot \\
+        --report target/sql-e2e-snapshot.json
+
+`--load-mode` rewrites `zones.load_mode` in a copy of the fixture, so the lazy
+and snapshot rounds read the same rows; `mixed` alternates within each
+authoritative/overlay group. `--bump-serial` moves every serial after the
+warm-up, so the measured pass also exercises the poll, lazy epoch retirement and
+snapshot rebuilds. The verdict fails if the zones did not load in the requested
+mode, the matching counters did not move, `/readyz` disagrees with the database,
+or the source reported a failed round.
 
 Overlay zones are not sampled: dnsperf reports aggregate RCODE counts, so a
 `REFUSED` cannot be attributed to the name that produced it. The overlay
 semantics are covered by the crate tests instead.
 
 Exit status: 0 when dnsperf completed queries, every response code is
-NOERROR/NXDOMAIN with the expected NXDOMAIN share, no queries were lost, and
-the server reported no source failures or in-flight rejections; 2 otherwise;
-1 on setup errors.
+NOERROR/NXDOMAIN with the expected NXDOMAIN share and accounts for every
+completed query, no queries were lost, and the server reported no source
+failures or in-flight rejections; 2 otherwise, with one `FAILED: <check>` line
+per red check; 1 on setup errors.
 """
 
 import argparse
@@ -97,9 +108,11 @@ def parse_dnsperf(text):
         r"Average Latency \(s\):\s+([\d.]+)\s+\(min ([\d.]+), max ([\d.]+)\)",
         text,
     )
+    # dnsperf labels the codes past its table `rcode11`..`rcode15`, lowercase,
+    # so an `[A-Z]+` label would drop them from the verdict entirely.
     rcodes = {
         name: int(count)
-        for name, count in re.findall(r"([A-Z]+) (\d+) \(\d+\.\d+%\)", text)
+        for name, count in re.findall(r"([A-Za-z0-9]+) (\d+) \(\d+\.\d+%\)", text)
     }
     buckets = [
         (float(upper), int(count))
@@ -138,48 +151,311 @@ def miss_rate(queries, rcodes, completed):
     return expected, observed
 
 
+def miss_rate_ok(expected, observed):
+    """Whether the observed NXDOMAIN share matches the sampled candidates."""
+    return abs(expected - observed) <= DNS_PERF_MISS_TOLERANCE
+
+
+def rcode_totals_match(rcodes, completed):
+    """Whether dnsperf's response-code table accounts for every completed query.
+
+    dnsperf counts one response code per completed query, so a smaller sum means
+    a code its label table dropped and the verdict never got to see.
+    """
+    return sum(rcodes.values()) == completed
+
+
+def mode_verdict(load_mode, server, bump_serial=False):
+    """Whether the zones loaded in the mode the run asked for, and served from
+    it: a lazy run must have lazy counters, a snapshot run snapshot lookups."""
+    zones = {
+        "lazy": server.get("lazyZones", 0),
+        "snapshot": server.get("snapshotZones", 0),
+    }
+    ok = True
+    if load_mode in ("lazy", "mixed"):
+        ok = ok and zones["lazy"] > 0
+        ok = ok and server.get("lazyHits", 0) + server.get("lazyMisses", 0) > 0
+    if load_mode in ("snapshot", "mixed"):
+        ok = ok and zones["snapshot"] > 0
+        ok = ok and server.get("snapshotLookups", 0) > 0
+    if bump_serial and load_mode in ("snapshot", "mixed"):
+        ok = ok and server.get("snapshotBuilds", 0) > 0
+    if load_mode == "lazy":
+        ok = ok and zones["snapshot"] == 0
+    if load_mode == "snapshot":
+        ok = ok and zones["lazy"] == 0
+    result = {"expected": load_mode, **zones}
+    if load_mode == "mixed":
+        lazy_lookups = server.get("lazyHits", 0) + server.get("lazyMisses", 0)
+        snapshot_lookups = server.get("snapshotLookups", 0)
+        total = lazy_lookups + snapshot_lookups
+        share = lazy_lookups / total if total else 0.0
+        # A token amount of traffic on one mode would let a size-skewed
+        # fixture pass the "both modes" claim without really comparing them.
+        ok = ok and 0.2 <= share <= 0.8
+        result["lazy_lookup_share"] = round(share, 3)
+    result["ok"] = ok
+    return result
+
+
 def compute_verdict(answered, unexpected, server, lost, client_errors,
-                    xdp_requested, xdp_attached):
+                    xdp_requested, xdp_attached, load_mode="lazy",
+                    bump_serial=False, zone_issues=()):
     """The run's pass/fail report, separated from `main` so it is unit-tested."""
+    modes = mode_verdict(load_mode, server, bump_serial)
     verdict = {
         "unexpected_rcodes": {
             RCODE_NAMES.get(code, str(code)): count
             for code, count in sorted(unexpected.items())
         },
-        "server_failures": server.get("failures", 0),
-        "rejected_inflight": server.get("rejectedInflight", 0),
+        "lazy_failures": server.get("lazyFailures", 0),
+        "rejected_inflight": server.get("lazyRejectedInflight", 0),
+        "snapshot_lookup_failures": server.get("snapshotLookupFailures", 0),
+        "snapshot_build_failures": server.get("snapshotBuildFailures", 0),
+        "refresh_failures": server.get("refreshFailures", 0),
+        "source_down": bool(server.get("sourceDown", 0)),
+        "zones": {
+            "configured": server.get("configured", 0),
+            "loaded": server.get("loaded", 0),
+            "all_loaded": server.get("configured", 0) == server.get("loaded", 0),
+            "mismatch_count": len(zone_issues),
+            "mismatches": list(zone_issues)[:10],
+        },
+        "modes": modes,
         "lost": lost,
         "client_errors": list(client_errors),
     }
-    ok = (
-        answered > 0
-        and not unexpected
-        and verdict["server_failures"] == 0
-        and verdict["rejected_inflight"] == 0
-        and verdict["lost"] == 0
-        and not verdict["client_errors"]
-        and (not xdp_requested or xdp_attached)
-    )
-    return verdict, ok
+    # One name per red check, so a failed run can say what failed instead of
+    # only printing the report; the zone count is not capped the way the list is.
+    failed = []
+    if answered <= 0:
+        failed.append("no query completed")
+    if unexpected:
+        failed.append("unexpected response codes")
+    for label, key in (
+        ("lazy lookup failures", "lazy_failures"),
+        ("in-flight rejections", "rejected_inflight"),
+        ("snapshot lookup failures", "snapshot_lookup_failures"),
+        ("snapshot build failures", "snapshot_build_failures"),
+        ("refresh failures", "refresh_failures"),
+    ):
+        if verdict[key]:
+            failed.append(label)
+    if verdict["source_down"]:
+        failed.append("source down")
+    if not verdict["zones"]["all_loaded"]:
+        failed.append("a configured zone did not load")
+    if zone_issues:
+        failed.append(f"{len(zone_issues)} zone mismatch(es)")
+    if verdict["lost"]:
+        failed.append(f"{lost} lost queries")
+    if verdict["client_errors"]:
+        failed.append("dnsperf failed")
+    if xdp_requested and not xdp_attached:
+        failed.append("xdp not attached")
+    if not modes["ok"]:
+        failed.append("load mode")
+    verdict["failed_checks"] = failed
+    return verdict, not failed
 
 
 def aggregate_sql_signals(snapshot):
-    """Sum every `sql[...]` zone's counters from a `/readyz` snapshot."""
-    totals = {"zones": 0, "hits": 0, "misses": 0, "staleHits": 0, "failures": 0,
-              "rejectedStale": 0, "rejectedInflight": 0}
-    for name, signal in snapshot.get("signals", {}).items():
-        if not name.startswith("sql[") or not isinstance(signal, dict):
-            continue
+    """Sum every `sql[...]` zone's counters from a `/readyz` snapshot.
+
+    Each zone carries exactly one nested `lazy` or `snapshot` block, so the
+    totals are flattened with a mode prefix and the zone counts per mode tell
+    the verdict whether the database really selected the expected one.
+    """
+    totals = {
+        "configured": 0, "loaded": 0, "refreshFailures": 0, "sourceDown": 0,
+        "zones": 0, "lazyZones": 0, "snapshotZones": 0,
+        # staleHits/rejectedStale are diagnostic only: serving stale data is a
+        # legitimate outage answer, so they never take part in the verdict.
+        "lazyHits": 0, "lazyMisses": 0, "lazyStaleHits": 0,
+        "lazyFailures": 0, "lazyRejectedStale": 0, "lazyRejectedInflight": 0,
+        "snapshotLookups": 0, "snapshotLookupFailures": 0,
+        "snapshotBuilds": 0, "snapshotBuildFailures": 0,
+    }
+    lazy_fields = {
+        "hits": "lazyHits", "misses": "lazyMisses", "staleHits": "lazyStaleHits",
+        "failures": "lazyFailures", "rejectedStale": "lazyRejectedStale",
+        "rejectedInflight": "lazyRejectedInflight",
+    }
+    snapshot_fields = {
+        "lookups": "snapshotLookups",
+        "lookupFailures": "snapshotLookupFailures",
+        "builds": "snapshotBuilds",
+        "buildFailures": "snapshotBuildFailures",
+    }
+    # A renamed failure counter must break the run rather than read as 0 and
+    # turn a broken server into a passing one.
+    required = {
+        "lazy": ("failures", "rejectedInflight"),
+        "snapshot": ("lookupFailures", "buildFailures"),
+    }
+    for signal in sql_signals(snapshot):
+        for field in ("refreshFailures", "sourceDown"):
+            if field not in signal:
+                raise ValueError(f"a sql signal reports no {field!r}")
+        totals["configured"] += int(signal.get("configured", 0))
+        totals["loaded"] += int(signal.get("loaded", 0))
+        totals["refreshFailures"] += int(signal.get("refreshFailures", 0))
+        totals["sourceDown"] = max(totals["sourceDown"], int(bool(signal.get("sourceDown"))))
         for zone in signal.get("zones", []):
             totals["zones"] += 1
-            for field in ("hits", "misses", "staleHits", "failures",
-                          "rejectedStale", "rejectedInflight"):
-                totals[field] += int(zone.get(field, 0))
+            if "lazy" in zone:
+                totals["lazyZones"] += 1
+                mode, block, fields = "lazy", zone["lazy"], lazy_fields
+            elif "snapshot" in zone:
+                totals["snapshotZones"] += 1
+                mode, block, fields = "snapshot", zone["snapshot"], snapshot_fields
+            else:
+                raise ValueError(f"zone {zone.get('origin')!r} has no mode block")
+            for field in required[mode]:
+                if field not in block:
+                    raise ValueError(
+                        f"zone {zone.get('origin')!r} reports no {field!r} counter"
+                    )
+            for field, total in fields.items():
+                totals[total] += int(block.get(field, 0))
     return totals
 
 
 def delta(before, after):
     return {key: after.get(key, 0) - before.get(key, 0) for key in after}
+
+
+def server_delta(before, after):
+    """Counter deltas for the measured pass, with the end-of-run values kept.
+
+    Every failure counter is cumulative for the process, so a delta taken after
+    the warm-up would hide what failed during it; they are read as end-of-run
+    absolutes and must be zero. The zone counts are gauges, and `snapshotBuilds`
+    stays a delta because the mode check needs it to move.
+    """
+    totals = delta(before, after)
+    for absolute in ("configured", "loaded", "refreshFailures", "sourceDown",
+                     "zones", "lazyZones", "snapshotZones",
+                     "lazyFailures", "lazyRejectedInflight",
+                     "snapshotLookupFailures", "snapshotBuildFailures"):
+        totals[absolute] = after.get(absolute, 0)
+    return totals
+
+
+def fixture_zones(fixture):
+    """`origin -> (load_mode, authoritative, serial)` as stored in the DB."""
+    uri = f"file:{fixture}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        return {
+            origin: (mode, bool(authoritative), serial)
+            for origin, mode, authoritative, serial in conn.execute(
+                "SELECT name, load_mode, authoritative, soa_serial FROM zones"
+            )
+        }
+    finally:
+        conn.close()
+
+
+def canonical_origin(origin):
+    """The plugin appends the root dot; normalize a manifest's spelling."""
+    return origin if origin.endswith(".") else origin + "."
+
+
+def expected_zone_values(zones, db_zones):
+    """The database's values for every configured origin.
+
+    A missing row is fatal instead of a silently smaller expectation: an empty
+    map would make the serial wait and the per-zone checks vacuous.
+    """
+    missing = [origin for origin in zones if origin not in db_zones]
+    if missing:
+        raise ValueError(
+            "manifest zones missing from the database: " + ", ".join(missing)
+        )
+    return {origin: db_zones[origin] for origin in zones}
+
+
+def bump_serials(fixture):
+    """Move every zone's serial forward, so the next poll rebuilds them."""
+    conn = sqlite3.connect(fixture)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        # RFC 1982 wraps legally; the schema CHECK caps the stored value at 2^32-1.
+        conn.execute("UPDATE zones SET soa_serial = (soa_serial + 1) % 4294967296")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def sql_signals(snapshot):
+    """The `sql[...]` plugin signals in one `/readyz` snapshot."""
+    for name, signal in snapshot.get("signals", {}).items():
+        if name.startswith("sql[") and isinstance(signal, dict):
+            yield signal
+
+
+def zones_by_origin(snapshot):
+    """Every loaded SQL zone in a `/readyz` snapshot, keyed by origin."""
+    seen = {}
+    for signal in sql_signals(snapshot):
+        for zone in signal.get("zones", []):
+            seen[zone.get("origin")] = zone
+    return seen
+
+
+def serials_match(snapshot, expected):
+    """Whether every expected zone reports the database's current serial."""
+    seen = zones_by_origin(snapshot)
+    return all(
+        (zone := seen.get(origin)) is not None and zone.get("serial") == serial
+        for origin, (_, _, serial) in expected.items()
+    )
+
+
+def settled_readyz(reader, expected, timeout):
+    """The first `/readyz` whose zone serials match the database.
+
+    A serial bump rebuilds snapshot zones sequentially on the refresh task, so
+    the end of the measured pass can precede the end of that round. Waiting for
+    the serials both avoids a false failure and proves the round completed.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        snapshot = reader()
+        if serials_match(snapshot, expected) or time.monotonic() >= deadline:
+            return snapshot, check_readyz_zones(snapshot, expected)
+        time.sleep(0.5)
+
+
+def check_readyz_zones(snapshot, expected):
+    """Compare each loaded zone's `/readyz` values with the database."""
+    seen = zones_by_origin(snapshot)
+    issues = []
+    for origin, (mode, authoritative, serial) in expected.items():
+        zone = seen.get(origin)
+        if zone is None:
+            issues.append(f"{origin}: not loaded")
+            continue
+        if zone.get("mode") != mode:
+            issues.append(f"{origin}: mode {zone.get('mode')!r} != {mode!r}")
+        if bool(zone.get("authoritative")) != authoritative:
+            issues.append(
+                f"{origin}: authoritative {zone.get('authoritative')} != {authoritative}"
+            )
+        if zone.get("serial") != serial:
+            issues.append(f"{origin}: serial {zone.get('serial')} != {serial}")
+        if mode == "lazy":
+            if "lazy" not in zone or "snapshot" in zone:
+                issues.append(f"{origin}: lazy zone must carry only a lazy block")
+        elif "snapshot" not in zone or "lazy" in zone:
+            issues.append(f"{origin}: snapshot zone must carry only a snapshot block")
+        else:
+            block = zone["snapshot"]
+            if int(block.get("records", 0)) <= 0 or int(block.get("bytes", 0)) <= 0:
+                issues.append(f"{origin}: snapshot reports no footprint")
+    return issues
 
 
 def render_config(dns_port, control_port, fixture, zones, server_threads,
@@ -198,7 +474,14 @@ cache_size = 65536
 negative_ttl = 30
 """
     if observability_endpoint is None:
-        observability_section = "[observability]\nenabled = false\n"
+        # `metrics.interval_secs` also paces the `/readyz` collector, which the
+        # binary starts from it whether or not observability is on; without this
+        # block the default 15 s can leave a short run with no tick at all.
+        observability_section = (
+            "[observability]\nenabled = false\n\n"
+            "[observability.metrics]\n"
+            f"interval_secs = {observability_interval}\n"
+        )
     else:
         # Credentials stay in the environment: the binary expands ${OO_USER}
         # and ${OO_PASS} before parsing, so no secret reaches this file.
@@ -308,7 +591,53 @@ def free_port(used=()):
         return port
 
 
-def wait_health(control_port, process, timeout=15.0):
+def prepare_fixture(fixture, workdir, load_mode, seed):
+    """Copy the fixture and set every zone's `load_mode` for this run.
+
+    The copy keeps the generated fixture reusable: a lazy and a snapshot round
+    read the same rows and differ only in the `zones.load_mode` column. `mixed`
+    shuffles each authoritative/overlay group with the run's seed and then
+    alternates, so both modes get a representative mix of zone sizes rather
+    than one class each.
+    """
+    target = workdir / "zones.db"
+    try:
+        shutil.copyfile(fixture, target)
+    except OSError as error:
+        raise SystemExit(f"cannot copy {fixture} into {workdir}: {error}")
+    conn = sqlite3.connect(target)
+    try:
+        if load_mode == "mixed":
+            rng = random.Random(seed)
+            updates = []
+            groups = conn.execute(
+                "SELECT DISTINCT authoritative FROM zones ORDER BY authoritative"
+            ).fetchall()
+            for (authoritative,) in groups:
+                ids = [row[0] for row in conn.execute(
+                    "SELECT id FROM zones WHERE authoritative = ? ORDER BY id",
+                    (authoritative,),
+                )]
+                if len(ids) < 2:
+                    raise SystemExit(
+                        "mixed mode needs at least two zones in the "
+                        f"authoritative={authoritative} group"
+                    )
+                rng.shuffle(ids)
+                updates.extend(
+                    ("lazy" if index % 2 == 0 else "snapshot", zone_id)
+                    for index, zone_id in enumerate(ids)
+                )
+            conn.executemany("UPDATE zones SET load_mode = ? WHERE id = ?", updates)
+        else:
+            conn.execute("UPDATE zones SET load_mode = ?", (load_mode,))
+        conn.commit()
+    finally:
+        conn.close()
+    return target
+
+
+def wait_health(control_port, process, timeout=60.0):
     deadline = time.monotonic() + timeout
     url = f"http://127.0.0.1:{control_port}/healthz"
     while time.monotonic() < deadline:
@@ -353,6 +682,27 @@ def run_dnsperf(binary, port, queries_path, duration, workers, window, output_pa
     return result
 
 
+def default_settle_timeout(zone_count):
+    """Seconds to wait for a bumped serial round to reach `/readyz`.
+
+    The round rebuilds snapshot zones one after another, so the wait scales with
+    the zone count: 30 s for the metadata read plus 3 s per zone, never below the
+    60 s a small fixture needs. A build's own 300 s budget and its 30 s → 300 s
+    backoff can still outlast it, which is what `--settle-timeout` is for.
+    """
+    return max(60.0, 30.0 + 3.0 * zone_count)
+
+
+def keep_run_artifacts(keep_workdir, keep_running, summary):
+    """Whether the workdir (log and fixture copy) must survive the run."""
+    return (
+        keep_workdir
+        or keep_running
+        or summary is None
+        or not summary.get("ok", False)
+    )
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", default="target/release/doggy-dns")
@@ -372,8 +722,26 @@ def main(argv):
     parser.add_argument("--cache-size", type=int, default=100000)
     parser.add_argument("--max-inflight", type=int, default=3200)
     parser.add_argument("--max-cache-bytes", type=int, default=512 * 1024 * 1024)
+    parser.add_argument("--load-mode", choices=("lazy", "snapshot", "mixed"),
+                        default="lazy",
+                        help="load_mode to write into the fixture copy: lazy, snapshot, "
+                             "or mixed (alternating zones); snapshot loads every zone "
+                             "into memory at startup")
+    parser.add_argument("--settle-timeout", type=float, default=None,
+                        help="seconds to wait for a bumped serial to reach /readyz "
+                             "(default: 30 s + 3 s per zone, at least 60 s)")
+    parser.add_argument("--startup-timeout", type=float, default=300.0,
+                        help="seconds to wait for /healthz; snapshot start-up "
+                             "builds every zone before the server answers")
+    parser.add_argument("--bump-serial", action="store_true",
+                        help="bump every zone's serial after the warm-up so the "
+                             "poll rebuilds lazy epochs / snapshots during the "
+                             "measured pass")
     parser.add_argument("--report", default="target/sql-e2e-report.json")
-    parser.add_argument("--keep-running", action="store_true", help="do not stop the server")
+    parser.add_argument("--keep-running", action="store_true",
+                        help="do not stop the server; keeps the fixture copy too")
+    parser.add_argument("--keep-workdir", action="store_true",
+                        help="keep the temp config, query file and server log")
     parser.add_argument("--xdp", action="store_true",
                         help="enable the XDP fast path on lo (needs root and a --features xdp "
                              "build; measurement only, SQL commits do not invalidate it)")
@@ -398,13 +766,19 @@ def main(argv):
         raise SystemExit("workers, window and duration must be positive")
     if args.observability_interval < 1:
         raise SystemExit("--observability-interval must be positive")
+    if args.startup_timeout <= 0:
+        raise SystemExit("--startup-timeout must be positive")
     if shutil.which(args.dnsperf) is None:
         raise SystemExit(f"{args.dnsperf} is not on PATH")
 
     manifest = json.loads(manifest_path.read_text())
-    zones = [zone["origin"] for zone in manifest["zones"]]
+    zones = [canonical_origin(zone["origin"]) for zone in manifest["zones"]]
     if not zones:
         raise SystemExit("the manifest lists no zones")
+    settle_timeout = (
+        default_settle_timeout(len(zones))
+        if args.settle_timeout is None else args.settle_timeout
+    )
 
     dns_port = free_port()
     control_port = free_port({dns_port})
@@ -414,33 +788,45 @@ def main(argv):
             raise SystemExit("--xdp attaches the fast path to an interface and needs root")
         xdp_pin = Path(f"/sys/fs/bpf/doggy-sql-e2e-{os.getpid()}/dns_cache")
         shutil.rmtree(xdp_pin.parent, ignore_errors=True)
+
+    workdir = Path(tempfile.mkdtemp(prefix="doggy-sql-e2e-"))
+    run_fixture = prepare_fixture(fixture, workdir, args.load_mode, args.seed)
     config_text = render_config(
-        dns_port, control_port, fixture, zones, args.server_threads,
+        dns_port, control_port, run_fixture, zones, args.server_threads,
         args.cache_size, args.max_inflight, args.max_cache_bytes, xdp_pin,
         args.observability_endpoint, args.observability_interval,
     )
-
-    workdir = Path(tempfile.mkdtemp(prefix="doggy-sql-e2e-"))
     config_path = workdir / "config.toml"
     config_path.write_text(config_text)
     log_path = workdir / "server.log"
 
-    queries = sample_queries(fixture, manifest, args.limit, args.seed)
+    queries = sample_queries(run_fixture, manifest, args.limit, args.seed)
     queries_path = workdir / "queries.txt"
     queries_path.write_text("\n".join(dnsperf_query_lines(queries)) + "\n")
-    print(f"fixture: {fixture} ({manifest.get('totals', {})})")
+    print(f"fixture: {fixture} -> {run_fixture} ({manifest.get('totals', {})}), "
+          f"load_mode {args.load_mode}")
     print(f"queries: {len(queries)} sampled; {len(zones)} zones; dnsperf "
           f"-c {args.workers} -T {args.workers} -q {args.window}, {args.duration}s")
 
     env = dict(os.environ)
     env.setdefault("RUST_LOG", "warn")
+    summary = None
+
+    def raise_on_signal(signum, _frame):
+        # Raise instead of dying: the default SIGTERM action skips the `finally`
+        # below, which would leave the server holding both ports and the workdir.
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, raise_on_signal)
+
     with log_path.open("w") as log:
         process = subprocess.Popen(
             [str(binary), str(config_path)],
             stdout=log, stderr=subprocess.STDOUT, env=env,
         )
         try:
-            wait_health(control_port, process)
+            wait_health(control_port, process, args.startup_timeout)
             if args.warmup > 0:
                 warm = run_dnsperf(
                     args.dnsperf, dns_port, queries_path,
@@ -459,10 +845,22 @@ def main(argv):
             except OSError as error:
                 print(f"the server stopped answering /readyz: {error}", file=sys.stderr)
                 return 2
-            before = aggregate_sql_signals(before_snapshot)
+            try:
+                before = aggregate_sql_signals(before_snapshot)
+            except ValueError as error:
+                print(f"unusable /readyz signal: {error}", file=sys.stderr)
+                return 2
             xdp_attached = bool(
                 before_snapshot.get("signals", {}).get("xdp", {}).get("attached")
             )
+            if args.bump_serial:
+                bump_serials(run_fixture)
+            db_zones = fixture_zones(run_fixture)
+            try:
+                expected_zones = expected_zone_values(zones, db_zones)
+            except ValueError as error:
+                print(error, file=sys.stderr)
+                return 2
 
             measured_path = workdir / "dnsperf.txt"
             measured = run_dnsperf(
@@ -496,21 +894,32 @@ def main(argv):
             }
 
             try:
-                after = aggregate_sql_signals(read_readyz(control_port))
+                after_snapshot, zone_issues = settled_readyz(
+                    lambda: read_readyz(control_port),
+                    expected_zones,
+                    settle_timeout,
+                )
             except OSError as error:
                 print(f"the server stopped answering /readyz: {error}", file=sys.stderr)
                 return 2
-            server = delta(before, after)
-            server["zones"] = after.get("zones", 0)
+            try:
+                after = aggregate_sql_signals(after_snapshot)
+            except ValueError as error:
+                print(f"unusable /readyz signal: {error}", file=sys.stderr)
+                return 2
+            server = server_delta(before, after)
             summary["server"] = server
             summary["xdp_attached"] = xdp_attached
             summary["dnsperf_version"] = parsed["version"]
             summary["fixture"] = manifest.get("totals", {})
+            summary["pid"] = process.pid
             summary["config"] = {
                 "workers": args.workers,
                 "window": args.window,
                 "server_threads": args.server_threads,
                 "zones": len(zones),
+                "load_mode": args.load_mode,
+                "bump_serial": args.bump_serial,
                 "xdp": xdp_pin is not None,
                 "cache_size": args.cache_size,
                 "max_inflight": args.max_inflight,
@@ -524,6 +933,9 @@ def main(argv):
                 client_errors,
                 args.xdp,
                 xdp_attached,
+                args.load_mode,
+                args.bump_serial,
+                zone_issues,
             )
             expected, observed = miss_rate(queries, parsed["rcodes"], parsed["completed"])
             verdict["miss_rate"] = {
@@ -531,8 +943,15 @@ def main(argv):
                 "observed": round(observed, 4),
                 "tolerance": DNS_PERF_MISS_TOLERANCE,
             }
-            if abs(expected - observed) > DNS_PERF_MISS_TOLERANCE:
-                ok = False
+            verdict["rcode_total"] = {
+                "parsed": sum(parsed["rcodes"].values()),
+                "completed": parsed["completed"],
+            }
+            if not miss_rate_ok(expected, observed):
+                verdict["failed_checks"].append("nxdomain share")
+            if not rcode_totals_match(parsed["rcodes"], parsed["completed"]):
+                verdict["failed_checks"].append("rcode total")
+            ok = not verdict["failed_checks"]
             summary["verdict"] = verdict
             summary["ok"] = ok
 
@@ -541,6 +960,8 @@ def main(argv):
             report.write_text(json.dumps(summary, indent=2) + "\n")
             print(json.dumps(summary, indent=2))
             print(f"report: {report}")
+            for check in verdict["failed_checks"]:
+                print(f"FAILED: {check}", file=sys.stderr)
             return 0 if ok else 2
         finally:
             if not args.keep_running:
@@ -550,9 +971,15 @@ def main(argv):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-            if xdp_pin is not None:
+            # A kept server still reads its pinned map, so leave the pin with it.
+            if xdp_pin is not None and not args.keep_running:
                 shutil.rmtree(xdp_pin.parent, ignore_errors=True)
-            print(f"server log: {log_path}")
+            keep = keep_run_artifacts(args.keep_workdir, args.keep_running, summary)
+            if keep:
+                print(f"server log: {log_path}")
+            else:
+                shutil.rmtree(workdir, ignore_errors=True)
+                print("workdir removed; rerun with --keep-workdir to keep the log")
 
 
 if __name__ == "__main__":

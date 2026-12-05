@@ -7,9 +7,10 @@ use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
-use doggy_dns_sql::lazy::{LazyZoneConfig, LazyZoneStats, SourceHealth};
+use doggy_dns_sql::lazy::LazyZoneConfig;
 use doggy_dns_sql::rdata;
-use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
+use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone};
+use doggy_dns_sql::{LazyZoneStats, LoadMode, SnapshotZoneStats, SourceHealth, ZoneStats};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, NS};
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
@@ -70,6 +71,31 @@ async fn set_serial(conn: &mut SqliteConnection, zone: &str, serial: i64) {
         .execute(&mut *conn)
         .await
         .expect("update serial");
+}
+
+/// A REAL in the INTEGER serial column passes the schema CHECK and fails the
+/// row decode at read time: one zone's metadata error, not the source's.
+async fn corrupt_serial(conn: &mut SqliteConnection, zone: &str) {
+    sqlx::query("UPDATE zones SET soa_serial = 1.5 WHERE name = ?1")
+        .bind(zone)
+        .execute(&mut *conn)
+        .await
+        .expect("corrupt the serial");
+}
+
+/// A temp database holding one `example.com.` zone with a single `A` record at
+/// `www.example.com.`, the shape most snapshot tests serve, and its writer.
+async fn single_a_zone(db: &TempDb) -> (SqliteConnection, i64) {
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_a(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    (conn, zone)
 }
 
 fn source(url: &str) -> Arc<SqlZoneSource> {
@@ -187,18 +213,33 @@ fn response_code(control: LookupControlFlow<AuthorityResponse, LookupError>) -> 
     }
 }
 
-fn stats_of(authority: &SqlAuthority, zone: &str) -> LazyZoneStats {
+fn zone_stats(authority: &SqlAuthority, zone: &str) -> ZoneStats {
     let zone = lower(zone);
     authority
-        .stats()
+        .snapshot()
+        .zones
         .into_iter()
-        .find(|(origin, _)| *origin == zone)
+        .find(|loaded| loaded.origin == zone)
         .expect("zone has stats")
-        .1
+        .stats
+}
+
+fn stats_of(authority: &SqlAuthority, zone: &str) -> LazyZoneStats {
+    match zone_stats(authority, zone) {
+        ZoneStats::Lazy(stats) => stats,
+        ZoneStats::Snapshot(_) => panic!("zone is lazy"),
+    }
+}
+
+fn snapshot_stats_of(authority: &SqlAuthority, zone: &str) -> SnapshotZoneStats {
+    match zone_stats(authority, zone) {
+        ZoneStats::Snapshot(stats) => stats,
+        ZoneStats::Lazy(_) => panic!("zone is snapshot"),
+    }
 }
 
 fn epoch(authority: &SqlAuthority, zone: &str) -> u64 {
-    stats_of(authority, zone).epoch
+    zone_stats(authority, zone).epoch()
 }
 
 /// Wait (in real time) for `condition`, up to two seconds.
@@ -268,7 +309,7 @@ async fn the_longest_configured_zone_answers_the_query() {
         query(&authority, "other.com.", RecordType::A).await,
         LookupControlFlow::Skip
     ));
-    assert_eq!(authority.stats().len(), 2);
+    assert_eq!(authority.snapshot().zones.len(), 2);
 }
 
 #[tokio::test]
@@ -344,7 +385,10 @@ async fn an_unreachable_database_starts_empty_and_answers_servfail() {
     )
     .await;
 
-    assert!(authority.stats().is_empty(), "no zone could be loaded");
+    assert!(
+        authority.snapshot().zones.is_empty(),
+        "no zone could be loaded"
+    );
     assert!(
         authority.snapshot().source_down,
         "an unreachable database is already down at startup"
@@ -443,7 +487,10 @@ async fn a_late_database_is_installed_by_the_refresh_round() {
     // leaves behind.
     let path = absent_path();
     let authority = build(&url_of(&path), &["example.com."], LazyZoneConfig::default()).await;
-    assert!(authority.stats().is_empty(), "no zone could be loaded");
+    assert!(
+        authority.snapshot().zones.is_empty(),
+        "no zone could be loaded"
+    );
     assert!(matches!(
         query(&authority, "www.example.com.", RecordType::A).await,
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
@@ -590,14 +637,12 @@ async fn a_mixed_plugin_applies_each_zone_mode_from_the_database() {
         "the plugin default is authoritative"
     );
 
-    let modes: Vec<bool> = {
-        let mut stats = authority.stats();
-        stats.sort_by_key(|(origin, _)| origin.to_string());
-        stats
-            .into_iter()
-            .map(|(_, stats)| stats.authoritative)
-            .collect()
-    };
+    let modes: Vec<bool> = authority
+        .snapshot()
+        .zones
+        .iter()
+        .map(|zone| zone.stats.authoritative())
+        .collect();
     assert_eq!(modes, vec![true, false], "stats carry each zone's DB mode");
     // The AA bit of a *failed* lookup is the owning zone's, not the plugin
     // default: a mixed plugin must not report the overlay zone as authoritative.
@@ -644,7 +689,7 @@ async fn a_decommissioned_zone_is_dropped_on_the_next_refresh() {
     let mut conn = writer(&db.url()).await;
     insert_zone(&mut conn, "example.com.", 1).await;
     let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
-    assert_eq!(authority.stats().len(), 1);
+    assert_eq!(authority.snapshot().zones.len(), 1);
 
     sqlx::query("DELETE FROM zones WHERE name = ?1")
         .bind("example.com.")
@@ -656,7 +701,10 @@ async fn a_decommissioned_zone_is_dropped_on_the_next_refresh() {
         .await
         .expect("the round commits");
 
-    assert!(authority.stats().is_empty(), "the handler is removed");
+    assert!(
+        authority.snapshot().zones.is_empty(),
+        "the handler is removed"
+    );
     assert!(matches!(
         query(&authority, "www.example.com.", RecordType::A).await,
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
@@ -681,7 +729,7 @@ async fn the_snapshot_reports_configured_loaded_and_metadata_age() {
     );
     assert_eq!(snapshot.zones.len(), 1);
     assert_eq!(snapshot.zones[0].origin, lower("example.com."));
-    assert_eq!(snapshot.zones[0].stats.serial, 1);
+    assert_eq!(snapshot.zones[0].stats.serial(), 1);
     assert!(snapshot.zones[0].metadata_age < Duration::from_secs(5));
 
     sqlx::query("DELETE FROM zones WHERE name = ?1")
@@ -786,7 +834,7 @@ async fn stats_include_the_serial() {
         a_address(query(&authority, "www.example.com.", RecordType::A).await),
         Ipv4Addr::new(1, 1, 1, 1)
     );
-    assert_eq!(authority.stats()[0].1.serial, 1);
+    assert_eq!(authority.snapshot().zones[0].stats.serial(), 1);
 }
 
 #[tokio::test]
@@ -985,6 +1033,56 @@ async fn the_refresh_task_stamps_the_poll_and_counts_failed_rounds() {
         .expect("the refresh task does not panic");
 }
 
+/// A build held back by its backoff must not consume `data_version`: the poll
+/// keeps retrying and the build lands once the backoff expires, without
+/// another write to move the version.
+#[tokio::test]
+async fn a_backoff_deferred_build_is_retried_without_a_new_write() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    // A flip whose first build meets an unreadable table fails the round.
+    sqlx::query("ALTER TABLE records RENAME TO records_offline")
+        .execute(&mut conn)
+        .await
+        .expect("take records offline");
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    set_serial(&mut conn, "example.com.", 2).await;
+
+    let task = authority.spawn_refresh(Duration::from_millis(10));
+    wait_for(|| authority.snapshot().refresh_failures >= 1).await;
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy,
+        "the failed flip leaves the lazy handler answering"
+    );
+
+    sqlx::query("ALTER TABLE records_offline RENAME TO records")
+        .execute(&mut conn)
+        .await
+        .expect("restore records");
+
+    // Jump past the 30-second build backoff with the clock paused, so the
+    // poll's next round retries the build without any further write.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+
+    wait_for(|| zone_stats(&authority, "example.com.").mode() == LoadMode::Snapshot).await;
+    assert_eq!(
+        snapshot_stats_of(&authority, "example.com.").serial,
+        2,
+        "the retried flip built the new serial"
+    );
+
+    drop(authority);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the refresh task ends once the authority is dropped")
+        .expect("the refresh task does not panic");
+}
+
 #[tokio::test]
 async fn the_negative_ttl_cap_bounds_a_cached_negative() {
     let db = TempDb::new().await;
@@ -1089,17 +1187,25 @@ fn split_divides_the_plugin_budgets_across_zones() {
 /// known without repeating the suffix dispatch the authority already did.
 fn total_hits(authority: &SqlAuthority) -> u64 {
     authority
-        .stats()
+        .snapshot()
+        .zones
         .into_iter()
-        .map(|(_, stats)| stats.hits)
+        .map(|zone| match zone.stats {
+            ZoneStats::Lazy(stats) => stats.hits,
+            ZoneStats::Snapshot(_) => 0,
+        })
         .sum()
 }
 
 fn total_entries(authority: &SqlAuthority) -> usize {
     authority
-        .stats()
+        .snapshot()
+        .zones
         .into_iter()
-        .map(|(_, stats)| stats.entries)
+        .map(|zone| match zone.stats {
+            ZoneStats::Lazy(stats) => stats.entries,
+            ZoneStats::Snapshot(_) => 0,
+        })
         .sum()
 }
 
@@ -1164,7 +1270,7 @@ async fn the_scale_fixture_answers_random_names_from_every_zone() {
     let configured: Vec<&str> = origins.iter().map(String::as_str).collect();
     let authority = build(&url, &configured, LazyZoneConfig::default()).await;
     assert_eq!(
-        authority.stats().len(),
+        authority.snapshot().zones.len(),
         origins.len(),
         "every configured zone loaded its metadata at startup"
     );
@@ -1205,4 +1311,621 @@ async fn the_scale_fixture_answers_random_names_from_every_zone() {
     );
 
     conn.close().await.expect("close the fixture");
+}
+
+#[tokio::test]
+async fn a_snapshot_zone_answers_after_its_rows_are_deleted() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    let stats = snapshot_stats_of(&authority, "example.com.");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Snapshot
+    );
+    assert!(stats.records >= 1);
+    assert!(stats.bytes > 0);
+    assert_eq!(stats.builds, 1);
+
+    // The query path holds no connection: dropping the data behind the snapshot
+    // must not change an answer that is already in memory.
+    sqlx::query("DELETE FROM records")
+        .execute(&mut conn)
+        .await
+        .expect("delete records");
+    sqlx::query("DELETE FROM rrsets")
+        .execute(&mut conn)
+        .await
+        .expect("delete rrsets");
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1),
+        "the snapshot still answers without the database rows"
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// The plugin-level cache budget belongs to the lazy zones: a snapshot zone
+/// holds its whole zone in memory and must not take a share of it.
+#[tokio::test]
+async fn snapshot_zones_do_not_take_a_share_of_the_lazy_cache_budget() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let lazy = insert_zone(&mut conn, "lazy.test.", 1).await;
+    insert_a(&mut conn, lazy, "a.lazy.test.", Ipv4Addr::new(192, 0, 2, 1)).await;
+    insert_a(&mut conn, lazy, "b.lazy.test.", Ipv4Addr::new(192, 0, 2, 2)).await;
+    let snapshot = insert_zone(&mut conn, "snap.test.", 1).await;
+    insert_a(
+        &mut conn,
+        snapshot,
+        "a.snap.test.",
+        Ipv4Addr::new(192, 0, 2, 3),
+    )
+    .await;
+    set_load_mode(&mut conn, snapshot, "snapshot").await;
+
+    // Two entries fit only when the lazy zone gets the whole plugin budget;
+    // a split across both zones would leave room for one.
+    let config = LazyZoneConfig {
+        cache_size: 2,
+        ..LazyZoneConfig::default()
+    };
+    let authority = build(&db.url(), &["lazy.test.", "snap.test."], config).await;
+    query(&authority, "a.lazy.test.", RecordType::A).await;
+    query(&authority, "b.lazy.test.", RecordType::A).await;
+    assert_eq!(
+        stats_of(&authority, "lazy.test.").entries,
+        2,
+        "the lazy zone keeps both entries"
+    );
+    conn.close().await.expect("close writer");
+}
+
+#[tokio::test]
+async fn a_serial_bump_rebuilds_the_snapshot() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+
+    set_a(&mut conn, "www.example.com.", Ipv4Addr::new(192, 0, 2, 2)).await;
+    set_serial(&mut conn, "example.com.", 2).await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("refresh round");
+
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 2),
+        "the rebuilt snapshot serves the committed answer"
+    );
+    let stats = snapshot_stats_of(&authority, "example.com.");
+    assert_eq!(stats.serial, 2);
+    assert_eq!(stats.epoch, 1, "one snapshot generation replaced the first");
+    assert_eq!(stats.builds, 2);
+    conn.close().await.expect("close writer");
+}
+
+#[tokio::test]
+async fn a_failed_snapshot_rebuild_keeps_the_old_snapshot() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    sqlx::query("UPDATE records SET rdata = x'00'")
+        .execute(&mut conn)
+        .await
+        .expect("corrupt the record");
+    set_serial(&mut conn, "example.com.", 2).await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("a permanent build error is not a failed round");
+
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1),
+        "the previous snapshot keeps answering"
+    );
+    let stats = snapshot_stats_of(&authority, "example.com.");
+    assert_eq!(
+        stats.serial, 1,
+        "the old snapshot's serial is still current"
+    );
+    assert_eq!(stats.build_failures, 1);
+
+    // The permanent error backs off by serial too: another round does not
+    // re-read and re-fail the zone.
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("the retry is held by its backoff");
+    let stats = snapshot_stats_of(&authority, "example.com.");
+    assert_eq!(stats.build_failures, 1, "the backoff held the retry");
+    conn.close().await.expect("close writer");
+}
+
+/// A flip whose snapshot cannot be built stays lazy, but the lazy handler
+/// takes the flip's metadata: the zone must not answer under the old serial
+/// (and old cuts) until someone bumps again.
+#[tokio::test]
+async fn a_failed_flip_to_snapshot_keeps_lazy_with_the_new_metadata() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    sqlx::query("UPDATE records SET rdata = x'00'")
+        .execute(&mut conn)
+        .await
+        .expect("corrupt the record");
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    set_serial(&mut conn, "example.com.", 2).await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("a permanent build error is not a failed round");
+
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy,
+        "the failed build leaves the lazy handler answering"
+    );
+    let stats = stats_of(&authority, "example.com.");
+    assert_eq!(
+        stats.serial, 2,
+        "the flip's metadata reached the surviving lazy handler"
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// A flip whose build fails transiently is retried after the backoff. The
+/// surviving lazy handler already carries the flip's serial, so the retry
+/// looks like a mode change without a move unless the pending build re-queues it.
+#[tokio::test]
+async fn a_transiently_failed_flip_is_retried_after_the_backoff() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    // An unreadable table is a transient build error, unlike a corrupt row:
+    // the round fails and must be retried, not treated as zone data.
+    sqlx::query("ALTER TABLE records RENAME TO records_offline")
+        .execute(&mut conn)
+        .await
+        .expect("take records offline");
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    set_serial(&mut conn, "example.com.", 2).await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect_err("a transient build error fails the round");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy,
+        "the failed flip leaves the lazy handler answering"
+    );
+
+    sqlx::query("ALTER TABLE records_offline RENAME TO records")
+        .execute(&mut conn)
+        .await
+        .expect("restore records");
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("a build inside its backoff is skipped, not failed");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy,
+        "the backoff still holds the build"
+    );
+
+    // Jump past the 30-second build backoff with the clock paused, so the
+    // SQLite I/O around it still runs on real time.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("the pending flip builds after its backoff");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Snapshot,
+        "the retried flip replaces the lazy handler"
+    );
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// One zone's transient metadata error must not drop another zone's queued
+/// snapshot build: the round fails, but the build still runs.
+#[tokio::test]
+async fn a_zone_metadata_error_does_not_drop_another_zones_build() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let broken = insert_zone(&mut conn, "broken.test.", 1).await;
+    insert_a(
+        &mut conn,
+        broken,
+        "a.broken.test.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    let flipped = insert_zone(&mut conn, "flipped.test.", 1).await;
+    insert_a(
+        &mut conn,
+        flipped,
+        "a.flipped.test.",
+        Ipv4Addr::new(192, 0, 2, 2),
+    )
+    .await;
+    let health = Arc::new(SourceHealth::default());
+    let authority = build_with_health(
+        &db.url(),
+        &["broken.test.", "flipped.test."],
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    )
+    .await;
+
+    corrupt_serial(&mut conn, "broken.test.").await;
+    set_load_mode(&mut conn, flipped, "snapshot").await;
+    set_serial(&mut conn, "flipped.test.", 2).await;
+    health.mark_down();
+    assert!(authority.snapshot().source_down);
+
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect_err("the metadata error fails the round");
+    assert!(
+        !authority.snapshot().source_down,
+        "the committed round lifts the flag even with a zone-local error"
+    );
+    assert_eq!(
+        zone_stats(&authority, "flipped.test.").mode(),
+        LoadMode::Snapshot,
+        "the sibling build still ran"
+    );
+    assert_eq!(
+        a_address(query(&authority, "a.flipped.test.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 2)
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// A zone-local data error is not an outage: even when every zone's metadata
+/// errors, the committed round proves the connection worked, so an earlier
+/// outage flag lifts.
+#[tokio::test]
+async fn every_zone_failing_still_proves_the_source_answered() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "broken.test.", 1).await;
+    insert_a(
+        &mut conn,
+        zone,
+        "a.broken.test.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    let health = Arc::new(SourceHealth::default());
+    let authority = build_with_health(
+        &db.url(),
+        &["broken.test."],
+        LazyZoneConfig::default(),
+        Arc::clone(&health),
+    )
+    .await;
+
+    corrupt_serial(&mut conn, "broken.test.").await;
+    health.mark_down();
+    assert!(authority.snapshot().source_down);
+
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect_err("the zone-local error fails the round");
+    assert!(
+        !authority.snapshot().source_down,
+        "the committed round proves the source answered"
+    );
+    conn.close().await.expect("close writer");
+}
+
+#[tokio::test]
+async fn a_load_mode_flip_on_a_serial_bump_replaces_the_handler() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy
+    );
+
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    set_serial(&mut conn, "example.com.", 2).await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("refresh round");
+    let stats = snapshot_stats_of(&authority, "example.com.");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Snapshot
+    );
+    assert!(stats.records >= 1);
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+
+    set_load_mode(&mut conn, zone, "lazy").await;
+    set_serial(&mut conn, "example.com.", 3).await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("refresh round");
+    let stats = stats_of(&authority, "example.com.");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy
+    );
+    assert_eq!(
+        stats.entries, 0,
+        "a fresh lazy handler starts with no cache"
+    );
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    conn.close().await.expect("close writer");
+}
+
+#[tokio::test]
+async fn a_snapshot_overlay_skips_negatives_and_marks_positives_overlay() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    set_authoritative(&mut conn, zone, false).await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    assert!(matches!(
+        query(&authority, "missing.example.com.", RecordType::A).await,
+        LookupControlFlow::Skip
+    ));
+    assert!(matches!(
+        query(&authority, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. }))
+    ));
+    assert!(!authority.is_authoritative_for(&lower("www.example.com.")));
+    conn.close().await.expect("close writer");
+}
+
+#[tokio::test]
+async fn a_late_database_installs_a_snapshot_zone() {
+    let path = absent_path();
+    let authority = build(&url_of(&path), &["example.com."], LazyZoneConfig::default()).await;
+    assert!(
+        authority.snapshot().zones.is_empty(),
+        "no zone could be loaded"
+    );
+    assert!(matches!(
+        query(&authority, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+
+    let mut conn = create_database(&path).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_a(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("the first round installs the zone");
+
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Snapshot
+    );
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    conn.close().await.expect("close writer");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A zone whose row no longer decodes (an SOA mname that is not a name) is a
+/// data condition, not a round failure: the previous metadata keeps serving,
+/// the source stays up, and a writer's fix on the next poll is picked up.
+#[tokio::test]
+async fn an_invalid_metadata_row_keeps_the_previous_metadata() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    // Warm the cache: the kept metadata answers from it, while a miss would
+    // read the zone row that is about to stop decoding.
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+
+    sqlx::query("UPDATE zones SET soa_mname = 'bad name' WHERE id = ?1")
+        .bind(zone)
+        .execute(&mut conn)
+        .await
+        .expect("corrupt the mname");
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("an invalid zone row is a data condition, not a round failure");
+    assert!(
+        !authority.snapshot().source_down,
+        "a zone-local data error is not an outage"
+    );
+    assert_eq!(
+        zone_stats(&authority, "example.com.").serial(),
+        1,
+        "the previous metadata keeps answering"
+    );
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+
+    sqlx::query("UPDATE zones SET soa_mname = 'ns1.example.com.', soa_serial = 2 WHERE id = ?1")
+        .bind(zone)
+        .execute(&mut conn)
+        .await
+        .expect("fix the mname");
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("the fixed row refreshes");
+    assert_eq!(
+        zone_stats(&authority, "example.com.").serial(),
+        2,
+        "a writer's fix lands without a new handler"
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// A `load_mode` flip without a serial bump is not a zone change: the current
+/// handler keeps serving and the column is only read again after the serial
+/// moves (the test above covers the flip that does arrive with one).
+#[tokio::test]
+async fn a_mode_flip_without_a_serial_bump_keeps_the_handler() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("a mode change without a serial move is not a failed round");
+
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Lazy,
+        "the handler only changes with the serial"
+    );
+    assert_eq!(zone_stats(&authority, "example.com.").serial(), 1);
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// One RRset over the record cap is a data error with different blast radii:
+/// a snapshot refuses the whole zone at build time, while a lazy zone starts
+/// and fails only the lookup that reads the oversized RRset.
+#[tokio::test]
+async fn an_oversized_rrset_fails_the_snapshot_build_and_the_lazy_lookup() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone, "big.example.com.", false).await;
+    let rdatas: Vec<RData> = (0..1025u32)
+        .map(|i| RData::A(A(Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8))))
+        .collect();
+    insert_rrset(
+        &mut conn,
+        zone,
+        "big.example.com.",
+        RecordType::A,
+        60,
+        &rdatas,
+    )
+    .await;
+
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    assert!(
+        matches!(
+            query(&authority, "big.example.com.", RecordType::A).await,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ),
+        "the lazy lookup refuses the oversized RRset"
+    );
+
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    set_serial(&mut conn, "example.com.", 2).await;
+    let error = match try_build(
+        &db.url(),
+        &["example.com."],
+        LazyZoneConfig::default(),
+        true,
+    )
+    .await
+    {
+        Ok(_) => panic!("the snapshot build must refuse the whole zone"),
+        Err(error) => error,
+    };
+    assert!(is_invalid_zone(&error), "{error:#}");
+    conn.close().await.expect("close writer");
+}
+
+/// A signature committed after the snapshot loaded is caught by the next
+/// round's metadata read: the handler is dropped, so the zone answers SERVFAIL
+/// instead of keeping an answer the source can no longer vouch for.
+#[tokio::test]
+async fn a_dnssec_row_after_the_snapshot_load_drops_the_handler() {
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    assert_eq!(
+        zone_stats(&authority, "example.com.").mode(),
+        LoadMode::Snapshot
+    );
+
+    // The DNSSEC check reads `rrsets`, so the row alone is enough. The serial
+    // stays put: only the metadata phase can notice, no build is queued.
+    sqlx::query("INSERT INTO rrsets (zone_id, name, record_type, ttl) VALUES (?1, ?2, 46, 60)")
+        .bind(zone)
+        .bind("www.example.com.")
+        .execute(&mut conn)
+        .await
+        .expect("insert the signature rrset");
+    authority
+        .refresh_metadata(&mut conn)
+        .await
+        .expect("a signed zone is skipped, not a failed round");
+
+    assert!(
+        authority
+            .snapshot()
+            .zones
+            .iter()
+            .all(|loaded| loaded.origin != lower("example.com.")),
+        "the signed zone's handler is dropped"
+    );
+    assert!(matches!(
+        query(&authority, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    conn.close().await.expect("close writer");
 }

@@ -1,0 +1,274 @@
+//! Cache-first resolution: hits, stale fallback and referral routing.
+
+use super::super::cache::{CacheKey, CachedEntry};
+use super::{FlightKey, LazyZoneHandler, backoff};
+use doggy_dns_plugin::response::AuthorityResponse;
+use hickory_proto::op::ResponseCode;
+use hickory_proto::rr::{LowerName, RecordType};
+use std::sync::atomic::Ordering;
+use tokio::time::Instant;
+use tracing::warn;
+
+impl LazyZoneHandler {
+    pub(super) async fn resolve(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        deadline: Instant,
+    ) -> Result<AuthorityResponse, ResponseCode> {
+        if let Some(cut) = self.nearest_cut(name) {
+            // The parent owns DS at the cut; with DNSSEC RRsets refused this
+            // phase, that answer is NODATA and needs no source.
+            if cut == *name && record_type == RecordType::DS {
+                let key = CacheKey::NoData {
+                    name: name.clone(),
+                    qtype: record_type,
+                };
+                if let Some(entry) = self.peek(&key)
+                    && Instant::now() < entry.expires_at
+                {
+                    self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(entry.value.to_response());
+                }
+                self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+                let (metadata, epoch) = self.metadata_and_epoch();
+                let response = self.apex_nodata(&metadata);
+                self.store_response(name, record_type, &response, epoch);
+                return Ok(response);
+            }
+            return self.referral(cut, deadline).await;
+        }
+
+        let keys = query_keys(name, record_type);
+        for key in &keys {
+            if let Some(entry) = self.peek(key) {
+                return self
+                    .handle_entry(key, entry, name, record_type, deadline)
+                    .await;
+            }
+        }
+
+        self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+        if self.inner.health.is_down() {
+            return self.retired_response(&keys).ok_or(ResponseCode::ServFail);
+        }
+
+        let flight_key = FlightKey::Query {
+            name: name.clone(),
+            qtype: record_type,
+        };
+        match self
+            .resolve_miss(flight_key, None, name, record_type, deadline)
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(code) => self.retired_response(&keys).ok_or(code),
+        }
+    }
+
+    async fn referral(
+        &self,
+        cut: LowerName,
+        deadline: Instant,
+    ) -> Result<AuthorityResponse, ResponseCode> {
+        let key = CacheKey::Referral { cut: cut.clone() };
+        let response = match self.peek(&key) {
+            Some(entry) => {
+                self.handle_entry(&key, entry, &cut, RecordType::NS, deadline)
+                    .await?
+            }
+            None => {
+                self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+                if self.inner.health.is_down() {
+                    self.retired_response(std::slice::from_ref(&key))
+                        .ok_or(ResponseCode::ServFail)?
+                } else {
+                    let flight_key = FlightKey::Referral { cut: cut.clone() };
+                    match self
+                        .resolve_miss(flight_key, None, &cut, RecordType::NS, deadline)
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(code) => self
+                            .retired_response(std::slice::from_ref(&key))
+                            .ok_or(code)?,
+                    }
+                }
+            }
+        };
+        if !matches!(response, AuthorityResponse::Referral { .. }) {
+            warn!(cut = %cut, "zone source did not return a referral for a cut");
+            self.clear_cut_entries(&cut);
+            return Err(ResponseCode::ServFail);
+        }
+        Ok(response)
+    }
+
+    /// Drop every entry derived from a cut whose source answer violated the
+    /// referral contract: the referral itself, plus anything cached at the cut
+    /// (unreachable through `resolve`, which routes cut names to `referral`).
+    fn clear_cut_entries(&self, cut: &LowerName) {
+        self.inner
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .clear_name(cut, &[]);
+    }
+
+    /// Read an entry without judging its freshness; `handle_entry` and the DS
+    /// branch decide what an expired entry means. Entries left over from an
+    /// older zone epoch are invisible.
+    pub(super) fn peek(&self, key: &CacheKey) -> Option<CachedEntry> {
+        let epoch = self.epoch();
+        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let entry = cache.get(key)?;
+        (entry.epoch == epoch).then_some(entry)
+    }
+
+    /// The previous generation's entry for `key`. A confirmed source outage
+    /// suspends the staleness bound; while the source is healthy, the retired
+    /// entry still has to be within `max_stale` to be served.
+    fn peek_retired(&self, key: &CacheKey) -> Option<CachedEntry> {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        let retired_epoch = state.retired_epoch?;
+        let down = self.inner.health.is_down();
+        let cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let entry = cache.peek(key)?;
+        if entry.epoch != retired_epoch {
+            return None;
+        }
+        if down {
+            return Some(entry);
+        }
+        if entry.stale_for(Instant::now()) <= self.inner.config.max_stale {
+            Some(entry)
+        } else {
+            self.inner
+                .stats
+                .rejected_stale
+                .fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn retired_response(&self, keys: &[CacheKey]) -> Option<AuthorityResponse> {
+        for key in keys {
+            // An update may have added the name or type, so a retired negative
+            // is not safe to serve: a false authoritative NXDOMAIN/NODATA is
+            // worse than SERVFAIL. Only positives and referrals fall back.
+            if matches!(key, CacheKey::NxDomain { .. } | CacheKey::NoData { .. }) {
+                continue;
+            }
+            if let Some(entry) = self.peek_retired(key) {
+                self.inner
+                    .stats
+                    .retired_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(entry.value.to_response());
+            }
+        }
+        None
+    }
+
+    /// Serve a cached entry, refreshing an expired one or falling back to stale.
+    async fn handle_entry(
+        &self,
+        key: &CacheKey,
+        entry: CachedEntry,
+        name: &LowerName,
+        record_type: RecordType,
+        deadline: Instant,
+    ) -> Result<AuthorityResponse, ResponseCode> {
+        let now = Instant::now();
+        if now < entry.expires_at {
+            self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+            // A near-expiry hit is served from the cache; the refresh runs off
+            // the request path and must not delay this answer.
+            if !self.inner.health.is_down()
+                && now >= entry.refresh_at
+                && now >= entry.next_attempt_at
+            {
+                self.spawn_refresh(key.clone(), name.clone(), record_type);
+            }
+            return Ok(entry.value.to_response());
+        }
+        // A confirmed source outage suspends the staleness bound: the entry is
+        // still the best data this process has, and clearing it would turn the
+        // outage into an immediate SERVFAIL.
+        if self.inner.health.is_down() {
+            self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .outage_stale_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(entry.value.to_response());
+        }
+        if entry.stale_for(now) > self.inner.config.max_stale {
+            self.inner
+                .stats
+                .rejected_stale
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .cache
+                .lock()
+                .expect("cache lock poisoned")
+                .remove(key);
+            return Err(ResponseCode::ServFail);
+        }
+        if now < entry.next_attempt_at {
+            self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(entry.value.to_response());
+        }
+        let flight_key = FlightKey::Query {
+            name: name.clone(),
+            qtype: record_type,
+        };
+        match self
+            .resolve_miss(flight_key, Some(key.clone()), name, record_type, deadline)
+            .await
+        {
+            Ok(response) => {
+                self.inner.stats.refreshes.fetch_add(1, Ordering::Relaxed);
+                Ok(response)
+            }
+            // The leader already recorded the failure; serve the stale entry.
+            Err(_) => {
+                self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(entry.value.to_response())
+            }
+        }
+    }
+
+    pub(super) fn mark_failure(&self, key: &CacheKey, entry: &CachedEntry) {
+        let failures = entry.failures.saturating_add(1);
+        let mut updated = entry.clone();
+        updated.next_attempt_at = Instant::now() + backoff(failures);
+        updated.failures = failures;
+        // Same epoch guard as `store_response`: a purge or metadata bump that
+        // lands between the caller's `peek` and this insert must not leave an
+        // invisible entry charging bytes under a dead epoch.
+        let state = self.inner.state.read().expect("state lock poisoned");
+        if updated.epoch != state.epoch {
+            return;
+        }
+        self.inner
+            .cache
+            .lock()
+            .expect("cache lock poisoned")
+            .insert(key.clone(), updated);
+    }
+}
+
+fn query_keys(name: &LowerName, record_type: RecordType) -> [CacheKey; 3] {
+    [
+        CacheKey::NxDomain { name: name.clone() },
+        CacheKey::NoData {
+            name: name.clone(),
+            qtype: record_type,
+        },
+        CacheKey::Positive {
+            name: name.clone(),
+            qtype: record_type,
+        },
+    ]
+}

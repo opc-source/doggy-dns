@@ -22,6 +22,9 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 # workspace tokio enables `full`; this crate deliberately asks only for what it
 # uses so a downstream consumer of the SQL source does not inherit net/fs/proc.
 tokio = { version = "1", features = ["rt", "sync", "time"] }
+# Streams a snapshot's rows while the build assembles the zone, instead of
+# collecting the whole SQL row set first.
+futures-util = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "test-util"] }

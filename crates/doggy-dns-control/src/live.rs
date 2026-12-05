@@ -30,9 +30,24 @@ pub struct SqlZoneSignal {
     /// Whether this zone is an authoritative owner or an overlay, read from the
     /// zone's own `zones.authoritative` column.
     pub authoritative: bool,
+    /// `lazy` or `snapshot`, from the zone's `zones.load_mode` column.
+    pub mode: String,
     pub epoch: u64,
-    /// Seconds since this zone's metadata was read successfully.
+    /// Seconds since this zone's metadata was read successfully, or since its
+    /// snapshot was built.
     pub metadata_age_secs: u64,
+    /// Present only for a lazy zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lazy: Option<LazyZoneSignal>,
+    /// Present only for a snapshot zone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotZoneSignal>,
+}
+
+/// Cache and source counters of a lazy zone.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LazyZoneSignal {
     pub entries: usize,
     pub bytes: usize,
     pub retired_entries: usize,
@@ -53,6 +68,22 @@ pub struct SqlZoneSignal {
     pub in_flight: usize,
 }
 
+/// Footprint and build counters of an in-memory snapshot zone.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotZoneSignal {
+    /// Records held in memory.
+    pub records: usize,
+    /// Estimated bytes held in memory.
+    pub bytes: usize,
+    /// Successful builds, startup included.
+    pub builds: u64,
+    /// Rebuild failures that kept the previous data.
+    pub build_failures: u64,
+    pub lookups: u64,
+    pub lookup_failures: u64,
+}
+
 /// One SQL plugin's signal, from the collector's shared snapshot. Every loaded
 /// zone is listed, sorted by origin; `configured > loaded` is how a zone that
 /// never loaded stays visible, and `pollAgeSecs: null` means the
@@ -63,7 +94,8 @@ pub struct SqlZoneSignal {
 pub struct SqlSignal {
     pub configured: usize,
     pub loaded: usize,
-    /// Metadata refresh rounds that failed since the process started.
+    /// Metadata refresh rounds that failed since the process started, including
+    /// a round that failed only because a snapshot build did.
     pub refresh_failures: u64,
     /// Seconds since the `data_version` poll last answered; `null` when it
     /// never has.

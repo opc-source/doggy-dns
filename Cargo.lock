@@ -909,6 +909,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "doggy-dns-plugin",
+ "futures-util",
  "hickory-proto",
  "hickory-server",
  "lru",

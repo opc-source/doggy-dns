@@ -40,7 +40,7 @@ doggy-dns/                    # Binary entrypoint
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
     doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
     doggy-dns-nacos/          # Nacos service discovery backend
-    doggy-dns-sql/            # Read-only SQLite zone source, lazy per-zone handler, SQL authority
+    doggy-dns-sql/            # Read-only SQLite zones: lazy per-zone cache or in-memory snapshot
     doggy-dns-observability/  # OTLP logs/metrics/traces/profiles export
     doggy-dns-control/            # Node-side service control plane (MCP tools + health probes)
     doggy-dns-testutil/       # Dev-only wire builder, capturing handler and zone mocks
@@ -55,8 +55,11 @@ doggy-dns/                    # Binary entrypoint
 - **Authoritative SQL zones**: `kind = "sql"` serves zones from a read-only
   SQLite file (wildcards, CNAME chasing, delegations with glue, negative TTLs),
   with a bounded per-zone cache, singleflight, serve-stale, and serial-driven
-  invalidation. A zone can be an **overlay** (`zones.authoritative = 0`) that
-  hijacks the names it knows and leaves the rest to later plugins.
+  invalidation, or with `zones.load_mode = 'snapshot'` as a whole zone loaded
+  into memory and refreshed when its serial moves, when an unloaded zone is
+  installed, or on a backoff retry. A zone can be an
+  **overlay** (`zones.authoritative = 0`) that hijacks the names it knows and
+  leaves the rest to later plugins.
   → [docs/configuration.md](docs/configuration.md#sql-zones)
 - **Protocols**: UDP/TCP on the configured port; DoT (853) and DoH (443,
   `/dns-query`) when `[server.tls]` / `[server.https]` are enabled.

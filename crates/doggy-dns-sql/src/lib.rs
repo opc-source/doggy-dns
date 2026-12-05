@@ -1,12 +1,25 @@
-//! SQL-backed DNS zones (Phase 3). Each zone's mode — authoritative owner or
-//! overlay — is its own `zones.authoritative` column. The lazy single-zone
-//! handler and its `ZoneSource` contract live here so `doggy-dns-plugin` stays
+//! SQL-backed DNS zones. Each zone's mode — authoritative owner or overlay — is
+//! its own `zones.authoritative` column, and `zones.load_mode` selects a lazy
+//! handler (SQLite on a cache miss) or an in-memory snapshot (SQLite only at
+//! load/refresh). The source contract lives here so `doggy-dns-plugin` stays
 //! free of a direct runtime dependency.
 
 pub mod authority;
+mod contract;
+pub mod error;
+mod health;
 pub mod lazy;
+pub(crate) mod limits;
+pub(crate) mod query;
 pub mod rdata;
+pub mod snapshot;
 pub mod source;
+pub(crate) mod stats;
+pub(crate) mod store;
+pub(crate) mod zone;
 
 pub use authority::{SqlAuthority, SqlSnapshot, SqlZoneSnapshot};
-pub use lazy::LazyZoneStats;
+pub use contract::{LookupResult, ZoneMetadata, ZoneSource};
+pub use health::SourceHealth;
+pub use stats::{LazyZoneStats, SnapshotZoneStats, ZoneStats};
+pub use zone::LoadMode;

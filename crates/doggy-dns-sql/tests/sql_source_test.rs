@@ -1,12 +1,12 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_sql::lazy::{LookupResult, ZoneSource};
 use doggy_dns_sql::rdata;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
+use doggy_dns_sql::{LookupResult, ZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, MX, NS, SOA, TXT};
-use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use sqlx::Connection;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -1045,6 +1045,50 @@ async fn a_cname_does_not_resolve_below_a_delegation() {
             assert!(additionals.is_empty());
         }
         other => panic!("expected the chain the parent owns, got {other:?}"),
+    }
+}
+
+/// The wildcard label is built structurally. A stored zone may hold a label
+/// whose display spelling the parser rejects (`a\040b` for `a b`), and the old
+/// format-and-reparse path panicked on it; this only has to answer.
+#[tokio::test]
+async fn a_wildcard_below_a_label_the_parser_cannot_reparse_does_not_panic() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    // `names_has`/`rrset` bind the query name's display spelling, so the rows
+    // use the escaped form a client's name stringifies to.
+    let encloser = "a\\040b.example.com.";
+    let wildcard = "*.a\\040b.example.com.";
+    insert_name(&mut conn, zone_id, encloser, false).await;
+    insert_name(&mut conn, zone_id, wildcard, false).await;
+    insert_a_record(&mut conn, zone_id, wildcard, Ipv4Addr::new(192, 0, 2, 7)).await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let qname = LowerName::from(
+        Name::from_labels(vec![
+            b"z".to_vec(),
+            b"a b".to_vec(),
+            b"example".to_vec(),
+            b"com".to_vec(),
+        ])
+        .expect("query name"),
+    );
+    let result = source
+        .lookup(&lower("example.com."), &qname, RecordType::A)
+        .await
+        .expect("the wildcard must answer, not panic");
+    match result.response {
+        AuthorityResponse::Answer { answers, .. } => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(
+                answers[0].name,
+                Name::from(qname),
+                "the wildcard is synthesized at the qname"
+            );
+        }
+        other => panic!("expected a wildcard answer, got {other:?}"),
     }
 }
 

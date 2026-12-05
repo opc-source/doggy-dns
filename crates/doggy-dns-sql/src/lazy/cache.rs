@@ -212,7 +212,7 @@ fn key_matches(key: &CacheKey, name: &LowerName, types: &[RecordType]) -> bool {
     }
 }
 
-pub(crate) fn section_bytes(records: &[Record]) -> usize {
+fn section_bytes(records: &[Record]) -> usize {
     records.iter().map(record_bytes).sum()
 }
 

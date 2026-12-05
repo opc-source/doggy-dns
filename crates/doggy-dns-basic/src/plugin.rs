@@ -89,7 +89,7 @@ pub struct PluginConfig {
     pub nameservers: Vec<String>,
     #[serde(default = "default_ttl")]
     pub ttl: u32,
-    // Resolver-specific (native / forward)
+    /// SQL: an entry total split across the plugin's lazy zones.
     #[serde(default = "default_cache_size")]
     pub cache_size: u32,
     #[serde(default = "default_min_ttl")]
@@ -110,7 +110,9 @@ pub struct PluginConfig {
     /// `max_inflight_lookups` bounds how many lookups may queue on the pool,
     /// so the pool, not the semaphore, is the real concurrency limit.
     pub max_connections: Option<u32>,
+    /// SQL: a lookup-concurrency total split across the plugin's lazy zones.
     pub max_inflight_lookups: Option<usize>,
+    /// SQL: a cache-byte total split across the plugin's lazy zones.
     pub max_cache_bytes: Option<u64>,
     pub max_stale_secs: Option<u64>,
     pub min_cache_ttl_secs: Option<u64>,

@@ -3,12 +3,17 @@ CREATE TABLE zones (
     -- Canonical form (lowercase, dot-terminated) is part of the writer
     -- contract: lookups bind `LowerName`, so any other spelling can never
     -- match and would answer NXDOMAIN (or, for a cut, SERVFAIL forever).
+    -- UNIQUE here is also the origin lookup index.
     name            TEXT NOT NULL UNIQUE
                     CHECK (name = lower(name) AND substr(name, -1) = '.'),
     -- 1 = authoritative zone owner, 0 = overlay: the zone answers the names it
     -- holds and leaves the rest to the plugins after it (AA=0/RA=1 positives).
     authoritative   INTEGER NOT NULL DEFAULT 1
                     CHECK (authoritative IN (0, 1)),
+    -- lazy = read SQLite per lookup (the default); snapshot = load the whole
+    -- zone once and answer from memory, reading SQLite only at load/refresh.
+    load_mode       TEXT NOT NULL DEFAULT 'lazy'
+                    CHECK (load_mode IN ('lazy', 'snapshot')),
     soa_mname       TEXT NOT NULL,
     soa_rname       TEXT NOT NULL,
     soa_serial      INTEGER NOT NULL
@@ -25,12 +30,21 @@ CREATE TABLE names (
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND substr(name, -1) = '.'),
     is_cut      INTEGER NOT NULL DEFAULT 0,
+    -- The primary key is the per-zone name lookup index; `names_cuts` below
+    -- serves the cut-list read.
     PRIMARY KEY (zone_id, name)
 );
 
 -- The cut list is read with the metadata; a partial index keeps that cheap.
 CREATE INDEX names_cuts
     ON names(zone_id) WHERE is_cut = 1;
+
+-- The primary key leads with `zone_id`, so it cannot serve `name = ?` alone.
+-- This index is for operator/management queries that filter by name alone (no
+-- shipped runtime statement needs it: each also binds `zone_id`), and it keeps
+-- the schema consistent with future PostgreSQL/MySQL backends.
+CREATE INDEX names_name
+    ON names(name);
 
 CREATE TABLE rrsets (
     id          INTEGER PRIMARY KEY,
@@ -46,6 +60,12 @@ CREATE TABLE rrsets (
 -- startup DNSSEC-RRset existence check and per-zone type scans.
 CREATE INDEX rrsets_type_check
     ON rrsets(zone_id, record_type);
+
+-- The UNIQUE index leads with `zone_id`, so it cannot serve `name = ?` alone.
+-- Same purpose as `names_name`: operator/management queries that filter by name
+-- alone, and consistency with future PostgreSQL/MySQL backends.
+CREATE INDEX rrsets_name
+    ON rrsets(name);
 
 CREATE TABLE records (
     rrset_id     INTEGER NOT NULL REFERENCES rrsets(id),
