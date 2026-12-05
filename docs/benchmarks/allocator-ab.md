@@ -2,7 +2,7 @@
 
 This records the local measurements that decided the opt-in `jemalloc` build
 feature and its platform gate. They are local experiments, not a CI baseline;
-the `Performance` job now runs a system/jemalloc pair as a report-only matrix.
+the `Perf E2E` job now runs a system/jemalloc pair as a report-only matrix.
 
 - Date: 2026-11-22
 - Machine: podman `libkrun` VM, aarch64, 4 vCPU, 7.45 GiB
@@ -235,7 +235,7 @@ Read `/proc/<pid>/stat` before and after, and `VmHWM` before the kill.
   non-image build for a host with larger pages than the build host needs
   `JEMALLOC_SYS_WITH_LG_PAGE=16`: a binary built for 4 KiB pages aborts on
   64 KiB-page hosts. The Dockerfile sets it for the image.
-- CI: the `Performance` job runs the system build and the jemalloc build as two
+- CI: the `Perf E2E` job runs the system build and the jemalloc build as two
   sequential end-to-end arms and reports both; the image matrix builds and
   publishes the `jemalloc` and `xdp,jemalloc` variants on amd64 and arm64, and
   each smoke asserts the startup allocator.

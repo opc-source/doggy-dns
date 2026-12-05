@@ -1,10 +1,10 @@
 name: dnsperf run
 description: >-
   Install dnsperf (optional) and run the warmup plus measured dnsperf passes
-  shared by the XDP stress job and the Rust performance job. Server start/kill
-  and query-file generation stay at the call site (they differ per site, and the
-  caller may prefix dnsperf with sudo). The measured pass keeps its output for
-  the caller's report script.
+  shared by the XDP stress job and the Perf E2E workflow (and used install-only
+  by the perf bundle). Server start/kill and query-file generation stay at the
+  call site (they differ per site, and the caller may prefix dnsperf with sudo).
+  The measured pass keeps its output for the caller's report script.
 
   Flag rationale lives next to each call site: `-n` cycles the input at most N
   times, `-l` caps wall clock, and whichever binds first ends the run; `|| true`

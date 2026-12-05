@@ -1,0 +1,41 @@
+name: Perf bench
+
+# The three component benchmarks run as parallel jobs in one workflow.
+# chain_bench needs doggy-dns-plugin and doggy-dns-nacos; nacos_bench needs the
+# same pair, and handler_bench additionally needs doggy-dns-core, the test
+# utilities and the shared xdp ABI crate. Their dependency sets overlap enough
+# that separate path-filtered workflows saved little, so every run does all
+# three.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  core:
+    name: Perf bench (core)
+    uses: ./.github/workflows/perf-bench.yml
+    with:
+      package: doggy-dns-core
+      bench: handler_bench
+      label: handler_bench (doggy-dns-core)
+  chain:
+    name: Perf bench (chain)
+    uses: ./.github/workflows/perf-bench.yml
+    with:
+      package: doggy-dns-plugin
+      bench: chain_bench
+      label: chain_bench (doggy-dns-plugin)
+  nacos:
+    name: Perf bench (nacos)
+    uses: ./.github/workflows/perf-bench.yml
+    with:
+      package: doggy-dns-nacos
+      bench: nacos_bench
+      label: nacos_bench (doggy-dns-nacos)

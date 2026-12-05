@@ -73,20 +73,24 @@ sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test --
 > (`lto = "fat"`, `codegen-units = 1`), so a run is slower to build and its
 > numbers are not comparable with runs recorded before that profile existed.
 
-> The `Performance` job runs the component benches twice in one job (main first,
-> PR second) and prints criterion `change:` lines, plus two end-to-end dnsperf
-> runs against `config/doggy-dns-stress.toml` with `RUST_LOG=warn` — the default
-> build and one built `--features jemalloc` — reported side by side as the
-> allocator matrix. The arms run sequentially on the same runner, so read the
-> pair as a same-run comparison, not an interleaved A/B. It never fails a PR on
-> a performance delta: shared-runner variance is not characterised well enough
-> to gate merges, though a build failure or the allocator no-op guard still
-> fails the job. The comparison is lenient, so a bench ID that is new or renamed
-> on the PR side is measured but has no `change:` line. The end-to-end Nacos scenario is absent by
-> necessity — the server aborts boot when Nacos is unreachable — so the Nacos
-> paths are covered by benches only. `docs/benchmarks/userspace-baseline.md`
-> holds the reference numbers, and `docs/benchmarks/xdp-kernel-hot-path.md`
-> holds the XDP program's instruction counts and component benchmarks.
+> Component benches and the userspace end-to-end run are separate workflows
+> that run on every push to `main` and every pull request to `main`:
+> `perf-bench-ci.yml` runs the three criterion benches as parallel jobs (main
+> first, PR second) through the shared `perf-bench.yml` template, while
+> `perf-e2e-ci.yml` runs two end-to-end dnsperf passes against
+> `config/doggy-dns-stress.toml` with `RUST_LOG=warn` — the default build and
+> one built `--features jemalloc` — reported side by side as the allocator
+> matrix. The allocator arms run sequentially on the
+> same runner, so read the pair as a same-run comparison, not an interleaved
+> A/B. None of them fails a PR on a performance delta: shared-runner variance
+> is not characterised well enough to gate merges, though a build failure or
+> the allocator no-op guard still fails the job. The criterion comparison is
+> lenient, so a bench ID that is new or renamed on the PR side is measured but
+> has no `change:` line. The end-to-end Nacos scenario is absent by necessity —
+> the server aborts boot when Nacos is unreachable — so the Nacos paths are
+> covered by benches only. `docs/benchmarks/userspace-baseline.md` holds the
+> reference numbers, and `docs/benchmarks/xdp-kernel-hot-path.md` holds the XDP
+> program's instruction counts and component benchmarks.
 
 > Both end-to-end arms — here and in the `XDP Stress Test` job — are limited by
 > dnsperf's `-l` wall clock (30 s), not by `-n`: `-n` only cycles the input
@@ -133,7 +137,10 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 |-----|-------------|
 | **Lint** | `cargo fmt --check` + `cargo clippy -- -D warnings` |
 | **Build & Test** | `cargo build` + `cargo test` |
-| **Benchmarks** | `cargo bench --no-run` (compile check) + `Performance` job (component benches base-vs-PR, two end-to-end dnsperf runs: system and `--features jemalloc`) |
+| **Benchmarks** | `cargo bench --no-run` (compile check) |
+| **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
+| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`), plus the stress-report renderer suite |
+| **Scripts (sql)** | Python suites for the SQL tooling scripts; path-filtered to those files |
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
 | **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |

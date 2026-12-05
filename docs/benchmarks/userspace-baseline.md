@@ -5,15 +5,16 @@ Two kinds of number live here, and they are not interchangeable:
 - **Component benchmarks** are criterion medians measured locally on the machine
   named below, from the committed benches. They are the starting point later PRs
   compare against.
-- **End-to-end** is measured on a fixed runner only by the `Performance` CI job,
-  whose base-vs-PR comparison happens on one runner inside one job. (The XDP
+- **End-to-end** is measured on a fixed runner only by the `Perf E2E` CI
+  workflow, whose two allocator arms run sequentially in one job. (The XDP
   stress job also runs a userspace dnsperf pass; that is where the reference
   below came from, and it did not set `RUST_LOG=warn`, so it is a
   same-order-of-magnitude reference rather than a comparable baseline.) The
-  `Performance` job's first run lands with this PR, so the end-to-end row below
-  is that historical run, not a measurement taken by this job. The job now
-  reports two allocator arms (system and `--features jemalloc`); the 43,288 QPS
-  reference below is the historical XDP-stress run, not either arm.
+  pre-split `Performance` job's first run landed with PR #22, so the
+  end-to-end row below is that historical run, not a measurement taken by this
+  job. The workflow now reports two allocator arms (system and
+  `--features jemalloc`); the 43,288 QPS reference below is the historical
+  XDP-stress run, not either arm.
 
 Numbers are runner/machine specific; only same-job base-vs-PR comparisons are
 meaningful.
@@ -46,10 +47,10 @@ meaningful.
 Reference: **43,288 QPS** with four worker threads, from the XDP stress job's
 userspace-only run recorded in `docs/superpowers/specs/2026-10-29-userspace-perf-design.md`.
 That run left `RUST_LOG` at its default (`info`), so per-query request logs were
-on; the `Performance` job suppresses them with `RUST_LOG=warn`. Treat the figure
+on; the `Perf E2E` job suppresses them with `RUST_LOG=warn`. Treat the figure
 as an order-of-magnitude reference, not a baseline the new job's number should
 match to the digit.
-The first `Performance` job on this PR replaces the table above with its own
+The first end-to-end run on this PR replaces the table above with its own
 number; if it is not the same order of magnitude, the job is measuring something
 other than the transport (check the `RUST_LOG=warn` suppression and the warm-up).
 
@@ -90,11 +91,12 @@ on the M1 machine named above, from `cargo bench` (release profile: `lto = "fat"
 one codegen unit). Component rows are `threads=1` medians; the thread-count table
 in `target/criterion` has the rest.
 
-The end-to-end row and a same-runner comparison come from the first `Performance`
-job run on the PR ([PR #22](https://github.com/opc-source/doggy-dns/pull/22),
-run `40980082420`, job `123817684705`, hosted `ubuntu-26.04`): the job benches
-`origin/main` first and the PR second in the same process, so its `change:` lines
-share one runner and are the numbers to trust over any cross-machine delta.
+The end-to-end row and a same-runner comparison come from the first run of the
+pre-split `Performance` job on the PR
+([PR #22](https://github.com/opc-source/doggy-dns/pull/22), run
+`40980082420`, job `123817684705`, hosted `ubuntu-26.04`): that job benched
+`origin/main` first and the PR second on the same runner, so its `change:` lines
+are the numbers to trust over any cross-machine delta.
 
 | Measurement | Before | After | Target |
 |-------------|--------|-------|--------|
@@ -102,7 +104,7 @@ share one runner and are the numbers to trust over any cross-machine delta.
 | `nacos_authority_lookup_hit` | 1.4314 µs | 0.299 µs | <= 0.8 µs (met) |
 | `service_key_from_name_hit` (was `parse_dns_name_hit` 0.556 µs) | 0.556 µs | 0.0958 µs | <= 0.15 µs (met) |
 | `handler_pipeline_nacos_nxdomain` | 2.9053 µs | 0.898 µs (−69%) | lower (met) |
-| end-to-end dnsperf QPS | 43,288 (XDP stress job's userspace-only reference, default `RUST_LOG`) | 64,371 (`RUST_LOG=warn`, PR `Performance` job; first of ten repeated runs of 10,000 queries, 0 lost, avg latency 1.3 ms) | not gated |
+| end-to-end dnsperf QPS | 43,288 (XDP stress job's userspace-only reference, default `RUST_LOG`) | 64,371 (`RUST_LOG=warn`, PR end-to-end job; first of ten repeated runs of 10,000 queries, 0 lost, avg latency 1.3 ms) | not gated |
 | `NacosAuthority::lookup` allocations (hit / miss) | ~20 / ~15 (estimated before the guard existed) | 6 / 2 | <= 8 / <= 3 (met) |
 
 The allocation row comes from `cargo test -p doggy-dns-nacos --test alloc_guard_test`,
@@ -117,9 +119,9 @@ composite key was dropped in favour of the borrowed service name. Read the curre
 budget from `alloc_guard_test` and the current IDs from `cargo bench --bench
 nacos_bench --no-run`.
 
-All four component rows are single-run medians from one machine; the `Performance`
-job's base-vs-PR `change:` lines on one runner remain the comparison that matters
-for a future regression.
+All four component rows are single-run medians from one machine; the component
+bench jobs' base-vs-PR `change:` lines on one runner remain the comparison that
+matters for a future regression.
 
 ### Same runner, base (`main`) against this branch
 
