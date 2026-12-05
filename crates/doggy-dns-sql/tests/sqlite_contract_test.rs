@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 //! The SQLite contract the runtime depends on but cannot enforce itself: the
-//! service connection is read-only, the schema's `serial` CHECK keeps a value
+//! service connections are read-only, the schema's `serial` CHECK keeps a value
 //! that fits in `u32`, `PRAGMA data_version` moves when another connection
 //! commits, and a lazy zone's startup loads metadata without reading any RRset
 //! — so a corrupt record costs one lookup, not the whole zone. A snapshot zone
@@ -28,9 +28,19 @@ use common::*;
 async fn the_service_connection_is_read_only() {
     let db = TempDb::new().await;
     let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    // The source's own answer first: `PRAGMA query_only` is the guard every
+    // pooled and dedicated connection carries, and this is where a dropped
+    // pragma or setup shows up.
+    assert!(
+        source
+            .session_read_only()
+            .await
+            .expect("session read-only probe"),
+        "the source reports a pooled or dedicated session as writable"
+    );
     // The options the pool hands out are the contract: a second connection built
     // from them is the same shape every runtime read runs on.
-    let options = source.options().clone();
+    let options = source.sqlite_options().expect("sqlite source").clone();
     let mut conn = SqliteConnection::connect_with(&options)
         .await
         .expect("connect");
@@ -249,9 +259,10 @@ async fn data_version_moves_under_wal() {
     assert_eq!(mode.to_ascii_lowercase(), "wal");
 
     let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
-    let mut reader = SqliteConnection::connect_with(source.options())
-        .await
-        .expect("read-only reader");
+    let mut reader =
+        SqliteConnection::connect_with(source.sqlite_options().expect("sqlite source"))
+            .await
+            .expect("read-only reader");
     let before: i64 = sqlx::query_scalar("PRAGMA data_version")
         .fetch_one(&mut reader)
         .await

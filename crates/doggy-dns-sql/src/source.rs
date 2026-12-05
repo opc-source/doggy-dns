@@ -1,19 +1,19 @@
-//! Read-only SQLite zone source.
+//! Read-only SQL zone source.
 //!
 //! Every read runs on a read-only connection; the zone row, its cuts and the
 //! answer come from one read transaction, so the serial returned with an answer
 //! is the snapshot that answer was derived from.
 
+use crate::backend::{Backend, SqlBackend};
 use crate::query::answer;
 use crate::store::SqlStore;
-use crate::zone::{ZoneRow, load_cuts, load_zone, zone_has_dnssec};
+use crate::zone::Reads;
 use crate::{LoadMode, LookupResult, ZoneMetadata, ZoneSource};
 use anyhow::Result;
 use async_trait::async_trait;
 use hickory_proto::rr::{LowerName, RecordType};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Acquire, SqliteConnection, SqlitePool};
-use std::str::FromStr;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ColumnIndex, Connection, Decode, Encode, Executor, IntoArguments, Pool, Type};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,13 +22,6 @@ pub use crate::error::{
 };
 pub use crate::query::SqlSourceConfig;
 pub use crate::snapshot::ZoneSnapshot;
-use crate::snapshot::build_snapshot;
-
-pub struct SqlZoneSource {
-    pool: SqlitePool,
-    options: SqliteConnectOptions,
-    config: SqlSourceConfig,
-}
 
 /// What startup read for one configured zone, selected by its `load_mode`.
 pub(crate) enum LoadedZone {
@@ -36,13 +29,45 @@ pub(crate) enum LoadedZone {
     Snapshot(Box<ZoneSnapshot>),
 }
 
-impl SqlZoneSource {
-    pub fn connect(url: &str, max_connections: u32, config: SqlSourceConfig) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(url)?.read_only(true);
+/// One backend's read side: the pool, the connect options and the limits every
+/// read shares.
+///
+/// The `where` block on the impl states the sqlx bounds `SqlBackend` does not
+/// imply — `&mut` of the backend's connection is an executor, its argument
+/// buffer is bindable, and the values bound and decoded here are encodable,
+/// decodable and indexable on that backend (see `zone.rs`). One block for every
+/// read below, because each method needs a slice of it.
+pub(crate) struct GenericSource<DB: SqlBackend> {
+    pool: Pool<DB>,
+    options: <DB::Connection as Connection>::Options,
+    config: SqlSourceConfig,
+}
+
+impl<DB> GenericSource<DB>
+where
+    DB: SqlBackend,
+    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    for<'a> &'a str: Encode<'a, DB>,
+    for<'a> &'a str: ColumnIndex<DB::Row>,
+    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
+    for<'a> String: Decode<'a, DB>,
+    for<'a> Vec<u8>: Decode<'a, DB>,
+    i64: Type<DB>,
+    String: Type<DB>,
+    Vec<u8>: Type<DB>,
+    str: Type<DB>,
+{
+    pub(crate) fn connect(
+        url: &str,
+        max_connections: u32,
+        config: SqlSourceConfig,
+    ) -> Result<Self> {
+        let options = DB::connect_options(url)?;
         // Lazy pool: a temporarily unreachable database must not abort startup;
         // the first metadata/lookup call reports the error and the refresh task
         // installs the zones once the database returns.
-        let pool = SqlitePoolOptions::new()
+        let pool = DB::pool_options()
             .max_connections(max_connections)
             .connect_lazy_with(options.clone());
         Ok(Self {
@@ -52,21 +77,34 @@ impl SqlZoneSource {
         })
     }
 
-    pub fn options(&self) -> &SqliteConnectOptions {
+    pub(crate) fn options(&self) -> &<DB::Connection as Connection>::Options {
         &self.options
     }
 
-    pub async fn metadata_on(
+    /// Whether the sessions this source hands out are read-only, measured on a
+    /// pooled connection and on a dedicated one opened through the same path
+    /// the poller uses. The connect options and the pool's `after_connect` are
+    /// the request; this is what the server reports back, so a pool setup step
+    /// that never ran — or a dedicated connection that skipped the setup —
+    /// shows up here.
+    pub(crate) async fn session_read_only(&self) -> Result<bool> {
+        let mut pooled = self.pool.acquire().await?;
+        if !DB::session_read_only(&mut pooled).await? {
+            return Ok(false);
+        }
+        drop(pooled);
+        let mut dedicated = DB::connect_dedicated(&self.options).await?;
+        DB::session_read_only(&mut dedicated).await
+    }
+
+    pub(crate) async fn metadata_on(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut DB::Connection,
         origin: &LowerName,
     ) -> Result<Option<ZoneMetadata>> {
         // The zone row supplies the SOA, the serial and the zone's mode
         // (`authoritative`); the cuts come with it from the same snapshot.
-        let Some(zone) = load_zone(conn, origin).await? else {
-            return Ok(None);
-        };
-        Ok(Some(metadata_for_zone(conn, origin, zone).await?))
+        Reads::new(conn).metadata(origin).await
     }
 
     /// Load one configured zone for startup in a single transaction. The row's
@@ -80,10 +118,13 @@ impl SqlZoneSource {
     ) -> Result<Option<LoadedZone>> {
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
-        let zone = match tokio::time::timeout(metadata_timeout, load_zone(&mut tx, origin)).await {
-            Ok(zone) => zone?,
-            Err(_) => anyhow::bail!("zone row read timed out"),
-        };
+        let zone =
+            match tokio::time::timeout(metadata_timeout, Reads::new(&mut *tx).load_zone(origin))
+                .await
+            {
+                Ok(zone) => zone?,
+                Err(_) => anyhow::bail!("zone row read timed out"),
+            };
         let Some(zone) = zone else {
             return Ok(None);
         };
@@ -91,16 +132,17 @@ impl SqlZoneSource {
             LoadMode::Lazy => {
                 let metadata = tokio::time::timeout(
                     metadata_timeout,
-                    metadata_for_zone(&mut tx, origin, zone),
+                    Reads::new(&mut *tx).metadata_for(origin, zone),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("zone metadata read timed out"))??;
                 LoadedZone::Lazy(Box::new(metadata))
             }
             LoadMode::Snapshot => {
-                let snapshot = tokio::time::timeout(build_timeout, build_snapshot(&mut tx, zone))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
+                let snapshot =
+                    tokio::time::timeout(build_timeout, Reads::new(&mut *tx).build_snapshot(zone))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
                 LoadedZone::Snapshot(Box::new(snapshot))
             }
         };
@@ -111,7 +153,7 @@ impl SqlZoneSource {
     /// One zone's metadata in its own read transaction. A test helper: startup
     /// and refresh read through [`Self::load`] and [`Self::metadata_on`]
     /// instead: a snapshot zone needs its row and data from one transaction.
-    pub async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
+    pub(crate) async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
         let mut conn = self.pool.acquire().await?;
         // The zone row and its cuts must come from one snapshot: a cut list read
         // after a concurrent commit could disagree with the SOA beside it.
@@ -124,7 +166,7 @@ impl SqlZoneSource {
     /// Load one whole zone in its own read transaction. A test helper: startup
     /// builds a configured zone through [`Self::load`], which reads the row and
     /// the data it selects in one transaction.
-    pub async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
+    pub(crate) async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
         let snapshot = self.snapshot_on(&mut tx, origin).await?;
@@ -134,41 +176,145 @@ impl SqlZoneSource {
 
     /// The same load on a caller's transaction, so a refresh round sees one
     /// database snapshot across its zones.
-    pub async fn snapshot_on(
+    pub(crate) async fn snapshot_on(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut DB::Connection,
         origin: &LowerName,
     ) -> Result<Option<ZoneSnapshot>> {
-        let Some(zone) = load_zone(conn, origin).await? else {
+        let mut reads = Reads::new(conn);
+        let Some(zone) = reads.load_zone(origin).await? else {
             return Ok(None);
         };
-        Ok(Some(build_snapshot(conn, zone).await?))
+        Ok(Some(reads.build_snapshot(zone).await?))
     }
 }
 
-async fn metadata_for_zone(
-    conn: &mut SqliteConnection,
-    origin: &LowerName,
-    zone: ZoneRow,
-) -> Result<ZoneMetadata> {
-    // Spec §8.4: this phase serves unsigned zones only. A zone carrying any
-    // DNSSEC RRset is refused at load, in the same transaction that read the
-    // zone, so startup (build) fails for it and the refresh logs and skips it,
-    // rather than serving a zone whose signatures this source cannot interpret.
-    if zone_has_dnssec(conn, zone.id).await? {
-        return Err(anyhow::Error::new(SignedZoneError {
-            origin: origin.clone(),
-        }));
+#[async_trait]
+impl<DB> ZoneSource for GenericSource<DB>
+where
+    DB: SqlBackend,
+    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
+    for<'a> &'a str: Encode<'a, DB>,
+    for<'a> &'a str: ColumnIndex<DB::Row>,
+    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
+    for<'a> String: Decode<'a, DB>,
+    for<'a> Vec<u8>: Decode<'a, DB>,
+    i64: Type<DB>,
+    String: Type<DB>,
+    Vec<u8>: Type<DB>,
+    str: Type<DB>,
+{
+    async fn lookup(
+        &self,
+        origin: &LowerName,
+        name: &LowerName,
+        record_type: RecordType,
+    ) -> Result<LookupResult> {
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin().await?;
+        let Some(zone) = Reads::new(&mut *tx).load_zone(origin).await? else {
+            anyhow::bail!("zone {origin} not found");
+        };
+        let serial = zone.serial;
+        let response = {
+            let mut store = SqlStore::new(&mut *tx, zone.id, &zone.origin_lower);
+            answer(&self.config, &zone, &mut store, name, record_type).await?
+        };
+        tx.commit().await?;
+        Ok(LookupResult { serial, response })
     }
-    let cuts = load_cuts(conn, zone.id, origin).await?;
-    Ok(ZoneMetadata::new(
-        zone.origin,
-        zone.soa_ttl,
-        zone.soa,
-        Arc::new(cuts),
-        zone.authoritative,
-        zone.load_mode,
-    ))
+}
+
+/// One configured SQL source, opaque over the backend it reads from. The
+/// backend is chosen from the URL once, at [`SqlZoneSource::connect`]; every
+/// caller above this type sees the same `ZoneSource` contract.
+pub struct SqlZoneSource {
+    pub(crate) inner: SourceInner,
+}
+
+pub(crate) enum SourceInner {
+    Sqlite(Arc<GenericSource<sqlx::Sqlite>>),
+    Postgres(Arc<GenericSource<sqlx::Postgres>>),
+    MySql(Arc<GenericSource<sqlx::MySql>>),
+}
+
+/// Run one expression against whichever backend's source this value owns.
+///
+/// A plain `match` cannot return the reference: the variants are
+/// `GenericSource<DB>` of different `DB`. Expanding the body inside each arm
+/// keeps the call site backend-neutral while every arm type-checks against its
+/// own backend.
+macro_rules! on_source {
+    ($self:expr, $inner:ident => $body:expr) => {
+        match &$self.inner {
+            SourceInner::Sqlite($inner) => $body,
+            SourceInner::Postgres($inner) => $body,
+            SourceInner::MySql($inner) => $body,
+        }
+    };
+}
+
+/// Build the backend-typed [`GenericSource`] for one arm of
+/// [`SqlZoneSource::connect`]. The enum variant and the sqlx driver are named
+/// together in the same expansion, so the source and its backend cannot drift.
+macro_rules! connect_inner {
+    ($url:expr, $max_connections:expr, $config:expr, $backend:ident, $driver:ty) => {
+        Ok(SqlZoneSource {
+            inner: SourceInner::$backend(Arc::new(GenericSource::<$driver>::connect(
+                $url,
+                $max_connections,
+                $config,
+            )?)),
+        })
+    };
+}
+
+impl SqlZoneSource {
+    pub fn connect(url: &str, max_connections: u32, config: SqlSourceConfig) -> Result<Self> {
+        match Backend::from_url(url)? {
+            Backend::Sqlite => connect_inner!(url, max_connections, config, Sqlite, sqlx::Sqlite),
+            Backend::Postgres => {
+                connect_inner!(url, max_connections, config, Postgres, sqlx::Postgres)
+            }
+            Backend::MySql => connect_inner!(url, max_connections, config, MySql, sqlx::MySql),
+        }
+    }
+
+    pub fn backend(&self) -> Backend {
+        match &self.inner {
+            SourceInner::Sqlite(_) => Backend::Sqlite,
+            SourceInner::Postgres(_) => Backend::Postgres,
+            SourceInner::MySql(_) => Backend::MySql,
+        }
+    }
+
+    pub async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
+        on_source!(self, inner => inner.metadata(origin).await)
+    }
+
+    pub async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
+        on_source!(self, inner => inner.snapshot(origin).await)
+    }
+
+    /// The SQLite connect options, for the SQLite-only contract tests. Another
+    /// backend's options are a different type, so this reports `None` for it.
+    #[doc(hidden)]
+    pub fn sqlite_options(&self) -> Option<&SqliteConnectOptions> {
+        match &self.inner {
+            SourceInner::Sqlite(inner) => Some(inner.options()),
+            _ => None,
+        }
+    }
+
+    /// Whether the sessions this source hands out are read-only, measured on a
+    /// pooled connection and on a dedicated one opened through the same path
+    /// the poller uses. Every backend asks its own server; SQLite reports the
+    /// interpreter-level `query_only` guard, PostgreSQL the session's
+    /// `transaction_read_only` default and MySQL its per-session setting.
+    pub async fn session_read_only(&self) -> Result<bool> {
+        on_source!(self, inner => inner.session_read_only().await)
+    }
 }
 
 #[async_trait]
@@ -179,17 +325,12 @@ impl ZoneSource for SqlZoneSource {
         name: &LowerName,
         record_type: RecordType,
     ) -> Result<LookupResult> {
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
-        let Some(zone) = load_zone(&mut tx, origin).await? else {
-            anyhow::bail!("zone {origin} not found");
-        };
-        let serial = zone.serial;
-        let response = {
-            let mut store = SqlStore::new(&mut tx, zone.id, &zone.origin);
-            answer(&self.config, &zone, &mut store, name, record_type).await?
-        };
-        tx.commit().await?;
-        Ok(LookupResult { serial, response })
+        on_source!(self, inner => ZoneSource::lookup(
+            inner.as_ref(),
+            origin,
+            name,
+            record_type
+        )
+        .await)
     }
 }

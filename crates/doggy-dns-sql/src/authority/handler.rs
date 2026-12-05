@@ -92,6 +92,35 @@ impl ZoneHandler {
     }
 }
 
+/// How one zone's outcome enters the chain, from that zone's mode.
+///
+/// An authoritative zone owns its names: an `Ok` or an `Err` is final. An
+/// overlay is not the zone owner: a positive or a referral still wins over later
+/// plugins, while a negative is left to them. That holds for a negative served
+/// from the overlay's own cache too — the entry is a fall-through marker, not an
+/// answer. A backend failure is provisional in overlay mode, so a later resolver
+/// can answer; if none does, the chain still answers SERVFAIL from this
+/// fallback. The source never emits `External`, so that arm is unreachable.
+pub(crate) fn classify(
+    authoritative: bool,
+    outcome: Result<AuthorityResponse, LookupError>,
+) -> LookupControlFlow<AuthorityResponse, LookupError> {
+    match outcome {
+        Ok(response) if authoritative => LookupControlFlow::Break(Ok(response)),
+        Ok(AuthorityResponse::Answer {
+            answers,
+            additionals,
+        }) => LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
+            answers,
+            additionals,
+        })),
+        Ok(response @ AuthorityResponse::Referral { .. }) => LookupControlFlow::Break(Ok(response)),
+        Ok(_) => LookupControlFlow::Skip,
+        Err(error) if authoritative => LookupControlFlow::Break(Err(error)),
+        Err(error) => LookupControlFlow::Continue(Err(error)),
+    }
+}
+
 impl CachePurge for ZoneHandler {
     fn clear_all(&self) {
         match self {

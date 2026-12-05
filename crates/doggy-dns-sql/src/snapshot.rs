@@ -1,31 +1,26 @@
 //! In-memory snapshot authority for one SQL zone.
 //!
-//! The query path only touches the published [`ZoneSnapshot`]; SQLite is read by
-//! the plugin-level refresh task when the zone is built or its serial moves.
-//! `flush_cache` cannot purge immutable zone data, so it is a no-op here.
+//! The query path only touches the published [`ZoneSnapshot`]; the database is
+//! read by the plugin-level refresh task when the zone is built or its serial
+//! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
 
-use crate::error::{SignedZoneError, invalid_zone};
-use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
+use crate::authority::classify;
 use crate::query::{SqlSourceConfig, ZoneStore, answer, nearest_cut, route_cut};
-use crate::rdata;
-use crate::zone::{ZoneRow, zone_has_dnssec};
+use crate::zone::ZoneRow;
 use crate::{LoadMode, SnapshotZoneStats};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
-use futures_util::TryStreamExt;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
-use sqlx::{Row, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
-use tracing::warn;
 
 /// One zone loaded into memory. The query path only reads this structure; it
 /// holds no connection and no source, so a database outage cannot reach it.
@@ -97,10 +92,10 @@ impl ZoneStore for SnapshotStore<'_> {
 
     async fn has_dnssec(&mut self) -> Result<bool> {
         // A snapshot is refused when it is built if any DNSSEC RRset exists, so
-        // a loaded one never holds signatures to fail closed on. The window is
-        // one poll interval: a signature committed after the build is caught by
-        // the next refresh round, and until then a snapshot answers DNSSEC/ANY
-        // unsigned where a lazy cache miss would SERVFAIL.
+        // a loaded one never holds signatures to fail closed on. A signature
+        // committed after the build stays invisible, because only a serial bump
+        // rebuilds the zone — and that rebuild then refuses the signed zone
+        // instead of serving it.
         Ok(false)
     }
 }
@@ -143,6 +138,43 @@ impl ZoneSnapshot {
         self.bytes
     }
 
+    /// Assemble a snapshot from what [`crate::zone::Reads::build_snapshot`]
+    /// read: the zone row, its cut and name sets, and every RRset collected by
+    /// owner with its type, TTL and records.
+    pub(crate) fn assemble(
+        zone: ZoneRow,
+        cuts: HashSet<LowerName>,
+        names: HashSet<LowerName>,
+        rrsets: HashMap<LowerName, Vec<(RecordType, u32, Vec<Record>)>>,
+        records: usize,
+        bytes: usize,
+    ) -> Self {
+        let rrsets = rrsets
+            .into_iter()
+            .map(|(name, mut rrsets)| {
+                // Keep ANY and wildcard-ANY order in step with the lazy source,
+                // which reads types in ascending order.
+                rrsets.sort_by_key(|(record_type, _, _)| u16::from(*record_type));
+                let rrsets = rrsets
+                    .into_iter()
+                    .map(|(record_type, _, records)| SnapshotRrset {
+                        record_type,
+                        records: records.into(),
+                    })
+                    .collect();
+                (name, rrsets)
+            })
+            .collect();
+        Self {
+            zone,
+            cuts,
+            names,
+            rrsets,
+            records,
+            bytes,
+        }
+    }
+
     pub async fn answer(
         &self,
         config: &SqlSourceConfig,
@@ -162,136 +194,6 @@ impl ZoneSnapshot {
         }
         answer(config, &self.zone, &mut store, name, record_type).await
     }
-}
-
-pub(crate) async fn build_snapshot(
-    conn: &mut SqliteConnection,
-    zone: ZoneRow,
-) -> Result<ZoneSnapshot> {
-    let origin = zone.origin_lower.clone();
-    // The same refusal as a lazy load: a signed zone cannot be represented as
-    // an in-memory zone this phase serves.
-    if zone_has_dnssec(conn, zone.id).await? {
-        return Err(anyhow::Error::new(SignedZoneError {
-            origin: origin.clone(),
-        }));
-    }
-    let mut bytes = 0usize;
-    let (names, cuts) = load_snapshot_names(conn, zone.id, &origin, &mut bytes).await?;
-
-    let mut rrsets: HashMap<LowerName, Vec<(RecordType, u32, Vec<Record>)>> = HashMap::new();
-    let mut skipped_soa = HashSet::new();
-    let mut record_count = 0usize;
-    let mut rows = sqlx::query(
-        "SELECT r.id, r.name, r.record_type, r.ttl, c.rdata \
-         FROM rrsets r JOIN records c ON c.rrset_id = r.id \
-         WHERE r.zone_id = ?1 ORDER BY r.id, c.ordinal",
-    )
-    .bind(zone.id)
-    .fetch(&mut *conn);
-    while let Some(row) = rows.try_next().await? {
-        let rrset_id: i64 = row.try_get("id")?;
-        let stored: String = row.try_get("name")?;
-        let name = snapshot_name(&origin, &stored, "rrset name")?;
-        let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
-            .context("rrset type out of range")?;
-        let record_type = RecordType::from(code);
-        if record_type == RecordType::SOA {
-            if skipped_soa.insert(rrset_id) {
-                warn!(
-                    zone = %origin,
-                    name = %name,
-                    "ignoring a stored SOA rrset; the zones row is the source"
-                );
-            }
-            continue;
-        }
-        let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
-            .map_err(|_| invalid_zone(&origin, "rrset ttl"))?;
-        let blob: Vec<u8> = row.try_get("rdata")?;
-        bytes = bytes.saturating_add(stored.len() + blob.len() + 64);
-        let data =
-            rdata::decode(record_type, &blob).map_err(|_| invalid_zone(&origin, "record rdata"))?;
-        let entry = rrsets.entry(name.clone()).or_default();
-        // These caps match the lazy source's; only the blast radius differs: a
-        // name over them makes the whole snapshot unbuildable, while the lazy
-        // path fails that one name.
-        if let Some((_, _, records)) = entry
-            .iter_mut()
-            .find(|(stored_type, _, _)| *stored_type == record_type)
-        {
-            if records.len() >= MAX_RECORDS_PER_RRSET {
-                return Err(invalid_zone(&origin, "records per rrset"));
-            }
-            records.push(Record::from_rdata(Name::from(name.clone()), ttl, data));
-        } else {
-            if entry.len() >= MAX_RRSETS_PER_NAME {
-                return Err(invalid_zone(&origin, "rrsets per name"));
-            }
-            entry.push((
-                record_type,
-                ttl,
-                vec![Record::from_rdata(Name::from(name), ttl, data)],
-            ));
-        }
-        record_count += 1;
-    }
-    let rrsets = rrsets
-        .into_iter()
-        .map(|(name, mut rrsets)| {
-            // Keep ANY and wildcard-ANY order in step with the lazy source,
-            // which reads types in ascending order.
-            rrsets.sort_by_key(|(record_type, _, _)| u16::from(*record_type));
-            let rrsets = rrsets
-                .into_iter()
-                .map(|(record_type, _, records)| SnapshotRrset {
-                    record_type,
-                    records: records.into(),
-                })
-                .collect();
-            (name, rrsets)
-        })
-        .collect();
-    Ok(ZoneSnapshot {
-        zone,
-        cuts,
-        names,
-        rrsets,
-        records: record_count,
-        bytes,
-    })
-}
-
-async fn load_snapshot_names(
-    conn: &mut SqliteConnection,
-    zone_id: i64,
-    origin: &LowerName,
-    bytes: &mut usize,
-) -> Result<(HashSet<LowerName>, HashSet<LowerName>)> {
-    let mut rows = sqlx::query("SELECT name, is_cut FROM names WHERE zone_id = ?1")
-        .bind(zone_id)
-        .fetch(&mut *conn);
-    let mut names = HashSet::new();
-    let mut cuts = HashSet::new();
-    while let Some(row) = rows.try_next().await? {
-        let stored: String = row.try_get("name")?;
-        let name = snapshot_name(origin, &stored, "name")?;
-        *bytes = bytes.saturating_add(stored.len() + 48);
-        if row.try_get::<i64, _>("is_cut")? != 0 {
-            cuts.insert(name.clone());
-        }
-        names.insert(name);
-    }
-    Ok((names, cuts))
-}
-
-fn snapshot_name(origin: &LowerName, stored: &str, field: &'static str) -> Result<LowerName> {
-    let name = Name::from_ascii(stored).map_err(|_| invalid_zone(origin, field))?;
-    let lower = LowerName::from(name);
-    if stored != lower.to_string() {
-        return Err(invalid_zone(origin, field));
-    }
-    Ok(lower)
 }
 
 pub struct SnapshotZoneHandler {
@@ -405,34 +307,16 @@ impl AuthorityHandler for SnapshotZoneHandler {
         let snapshot = self.current();
         let authoritative = snapshot.authoritative();
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        match snapshot.answer(&self.config, name, record_type).await {
-            Ok(response) if authoritative => LookupControlFlow::Break(Ok(response)),
-            // The same overlay rule as the lazy handler: a known name breaks,
-            // a negative falls through to a later resolver.
-            Ok(AuthorityResponse::Answer {
-                answers,
-                additionals,
-            }) => LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
-                answers,
-                additionals,
-            })),
-            Ok(response @ AuthorityResponse::Referral { .. }) => {
-                LookupControlFlow::Break(Ok(response))
-            }
-            Ok(_) => LookupControlFlow::Skip,
-            Err(_) => {
+        let outcome = snapshot
+            .answer(&self.config, name, record_type)
+            .await
+            .map_err(|_| {
                 self.lookup_failures.fetch_add(1, Ordering::Relaxed);
                 // The explicit caps and CNAME loop guard are the only failures
-                // left after a snapshot is built; an authoritative zone owns the
-                // SERVFAIL, an overlay leaves it provisional for a later resolver.
-                let error = LookupError::ResponseCode(ResponseCode::ServFail);
-                if authoritative {
-                    LookupControlFlow::Break(Err(error))
-                } else {
-                    LookupControlFlow::Continue(Err(error))
-                }
-            }
-        }
+                // left after a snapshot is built.
+                LookupError::ResponseCode(ResponseCode::ServFail)
+            });
+        classify(authoritative, outcome)
     }
 
     fn is_authoritative(&self) -> bool {

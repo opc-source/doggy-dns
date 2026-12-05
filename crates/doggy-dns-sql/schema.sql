@@ -42,7 +42,7 @@ CREATE INDEX names_cuts
 -- The primary key leads with `zone_id`, so it cannot serve `name = ?` alone.
 -- This index is for operator/management queries that filter by name alone (no
 -- shipped runtime statement needs it: each also binds `zone_id`), and it keeps
--- the schema consistent with future PostgreSQL/MySQL backends.
+-- the schema consistent with the PostgreSQL and MySQL backends.
 CREATE INDEX names_name
     ON names(name);
 
@@ -63,7 +63,7 @@ CREATE INDEX rrsets_type_check
 
 -- The UNIQUE index leads with `zone_id`, so it cannot serve `name = ?` alone.
 -- Same purpose as `names_name`: operator/management queries that filter by name
--- alone, and consistency with future PostgreSQL/MySQL backends.
+-- alone, and consistency with the PostgreSQL and MySQL backends.
 CREATE INDEX rrsets_name
     ON rrsets(name);
 

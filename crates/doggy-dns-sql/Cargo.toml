@@ -16,8 +16,14 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 lru = { workspace = true }
 # Runtime query API only: no macros, so the crate needs no compile-time
-# database connection or macro expansion.
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+# database connection or macro expansion. No TLS feature: a PostgreSQL or MySQL
+# connection is opened with TLS disabled (see `backend.rs`).
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "postgres",
+    "mysql",
+] }
 # The lazy handler needs a runtime (spawn), timers and sync primitives. The
 # workspace tokio enables `full`; this crate deliberately asks only for what it
 # uses so a downstream consumer of the SQL source does not inherit net/fs/proc.

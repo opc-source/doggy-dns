@@ -1,0 +1,446 @@
+//! The cases both backend suites share, as macros the two test files expand:
+//! `contract_tests!` covers the schema and answer contract, `lifecycle_tests!`
+//! covers what a writer's change does to a running authority. The helpers
+//! every case calls live here too, so each expands once per test binary
+//! instead of once per backend module. Every SQL suite compiles this module,
+//! and each uses only one or none of the macros, so the definitions and their
+//! re-exports carry the unused allowances the crate root gives the rest of the
+//! shared helpers.
+//!
+//! The macros resolve helper and import names at the expansion site, not here,
+//! so each test file must import what its cases use (`BackendDb`, `lower`,
+//! `ZoneSource`, `RData`/`A`, `Ipv4Addr`, …).
+
+use crate::common::lower;
+use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_sql::authority::SqlAuthority;
+use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
+use hickory_proto::rr::RecordType;
+use std::net::Ipv4Addr;
+
+/// One backend for the case, or the same skip line and an early return when
+/// the backend's URL is unset. On CI an unset URL fails instead: a skipped
+/// case is reported as `ok`, so a run that lost its URL would otherwise look
+/// like a pass without opening a database.
+#[allow(unused_macros)]
+macro_rules! backend_db {
+    ($ctor:ident) => {
+        match BackendDb::$ctor().await {
+            Some(db) => db,
+            None => {
+                let ci = std::env::var("CI")
+                    .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+                assert!(
+                    !ci,
+                    "the {} backend URL is unset on CI; the case would silently skip",
+                    stringify!($ctor)
+                );
+                eprintln!("skipping {}: backend URL is unset", stringify!($ctor));
+                return;
+            }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use backend_db;
+
+/// The plugin handler over one zone of the test backend, built the way the
+/// binary builds it: metadata read at startup, plugin-level default
+/// authoritative.
+pub async fn build_authority(url: &str) -> std::sync::Arc<SqlAuthority> {
+    use doggy_dns_sql::SourceHealth;
+    use doggy_dns_sql::lazy::LazyZoneConfig;
+    use std::sync::Arc;
+
+    Arc::new(
+        SqlAuthority::build(
+            Arc::new(SqlZoneSource::connect(url, 2, SqlSourceConfig::default()).expect("source")),
+            vec![lower("example.com.")],
+            LazyZoneConfig::default(),
+            Arc::new(SourceHealth::default()),
+            true,
+        )
+        .await
+        .expect("build authority"),
+    )
+}
+
+/// The first `A` record in a positive answer, if the authority broke with one;
+/// `None` for anything else (skip, continue or an error).
+pub async fn answer_ip(authority: &SqlAuthority, name: &str) -> Option<Ipv4Addr> {
+    use hickory_proto::rr::RData;
+    use hickory_server::zone_handler::{LookupControlFlow, LookupOptions};
+
+    match authority
+        .lookup(&lower(name), RecordType::A, None, LookupOptions::default())
+        .await
+    {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
+            answers.iter().find_map(|record| match &record.data {
+                RData::A(a) => Some(a.0),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[allow(unused_macros)]
+macro_rules! contract_tests {
+    ($module:ident, $ctor:ident) => {
+        mod $module {
+            use super::*;
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn schema_rejects_non_canonical_names() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let error = conn
+                    .execute(
+                        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, \
+                         soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl) \
+                         VALUES ('Example.com.', 'ns1.example.com.', 'admin.example.com.', \
+                         1, 3600, 600, 86400, 60, 60)",
+                    )
+                    .await
+                    .expect_err("mixed-case name must be rejected");
+                db.assert_check_violation(&error, "zones_name_check");
+            }
+
+            /// One past the serial bound must be refused by the named check, not
+            /// by the decoder: a stored 2^32 would fail every read of that zone.
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn the_serial_above_the_bound_is_rejected() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let error = conn
+                    .execute(
+                        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, \
+                         soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl) \
+                         VALUES ('example.com.', 'ns1.example.com.', 'admin.example.com.', \
+                         4294967296, 3600, 600, 86400, 60, 60)",
+                    )
+                    .await
+                    .expect_err("a serial above 2^32 - 1 must be rejected");
+                db.assert_check_violation(&error, "zones_soa_serial_check");
+            }
+
+            /// The read-only claim is measured on the sessions the source hands
+            /// out, not on the options that ask for it: the pooled one and a
+            /// dedicated connection opened through `connect_dedicated`. On MySQL
+            /// this is what fails if the pool's `after_connect` or
+            /// `connect_dedicated` stops applying the setup.
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn the_source_session_is_read_only() {
+                let db = backend_db!($ctor);
+                let source = SqlZoneSource::connect(db.url(), 2, SqlSourceConfig::default())
+                    .expect("connect");
+                assert!(
+                    source
+                        .session_read_only()
+                        .await
+                        .expect("session read-only probe"),
+                    "a pooled or dedicated session is not read-only"
+                );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn a_zone_serves_an_exact_answer() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.seed_a_zone(
+                    &mut conn,
+                    "example.com.",
+                    "www.example.com.",
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )
+                .await;
+                drop(conn);
+
+                let source = SqlZoneSource::connect(db.url(), 2, SqlSourceConfig::default())
+                    .expect("connect");
+                let result = source
+                    .lookup(
+                        &lower("example.com."),
+                        &lower("www.example.com."),
+                        RecordType::A,
+                    )
+                    .await
+                    .expect("lookup");
+                assert_eq!(result.serial, 1);
+                match result.response {
+                    AuthorityResponse::Answer { answers, .. } => {
+                        assert_eq!(answers.len(), 1);
+                        let answer = &answers[0];
+                        assert_eq!(answer.name, lower("www.example.com.").into());
+                        assert_eq!(answer.ttl, 60);
+                        assert_eq!(answer.data, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
+                    }
+                    other => panic!("expected an answer, got {other:?}"),
+                }
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn schema_keeps_accented_names_distinct() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let umlaut = db.insert_zone(&mut conn, "münchen.example.", 1).await;
+                let plain = db.insert_zone(&mut conn, "munchen.example.", 2).await;
+                assert_ne!(
+                    umlaut, plain,
+                    "the UNIQUE index folded münchen onto munchen"
+                );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn the_serial_upper_bound_is_accepted_and_decoded() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.insert_zone(&mut conn, "example.com.", i64::from(u32::MAX))
+                    .await;
+                drop(conn);
+
+                let source = SqlZoneSource::connect(db.url(), 2, SqlSourceConfig::default())
+                    .expect("connect");
+                let metadata = source
+                    .metadata(&lower("example.com."))
+                    .await
+                    .expect("metadata")
+                    .expect("zone");
+                assert_eq!(metadata.serial(), u32::MAX);
+            }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use contract_tests;
+
+#[allow(unused_macros)]
+macro_rules! lifecycle_tests {
+    ($module:ident, $ctor:ident) => {
+        mod $module {
+            use super::*;
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn a_snapshot_zone_rebuilds_on_a_serial_bump() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.seed_a_zone(
+                    &mut conn,
+                    "example.com.",
+                    "www.example.com.",
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )
+                .await;
+                db.set_load_mode(&mut conn, "example.com.", "snapshot")
+                    .await;
+                let authority = build_authority(db.url()).await;
+                // A lazy handler would serve this transition too, reading the
+                // record from the source on each cache miss, so pin the mode
+                // the startup build actually installed.
+                let snapshot = authority.snapshot();
+                assert_eq!(snapshot.zones.len(), 1, "the configured zone did not load");
+                assert_eq!(
+                    snapshot.zones[0].stats.mode(),
+                    LoadMode::Snapshot,
+                    "the zone is serving lazily, so nothing below tests a rebuild"
+                );
+                assert_eq!(
+                    answer_ip(&authority, "www.example.com.").await,
+                    Some(Ipv4Addr::new(192, 0, 2, 1))
+                );
+
+                db.update_a(&mut conn, "www.example.com.", Ipv4Addr::new(192, 0, 2, 2))
+                    .await;
+                db.set_serial(&mut conn, "example.com.", 2).await;
+                db.refresh_metadata(&authority, &mut conn)
+                    .await
+                    .expect("refresh metadata");
+                assert_eq!(
+                    answer_ip(&authority, "www.example.com.").await,
+                    Some(Ipv4Addr::new(192, 0, 2, 2))
+                );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn a_serial_bump_is_seen_by_the_manifest_poller() {
+                use std::time::Duration;
+                use tokio::time::Instant;
+
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.seed_a_zone(
+                    &mut conn,
+                    "example.com.",
+                    "www.example.com.",
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )
+                .await;
+                db.set_load_mode(&mut conn, "example.com.", "snapshot")
+                    .await;
+                let authority = build_authority(db.url()).await;
+                // The negative half below only holds for a snapshot zone: a
+                // lazy handler re-reads the source on every cache miss and
+                // would answer `.4` with the same unchanged serial.
+                let snapshot = authority.snapshot();
+                assert_eq!(snapshot.zones.len(), 1, "the configured zone did not load");
+                assert_eq!(
+                    snapshot.zones[0].stats.mode(),
+                    LoadMode::Snapshot,
+                    "the zone is serving lazily, so the poller is not what is pinned"
+                );
+                let _refresh_task = authority.spawn_refresh(Duration::from_millis(100));
+
+                db.update_a(&mut conn, "www.example.com.", Ipv4Addr::new(192, 0, 2, 3))
+                    .await;
+                db.set_serial(&mut conn, "example.com.", 2).await;
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if answer_ip(&authority, "www.example.com.").await
+                        == Some(Ipv4Addr::new(192, 0, 2, 3))
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "the manifest poller did not pick up the serial bump"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+
+                // The poller stores its new baseline (`probe = Some(value)`)
+                // just after the rebuilt snapshot becomes visible, so a poll
+                // landing in that window would still compare against the stale
+                // baseline and run an unconditional round. Give any such round
+                // two and a half intervals to consume it before writing the
+                // value the negative half expects to stay invisible.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+
+                // The writer contract pins the other half: a data change with an
+                // unchanged serial is not a change signal on PostgreSQL/MySQL.
+                db.update_a(&mut conn, "www.example.com.", Ipv4Addr::new(192, 0, 2, 4))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                assert_eq!(
+                    answer_ip(&authority, "www.example.com.").await,
+                    Some(Ipv4Addr::new(192, 0, 2, 3))
+                );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn an_authoritative_flip_moves_the_zone_to_overlay() {
+                use hickory_server::zone_handler::{LookupControlFlow, LookupOptions};
+
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.seed_a_zone(
+                    &mut conn,
+                    "example.com.",
+                    "www.example.com.",
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )
+                .await;
+                let authority = build_authority(db.url()).await;
+
+                // Pin the state the flip moves away from: while the zone is
+                // authoritative it owns the name and answers its own negative
+                // rather than falling through to the plugins behind it.
+                let flow = authority
+                    .lookup(
+                        &lower("missing.example.com."),
+                        RecordType::A,
+                        None,
+                        LookupOptions::default(),
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        flow,
+                        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { .. }))
+                    ),
+                    "an authoritative zone must answer its own NXDOMAIN, got {flow}"
+                );
+
+                db.set_authoritative(&mut conn, "example.com.", false).await;
+                db.set_serial(&mut conn, "example.com.", 2).await;
+                db.refresh_metadata(&authority, &mut conn)
+                    .await
+                    .expect("refresh metadata");
+
+                let flow = authority
+                    .lookup(
+                        &lower("missing.example.com."),
+                        RecordType::A,
+                        None,
+                        LookupOptions::default(),
+                    )
+                    .await;
+                assert!(
+                    matches!(flow, LookupControlFlow::Skip),
+                    "the overlay must leave the name to the plugins behind it, got {flow}"
+                );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn a_deleted_zone_answers_servfail() {
+                use hickory_proto::op::ResponseCode;
+                use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.seed_a_zone(
+                    &mut conn,
+                    "example.com.",
+                    "www.example.com.",
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )
+                .await;
+                let authority = build_authority(db.url()).await;
+
+                db.delete_zone(&mut conn, "example.com.").await;
+                db.refresh_metadata(&authority, &mut conn)
+                    .await
+                    .expect("refresh metadata");
+
+                // The handler has to be gone, not merely failing: a handler kept
+                // installed would also fail its source read and answer the same
+                // SERVFAIL, so pin the removal before the error variant.
+                assert!(
+                    authority.snapshot().zones.is_empty(),
+                    "the deleted zone's handler is still installed"
+                );
+                let flow = authority
+                    .lookup(
+                        &lower("www.example.com."),
+                        RecordType::A,
+                        None,
+                        LookupOptions::default(),
+                    )
+                    .await;
+                assert!(
+                    matches!(
+                        flow,
+                        LookupControlFlow::Break(Err(LookupError::ResponseCode(
+                            ResponseCode::ServFail
+                        )))
+                    ),
+                    "an unloaded authoritative zone must break with SERVFAIL, got {flow}"
+                );
+            }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use lifecycle_tests;

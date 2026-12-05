@@ -1461,13 +1461,10 @@ database_url = "sqlite:///tmp/zones.db"
     }
 }
 
-/// sqlx treats any string as a SQLite filename, so another scheme's DSN would
-/// silently become a missing file and leave every zone unloaded at runtime.
-#[test]
-fn sql_database_url_must_be_sqlite_or_a_path() {
-    let config_for = |url: &str| {
-        let text = format!(
-            r#"
+/// The smallest `sql` plugin config: one zone, with `url` as its DSN.
+fn sql_plugin_config(url: &str) -> DoggyDnsConfig {
+    let text = format!(
+        r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
@@ -1476,24 +1473,123 @@ kind = "sql"
 database_url = "{url}"
 zones = ["example.com."]
 "#
-        );
-        let config: DoggyDnsConfig = toml::from_str(&text).unwrap();
-        config
-    };
+    );
+    toml::from_str(&text).expect("sql plugin config parses")
+}
 
-    for bad in ["postgres://user:pw@host/db", "sqlite://", "sqlite:"] {
+/// sqlx treats any string as a SQLite filename, so another scheme's DSN would
+/// silently become a missing file and leave every zone unloaded at runtime.
+/// The recognised schemes are `sqlite:`/`sqlite://`,
+/// `postgres://`/`postgresql://` and `mysql://`; anything else carrying `://`
+/// is rejected.
+#[test]
+fn sql_database_url_must_be_a_supported_scheme_or_a_path() {
+    for bad in [
+        "sqlite://",
+        "sqlite:",
+        "mysql://",
+        "mongodb://host/db",
+        "postgres:db",
+        "postgresql:/host/db",
+        "mysql:db",
+    ] {
         assert!(
-            validate_config(&config_for(bad)).is_err(),
+            validate_config(&sql_plugin_config(bad)).is_err(),
             "{bad} must be rejected"
         );
     }
     for good in [
         "sqlite:///tmp/zones.db",
         "sqlite:/tmp/zones.db",
-        "/var/lib/zones.db",
+        "/tmp/zones.db",
         "zones.db",
+        "postgres://user:pw@host/db",
+        "postgresql://host/db",
+        "mysql://user:pw@host/db",
     ] {
-        validate_config(&config_for(good))
+        validate_config(&sql_plugin_config(good))
+            .unwrap_or_else(|error| panic!("{good} must be accepted: {error}"));
+    }
+}
+
+/// A DSN with no database path would leave every configured zone unloaded
+/// while startup and `/readyz` still look healthy, so it is rejected at parse
+/// time. Both backends need the path segment after the authority;
+/// `postgres://user:pw@host:5432` and `...:5432/` name no database.
+#[test]
+fn sql_remote_urls_must_name_a_database() {
+    for bad in [
+        "postgres://user:pw@host:5432",
+        "postgresql://user:pw@host:5432/",
+        "mysql://user:pw@host:3306",
+        "mysql://user:pw@host:3306/",
+        "postgres://user:pw@host:5432/#x",
+        "mysql://user:pw@host:3306/#x",
+    ] {
+        let error = validate_config(&sql_plugin_config(bad)).expect_err(bad);
+        assert!(
+            error.to_string().contains("names no database"),
+            "{bad}: {error}"
+        );
+    }
+    for good in [
+        "postgres://user:pw@host:5432/db",
+        "postgres://user:pw@host:5432/db?sslmode=disable",
+        "mysql://user:pw@host:3306/db?ssl-mode=DISABLED",
+    ] {
+        validate_config(&sql_plugin_config(good))
+            .unwrap_or_else(|error| panic!("{good} must be accepted: {error}"));
+    }
+}
+
+/// No TLS backend is compiled in and the code forces TLS off, so a DSN that
+/// asks for TLS must not be accepted and silently downgraded to cleartext: the
+/// operator has to know the connection is not encrypted. The forced
+/// `ssl_mode(Disable)` also discards certificate, root and key parameters, so
+/// those ask for TLS exactly like a non-disable mode does; a percent-encoded
+/// key asks just the same, and each backend has its own "off" spelling.
+#[test]
+fn sql_remote_urls_must_not_request_tls() {
+    for bad in [
+        "postgres://user:pw@host:5432/db?sslmode=require",
+        "postgres://user:pw@host:5432/db?sslmode=verify-full",
+        "postgres://user:pw@host:5432/db?sslrootcert=/ca.pem",
+        "postgres://user:pw@host:5432/db?sslcert=/client.pem",
+        "postgres://user:pw@host:5432/db?sslkey=/client.key",
+        "postgres://user:pw@host:5432/db?sslmode=disable&sslrootcert=/ca.pem",
+        "postgres://user:pw@host:5432/db?%73slmode=require",
+        "postgres://user:pw@host:5432/db?%53SLMODE=require",
+        "postgres://user:pw@host:5432/db?sslmode=disabled",
+        "mysql://user:pw@host:3306/db?ssl-mode=REQUIRED",
+        "mysql://user:pw@host:3306/db?foo=1&SSL-MODE=VERIFY_IDENTITY",
+        "mysql://user:pw@host:3306/db?ssl-ca=/ca.pem",
+        "mysql://user:pw@host:3306/db?sslcert=/client.pem",
+        "mysql://user:pw@host:3306/db?sslkey=/client.key",
+        "mysql://user:pw@host:3306/db?ss%6cmode=REQUIRED",
+        "mysql://user:pw@host:3306/db?ssl-mode=disable",
+        // A malformed escape or a missing `=` must not hide the parameter.
+        "postgres://user:pw@host:5432/db?sslkey=%zz",
+        "postgres://user:pw@host:5432/db?sslrootcert=/ca/100%/x.pem",
+        "mysql://user:pw@host:3306/db?sslkey=%C3",
+        "postgres://user:pw@host:5432/db?sslkey",
+    ] {
+        let error = validate_config(&sql_plugin_config(bad)).expect_err(bad);
+        assert!(error.to_string().contains("requests TLS"), "{bad}: {error}");
+    }
+    for good in [
+        "postgres://user:pw@host:5432/db?sslmode=disable",
+        "postgres://user:pw@host:5432/db?sslmode=DISABLE",
+        "postgres://user:pw@host:5432/db?sslmode=%64isable",
+        "mysql://user:pw@host:3306/db?ssl-mode=disabled",
+        "mysql://user:pw@host:3306/db?ssl-mode=DISABLED",
+        // Only the query string carries parameters, so `ssl=` in a password
+        // is not a TLS request.
+        "postgres://user:ssl=pw@host:5432/db",
+        // A fragment is not part of the query, and `;` is part of a value.
+        "postgres://user:pw@host:5432/db?application_name=x#sslmode=require",
+        "mysql://user:pw@host:3306/db?application_name=a;sslkey=/x",
+    ] {
+        validate_config(&sql_plugin_config(good))
             .unwrap_or_else(|error| panic!("{good} must be accepted: {error}"));
     }
 }

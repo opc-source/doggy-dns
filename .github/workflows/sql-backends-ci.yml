@@ -1,0 +1,67 @@
+name: SQL backends
+
+# Live PostgreSQL/MySQL coverage. The multi-backend cases are #[ignore]d, so
+# `cargo test --workspace` in rust.yml never needs a service container.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/doggy-dns-sql/**'
+      - 'crates/doggy-dns-basic/**'
+      - 'crates/doggy-dns-plugin/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/sql-backends-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/doggy-dns-sql/**'
+      - 'crates/doggy-dns-basic/**'
+      - 'crates/doggy-dns-plugin/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/sql-backends-ci.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+  DOGGY_TEST_PG_URL: postgres://doggy:doggy@127.0.0.1:5432/doggy
+  DOGGY_TEST_MYSQL_URL: mysql://root:doggy@127.0.0.1:3306
+
+jobs:
+  backends:
+    name: PostgreSQL + MySQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: doggy
+          POSTGRES_PASSWORD: doggy
+          POSTGRES_DB: doggy
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U doggy"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: doggy
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pdoggy"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run backend suites
+        run: cargo test -p doggy-dns-sql --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture

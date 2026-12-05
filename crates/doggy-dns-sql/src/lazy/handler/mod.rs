@@ -6,6 +6,7 @@ mod resolve;
 use super::cache::{BoundedCache, CacheKey, CachedValue, min_ttl};
 use super::config::LazyZoneConfig;
 use super::flight::Flights;
+use crate::authority::classify;
 use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
@@ -374,32 +375,7 @@ impl AuthorityHandler for LazyZoneHandler {
         // `zones.authoritative` while the source was reading must classify this
         // answer under the new mode, not the one the lookup started with.
         let authoritative = self.authoritative();
-        match outcome {
-            Ok(response) if authoritative => LookupControlFlow::Break(Ok(response)),
-            // An overlay is not the zone owner: a positive or referral still
-            // wins over later plugins, while a negative is left to them. That
-            // holds for a negative served from the overlay's own cache too:
-            // the entry is a fall-through marker, not an answer. The source
-            // never emits `External`, so that arm is unreachable.
-            Ok(AuthorityResponse::Answer {
-                answers,
-                additionals,
-            }) => LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
-                answers,
-                additionals,
-            })),
-            Ok(response @ AuthorityResponse::Referral { .. }) => {
-                LookupControlFlow::Break(Ok(response))
-            }
-            Ok(_) => LookupControlFlow::Skip,
-            Err(code) if authoritative => {
-                LookupControlFlow::Break(Err(LookupError::ResponseCode(code)))
-            }
-            // A backend failure is provisional in overlay mode, so a later
-            // resolver can answer; if none does, the chain still answers
-            // SERVFAIL from this fallback.
-            Err(code) => LookupControlFlow::Continue(Err(LookupError::ResponseCode(code))),
-        }
+        classify(authoritative, outcome.map_err(LookupError::ResponseCode))
     }
 
     fn is_authoritative(&self) -> bool {

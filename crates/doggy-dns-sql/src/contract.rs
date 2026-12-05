@@ -15,6 +15,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ZoneMetadata {
     pub(crate) soa: Record,
+    /// The SOA's serial, kept beside the record so a serial read never has to
+    /// match on the record's data.
+    serial: u32,
     pub cuts: Arc<HashSet<LowerName>>,
     /// Whether the zone owns its names. An authoritative zone breaks on every
     /// answer, negative or error; an overlay only breaks on a positive or a
@@ -27,7 +30,7 @@ pub struct ZoneMetadata {
 
 impl ZoneMetadata {
     /// Build the metadata around the zone's SOA. The record is built here, so
-    /// a serial is never read off a record that is not an SOA.
+    /// the serial is read from the SOA the record is made of.
     pub fn new(
         origin: Name,
         soa_ttl: u32,
@@ -36,8 +39,10 @@ impl ZoneMetadata {
         authoritative: bool,
         load_mode: LoadMode,
     ) -> Self {
+        let serial = soa.serial;
         Self {
             soa: Record::from_rdata(origin, soa_ttl, RData::SOA(soa)),
+            serial,
             cuts,
             authoritative,
             load_mode,
@@ -46,11 +51,7 @@ impl ZoneMetadata {
 
     /// The serial the SOA record carries.
     pub fn serial(&self) -> u32 {
-        match &self.soa.data {
-            RData::SOA(soa) => soa.serial,
-            // `new` is the only way to build this and it builds an SOA.
-            _ => unreachable!("ZoneMetadata::new builds an SOA record"),
-        }
+        self.serial
     }
 }
 
