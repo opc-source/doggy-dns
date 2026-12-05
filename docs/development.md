@@ -209,10 +209,11 @@ Points worth knowing before reading a failure:
 | `crates/doggy-dns-plugin/tests/system_dns_test.rs` | 1 | Native resolver (requires network) |
 | `crates/doggy-dns-plugin/tests/wire_query_name_test.rs` | 2 | The wire-name handoff both fallback authorities use: label bytes survive, and the `&str` path's underscore rejection stays a premise |
 | `crates/doggy-dns-plugin/tests/zone_handler_test.rs` | 2 | The search handoff the three authorities share: `lookup` receives the request's name, type, forwarded options and request info; TSIG stays absent; a request without exactly one question skips |
-| `crates/doggy-dns-sql/tests/lazy_zone_test.rs` | 52 | `LazyZoneHandler` over a scripted `ZoneSource`: cache hits/eviction/byte budget, singleflight, serve-stale and backoff, serial/epoch invalidation (newer accepted, rollback refused), dropped-leader recovery, purge vs in-flight writes, cache purge, per-zone budgets, the overlay/owner mode carried by the metadata (positive, negative as a fall-through marker, shared marker, provisional failure, a mode flip) |
-| `crates/doggy-dns-sql/tests/sql_source_test.rs` | 30 | `SqlZoneSource` over a real SQLite file: exact RRsets, NODATA/NXDOMAIN, empty non-terminals, wildcards (address and CNAME), `ANY`, `CNAME` chains (zone stop, loop, 8 links vs 9, a target below a delegation), `MX`/`SRV`/`NS` in-bailiwick glue, delegation referral, negative TTL clamp, an apex with no `names` row, a DNSSEC row committed after load, metadata mode (`authoritative` default and `0`) |
-| `crates/doggy-dns-sql/tests/sql_authority_test.rs` | 24 + 1 ignored | `SqlAuthority`: suffix dispatch, missing zone aborts startup, unreachable database answers SERVFAIL and is installed later, per-zone modes from the database (mixed owner/overlay plugin, plugin-level default for unloaded zones, overlay referral), cache purge per zone, metadata refresh/epoch, `data_version` task lifetime, TTL caps, stats carry the metadata serial and mode; the ignored case drives the generated 100-zone fixture |
-| `crates/doggy-dns-sql/tests/sqlite_contract_test.rs` | 6 | The SQLite contract: the service connection is read-only, the `serial` CHECK rejects 2^32, `PRAGMA data_version` moves on another connection's commit (journal and WAL), names must be canonical, startup loads metadata without reading a corrupt RRset |
+| `crates/doggy-dns-sql/tests/lazy_zone_test.rs` | 60 | `LazyZoneHandler` over a scripted `ZoneSource`: cache hits/eviction/byte budget, singleflight, serve-stale and backoff, serial/epoch invalidation (newer accepted, rollback refused), dropped-leader recovery, purge vs in-flight writes, cache purge, per-zone budgets, the overlay/owner mode carried by the metadata (positive, negative as a fall-through marker, shared marker, provisional failure, a mode flip) |
+| `crates/doggy-dns-sql/tests/sql_source_test.rs` | 31 | `SqlZoneSource` over a real SQLite file: exact RRsets, NODATA/NXDOMAIN, empty non-terminals, wildcards (address and CNAME), `ANY`, `CNAME` chains (zone stop, loop, 8 links vs 9, a target below a delegation), `MX`/`SRV`/`NS` in-bailiwick glue, delegation referral, negative TTL clamp, an apex with no `names` row, a DNSSEC row committed after load, metadata mode (`authoritative` default and `0`) |
+| `crates/doggy-dns-sql/tests/sql_authority_test.rs` | 41 + 1 ignored | `SqlAuthority`: suffix dispatch, missing zone aborts startup, unreachable database answers SERVFAIL and is installed later, per-zone modes from the database (mixed owner/overlay plugin, plugin-level default for unloaded zones, overlay referral), cache purge per zone, metadata refresh/epoch, snapshot rebuild and failed-rebuild fallback, a failed flip keeping lazy with the new serial, an invalid metadata row and a mode switch without a serial move keeping the handler, an oversized RRset, a later DNSSEC row dropping it, `data_version` task lifetime, TTL caps, stats carry the metadata serial and mode; the ignored case drives the generated 100-zone fixture |
+| `crates/doggy-dns-sql/tests/snapshot_test.rs` | 11 | Snapshot loading: lazy/snapshot answer parity, cut routing (a referral at/below the cut, DS NODATA, the handler's `Break`), wildcard parity, a corrupt record and a signed zone refused at load, cache purges ignored, a name outside the zone skipped, the negative-TTL cap, `load_mode` read from the column |
+| `crates/doggy-dns-sql/tests/sqlite_contract_test.rs` | 10 | The SQLite contract: the service connection is read-only, the `serial` CHECK rejects 2^32, `PRAGMA data_version` moves on another connection's commit (journal and WAL), names must be canonical, startup loads metadata without reading a corrupt RRset and refuses an invalid row, a name-only lookup uses its index |
 | `crates/doggy-dns-xdp/tests/*` | 50 + 18 ignored | Userspace cache/interface/middleware/stats; the ignored suite attaches XDP (root + Linux) and includes EDNS/non-IN class bypassing the cache |
 | `crates/doggy-dns-control/tests/*` | 50 | Control plane: HTTP contract, endpoint selection, token scoping, live signals, state snapshots, redaction |
 | `tests/integration_test.rs` | 3 | End-to-end chain: Nacos hit, outside-zone fallthrough, in-zone miss stays authoritative |
@@ -256,26 +257,50 @@ duration:
 ```bash
 cargo build --release
 python3 scripts/sql_e2e_load.py --duration 30 --workers 4 --window 32
+python3 scripts/sql_e2e_load.py --duration 30 --workers 4 --load-mode snapshot \
+    --report target/sql-e2e-snapshot.json
+python3 scripts/sql_e2e_load.py --duration 30 --workers 4 --load-mode mixed \
+    --bump-serial --report target/sql-e2e-mixed.json
 ```
 
 It samples existing names plus the manifest's NXDOMAIN candidates from the
 authoritative zones (so both the positive and negative paths are hot), writes
 them to a dnsperf query file, and reports dnsperf's QPS, p50/p95/p99/p999/max
-latency, rcode counts, and the server's own per-zone deltas from `/readyz`
-(`hits`/`misses`/`staleHits`/`failures`/`rejectedInflight`). `--workers` sets
-the dnsperf clients and threads (`-c`/`-T`); `--window` is passed to `-q`
-(maximum outstanding requests). Overlay zones are not sampled: dnsperf reports aggregate
-RCODE counts, so a `REFUSED` cannot be attributed to its name. The generated
-config raises `cache_size`/`max_inflight_lookups`/`max_cache_bytes` for the
-100-zone fixture; override them with the matching flags.
+latency, rcode counts, and the server's own per-zone deltas from `/readyz` (the
+nested `lazy`/`snapshot` blocks). `--workers` sets the dnsperf clients and
+threads (`-c`/`-T`); `--window` is passed to `-q` (maximum outstanding
+requests). Overlay zones are not sampled: dnsperf reports aggregate RCODE
+counts, so a `REFUSED` cannot be attributed to its name. The generated config
+raises `cache_size`/`max_inflight_lookups`/`max_cache_bytes` for the 100-zone
+fixture; override them with the matching flags.
+
+`--startup-timeout` bounds the wait for `/healthz` (default 300 s; snapshot
+start-up builds every zone before the server answers).
+`--load-mode` rewrites `zones.load_mode` in a copy of the fixture (`mixed`
+shuffles each authoritative/overlay group with `--seed`, then alternates, so
+both modes carry a representative share). `--bump-serial` moves every serial
+after the warm-up so the measured pass also covers lazy epoch retirement and
+snapshot rebuilds; the script waits up to `--settle-timeout` (default 30 s plus
+3 s per zone, at least 60 s) for the new serials to reach `/readyz`. A run
+passes only when every configured zone is
+loaded, its mode/authoritative/serial match the database, each snapshot block
+reports a real footprint (a lazy block only has to be present), a `mixed` run
+has a 20–80 % lookup share per mode,
+every response is `NOERROR`/`NXDOMAIN` with the sampled NXDOMAIN share, the
+rcode table accounts for every completed query, no
+query is lost, and the server reports no lookup, build or refresh failure, no
+in-flight rejection and no source-down flag — those counters are read at the
+end of the run, so a warm-up failure still fails it. A failed run prints one
+`FAILED: <check>` line per red check. A passing run removes the temporary
+fixture copy;
+`--keep-workdir` keeps it and `--keep-running` leaves the server (and its copy)
+up.
 `--observability-endpoint http://127.0.0.1:5080/api/default` turns on OTLP
 metrics (credentials from `OO_USER`/`OO_PASS`), so the `sql.*` series land in
-the backend; `--observability-interval` sets the export period.
+the backend; `--observability-interval` sets the export period and also paces
+the `/readyz` collector, so it applies with or without an endpoint.
 
-The run passes only when dnsperf completed queries, every response code is
-`NOERROR` or `NXDOMAIN`, the NXDOMAIN share matches the sampled share, no
-query was lost, and the server reported no source failures or in-flight
-rejections. The JSON report is written to `target/sql-e2e-report.json` by
+The JSON report is written to `target/sql-e2e-report.json` by
 default. This is a manual run: its own unit tests (`scripts/test_sql_e2e_load.py`)
 run in CI. A recorded run on the default fixture, including a Podman
 userspace-vs-XDP A/B, is in

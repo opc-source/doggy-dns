@@ -25,7 +25,8 @@ Part of [README](../README.md).
 2. **Middleware chain** runs `before_request()` on each middleware in order. If any returns `ShortCircuit`, the request is refused immediately.
 3. **Authority chain** iterates plugin-level handlers sequentially. Each entry is
    one `AuthorityHandler` -- a whole plugin, which may own several zones (a SQL
-   plugin does, one `LazyZoneHandler` per configured origin). Only `IN` class
+   plugin does, one zone handler per configured origin, lazy or snapshot).
+   Only `IN` class
    queries reach it: CHAOS,
    HESIOD, ANY and other classes are answered `REFUSED` once the request has been
    parsed, and `AXFR`/`IXFR` are answered `REFUSED` the same way, before any
@@ -66,8 +67,10 @@ Part of [README](../README.md).
      answer is a `Skip`, so a later resolver answers it. A SQL overlay caches
      those negatives internally (they are correct data) but never answers from
      them: the entry only marks a fall-through and is shared by concurrent and
-     later lookups, so the source is not re-read until the entry expires or the
-     zone epoch moves. A Nacos overlay has no response cache at all, so every
+     later lookups, so the marker is never served as a verdict and the source is
+     re-read when the entry expires, the zone epoch moves, or a near-expiry hit
+     spawns a background refresh. A Nacos overlay has no response cache at all,
+     so every
      unknown name re-enters the chain. A backend failure is a provisional
      `Continue(SERVFAIL)`.
      This is why an overlay implies a resolver after it in the chain.
@@ -113,9 +116,9 @@ it) for a zone owner, `AA=0`/`RA=1` for an external resolver.
 the non-authoritative zone owner (`authoritative = false`: no SOA, positives and
 referrals break, negatives fall through). `SqlAuthority` implements
 `AuthorityHandler` directly, because one entry serves several zones and the adapter
-is per zone; each `LazyZoneHandler` takes its mode from its own zone's
-`zones.authoritative` column, and the plugin-level default only covers a zone
-whose metadata has not loaded.
+is per zone; each zone handler (lazy or snapshot) takes its mode from its own
+zone's `zones.authoritative` column, and the plugin-level default only covers a
+zone whose metadata has not loaded.
 
 **Authority plugins:**
 
@@ -142,12 +145,20 @@ answers `Continue(SERVFAIL)` when the resolver itself fails.
 
 `doggy-dns-sql` serves authoritative zones from a read-only SQLite database. One
 `kind = "sql"` plugin is one chain entry (`SqlAuthority`) owning every zone it
-lists; each zone is its own `LazyZoneHandler` with its own cache and singleflight
-group, and the plugin-level `cache_size`/`max_cache_bytes`/`max_inflight_lookups`
-are totals divided evenly across them (`LazyZoneConfig::split`, at least one unit
-each). The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
+lists; each zone is its own handler — a `LazyZoneHandler` with its own cache and
+singleflight group, or a `SnapshotZoneHandler` holding the zone in memory — and
+the plugin-level `cache_size`/`max_cache_bytes`/`max_inflight_lookups`
+are totals divided evenly across the lazy zones it serves at startup
+(`LazyZoneConfig::split`, at least one unit each); a zone not loaded at startup
+counts as lazy, and a `snapshot` zone takes no share. The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
 `0` = overlay) travels in the zone's metadata, so one plugin can hold an
-authoritative zone beside an overlay one. `[[plugins]].authoritative` is only the
+authoritative zone beside an overlay one. `zones.load_mode` is per zone too: a
+`snapshot` zone replaces the lazy branch below with a full in-memory
+`ZoneSnapshot`; queries read only that snapshot, and SQLite is read only at
+startup, when the poll sees a forward serial move, when an unloaded zone is
+installed, and on a backoff retry. The two modes share the
+same answer algorithm, so wildcard, CNAME, delegation, glue and negative
+semantics do not fork. `[[plugins]].authoritative` is only the
 default for a configured zone whose metadata is not loaded (database unavailable
 at startup): authoritative breaks on that `SERVFAIL`, overlay keeps it
 provisional. On the `Err` channel — which carries no class — AA follows the
@@ -158,7 +169,7 @@ answers follow the per-zone column.
 query ──▶ SqlAuthority::lookup
           │  longest configured suffix decides the owner (config order is irrelevant)
           ├─ zone not loaded yet ─────────────────────────────▶ SERVFAIL
-          └─ LazyZoneHandler (one per zone)
+          └─ zone handler (one per zone: lazy or snapshot)
                ├─ at/below a delegation cut (from metadata) ──▶ referral: cached per cut,
                │                                                  source read on a miss
                ├─ cache hit, key = NXDOMAIN | NODATA(name,type) | positive(name,type)
@@ -215,16 +226,31 @@ load makes DNSSEC-type and `ANY` lookups in that zone answer `SERVFAIL` until
 the next poll refuses it.
 
 **Metadata and refresh.** Startup reads each configured zone's row (SOA) and cut
-list, each read bounded by `query_timeout_secs`; a **missing** zone row is a
+list, each read bounded by a 30-second metadata budget (`query_timeout_secs`
+bounds one lookup); a **missing** zone row is a
 configuration error and aborts startup, while an **unreadable** database is not: the zones stay configured but unloaded, answer
 `SERVFAIL`, and are installed by the refresh task once the database answers (the
-same task installs a zone whose row appears later). The refresh task polls
+same task installs a zone whose row appears later). A snapshot zone is installed
+only after its whole zone has been read in one transaction; a failed rebuild
+keeps the previous snapshot. A signed zone is refused outright — startup fails,
+and a refresh drops the handler so queries answer `SERVFAIL` — while another
+unrepresentable row keeps the previous snapshot. Snapshot size is
+unbounded by config: the build reports records and estimated bytes so capacity
+alerts come from monitoring. The refresh task polls
 `PRAGMA data_version` on one dedicated connection — the counter is per connection,
 so a new connection refreshes unconditionally on its first round — and re-reads
 every zone's metadata in **one** transaction when the counter moves, so one round
-sees one database snapshot. A round that fails (error or `query_timeout_secs`
-timeout) does not consume the version and is retried on the next poll over a fresh
-connection.
+sees one database snapshot; a snapshot build then runs in its own transaction
+with a 300-second budget. A failed build backs off by serial (30 s doubling to
+300 s), so one large or broken zone cannot starve the zones behind it. A
+zone-local build failure does not stop the other builds; a build that times out
+or loses its connection ends the round (the remaining builds retry on the next
+poll over a fresh connection) and a begin/commit failure marks the source down.
+The poll runs a round at the backoff deadline even without a new write, and a
+zone-local metadata error keeps the other zones' builds rather than dropping
+them. A round that fails (error, a failed build or the 30-second metadata
+timeout) does not consume the version and is retried on the next poll — over a
+fresh connection only when the round lost this one.
 
 A serial that moved **up** (RFC 1982) advances that zone's epoch and retires the
 previous generation instead of clearing it; the retired generation is read only
@@ -244,14 +270,16 @@ records for an `ANY` and 32 additional targets; names are stored lowercase and
 dot-terminated, which the schema enforces.
 
 The refresh task marks the plugin's source down when a `data_version` poll, the
-startup metadata read, a metadata round or a commit fails. While it is down,
-current and retired entries keep serving without the `max_stale_secs` bound,
+startup metadata read, a metadata round timeout or a commit fails (a single
+zone's schema/data error is not an outage). While it is down, current and
+retired entries keep serving without the `max_stale_secs` bound,
 and a current miss falls back to the retired generation without waiting on the database. A name that was never
 cached still answers `SERVFAIL`; when the source recovers, the normal staleness
 bound resumes.
 
 **Caches and the fast path.** `flush_cache` purges both the current and retired
-generations like the resolver caches (`SqlAuthority` implements `CachePurge`). The XDP cache has no
+generations like the resolver caches (`SqlAuthority` implements `CachePurge`);
+a snapshot zone has no cache to purge and ignores it. The XDP cache has no
 invalidation hook for a committed change, so keep the fast path off for
 SQL-served zones; the in-process refresh strategy re-resolves through the same
 chain, so it repopulates them. Answer rotation applies as it does to every other

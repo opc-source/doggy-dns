@@ -257,23 +257,44 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `dns.queries.in_flight` | up/down counter | `1` | — |
 | `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `miss`, `expired`, `drop`) |
 | `sql.zones` | gauge | `1` | `dns.authority`, `sql.state` (`loaded`, `unloaded`) |
-| `sql.cache.entries`, `sql.cache.bytes`, `sql.cache.retired_entries`, `sql.cache.retired_bytes` | gauge | `1`, `By`, `1`, `By` | `dns.authority`, `dns.zone` |
-| `sql.in_flight` | gauge | `1` | same |
-| `sql.metadata.age` | gauge | `s` | same |
+| `sql.lazy.entries`, `sql.lazy.bytes`, `sql.lazy.retired_entries`, `sql.lazy.retired_bytes` | gauge | `1`, `By`, `1`, `By` | `dns.authority`, `dns.zone` |
+| `sql.lazy.in_flight` | gauge | `1` | same |
+| `sql.snapshot.records`, `sql.snapshot.bytes` | gauge | `1`, `By` | same |
+| `sql.snapshot.builds`, `sql.snapshot.build_failures` | counter | `1` | same |
+| `sql.snapshot.lookups`, `sql.snapshot.lookup_failures` | counter | `1` | same |
 | `sql.poll.age` | gauge | `s` | `dns.authority` |
 | `sql.source.down` | gauge | `1` | `dns.authority` |
-| `sql.cache.hits`, `sql.cache.misses`, `sql.cache.stale_hits`, `sql.cache.outage_stale_hits`, `sql.cache.retired_hits` | counter | `1` | same |
-| `sql.lookups.failures`, `sql.lookups.rejected_stale`, `sql.lookups.rejected_inflight` | counter | `1` | same |
-| `sql.refreshes` | counter | `1` | same |
+| `sql.zone.age` | gauge | `s` | `dns.authority`, `dns.zone`, `sql.zone.load_mode` (`lazy`, `snapshot`); the plugin total carries only `dns.authority` |
+| `sql.lazy.hits`, `sql.lazy.misses`, `sql.lazy.stale_hits`, `sql.lazy.outage_stale_hits`, `sql.lazy.retired_hits` | counter | `1` | same |
+| `sql.lazy.lookup_failures`, `sql.lazy.rejected_stale`, `sql.lazy.rejected_inflight` | counter | `1` | same |
+| `sql.lazy.refreshes` | counter | `1` | same |
 | `sql.refresh.failures` | counter | `1` | `dns.authority` |
 | `tokio.runtime.workers` | gauge | `1` | `tokio.runtime.name` (`dns`) |
 | `tokio.runtime.alive_tasks` | gauge | `1` | same |
 | `tokio.runtime.global_queue_depth` | gauge | `1` | same |
 
-`sql.cache.outage_stale_hits` is a subset of `sql.cache.stale_hits`, and
-`sql.cache.retired_hits` answers a current miss, so those lookups also count in
-`sql.cache.misses`. `sql.cache.entries`/`bytes` include the retired generation,
+`sql.lazy.outage_stale_hits` is a subset of `sql.lazy.stale_hits`, and
+`sql.lazy.retired_hits` answers a current miss, so those lookups also count in
+`sql.lazy.misses`. `sql.lazy.entries`/`bytes` include the retired generation,
 with `retired_*` as its subset. Do not sum these series as disjoint.
+`sql.snapshot.lookup_failures` is likewise a subset of `sql.snapshot.lookups`,
+which counts every lookup the snapshot served — an overlay negative that fell
+through to a later plugin included. Each zone's per-zone points belong to
+exactly one family, while both plugin totals (no
+`dns.zone` attribute) are recorded every sample: a family with no zone reports
+zero gauges instead of freezing at its last value (its counters simply stop; a
+later flip back starts from the new handler's totals). A zone that flips
+`load_mode` or disappears has the abandoned family's memory gauges recorded as
+zero. `sql.zone.age` is the shared view-freshness gauge (metadata
+read age for lazy, snapshot build age for snapshot); its per-zone points carry
+`sql.zone.load_mode` and its plugin total is the stalest zone across both modes.
+The age series of a zone that left a family is not re-recorded, so filter
+per-zone age by `sql.zone.load_mode` (or by the zone's current `mode` in
+`/readyz`). The plugin-total age is likewise skipped when the plugin has no
+loaded zone: it keeps its last value while `sql.zones{sql.state="unloaded"}` is the
+live signal. Snapshot size has no config cap, so alert on
+`sql.snapshot.records`/`sql.snapshot.bytes` per zone (and the matching `/readyz`
+fields) to catch a zone growing past its host's memory budget.
 
 Buckets: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500,
 5000` ms. Query names and client IPs are intentionally **not** metric
@@ -308,14 +329,17 @@ reports the totals so far, and a total that goes backwards (a rebuilt zone
 handler) is reported as its new total, so the restarted counter does not stall.
 The plugin total is the sum of the per-zone increments, so a zone that
 disappears cannot add the remaining total again. Gauges are point-in-time;
-`sql.metadata.age` takes the stalest zone and grows until the next commit is
-read (a static database looks old by design). `sql.zones{state="unloaded"}`
+`sql.zone.age` takes the stalest zone and grows until the next commit is read
+or snapshot rebuilt (a static database looks old by design); the
+`sql.zone.load_mode` label separates the two. `sql.zones{sql.state="unloaded"}`
 exposes a zone that is not loading; `sql.poll.age` is the poller heartbeat — it
 only grows while the `PRAGMA data_version` read keeps failing, so a database
 that stops answering trips it while a static one does not.
-`sql.refresh.failures` counts metadata rounds that failed. `/readyz` reads the
-same snapshot, so its SQL section is at most one `interval_secs` old even when
-metric export is off. Zone names are
+`sql.refresh.failures` counts metadata rounds that failed, including a round
+that failed only because a snapshot build did — so it overlaps
+`sql.snapshot.build_failures`, and a zone-local build problem is not a database
+outage. `/readyz` reads the same snapshot, so its SQL section is at most one
+`interval_secs` old even when metric export is off. Zone names are
 high-cardinality on a deployment with many zones, which is why per-zone output
 can be turned off.
 

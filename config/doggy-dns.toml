@@ -115,9 +115,11 @@ ttl = 6
 #metadata_refresh_interval_secs = 5   # PRAGMA data_version poll; default 5
 #query_timeout_secs = 3               # per-lookup bound; default 3
 #max_connections = 4                  # pool size; default 4
-#max_inflight_lookups = 256           # plugin total, split across zones; default 256
-#cache_size = 65536                   # entries, plugin total, split across zones; default 4096
-#max_cache_bytes = 268435456          # plugin total bytes; default 256 MiB
+#max_inflight_lookups = 256           # plugin total, split across lazy zones; default 256
+#cache_size = 65536                   # entries, plugin total, split across lazy zones; default 4096
+#max_cache_bytes = 268435456          # plugin total bytes, split across lazy zones; default 256 MiB
+# zones.load_mode = 'snapshot' loads the whole zone into memory (no size cap;
+# watch sql.snapshot.records/bytes); 'lazy' (default) reads SQLite on a cache miss.
 #max_stale_secs = 3600                # serve-stale window; default 3600
 #min_cache_ttl_secs = 0               # floor on a positive entry's lifetime; default 0
 #negative_cache_ttl_secs = 300        # cap on NXDOMAIN/NODATA TTL and entry; unset = no cap
