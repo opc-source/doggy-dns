@@ -273,7 +273,7 @@ build failure does not stop the other builds, and a zone-local metadata error
 does not drop them. A round that fails (error, a failed build or a metadata
 timeout) does not consume the signal; a lost connection ends
 the round and retries over a fresh one on the next poll. The poll still runs a
-round at the backoff deadline.
+round at the backoff deadline even without a change signal.
 
 A serial that moved up (RFC 1982) advances that zone's epoch and retires the
 previous generation instead of clearing it; the retired generation answers a
@@ -332,6 +332,11 @@ repopulates it. Answer rotation applies as it does to every other authority.
   config before asking for it, so the key never has to carry them.
 - The apex `SOA` and `NS` records are built once at authority construction.
   A negative answer costs no extra lookup after the first.
+- Known SDK limit: the naming cache is written only by a push or the
+  periodic refresh, so a name subscribed moments ago can still miss and the
+  SDK re-fetches it inline on the `subscribe = true` path even inside the
+  window. A failed fetch falls back to a usable snapshot or returns the
+  original error.
 - Name format, `service_pattern`, apex behavior and the authoritative/overlay
   choice are in
   [configuration.md#nacos-subscription](configuration.md#nacos-subscription).

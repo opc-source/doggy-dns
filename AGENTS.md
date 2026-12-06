@@ -3,7 +3,7 @@
 Guidance for AI coding agents. The **Behavior Contract** below is the set of
 observable guarantees code and tests must keep; mechanism lives in the linked
 docs. Read the linked section before changing behavior, and update the test that
-pins a contract when the contract changes. `docs/development.md` is the canonical
+pins a contract when the contract changes. [docs/development.md](docs/development.md) is the canonical
 command reference; the subset here covers most tasks.
 
 ## Behavior Contract
@@ -28,7 +28,7 @@ command reference; the subset here covers most tasks.
   contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
 - XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`). A
   positive hit replays the stored reply; a negative hit is rebuilt from the
-  query and keeps no stored SOA and no AA/RA. See `docs/xdp.md`.
+  query and keeps no stored SOA and no AA/RA. See [docs/xdp.md](docs/xdp.md).
 
 ### Chain and response model
 
@@ -75,8 +75,8 @@ command reference; the subset here covers most tasks.
   are bounded at three seconds, the cache read taken instead of a call at 50 ms;
   three failures open a 30 s window. These are constants, not config.
 - `authoritative = false` is an overlay: its negatives `Skip`.
-- Mechanism: `docs/architecture.md#nacos-integration`; knobs:
-  `docs/configuration.md#nacos-subscription`.
+- Mechanism: [architecture.md](docs/architecture.md#nacos-integration); knobs:
+  [configuration.md](docs/configuration.md#nacos-subscription).
 
 ### SQL zones
 
@@ -98,8 +98,9 @@ command reference; the subset here covers most tasks.
 - Keep the XDP fast path off for SQL zones: a commit does not invalidate the
   kernel cache. `flush_cache` clears both generations; a snapshot zone ignores
   it.
-- Mechanism: `docs/architecture.md#sql-zones`; writer/ops:
-  `docs/sql-zones.md`; fields: `docs/configuration.md#sql-zones`.
+- Mechanism: [architecture.md](docs/architecture.md#sql-zones); writer/ops:
+  [sql-zones.md](docs/sql-zones.md); fields:
+  [configuration.md](docs/configuration.md#sql-zones).
 
 ### Response shaping
 
@@ -124,7 +125,7 @@ command reference; the subset here covers most tasks.
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
 - Metric/span names and labels (`dns.*`, `dns.xdp.*`, `sql.*`,
-  `tokio.runtime.*`) are contracts: see `docs/observability.md`.
+  `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
 
 ## Build & Test Commands
 
@@ -155,7 +156,7 @@ cargo build --release --features jemalloc
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored
 ```
 
-Full matrix and caveats: `docs/development.md`.
+Full matrix and caveats: [development.md](docs/development.md).
 
 ## Architecture
 
@@ -245,13 +246,13 @@ ranges/URLs; control-plane `listen_addr`/`endpoints`; XDP config. Every config
 string may use `${ENV_VAR}`; expansion happens before deserialisation and a
 missing variable is fatal. The MCP `get_config` tool sees the raw file.
 
-Full field reference: `docs/configuration.md`.
+Full field reference: [configuration.md](docs/configuration.md).
 
 ## Test Conventions
 
 - Integration tests live in `tests/` and `crates/*/tests/`, not inline
-  `#[cfg(test)]` modules. Native/forward tests make real network calls; Nacos
-  unit tests use a fake catalog (no server needed).
+  `#[cfg(test)]` modules. Native tests make real network calls; forward tests use a local mock
+  upstream; Nacos unit tests use a fake catalog (no server needed).
 - SQL tests build a temp SQLite file from `crates/doggy-dns-sql/schema.sql` per
   test; the backend suites use `schema.postgres.sql`/`schema.mysql.sql`.
 - The multi-zone scale case is `#[ignore]`d and reads a generated fixture. The
@@ -273,7 +274,7 @@ Full field reference: `docs/configuration.md`.
   share outside 20–80%, or any server-reported lookup/build/refresh failure.
   `--load-mode lazy|snapshot|mixed` rewrites a fixture copy; `--bump-serial`
   moves every serial after warm-up. `--xdp` enables the fast path on `lo`.
-  Details: `docs/development.md`.
+  Details: [development.md](docs/development.md).
 - Benchmarks live in `crates/*/benches/` and use criterion 0.8, parameterized
   over `worker_threads` 1..4. Benchmark output starts with "running 0 tests"
   from the default harness; criterion results follow.
