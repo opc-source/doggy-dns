@@ -165,10 +165,29 @@ data_id = "doggy-dns.toml"
 #   "mcp"     JSON-RPC over Streamable HTTP at /mcp (Bearer token guarded)
 #   "healthz" liveness probe, always 200, no auth
 #   "readyz"  readiness + live runtime signals report, always 200, no auth
+# A plane that serves "mcp" with no token logs a startup warn: anyone who can
+# reach the port could call set_acl, disable filtering and read the policy.
 [control]
 enabled = true
 listen_addr = "127.0.0.1"
 port = 19090
 token = "change-me"          # Bearer token; guards /mcp only; omit for no auth
-# allowed_hosts = ["dns-node-1", "10.0.0.5:19090"]
+#allowed_hosts = ["dns-node-1", "10.0.0.5:19090"]
+                             # Host values /mcp accepts, for DNS-rebinding
+                             # protection. Default: ["localhost", "127.0.0.1",
+                             # "::1"]; an explicit [] accepts any Host.
 endpoints = ["mcp", "healthz", "readyz"]
+
+# Listener-wide user-space ACL (UDP/TCP/DoT/DoH, every opcode). Disabled by
+# default. Matching order: deny -> allow -> default. Runtime changes made
+# through the MCP `set_acl` tool are process state only: they rewrite neither
+# this file nor anything else on disk, and a restart restores this table.
+# Write plain IPv4/IPv6 CIDRs: an IPv4-mapped literal (::ffff:10.0.0.0/104)
+# can never match a query source and is rejected. XDP cache hits bypass the
+# policy (docs/configuration.md).
+#[acl]
+#enabled = false
+#default = "deny"            # allow | deny
+#allow = ["10.0.0.0/8"]
+#deny = []
+#action = "refuse"           # refuse | drop (drop sends nothing at all)

@@ -1,8 +1,9 @@
 //! Node-side service control plane: one HTTP listener whose endpoints are
 //! selected by configuration — the MCP introspection protocol at `/mcp`, with
-//! runtime controls (`set_log_level`, `flush_cache`), plus unauthenticated
-//! `healthz`/`readyz` probes backed by live runtime signals.
+//! runtime controls (`set_log_level`, `flush_cache`, `set_acl`), plus
+//! unauthenticated `healthz`/`readyz` probes backed by live runtime signals.
 
+pub mod acl_control;
 pub mod cache_control;
 pub mod live;
 pub mod log_control;
@@ -11,6 +12,7 @@ pub mod server;
 pub mod state;
 pub mod transport;
 
+pub use acl_control::{AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState};
 pub use cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES,
     RefreshedName,
@@ -212,7 +214,9 @@ impl PluginSnapshot {
 }
 
 /// Build an `McpState` from the individual parts.
-/// Takes `pid` and `started_at` from the current process.
+/// Takes `pid` and `started_at` from the current process. `acl_control` is the
+/// control-plane view of the query path's policy, so `set_acl` and the handler
+/// enforce the same one.
 #[allow(clippy::too_many_arguments)]
 pub fn build_state(
     host: String,
@@ -223,6 +227,7 @@ pub fn build_state(
     config_content: &str,
     log_control: Arc<dyn LogLevelAdmin>,
     cache_control: Arc<dyn CacheAdmin>,
+    acl_control: Arc<dyn AclAdmin>,
 ) -> state::McpState {
     state::McpState::from_parts(
         host,
@@ -235,5 +240,6 @@ pub fn build_state(
         config_content,
         log_control,
         cache_control,
+        acl_control,
     )
 }

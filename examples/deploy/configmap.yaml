@@ -62,7 +62,10 @@ data:
     endpoints = ["healthz", "readyz"]
     # `endpoints = ["mcp", ...]` additionally exposes the MCP tool surface at
     # /mcp. Set `token` (or DOGGY_CONTROL_TOKEN below) if you do; without one the
-    # endpoint is unauthenticated.
+    # endpoint is unauthenticated — the server logs a warning at startup. /mcp
+    # also accepts only the `Host` values in `allowed_hosts`, which default to
+    # the loopback names, so the name the console joins the node by must be
+    # added (e.g. `allowed_hosts = ["dns-node-1:19090", "10.0.0.5:19090"]`).
 ---
 apiVersion: v1
 kind: ConfigMap

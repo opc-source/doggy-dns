@@ -24,6 +24,7 @@ async fn config_error_body_carries_only_code_and_message() {
         "this is = = not valid toml",
         common::FakeLogs::new("info"),
         common::FakeCaches::new(),
+        common::FakeAcl::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), Arc::new(LiveState::new()));
     let result = server.get_config().await.unwrap();

@@ -67,7 +67,15 @@ xdp/
 
 ### Request Processing Pipeline
 
-DNS query → **Middleware chain** (before_request) → **AuthorityChain** (sequential lookup) → **Middleware chain** (after_request) → DNS response.
+DNS query → **ACL** (when enabled) → **Middleware chain** (before_request) → **AuthorityChain** (sequential lookup) → **Middleware chain** (after_request) → DNS response.
+
+`[acl]` is a listener-wide user-space check that runs before the opcode and EDNS
+checks on every request: `deny` wins, then `allow`, then `default`; `refuse`
+answers `REFUSED` with `AA=0`/`RA=0`, `drop` sends nothing. XDP cache hits are
+replayed by the kernel and bypass it. `DoggyDnsHandler::with_acl`
+injects it; the MCP `set_acl` tool swaps it at runtime without touching the
+config file, and `validate_config` compiles the table even when `enabled = false`
+so a bad CIDR fails at startup.
 
 Only the standard `QUERY` opcode is served: `NOTIFY`, `UPDATE`, `STATUS` and
 reserved opcodes are answered `NOTIMP` before any middleware or authority runs,
@@ -364,9 +372,9 @@ An instance list is replaced wholesale, never mutated in place (the Nacos client
 
 ## Configuration
 
-TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` (`doggy_dns_basic`): `DoggyDnsConfig`, `ServerConfig`, `PluginConfig` (flat — fields per kind, plus `authoritative` defaulting to `true`), `PluginKind` enum (`Nacos`, `Native`, `Forward`, `Sql`). `doggy-dns-core` re-exports the module as `config`.
+TOML config at `config/doggy-dns.toml`. Key structs in `crates/doggy-dns-basic` (`doggy_dns_basic`): `DoggyDnsConfig`, `ServerConfig`, `PluginConfig` (flat — fields per kind, plus `authoritative` defaulting to `true`), `PluginKind` enum (`Nacos`, `Native`, `Forward`, `Sql`), and `AclConfig` (`[acl]`: `enabled`, `default`, `allow`, `deny`, `action`; default `enabled = false`). `doggy-dns-core` re-exports the module as `config`.
 
-`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, plugin rules (at least one enabled plugin when `[[plugins]]` exists; `authoritative = false` only on a plugin that owns a DNS zone, so `native`/`forward` reject it; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port; SQL `database_url` present, non-empty unique `zones` with valid names, no Nacos-only field and the SQL limits above zero when given — the scheme, the PostgreSQL/MySQL database path and the TLS stance are checked here and sqlx opens the database when the plugin is built), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
+`validate_config()` checks: worker_threads > 0, TLS/HTTPS cert files exist when enabled, remote_config fields non-empty when enabled, every `[acl]` `allow`/`deny` entry compiles as a CIDR (compiled even when `enabled = false`, so a bad literal aborts startup), plugin rules (at least one enabled plugin when `[[plugins]]` exists; `authoritative = false` only on a plugin that owns a DNS zone, so `native`/`forward` reject it; Nacos connection fields, valid unique zone, optional `nameservers` valid/unique and only on zone-owning plugins, `service_pattern` non-blank when given; `min_ttl <= max_ttl`; forward upstream is IP or IP:port; SQL `database_url` present, non-empty unique `zones` with valid names, no Nacos-only field and the SQL limits above zero when given — the scheme, the PostgreSQL/MySQL database path and the TLS stance are checked here and sqlx opens the database when the plugin is built), observability ranges/URLs (observability enabled, signal ranges, profile duration/frequency, log level, endpoint format), and control-plane rules when `[control]` is enabled (valid `listen_addr`; `endpoints` non-empty, unique, within `mcp|healthz|readyz`). Every config string may use `${ENV_VAR}`; expansion happens in `load_config()` before deserialisation and a missing variable is fatal (the raw, unexpanded file content is what the MCP `get_config` tool sees).
 
 ## Test Conventions
 

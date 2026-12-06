@@ -1,12 +1,21 @@
 //! Control plane wiring: the live signals it reports and the listener itself.
 
 use crate::sql_metrics::SqlSnapshotStore;
+use doggy_dns_control::acl_control::{
+    AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState,
+};
 use doggy_dns_control::cache_control::CacheAdmin;
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_core::config::DoggyDnsConfig;
+// The binary does not depend on `doggy-dns-basic` directly; `doggy-dns-core`
+// re-exports the whole crate as `config`.
+use doggy_dns_core::config::acl::{
+    AclAction as BasicAction, AclConfig, AclDefault as BasicDefault,
+};
+use doggy_dns_core::security::{Acl, AclStatus};
 use doggy_dns_nacos::watcher::NacosServiceWatcher;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
 use doggy_dns_sql::{SqlSnapshot, ZoneStats};
@@ -105,15 +114,107 @@ fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
     }
 }
 
+pub(crate) fn acl_admin(acl: Arc<Acl>) -> Arc<dyn AclAdmin> {
+    Arc::new(CoreAcl(acl))
+}
+
+/// The control plane's view of the query path's policy. Both hold the same
+/// `Arc<Acl>`, so a `set_acl` call takes effect on the next query.
+struct CoreAcl(Arc<Acl>);
+
+impl AclAdmin for CoreAcl {
+    fn current(&self) -> AclState {
+        to_acl_state(self.0.status())
+    }
+
+    fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
+        // A policy that does not compile is the caller's mistake, not a server
+        // failure, so it maps to `invalid_params` on the MCP side.
+        self.0
+            .set(to_acl_config(policy))
+            .map_err(AclAdminError::Invalid)?;
+        Ok(self.current())
+    }
+
+    fn reset(&self) -> Result<AclState, AclAdminError> {
+        // The startup policy was compiled at boot, so a reset cannot fail.
+        self.0.reset();
+        Ok(self.current())
+    }
+}
+
+fn to_acl_config(policy: AclPolicy) -> AclConfig {
+    AclConfig {
+        enabled: policy.enabled,
+        default: match policy.default {
+            AclDefault::Allow => BasicDefault::Allow,
+            AclDefault::Deny => BasicDefault::Deny,
+        },
+        allow: policy.allow,
+        deny: policy.deny,
+        action: match policy.action {
+            AclAction::Refuse => BasicAction::Refuse,
+            AclAction::Drop => BasicAction::Drop,
+        },
+    }
+}
+
+fn to_acl_state(status: AclStatus) -> AclState {
+    let AclStatus {
+        config,
+        denied,
+        dropped,
+    } = status;
+    AclState {
+        policy: AclPolicy {
+            enabled: config.enabled,
+            default: match config.default {
+                BasicDefault::Allow => AclDefault::Allow,
+                BasicDefault::Deny => AclDefault::Deny,
+            },
+            allow: config.allow,
+            deny: config.deny,
+            action: match config.action {
+                BasicAction::Refuse => AclAction::Refuse,
+                BasicAction::Drop => AclAction::Drop,
+            },
+        },
+        denied,
+        dropped,
+    }
+}
+
 pub(crate) fn start_control_plane(
     config: &DoggyDnsConfig,
     config_content: &str,
     live: Arc<LiveState>,
     log_level: LogLevelHandle,
     cache_admin: Arc<dyn CacheAdmin>,
+    acl_admin: Arc<dyn AclAdmin>,
 ) -> Option<doggy_dns_control::ControlPlaneHandle> {
     if !config.control.enabled {
         return None;
+    }
+
+    // The token is the only guard `/mcp` has, and every mutating tool is
+    // reachable through it: `set_acl` can switch filtering off outright and
+    // `get_runtime_status`/`get_config` read the policy and the redacted
+    // configuration. A token-less listener is a supported (local-only) setup, so
+    // this warns rather than refusing to start.
+    if config.control.token.is_none()
+        && config
+            .control
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint == "mcp")
+    {
+        tracing::warn!(
+            listen_addr = %config.control.listen_addr,
+            port = config.control.port,
+            "control plane serves /mcp without [control].token: any client that can reach \
+             this port can call set_acl, disable the listener ACL and read the ACL policy and \
+             configuration; set a token unless the port is reachable only by trusted operators"
+        );
     }
 
     let state = Arc::new(doggy_dns_control::build_state(
@@ -129,6 +230,7 @@ pub(crate) fn start_control_plane(
         config_content,
         Arc::new(ObservabilityLogs(log_level)),
         cache_admin,
+        acl_admin,
     ));
 
     let control_config = config.control.clone();

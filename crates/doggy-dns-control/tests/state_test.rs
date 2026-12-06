@@ -33,6 +33,7 @@ fn instance_id_contains_host_and_pid() {
         "",
         common::FakeLogs::new("info"),
         common::FakeCaches::new(),
+        common::FakeAcl::new(),
     );
     assert_eq!(state.instance_id, "dns-node-1-4242");
     assert_eq!(state.host, "dns-node-1");
@@ -52,6 +53,7 @@ fn state_preserves_protocols_and_listen_addr() {
         "",
         common::FakeLogs::new("info"),
         common::FakeCaches::new(),
+        common::FakeAcl::new(),
     );
     assert_eq!(state.version, "0.2.0");
     assert_eq!(state.listen_addr, "127.0.0.1:5353");
@@ -192,6 +194,7 @@ key_path = "/tmp/c.key"
         let parsed: Wrapper = toml::from_str(&toml_str).unwrap();
         let config = doggy_dns_basic::DoggyDnsConfig {
             server: parsed.server,
+            acl: Default::default(),
             middleware: Default::default(),
             plugins: Vec::new(),
             remote_config: Default::default(),

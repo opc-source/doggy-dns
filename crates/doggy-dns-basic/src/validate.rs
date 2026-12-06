@@ -61,6 +61,10 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
             "remote_config.data_id is required when remote_config is enabled"
         );
     }
+    config
+        .acl
+        .compile()
+        .map_err(|error| anyhow::anyhow!("acl: {error}"))?;
     validate_plugins(&config.plugins)?;
     validate_observability(&config.observability)?;
     if config.xdp.enabled {

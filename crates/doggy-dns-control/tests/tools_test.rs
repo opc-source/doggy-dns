@@ -4,13 +4,16 @@ mod common;
 
 use chrono::Utc;
 use common::{
-    FakeCaches, FakeLogs, forward_plugins, test_live, test_state, test_state_with_caches,
-    test_state_with_logs,
+    FakeAcl, FakeCaches, FakeLogs, forward_plugins, test_live, test_state, test_state_with_acl,
+    test_state_with_caches, test_state_with_logs,
 };
-use doggy_dns_control::server::{DoggyMcpServer, FlushCacheArgs, FlushStrategy, LogLevelArgs};
+use doggy_dns_control::server::{
+    DoggyMcpServer, FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs,
+};
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{
-    CacheAdmin, CacheAdminError, CacheFlushOutcome, LogLevelAdmin, LogLevelState,
+    AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState, CacheAdmin,
+    CacheAdminError, CacheFlushOutcome, LogLevelAdmin, LogLevelState,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::ErrorCode;
@@ -86,6 +89,7 @@ password = "hunter2"
         raw,
         FakeLogs::new("info"),
         FakeCaches::new(),
+        FakeAcl::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), test_live());
     let result = server.get_config().await.unwrap();
@@ -112,6 +116,7 @@ async fn get_config_returns_parse_error_for_malformed_content() {
         "this is = = not valid toml",
         FakeLogs::new("info"),
         FakeCaches::new(),
+        FakeAcl::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), test_live());
     let result = server.get_config().await.unwrap();
@@ -126,7 +131,7 @@ async fn tools_declare_annotations() {
         test_live(),
     );
     let tools = server.tool_declarations();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
 
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert!(names.contains(&"get_status"));
@@ -135,10 +140,14 @@ async fn tools_declare_annotations() {
     assert!(names.contains(&"get_runtime_status"));
     assert!(names.contains(&"set_log_level"));
     assert!(names.contains(&"flush_cache"));
+    assert!(names.contains(&"set_acl"));
 
     for tool in &tools {
         let annotations = tool.annotations.as_ref().unwrap();
-        let mutating = matches!(tool.name.as_ref(), "set_log_level" | "flush_cache");
+        let mutating = matches!(
+            tool.name.as_ref(),
+            "set_log_level" | "flush_cache" | "set_acl"
+        );
         assert_eq!(
             annotations.read_only_hint,
             Some(!mutating),
@@ -503,4 +512,168 @@ async fn flush_cache_maps_adapter_errors() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+}
+
+fn server_with_acl(acl: Arc<dyn AclAdmin>) -> DoggyMcpServer {
+    let state = test_state_with_acl(forward_plugins(), CONFIG_TEXT, acl);
+    DoggyMcpServer::new(Arc::new(state), test_live())
+}
+
+fn acl_policy(allow: &[&str]) -> AclPolicy {
+    AclPolicy {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow: allow.iter().map(|s| s.to_string()).collect(),
+        deny: Vec::new(),
+        action: AclAction::Refuse,
+    }
+}
+
+fn acl_args(policy: Option<AclPolicy>, reset: bool) -> Parameters<SetAclArgs> {
+    Parameters(SetAclArgs { policy, reset })
+}
+
+#[tokio::test]
+async fn set_acl_changes_the_policy() {
+    let server = server_with_acl(FakeAcl::new());
+    let json = first_text_json(
+        &server
+            .set_acl(acl_args(Some(acl_policy(&["10.0.0.0/8"])), false))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["policy"]["enabled"], true);
+    assert_eq!(json["policy"]["allow"][0], "10.0.0.0/8");
+    assert_eq!(json["policy"]["deny"], serde_json::json!([]));
+    // The two enums travel snake_case on the wire.
+    assert_eq!(json["policy"]["default"], "deny");
+    assert_eq!(json["policy"]["action"], "refuse");
+    assert_eq!(json["denied"], 0);
+    assert_eq!(json["dropped"], 0);
+}
+
+#[tokio::test]
+async fn set_acl_resets_to_the_startup_policy() {
+    let server = server_with_acl(FakeAcl::new());
+    server
+        .set_acl(acl_args(Some(acl_policy(&["10.0.0.0/8"])), false))
+        .await
+        .unwrap();
+
+    let json = first_text_json(&server.set_acl(acl_args(None, true)).await.unwrap());
+    assert_eq!(json["policy"]["enabled"], false);
+    assert!(json["policy"]["allow"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_acl_rejects_bad_and_ambiguous_input() {
+    let server = server_with_acl(FakeAcl::new());
+
+    let error = server
+        .set_acl(acl_args(Some(acl_policy(&[])), true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+
+    let error = server.set_acl(acl_args(None, false)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+
+    let error = server
+        .set_acl(acl_args(Some(acl_policy(&["bad-cidr"])), false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn get_runtime_status_reports_acl() {
+    let server = server_with_acl(FakeAcl::new());
+    let json = first_text_json(&server.get_runtime_status().await.unwrap());
+    assert_eq!(json["acl"]["policy"]["enabled"], false);
+    assert_eq!(json["acl"]["policy"]["default"], "deny");
+    assert_eq!(json["acl"]["policy"]["action"], "refuse");
+    assert_eq!(json["acl"]["denied"], 0);
+    assert_eq!(json["acl"]["dropped"], 0);
+}
+
+/// An admin that fails `reset` for its own reasons. The binary's adapter cannot
+/// (the startup policy is compiled at boot), so this is the only way to pin the
+/// `Internal` half of the error mapping.
+struct InternalFailAcl;
+
+impl AclAdmin for InternalFailAcl {
+    fn current(&self) -> AclState {
+        AclState {
+            policy: AclPolicy::default(),
+            denied: 0,
+            dropped: 0,
+        }
+    }
+
+    fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
+        Ok(AclState {
+            policy,
+            denied: 0,
+            dropped: 0,
+        })
+    }
+
+    fn reset(&self) -> Result<AclState, AclAdminError> {
+        Err(AclAdminError::Internal("startup policy unavailable".into()))
+    }
+}
+
+#[tokio::test]
+async fn set_acl_maps_an_internal_failure_to_internal_error() {
+    let server = server_with_acl(Arc::new(InternalFailAcl));
+    let error = server.set_acl(acl_args(None, true)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+}
+
+/// A partial `policy` is a full replacement whose omitted fields take the
+/// compiled-in defaults, `enabled` included: `{"policy":{"allow":[...]}}` does
+/// not add a rule to the running policy, it installs a *disabled* policy with
+/// that one allow entry. Pinned rather than changed: callers are told to send
+/// the whole object.
+#[test]
+fn partial_policy_defaults_to_disabled_and_empty() {
+    let policy: AclPolicy = serde_json::from_value(serde_json::json!({ "allow": ["10.0.0.0/8"] }))
+        .expect("a partial policy deserialises");
+
+    assert!(!policy.enabled, "an omitted `enabled` defaults to false");
+    assert_eq!(policy.default, AclDefault::Deny);
+    assert_eq!(policy.deny, Vec::<String>::new());
+    assert_eq!(policy.action, AclAction::Refuse);
+    assert_eq!(policy.allow, vec!["10.0.0.0/8".to_string()]);
+}
+
+/// A misspelled policy key must fail the deserialisation instead of being
+/// silently dropped, which would apply a weaker policy and still report
+/// success.
+#[test]
+fn acl_policy_rejects_an_unknown_field() {
+    let error = serde_json::from_value::<AclPolicy>(serde_json::json!({
+        "enabled": true,
+        "denny": ["10.0.0.0/8"],
+    }))
+    .expect_err("a typo'd `deny` must not deserialise");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown field `denny`"),
+        "error should name the unknown field, got: {message}"
+    );
+}
+
+/// The same holds one level up: a typo'd argument name never reaches `set_acl`.
+#[test]
+fn set_acl_args_rejects_an_unknown_field() {
+    let error = serde_json::from_value::<SetAclArgs>(serde_json::json!({ "polciy": {} }))
+        .expect_err("a typo'd `policy` must not deserialise");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown field `polciy`"),
+        "error should name the unknown field, got: {message}"
+    );
 }

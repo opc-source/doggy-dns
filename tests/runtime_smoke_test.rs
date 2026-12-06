@@ -84,6 +84,128 @@ upstream = ["{upstream}"]
     )
 }
 
+/// The ACL fixture: MCP only and token-less, with a minimal `[acl]` whose
+/// startup policy is the disabled/empty default, so `set_acl {"reset": true}`
+/// has something distinguishable to restore.
+fn acl_config() -> String {
+    r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 0
+worker_threads = 1
+shutdown_timeout = 2
+
+[middleware]
+log_format = "text"
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 0
+endpoints = ["mcp"]
+
+[acl]
+enabled = false
+"#
+    .to_string()
+}
+
+/// The enforced-ACL fixture: a deny-all `[acl]`, MCP only and token-less, and
+/// one forward plugin pointed at the test's loopback upstream. The DNS port is
+/// fixed rather than ephemeral because the refused query has to be addressed
+/// to it — only the control plane logs the port it bound.
+fn acl_enforcement_config(port: u16, upstream: std::net::SocketAddr) -> String {
+    format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = {port}
+worker_threads = 1
+shutdown_timeout = 2
+
+[middleware]
+log_format = "text"
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 0
+endpoints = ["mcp"]
+
+[acl]
+enabled = true
+default = "deny"
+allow = []
+
+[[plugins]]
+kind = "forward"
+upstream = ["{upstream}"]
+"#
+    )
+}
+
+/// Reserve a UDP port by binding it, then release it for the child to bind.
+/// The control plane only starts once every DNS socket is listening, so a
+/// query sent after `await_control_port` always meets a bound listener.
+fn free_udp_port() -> u16 {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve a udp port");
+    let port = socket.local_addr().expect("reserved address").port();
+    drop(socket);
+    port
+}
+
+/// One UDP query from 127.0.0.1 to the child's DNS listener, waiting up to
+/// five seconds for the reply.
+fn udp_query(port: u16, name: &str) -> Message {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind query socket");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    socket
+        .connect(("127.0.0.1", port))
+        .expect("connect query socket");
+
+    let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    let mut query = hickory_proto::op::Query::new();
+    query.set_name(hickory_proto::rr::Name::from_ascii(name).expect("valid query name"));
+    query.set_query_type(hickory_proto::rr::RecordType::A);
+    message.add_query(query);
+    socket
+        .send(&message.to_vec().expect("encode query"))
+        .expect("send query");
+
+    let mut buf = [0u8; 1500];
+    let read = socket.recv(&mut buf).expect("read UDP reply");
+    Message::from_vec(&buf[..read]).expect("parse UDP reply")
+}
+
+/// Assert the five policy fields of one `AclState` payload (`set_acl`'s reply,
+/// or `get_runtime_status`'s `acl`) are exactly `expected`. Field-by-field so a
+/// RED run names the field whose mapping direction is wrong.
+fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label: &str) {
+    let policy = state
+        .get("policy")
+        .unwrap_or_else(|| panic!("{label}: no `policy` object: {state}"));
+    for field in ["enabled", "default", "allow", "deny", "action"] {
+        assert_eq!(
+            policy[field], expected[field],
+            "{label}: policy.{field} must survive the round trip: {state}"
+        );
+    }
+    assert_eq!(
+        policy.as_object().map(|object| object.len()),
+        Some(5),
+        "{label}: policy carries exactly the five fields: {state}"
+    );
+    for counter in ["denied", "dropped"] {
+        assert!(
+            state[counter].is_u64(),
+            "{label}: `{counter}` must be a counter: {state}"
+        );
+    }
+}
+
 /// A loopback upstream: answers every name except `broken.example.com` with a
 /// single A record, so the smoke test can assert a populated `records[]`; the
 /// broken name answers SERVFAIL.
@@ -525,6 +647,135 @@ async fn flush_cache_enforces_the_refresh_cap_and_empty_names() {
         empty["error"]["code"],
         serde_json::json!(-32602),
         "an empty name must be rejected, not parsed as the root: {empty}"
+    );
+}
+
+/// The binary's `CoreAcl` adapter end to end over the transport the tool is
+/// served on: `set_acl` -> `Acl::set` -> `Acl::status` -> the tool's reply, the
+/// `get_runtime_status` echo, and `reset` back to the startup policy. Both
+/// mapping directions are exhaustive matches, so an inverted field (`enabled:
+/// !policy.enabled`) or a swapped enum arm (`Allow => Deny`) still compiles;
+/// this is the test that pins direction, not just field presence.
+#[tokio::test]
+async fn set_acl_round_trips_the_policy_through_the_binary() {
+    let (config_path, _config_guard) = write_config_text("acl-round-trip", &acl_config());
+
+    let (_guard, lines_rx, _readers) = start_binary(&config_path);
+    let port = await_control_port(&lines_rx);
+    let session = initialize_session(port).await;
+    let session = session.as_deref();
+
+    // Distinctly non-default in every field: enabled while the startup policy
+    // is disabled, `deny` while `refuse` is the default action.
+    let policy = serde_json::json!({
+        "enabled": true,
+        "default": "deny",
+        "allow": ["10.0.0.0/8"],
+        "deny": ["10.9.0.0/16"],
+        "action": "drop",
+    });
+
+    let set = call_tool(
+        port,
+        session,
+        "set_acl",
+        serde_json::json!({ "policy": policy.clone() }),
+    )
+    .await;
+    assert_policy(&set, &policy, "set_acl reply");
+
+    let status = call_tool(port, session, "get_runtime_status", serde_json::json!({})).await;
+    assert_policy(&status["acl"], &policy, "get_runtime_status");
+
+    let reset = call_tool(
+        port,
+        session,
+        "set_acl",
+        serde_json::json!({ "reset": true }),
+    )
+    .await;
+    assert_policy(
+        &reset,
+        &serde_json::json!({
+            "enabled": false,
+            "default": "deny",
+            "allow": [],
+            "deny": [],
+            "action": "refuse",
+        }),
+        "set_acl reset reply",
+    );
+}
+
+/// The binary's handler enforces the policy, and `set_acl` lifts it. The MCP
+/// round-trip test alone cannot prove this: reverting `main.rs` to
+/// `DoggyDnsHandler::new` (the built-in disabled ACL) leaves every gate green
+/// while every client is allowed. Here a real UDP query from 127.0.0.1 meets a
+/// deny-all listener and must be refused, and the same query must reach the
+/// mock upstream once `set_acl` allows loopback.
+///
+/// Multi-threaded because the mock upstream is a task on this runtime while the
+/// test blocks its own thread on the UDP reply; a single-threaded runtime would
+/// never poll the upstream and the allowed query would time out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_enforces_the_acl_and_set_acl_opens_it() {
+    let upstream = spawn_mock_upstream().await;
+    let port = free_udp_port();
+    let (config_path, _config_guard) =
+        write_config_text("acl-enforcement", &acl_enforcement_config(port, upstream));
+
+    let (_guard, lines_rx, _readers) = start_binary(&config_path);
+    let control_port = await_control_port(&lines_rx);
+
+    let refused = udp_query(port, "acl.example.com.");
+    assert_eq!(
+        refused.metadata.response_code,
+        ResponseCode::Refused,
+        "a deny-all ACL must refuse the query"
+    );
+    assert!(
+        !refused.metadata.authoritative,
+        "an ACL refusal is not authoritative"
+    );
+    assert!(
+        !refused.metadata.recursion_available,
+        "an ACL refusal offers no recursion"
+    );
+    assert!(refused.answers.is_empty(), "a refusal carries no answers");
+
+    let session = initialize_session(control_port).await;
+    let session = session.as_deref();
+    let set = call_tool(
+        control_port,
+        session,
+        "set_acl",
+        serde_json::json!({
+            "policy": {
+                "enabled": true,
+                "default": "deny",
+                "allow": ["127.0.0.0/8"],
+                "deny": [],
+                "action": "refuse",
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        set["denied"],
+        serde_json::json!(1),
+        "the refused query is counted exactly once: {set}"
+    );
+
+    let allowed = udp_query(port, "acl.example.com.");
+    assert_eq!(
+        allowed.metadata.response_code,
+        ResponseCode::NoError,
+        "the allowed query must resolve: {allowed:?}"
+    );
+    assert_eq!(allowed.answers.len(), 1, "{allowed:?}");
+    assert_eq!(
+        allowed.answers[0].data,
+        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 9)))
     );
 }
 

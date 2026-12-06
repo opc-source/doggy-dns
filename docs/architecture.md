@@ -20,6 +20,11 @@ Part of [README](../README.md).
 
 ## Request flow
 
+0. **ACL check**: a user-space ACL, when enabled, runs before the opcode and
+   EDNS checks. `deny` wins, then `allow`, then `default`; `refuse` answers
+   `REFUSED` with `AA=0`/`RA=0`, `drop` sends nothing. XDP cache hits never
+   reach userspace and bypass it. The policy can be replaced through the
+   control-plane `set_acl` tool.
 1. **Opcode check**: only the standard `QUERY` opcode is served. `NOTIFY`,
    `UPDATE`, `STATUS` and reserved opcodes are answered `NOTIMP` before any
    middleware or authority runs, and the response echoes the request's opcode.

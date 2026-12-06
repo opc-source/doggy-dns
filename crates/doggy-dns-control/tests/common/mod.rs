@@ -14,7 +14,10 @@ use doggy_dns_control::cache_control::{
 use doggy_dns_control::live::LiveState;
 use doggy_dns_control::server::FlushStrategy;
 use doggy_dns_control::state::McpState;
-use doggy_dns_control::{LogLevelAdmin, LogLevelState, PluginSnapshot};
+use doggy_dns_control::{
+    AclAdmin, AclAdminError, AclPolicy, AclState, LogLevelAdmin, LogLevelState, PluginSnapshot,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The running instance every control test reports.
@@ -39,6 +42,7 @@ pub fn test_state_with_logs(
         config_text,
         log_control,
         FakeCaches::new(),
+        FakeAcl::new(),
     )
 }
 
@@ -59,6 +63,7 @@ pub fn test_state_with_caches(
         config_text,
         FakeLogs::new("info"),
         cache_control,
+        FakeAcl::new(),
     )
 }
 
@@ -203,4 +208,74 @@ pub fn test_live() -> Arc<LiveState> {
         || serde_json::json!({"subscribedServices": 3}),
     );
     Arc::new(live)
+}
+
+/// An ACL admin whose policy starts at the compiled-in default and whose `set`
+/// validates the CIDR lists the way the binary's adapter does, so the tool's
+/// error mapping can be tested without a query path.
+pub struct FakeAcl {
+    baseline: AclPolicy,
+    current: Mutex<AclPolicy>,
+    denied: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl FakeAcl {
+    pub fn new() -> Arc<Self> {
+        let policy = AclPolicy::default();
+        Arc::new(Self {
+            baseline: policy.clone(),
+            current: Mutex::new(policy),
+            denied: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    fn state(&self) -> AclState {
+        AclState {
+            policy: self.current.lock().unwrap().clone(),
+            denied: self.denied.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl AclAdmin for FakeAcl {
+    fn current(&self) -> AclState {
+        self.state()
+    }
+
+    fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
+        for value in policy.allow.iter().chain(policy.deny.iter()) {
+            doggy_dns_basic::acl::Cidr::parse(value).map_err(AclAdminError::Invalid)?;
+        }
+        *self.current.lock().unwrap() = policy;
+        Ok(self.state())
+    }
+
+    fn reset(&self) -> Result<AclState, AclAdminError> {
+        *self.current.lock().unwrap() = self.baseline.clone();
+        Ok(self.state())
+    }
+}
+
+/// Like [`test_state`], with the ACL admin the fixture reports.
+pub fn test_state_with_acl(
+    plugins: Vec<PluginSnapshot>,
+    config_text: &str,
+    acl_control: Arc<dyn AclAdmin>,
+) -> McpState {
+    McpState::from_parts(
+        "dns-node-1".into(),
+        4242,
+        "0.1.0".into(),
+        Utc::now(),
+        "0.0.0.0:15353".into(),
+        vec!["udp".into(), "tcp".into()],
+        plugins,
+        config_text,
+        FakeLogs::new("info"),
+        FakeCaches::new(),
+        acl_control,
+    )
 }

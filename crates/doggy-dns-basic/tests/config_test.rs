@@ -835,6 +835,47 @@ port = 19090
     }
 }
 
+/// A control port bound to loopback is reachable from the local browser, so an
+/// operator who does not name the hosts gets the narrow loopback set rather
+/// than `Host`-unrestricted `/mcp`. An explicit empty list is the documented
+/// opt-out and must stay empty.
+#[test]
+fn control_allowed_hosts_default_to_loopback_and_empty_opts_out() {
+    let defaulted: DoggyDnsConfig = toml::from_str(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 15353
+
+[control]
+enabled = true
+"#,
+    )
+    .expect("parse config");
+    assert_eq!(
+        defaulted.control.allowed_hosts,
+        ["localhost", "127.0.0.1", "::1"],
+        "an unset allowed_hosts must default to the loopback names"
+    );
+
+    let unrestricted: DoggyDnsConfig = toml::from_str(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 15353
+
+[control]
+enabled = true
+allowed_hosts = []
+"#,
+    )
+    .expect("parse config");
+    assert!(
+        unrestricted.control.allowed_hosts.is_empty(),
+        "an explicit empty list must stay empty (any Host accepted)"
+    );
+}
+
 #[test]
 fn validate_rejects_invalid_control_address() {
     let toml_str = r#"

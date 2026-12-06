@@ -3,6 +3,7 @@
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
+use doggy_dns_control::{AclPolicy, AclState, LogLevelState};
 
 /// The zone signal reports one thing: how many names this process subscribed.
 /// Instance data lives in the Nacos client's cache, so there is no cache size
@@ -89,7 +90,6 @@ fn sql_signal_reports_every_zone_under_camel_case_keys() {
                     rejected_inflight: 8,
                     in_flight: 9,
                     misses: 1,
-                    ..Default::default()
                 }),
                 snapshot: None,
             },
@@ -180,4 +180,31 @@ fn sql_signal_with_no_loaded_zone_renders_an_empty_list() {
     assert_eq!(signal["loaded"], 0);
     assert!(signal["pollAgeSecs"].is_null());
     assert_eq!(signal["zones"], serde_json::json!([]));
+}
+
+/// The MCP runtime status carries the ACL block; the untagged snapshot behind
+/// `/readyz` does not, because that probe answers "is this instance serving?",
+/// not "what policy is it enforcing?".
+#[test]
+fn mcp_snapshot_carries_acl_but_readyz_does_not() {
+    let live = LiveState::new();
+    let logs = LogLevelState {
+        stdout: Some("info".to_string()),
+        otlp: None,
+    };
+    let acl = AclState {
+        policy: AclPolicy::default(),
+        denied: 3,
+        dropped: 1,
+    };
+
+    let snapshot = live.snapshot_with_logs_and_acl(logs, acl);
+    assert_eq!(snapshot["acl"]["policy"]["enabled"], false);
+    assert_eq!(snapshot["acl"]["denied"], 3);
+    assert_eq!(snapshot["acl"]["dropped"], 1);
+
+    assert!(
+        live.snapshot().get("acl").is_none(),
+        "the snapshot behind /readyz carries no ACL state"
+    );
 }

@@ -149,9 +149,23 @@ mod args {
         Clear,
         Refresh,
     }
+
+    /// Arguments of `set_acl`; exactly one of `policy` and `reset` is required.
+    ///
+    /// `deny_unknown_fields` makes a typo'd top-level key (`polciy`) an error
+    /// rather than a call that silently replaces nothing.
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetAclArgs {
+        /// Full replacement policy; mutually exclusive with `reset`.
+        pub policy: Option<crate::acl_control::AclPolicy>,
+        /// Restore the policy the process started with.
+        #[serde(default)]
+        pub reset: bool,
+    }
 }
 
-pub use args::{FlushCacheArgs, FlushStrategy, LogLevelArgs};
+pub use args::{FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs};
 
 impl DoggyMcpServer {
     pub fn new(state: Arc<McpState>, live: Arc<LiveState>) -> Self {
@@ -240,7 +254,7 @@ impl DoggyMcpServer {
 
     #[tool(
         name = "get_runtime_status",
-        description = "Return live runtime signals (per-zone subscription counts, fast-path state) and the current log filter directives, sampled at call time.",
+        description = "Return live runtime signals (per-zone subscription counts, fast-path state), the current log filter directives and the effective ACL policy, sampled at call time.",
         annotations(
             title = "Get live runtime signals",
             read_only_hint = true,
@@ -251,7 +265,8 @@ impl DoggyMcpServer {
     )]
     pub async fn get_runtime_status(&self) -> Result<CallToolResult, ErrorData> {
         let logs = self.state.log_control.current();
-        json_text(&self.live.snapshot_with_logs(logs))
+        let acl = self.state.acl_control.current();
+        json_text(&self.live.snapshot_with_logs_and_acl(logs, acl))
     }
 
     #[tool(
@@ -300,6 +315,40 @@ impl DoggyMcpServer {
                 None,
             ));
         }
+        json_text(&state)
+    }
+
+    #[tool(
+        name = "set_acl",
+        description = "Replace or restore the DNS access-control policy at runtime; a change applies until reset or the next call and does not modify the configuration file.",
+        annotations(
+            title = "Set DNS access control",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn set_acl(
+        &self,
+        Parameters(args): Parameters<SetAclArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let state = match (args.policy, args.reset) {
+            (Some(_), true) => {
+                return Err(ErrorData::invalid_params(
+                    "pass either `policy` or `reset`, not both",
+                    None,
+                ));
+            }
+            (None, false) => {
+                return Err(ErrorData::invalid_params(
+                    "pass `policy` or `reset`; read the current policy with `get_runtime_status`",
+                    None,
+                ));
+            }
+            (Some(policy), false) => self.state.acl_control.set(policy).map_err(acl_error)?,
+            (None, true) => self.state.acl_control.reset().map_err(acl_error)?,
+        };
         json_text(&state)
     }
 
@@ -376,6 +425,16 @@ impl DoggyMcpServer {
 fn json_text<T: Serialize>(body: &T) -> Result<CallToolResult, ErrorData> {
     let json = serde_json::to_string(body).expect("tool response is serializable");
     Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
+}
+
+/// A caller-supplied policy is `invalid_params`; the server refusing for its
+/// own reasons is `internal_error`.
+fn acl_error(error: crate::acl_control::AclAdminError) -> ErrorData {
+    use crate::acl_control::AclAdminError;
+    match error {
+        AclAdminError::Invalid(message) => ErrorData::invalid_params(message, None),
+        AclAdminError::Internal(message) => ErrorData::internal_error(message, None),
+    }
 }
 
 #[tool_handler(name = "doggy-dns-control", version = "0.1.0")]
