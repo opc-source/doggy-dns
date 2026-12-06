@@ -101,6 +101,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 anyhow = "1"
 async-trait = "0.1"
+arc-swap = "1"
 lru = "0.18"
 regex = "1.13"
 rustls = "0.23"

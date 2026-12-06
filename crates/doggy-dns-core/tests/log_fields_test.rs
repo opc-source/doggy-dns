@@ -10,7 +10,9 @@ mod common;
 
 use common::dns_request;
 use dashmap::DashMap;
+use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
+use doggy_dns_core::security::Acl;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::AuthorityHandler;
@@ -99,4 +101,76 @@ async fn handler_renders_the_same_log_field_values_as_before() {
         text.contains("dns.response.code=NOERROR"),
         "the response code keeps its uppercase mnemonic: {text}"
     );
+    assert!(
+        !text.contains("dns.acl.action"),
+        "an allowed request must not render the denial-only field: {text}"
+    );
+}
+
+fn denying_handler(action: AclAction) -> DoggyDnsHandler {
+    let config = AclConfig {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow: Vec::new(),
+        deny: Vec::new(),
+        action,
+    };
+    let acl = Acl::new(config).expect("deny-all ACL compiles");
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), hit_authority())]);
+    DoggyDnsHandler::with_acl(
+        vec![],
+        Arc::new(chain),
+        false,
+        acl,
+        AnswerRotation::new(false),
+    )
+}
+
+/// A denial returns before the resolve span exists, so the request span is the
+/// only trace it leaves. It must still name the client, the transport, the
+/// action and — when the query parses — the question.
+#[tokio::test]
+async fn denied_request_span_names_the_client_and_the_action() {
+    let logs = SharedLogs(Arc::new(std::sync::Mutex::new(Vec::new())));
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    for action in [AclAction::Refuse, AclAction::Drop] {
+        denying_handler(action)
+            .handle_request::<_, TokioTime>(
+                &dns_request(
+                    1234,
+                    "my-svc.DEFAULT_GROUP.public.nacos.local.",
+                    RecordType::A,
+                    None,
+                ),
+                CapturingHandler::default(),
+            )
+            .await;
+    }
+    drop(guard);
+
+    let text = logs.take();
+    for expected in [
+        "dns.acl.action=refuse",
+        "dns.acl.action=drop",
+        "client.address=127.0.0.1",
+        "client.port=12345",
+        "network.protocol.name=udp",
+        "dns.question.name=my-svc.default_group.public.nacos.local.",
+        "dns.question.type=A",
+        "dns.response.code=REFUSED",
+    ] {
+        assert!(
+            text.contains(expected),
+            "the denial span must record `{expected}`: {text}"
+        );
+    }
 }

@@ -7,7 +7,6 @@ use hickory_proto::op::{Header, HeaderCounts, Message, MessageType, OpCode, Quer
 use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::NetError;
-use hickory_server::net::runtime::TokioTime;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponse;
@@ -132,12 +131,24 @@ impl ResponseHandler for CapturingSink {
     }
 }
 
-/// Resolve one query through the full handler pipeline (middlewares included).
+/// Resolve one query through the full handler pipeline (middlewares included),
+/// bypassing only the client ACL.
 ///
-/// The XDP cache middleware writes its entry before `handle_request` returns,
-/// so a completed call is also the cache overwrite. The call goes through
-/// `emit`, so it also advances the process-wide rotation cursor: one extra turn
-/// on an admin path, harmless for live traffic.
+/// The ACL bypass is deliberate and has no configuration: this path only ever
+/// carries the server's own admin traffic (`flush_cache`'s `refresh` strategy),
+/// which must work on a listener that refuses every client. It is not a query
+/// entry point — a client request never reaches it — so the listener policy is
+/// the only gate a client has to pass.
+///
+/// The XDP cache middleware writes its entry before the request returns, so a
+/// completed call is also the cache overwrite. The call goes through `emit`, so
+/// it also advances the process-wide rotation cursor: one extra turn on an
+/// admin path, harmless for live traffic.
+///
+/// It goes through `DoggyDnsHandler::handle_request_internal` rather than the
+/// public `RequestHandler` path: the synthetic request comes from loopback but
+/// is not client traffic, so a deny-by-default listener must not refuse its own
+/// cache refresh and count it in the ACL counters.
 pub async fn resolve_in_process(
     handler: &DoggyDnsHandler,
     name: &Name,
@@ -165,7 +176,7 @@ pub async fn resolve_in_process(
 
     let sink = CapturingSink::default();
     handler
-        .handle_request::<_, TokioTime>(&request, sink.clone())
+        .handle_request_internal(&request, sink.clone())
         .await;
     sink.0
         .lock()

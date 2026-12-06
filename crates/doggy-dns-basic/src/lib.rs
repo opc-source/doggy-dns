@@ -5,6 +5,7 @@
 //! Consumers (observability, xdp, the control plane, tests) can depend on it
 //! alone.
 
+pub mod acl;
 pub mod control;
 pub mod env;
 pub mod load;
@@ -21,6 +22,7 @@ pub mod xdp;
 
 use serde::Deserialize;
 
+pub use acl::{AclAction, AclConfig, AclDecision, AclDefault, Cidr, CompiledAcl};
 pub use control::{CONTROL_ENDPOINTS, ControlConfig};
 pub use load::load_config;
 pub use middleware::MiddlewareConfig;
@@ -44,6 +46,8 @@ pub use xdp::XdpConfig;
 #[derive(Debug, Clone, Deserialize)]
 pub struct DoggyDnsConfig {
     pub server: ServerConfig,
+    #[serde(default)]
+    pub acl: AclConfig,
     #[serde(default)]
     pub middleware: MiddlewareConfig,
     #[serde(default)]

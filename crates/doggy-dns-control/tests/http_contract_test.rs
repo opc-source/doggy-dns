@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::{FakeLogs, forward_plugins, test_live, test_state, test_state_with_logs};
+use common::{
+    FakeAcl, FakeLogs, forward_plugins, test_live, test_state, test_state_with_acl,
+    test_state_with_logs,
+};
 use doggy_dns_control::ControlConfig;
 use doggy_dns_control::transport;
 use std::sync::Arc;
@@ -74,8 +77,9 @@ async fn get_path(addr: std::net::SocketAddr, path: &str) -> reqwest::Response {
         .unwrap()
 }
 
-/// Call one tool over the wire and return the JSON text its result carries.
-async fn call_tool(
+/// Call one tool over the wire and return the whole JSON-RPC body, so a
+/// rejected call's error object can be read instead of its result text.
+async fn call_tool_response(
     addr: std::net::SocketAddr,
     session_id: Option<&str>,
     name: &str,
@@ -92,7 +96,17 @@ async fn call_tool(
         None => post_mcp(addr, None, &body).await,
     };
     assert_eq!(resp.status(), 200);
-    let json = parse_sse_or_json(&resp.text().await.unwrap());
+    parse_sse_or_json(&resp.text().await.unwrap())
+}
+
+/// Call one tool over the wire and return the JSON text its result carries.
+async fn call_tool(
+    addr: std::net::SocketAddr,
+    session_id: Option<&str>,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let json = call_tool_response(addr, session_id, name, arguments).await;
     let text = json["result"]["content"][0]["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap()
 }
@@ -124,7 +138,7 @@ async fn lists_tools_and_calls_status() {
     let body = resp.text().await.unwrap();
     let json: serde_json::Value = parse_sse_or_json(&body);
     let tools = json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"get_status"));
@@ -133,10 +147,14 @@ async fn lists_tools_and_calls_status() {
     assert!(names.contains(&"get_runtime_status"));
     assert!(names.contains(&"set_log_level"));
     assert!(names.contains(&"flush_cache"));
+    assert!(names.contains(&"set_acl"));
 
     for tool in tools {
         let annotations = tool["annotations"].as_object().unwrap();
-        let mutating = matches!(tool["name"].as_str(), Some("set_log_level" | "flush_cache"));
+        let mutating = matches!(
+            tool["name"].as_str(),
+            Some("set_log_level" | "flush_cache" | "set_acl")
+        );
         assert_eq!(annotations["readOnlyHint"], !mutating);
         assert_eq!(annotations["destructiveHint"], false);
     }
@@ -184,6 +202,148 @@ async fn set_log_level_accepts_the_documented_json_arguments() {
     )
     .await;
     assert_eq!(reported["stdout"], "info");
+
+    handle.cancel.cancel();
+}
+
+#[tokio::test]
+async fn set_acl_accepts_the_documented_json_arguments() {
+    let state = Arc::new(test_state_with_acl(forward_plugins(), "", FakeAcl::new()));
+    let cfg = ControlConfig {
+        port: 0,
+        token: None,
+        ..Default::default()
+    };
+    let handle = transport::start(state, test_live(), cfg).await.unwrap();
+
+    let resp = post_mcp(handle.addr, None, &initialize_request()).await;
+    assert_eq!(resp.status(), 200);
+    let session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .map(|v| v.to_str().unwrap().to_string());
+
+    // The snake_case enum spellings the schema advertises are what a client
+    // sends; omitting `reset` proves it is an optional boolean on the wire.
+    let policy = serde_json::json!({
+        "enabled": true,
+        "default": "deny",
+        "allow": ["10.0.0.0/8"],
+        "deny": [],
+        "action": "refuse"
+    });
+    let reported = call_tool(
+        handle.addr,
+        session_id.as_deref(),
+        "set_acl",
+        serde_json::json!({ "policy": policy }),
+    )
+    .await;
+    assert_eq!(reported["policy"]["enabled"], true);
+    assert_eq!(reported["policy"]["default"], "deny");
+    assert_eq!(reported["policy"]["action"], "refuse");
+    assert_eq!(
+        reported["policy"]["allow"],
+        serde_json::json!(["10.0.0.0/8"])
+    );
+
+    let status = call_tool(
+        handle.addr,
+        session_id.as_deref(),
+        "get_runtime_status",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status["acl"]["policy"]["allow"], policy["allow"]);
+    assert_eq!(status["acl"]["policy"]["default"], "deny");
+    assert_eq!(status["acl"]["denied"], 0);
+
+    let reported = call_tool(
+        handle.addr,
+        session_id.as_deref(),
+        "set_acl",
+        serde_json::json!({ "reset": true }),
+    )
+    .await;
+    assert_eq!(reported["policy"]["enabled"], false);
+
+    handle.cancel.cancel();
+}
+
+/// The tool's own argument refusals reach the client as JSON-RPC invalid
+/// params: neither member, both members, and a policy the adapter cannot
+/// compile.
+#[tokio::test]
+async fn set_acl_reports_argument_refusals_as_invalid_params() {
+    let state = Arc::new(test_state_with_acl(forward_plugins(), "", FakeAcl::new()));
+    let cfg = ControlConfig {
+        port: 0,
+        token: None,
+        ..Default::default()
+    };
+    let handle = transport::start(state, test_live(), cfg).await.unwrap();
+
+    let resp = post_mcp(handle.addr, None, &initialize_request()).await;
+    assert_eq!(resp.status(), 200);
+    let session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .map(|v| v.to_str().unwrap().to_string());
+
+    for arguments in [
+        serde_json::json!({}),
+        serde_json::json!({ "policy": { "enabled": true }, "reset": true }),
+        serde_json::json!({ "policy": { "allow": ["bad-cidr"] } }),
+        serde_json::json!({ "policy": { "deny": ["10.0.0.0/99"] } }),
+    ] {
+        let json = call_tool_response(
+            handle.addr,
+            session_id.as_deref(),
+            "set_acl",
+            arguments.clone(),
+        )
+        .await;
+        assert_eq!(json["error"]["code"], -32602, "arguments: {arguments}");
+    }
+
+    handle.cancel.cancel();
+}
+
+/// A policy member outside the schema's enum never reaches the tool: rmcp turns
+/// an argument deserialization failure into an error-flagged tool result.
+#[tokio::test]
+async fn set_acl_rejects_an_unknown_enum_spelling() {
+    let state = Arc::new(test_state_with_acl(forward_plugins(), "", FakeAcl::new()));
+    let cfg = ControlConfig {
+        port: 0,
+        token: None,
+        ..Default::default()
+    };
+    let handle = transport::start(state, test_live(), cfg).await.unwrap();
+
+    let resp = post_mcp(handle.addr, None, &initialize_request()).await;
+    assert_eq!(resp.status(), 200);
+    let session_id = resp
+        .headers()
+        .get("mcp-session-id")
+        .map(|v| v.to_str().unwrap().to_string());
+
+    let json = call_tool_response(
+        handle.addr,
+        session_id.as_deref(),
+        "set_acl",
+        serde_json::json!({ "policy": { "enabled": true, "action": "bogus" } }),
+    )
+    .await;
+    assert_eq!(json["result"]["isError"], true, "body: {json}");
+    let text = json["result"]["content"][0]["text"].as_str().unwrap();
+    // The wording and the `failed to deserialize parameters` prefix belong to
+    // rmcp; what must survive a bump is that the rejection names the value the
+    // caller sent, so a typo is diagnosable from the reply alone.
+    assert!(
+        text.contains("bogus"),
+        "the error must name the rejected value, got: {text}"
+    );
 
     handle.cancel.cancel();
 }
@@ -252,6 +412,8 @@ async fn health_endpoints_bypass_the_mcp_token() {
         json["signals"]["nacos.nacos.local"]["subscribedServices"],
         3
     );
+    // The probe answers "is this instance serving?", not what it refuses.
+    assert!(json.get("acl").is_none(), "/readyz carries no acl block");
 
     handle.cancel.cancel();
 }

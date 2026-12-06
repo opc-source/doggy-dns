@@ -185,12 +185,19 @@ async fn async_main(
         (None, None)
     };
 
+    // The runtime ACL is built once and shared: the handler reads it on every
+    // query, and the control plane's `set_acl` tool swaps the policy inside
+    // this same instance, so a change affects the next query.
+    let acl = doggy_dns_core::security::Acl::new(config.acl.clone())
+        .map_err(|error| anyhow::anyhow!("invalid acl config: {error}"))?;
+
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.
-    let handler = Arc::new(DoggyDnsHandler::new(
+    let handler = Arc::new(DoggyDnsHandler::with_acl(
         middlewares,
         Arc::new(chain),
         xdp.enabled(),
+        acl.clone(),
         AnswerRotation::new(config.server.rotate_answers),
     ));
 
@@ -233,6 +240,7 @@ async fn async_main(
         live,
         telemetry.log_level(),
         cache_admin,
+        control_plane::acl_admin(acl.clone()),
     );
 
     // Run server until shutdown signal

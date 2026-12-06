@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use doggy_dns_basic::DoggyDnsConfig;
 
+use crate::acl_control::AclAdmin;
 use crate::{CacheAdmin, ConfigSnapshot, LogLevelAdmin, PluginSnapshot};
 
 /// Snapshot of a doggy-dns instance's startup state, plus the live log-filter
-/// control the `set_log_level` tool operates on and the cache purge the
-/// `flush_cache` tool calls.
+/// control the `set_log_level` tool operates on, the cache purge the
+/// `flush_cache` tool calls and the runtime ACL policy the `set_acl` tool
+/// replaces.
 #[derive(Clone)]
 pub struct McpState {
     pub instance_id: String,
@@ -21,6 +23,7 @@ pub struct McpState {
     pub config: ConfigSnapshot,
     pub log_control: Arc<dyn LogLevelAdmin>,
     pub cache_control: Arc<dyn CacheAdmin>,
+    pub acl_control: Arc<dyn AclAdmin>,
 }
 
 impl McpState {
@@ -36,6 +39,9 @@ impl McpState {
         protos
     }
 
+    /// Build a state from the individual parts. `acl_control` is the
+    /// control-plane view of the query path's policy, so `set_acl` and the
+    /// handler enforce the same one; test fixtures pass a fake.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         host: String,
@@ -48,6 +54,7 @@ impl McpState {
         config_content: &str,
         log_control: Arc<dyn LogLevelAdmin>,
         cache_control: Arc<dyn CacheAdmin>,
+        acl_control: Arc<dyn AclAdmin>,
     ) -> Self {
         let instance_id = format!("{host}-{pid}");
         let config = ConfigSnapshot::capture(config_content);
@@ -63,6 +70,7 @@ impl McpState {
             config,
             log_control,
             cache_control,
+            acl_control,
         }
     }
 }

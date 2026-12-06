@@ -15,6 +15,7 @@ hickory-proto = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+arc-swap = { workspace = true }
 tracing = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }

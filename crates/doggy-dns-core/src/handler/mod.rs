@@ -8,7 +8,9 @@ mod xdp_payload;
 pub use refresh::{Resolution, SharedHandler, resolve_in_process};
 pub use rotation::AnswerRotation;
 
+use crate::security::Acl;
 use async_trait::async_trait;
+use doggy_dns_basic::acl::{AclConfig, AclDecision};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::naming::{protocol_name, response_code_name};
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -61,6 +63,7 @@ pub(crate) enum ResponseClass {
     Authoritative,
     Recursive,
     Referral,
+    Refused,
 }
 
 /// The sections and flags one response emits. `soa` goes into the authority
@@ -78,20 +81,36 @@ pub struct DoggyDnsHandler {
     middlewares: Vec<Arc<dyn Middleware>>,
     authority_chain: Arc<AuthorityChain>,
     xdp_enabled: bool,
+    acl: Arc<Acl>,
     rotation: AnswerRotation,
 }
 
 impl DoggyDnsHandler {
+    /// A handler on the built-in disabled policy: every client is allowed, so
+    /// the callers that predate the ACL keep the behaviour they had.
     pub fn new(
         middlewares: Vec<Arc<dyn Middleware>>,
         authority_chain: Arc<AuthorityChain>,
         xdp_enabled: bool,
         rotation: AnswerRotation,
     ) -> Self {
+        let acl = Acl::new(AclConfig::default()).expect("the built-in default ACL compiles");
+        Self::with_acl(middlewares, authority_chain, xdp_enabled, acl, rotation)
+    }
+
+    /// A handler enforcing the process-wide `acl` at the top of every request.
+    pub fn with_acl(
+        middlewares: Vec<Arc<dyn Middleware>>,
+        authority_chain: Arc<AuthorityChain>,
+        xdp_enabled: bool,
+        acl: Arc<Acl>,
+        rotation: AnswerRotation,
+    ) -> Self {
         Self {
             middlewares,
             authority_chain,
             xdp_enabled,
+            acl,
             rotation,
         }
     }
@@ -397,14 +416,18 @@ impl DoggyDnsHandler {
         )
     }
 
-    /// Report an error outcome and send the bare error response. Callers own
-    /// the log line, since its context differs; `started` is the number of
-    /// middlewares whose `before_request` ran.
-    async fn finish_with_error<R: ResponseHandler>(
+    /// Report an error outcome and send the bare error response, with the
+    /// response class chosen by the caller: an ACL refusal answers with neither
+    /// AA nor RA, while every other early error keeps the recursive pair.
+    // Clippy counts `self`, so this shape is above the default threshold; the
+    // extra boolean-like argument is the class, which callers must choose.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_with_class_error<R: ResponseHandler>(
         &self,
         request: &Request,
         response_handle: &mut R,
         response_code: ResponseCode,
+        class: ResponseClass,
         started: usize,
         start: Instant,
         span: &tracing::Span,
@@ -416,14 +439,38 @@ impl DoggyDnsHandler {
             &RequestOutcome::error(response_code),
             started,
         );
-        send_error(
-            request,
-            response_handle,
-            response_code,
-            ResponseClass::Recursive,
-            None,
-        )
-        .await
+        send_error(request, response_handle, response_code, class, None).await
+    }
+
+    /// The per-denial line. Denials are expected traffic, so this stays at
+    /// DEBUG: the cumulative counters in [`Acl::status`] carry the volume. The
+    /// same facts go onto the request span, which is the only trace a denied
+    /// request produces: it returns before the resolve span exists.
+    fn log_acl_denial(&self, request: &Request, action: &'static str, span: &tracing::Span) {
+        let request_id = request.metadata.id;
+        span.record("dns.acl.action", tracing::field::display(action));
+        if let Ok(info) = request.request_info() {
+            record_query_fields(span, &info);
+            tracing::debug!(
+                request_id,
+                action,
+                client = %info.src,
+                protocol = ?info.protocol,
+                query = %info.query.name(),
+                qtype = ?info.query.query_type(),
+                "request denied by ACL"
+            );
+        } else {
+            // Nothing parsed, so the span keeps the transport and client only.
+            record_client_fields(span, request);
+            tracing::debug!(
+                request_id,
+                action,
+                client = %request.src(),
+                protocol = ?request.protocol(),
+                "request denied by ACL"
+            );
+        }
     }
 }
 
@@ -460,7 +507,35 @@ impl RequestHandler for DoggyDnsHandler {
     async fn handle_request<R: ResponseHandler, T: hickory_server::net::runtime::Time>(
         &self,
         request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        self.dispatch(request, response_handle, true).await
+    }
+}
+
+impl DoggyDnsHandler {
+    /// One request through the pipeline without the client policy.
+    ///
+    /// This is the internal admin path: `flush_cache`'s refresh builds a
+    /// synthetic request from loopback and would otherwise be refused (or
+    /// dropped) by a deny-by-default listener, and would count as a client
+    /// denial. Middleware, the authority chain, emit and the XDP payload all
+    /// still run, so a refresh is a real resolution — only the ACL is skipped.
+    pub(crate) async fn handle_request_internal<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        self.dispatch(request, response_handle, false).await
+    }
+
+    /// The request pipeline. `enforce_acl` is false only for the in-process
+    /// admin path, which is not client traffic.
+    async fn dispatch<R: ResponseHandler>(
+        &self,
+        request: &Request,
         mut response_handle: R,
+        enforce_acl: bool,
     ) -> ResponseInfo {
         let start = Instant::now();
         let request_id = request.metadata.id;
@@ -474,6 +549,7 @@ impl RequestHandler for DoggyDnsHandler {
             "network.protocol.name" = tracing::field::Empty,
             "client.address" = tracing::field::Empty,
             "client.port" = tracing::field::Empty,
+            "dns.acl.action" = tracing::field::Empty,
             "dns.response.code" = tracing::field::Empty,
             "dns.authority" = tracing::field::Empty,
             "dns.answers.count" = tracing::field::Empty,
@@ -483,6 +559,50 @@ impl RequestHandler for DoggyDnsHandler {
         let span_for_body = span.clone();
 
         async move {
+            // The client policy is the outermost gate: a denied request is
+            // answered (or dropped) before anything else looks at it, so an
+            // unsupported opcode cannot get a NOTIMP that tells the denied
+            // client the server is listening. The in-process admin path skips
+            // it: refresh traffic does not come from a client.
+            if enforce_acl {
+                match self.acl.check(request.src().ip()) {
+                    AclDecision::Allow => {}
+                    AclDecision::Refuse => {
+                        self.log_acl_denial(request, "refuse", &span_for_body);
+                        return self
+                            .finish_with_class_error(
+                                request,
+                                &mut response_handle,
+                                ResponseCode::Refused,
+                                ResponseClass::Refused,
+                                0,
+                                start,
+                                &span_for_body,
+                            )
+                            .await;
+                    }
+                    AclDecision::Drop => {
+                        self.log_acl_denial(request, "drop", &span_for_body);
+                        self.finish(
+                            request,
+                            start,
+                            &span_for_body,
+                            &RequestOutcome::error(ResponseCode::Refused),
+                            0,
+                        );
+                        let metadata = response_metadata(
+                            request,
+                            ResponseCode::Refused,
+                            ResponseClass::Refused,
+                        );
+                        return ResponseInfo::from(Header {
+                            metadata,
+                            counts: HeaderCounts::default(),
+                        });
+                    }
+                }
+            }
+
             // Anything the handler cannot serve is refused before middleware
             // and the authority chain; the reason is logged with the request.
             if let Some((response_code, reason)) = early_refusal(request) {
@@ -496,10 +616,11 @@ impl RequestHandler for DoggyDnsHandler {
                     "request refused before resolution"
                 );
                 return self
-                    .finish_with_error(
+                    .finish_with_class_error(
                         request,
                         &mut response_handle,
                         response_code,
+                        ResponseClass::Recursive,
                         0,
                         start,
                         &span_for_body,
@@ -519,10 +640,11 @@ impl RequestHandler for DoggyDnsHandler {
                         "request short-circuited by middleware"
                     );
                     return self
-                        .finish_with_error(
+                        .finish_with_class_error(
                             request,
                             &mut response_handle,
                             ResponseCode::Refused,
+                            ResponseClass::Recursive,
                             index + 1,
                             start,
                             &span_for_body,
@@ -541,10 +663,11 @@ impl RequestHandler for DoggyDnsHandler {
                         "failed to parse request info"
                     );
                     return self
-                        .finish_with_error(
+                        .finish_with_class_error(
                             request,
                             &mut response_handle,
                             ResponseCode::FormErr,
+                            ResponseClass::Recursive,
                             middleware_count,
                             start,
                             &span_for_body,
@@ -570,10 +693,11 @@ impl RequestHandler for DoggyDnsHandler {
                     "request refused after middleware"
                 );
                 return self
-                    .finish_with_error(
+                    .finish_with_class_error(
                         request,
                         &mut response_handle,
                         response_code,
+                        ResponseClass::Recursive,
                         middleware_count,
                         start,
                         &span_for_body,
@@ -673,6 +797,19 @@ fn record_query_fields(span: &tracing::Span, info: &RequestInfo<'_>) {
     );
     span.record("client.address", tracing::field::display(info.src.ip()));
     span.record("client.port", info.src.port());
+}
+
+/// The client identity a denial records when the query does not parse. A denial
+/// of a parseable request gets the same fields, plus the question, from
+/// `record_query_fields`.
+fn record_client_fields(span: &tracing::Span, request: &Request) {
+    let src = request.src();
+    span.record("client.address", tracing::field::display(src.ip()));
+    span.record("client.port", src.port());
+    span.record(
+        "network.protocol.name",
+        tracing::field::display(protocol_name(request.protocol())),
+    );
 }
 
 /// The debug line every negative response shares, whether it came back as a
@@ -823,6 +960,7 @@ fn response_metadata(
         ResponseClass::Authoritative => (true, false),
         ResponseClass::Recursive => (false, true),
         ResponseClass::Referral => (false, false),
+        ResponseClass::Refused => (false, false),
     };
     metadata.authoritative = authoritative;
     metadata.recursion_available = recursion_available;
