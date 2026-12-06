@@ -25,10 +25,16 @@ Part of [README](../README.md).
    `REFUSED` with `AA=0`/`RA=0`, `drop` sends nothing. XDP cache hits never
    reach userspace and bypass it. The policy can be replaced through the
    control-plane `set_acl` tool.
-1. **Opcode check**: only the standard `QUERY` opcode is served. `NOTIFY`,
-   `UPDATE`, `STATUS` and reserved opcodes are answered `NOTIMP` before any
-   middleware or authority runs, and the response echoes the request's opcode.
-2. **Middleware chain** runs `before_request()` on each middleware in order. If any returns `ShortCircuit`, the request is refused immediately.
+1. **EDNS and opcode checks**: an EDNS version above 0 is answered `BADVERS`
+   before the opcode check. A supported request echoes OPT (version 0, the
+   requestor's payload size and DO bit). Only the standard `QUERY` opcode is
+   served. `NOTIFY`, `UPDATE`, `STATUS` and reserved opcodes are answered
+   `NOTIMP` before any middleware or authority runs, and the response echoes the
+   request's opcode.
+2. **Middleware chain** runs `before_request()` on each middleware in order. If
+   any returns `ShortCircuit`, the request is refused immediately. A request
+   that fails to parse is answered `FORMERR` after middleware and before the
+   class gate.
 3. **Authority chain** iterates plugin-level handlers sequentially. Each entry is
    one `AuthorityHandler` -- a whole plugin, which may own several zones (a SQL
    plugin does, one zone handler per configured origin, lazy or snapshot).
@@ -53,9 +59,9 @@ Part of [README](../README.md).
 4. If all handlers skip and no provisional result exists, the response is
    `REFUSED`: the server is not authoritative for the name and will not claim it
    does not exist. `REFUSED` carries no SOA and is never XDP-cached. Errors that
-   never reach a handler (this `REFUSED`, `NOTIMP`, `BADVERS`, `FORMERR`) set
-   `RA=1` only when the chain contains a `native`/`forward` resolver; an
-   authoritative-only server answers `AA=0`/`RA=0`.
+   never reach a handler (this `REFUSED`, a middleware short-circuit, `NOTIMP`,
+   `BADVERS`, `FORMERR`) set `RA=1` only when the chain contains a
+   `native`/`forward` resolver; an authoritative-only server answers `AA=0`/`RA=0`.
 5. **Response model, flags and negative caching**: a successful result is an
    `AuthorityResponse`, and its variant states the `AA`/`RA` pair:
    - `Answer { answers, additionals }` -- `AA=1`, `RA=0`; both record sets reach
@@ -95,9 +101,7 @@ Part of [README](../README.md).
    window; an upstream negative without an SOA emits none. A `native` negative
    `Break`s with the upstream code and no SOA (`AA=0`, `RA=1`) unless
    `authoritative = false` hands it to a later plugin; a non-authoritative
-   `forward` does the same. Requests carrying EDNS get an OPT record
-   echoed (version 0, the requestor's payload size and DO bit); an unsupported
-   EDNS version is answered `BADVERS` before resolution.
+   `forward` does the same.
 6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,
@@ -108,8 +112,11 @@ Part of [README](../README.md).
    and before both the response and the XDP cache payload are built, so every
    authority gets it and negative and non-address answers are untouched. It
    supplies the tail's start and an offset that the emit path reads as three
-   borrowed slices: resolver-owned answers are never cloned or moved.
-7. Middleware chain runs `after_request()` with elapsed time and the final outcome (response code, authority, answer count).
+   borrowed slices: resolver-owned answers are never cloned or moved. Tuning and
+   the XDP interaction are in
+   [configuration.md#answer-rotation](configuration.md#answer-rotation).
+7. Middleware chain runs `after_request()` with elapsed time and the final
+   outcome (response code, authority, answer count).
 
 ## Plugin axes
 
@@ -243,67 +250,54 @@ load makes a DNSSEC-type or `ANY` lookup that reaches the source answer
 sees them only on its next rebuild).
 
 **Metadata and refresh.** Startup reads each configured zone's row (SOA) and cut
-list, each read bounded by a 30-second metadata budget (`query_timeout_secs`
-bounds one lookup); a **missing** zone row is a
-configuration error and aborts startup, while an **unreadable** database is not: the zones stay configured but unloaded, answer
-`SERVFAIL`, and are installed by the refresh task once the database answers (the
-same task installs a zone whose row appears later). A snapshot zone is installed
-only after its whole zone has been read in one transaction; a failed rebuild
-keeps the previous snapshot. A signed zone is refused outright — startup fails,
-and a refresh drops the handler so queries answer `SERVFAIL` — while another
-unrepresentable row keeps the previous snapshot. Snapshot size is
-unbounded by config: the build reports records and estimated bytes so capacity
-alerts come from monitoring. The refresh task polls the change signal on one
-dedicated connection — `PRAGMA data_version` on SQLite, whose counter is per
-connection, or a manifest `SELECT` of the configured `zones` rows (serial and
-mode) on PostgreSQL/MySQL, where only a serial bump is a change — and re-reads
-every zone's metadata in **one** transaction when the signal moves, so one round
-sees one database snapshot; a snapshot build then runs in its own transaction
-with a 300-second budget. A connection holds no baseline until a round
-completes, so a new connection (or a redial) refreshes unconditionally on its
-first round. A failed build backs off by serial (30 s doubling to 300 s), so
-one large or broken zone cannot starve the zones behind it. A zone-local build
-failure does not stop the other builds; a build that times out
-or loses its connection ends the round (the remaining builds retry on the next
-poll over a fresh connection) and a begin/commit failure marks the source down.
-The poll runs a round at the backoff deadline even without a change signal, and
-a zone-local metadata error keeps the other zones' builds rather than dropping
-them. A round that fails (error, a failed build or the 30-second metadata
-timeout) does not consume the signal and is retried on the next poll — over a
-fresh connection only when the round lost this one.
+list under a 30-second metadata budget (`query_timeout_secs` bounds one lookup).
+A missing zone row aborts startup; an unreadable database leaves the zones
+configured but unloaded (`SERVFAIL`) until the refresh task installs them.
+A snapshot zone is installed only after its whole zone has been read in one
+transaction; a failed rebuild keeps the previous snapshot. A signed zone is
+refused (startup fails; a refresh drops the handler), while another
+unrepresentable row keeps the previous snapshot. Snapshot size is unbounded by
+config; builds report records and estimated bytes so capacity alerts come from
+monitoring.
 
-A serial that moved **up** (RFC 1982) advances that zone's epoch and retires the
-previous generation instead of clearing it; the retired generation is read only
-when the current generation misses and the source cannot answer, and a second
-bump drops the older one. Retired negatives are never served: an update may have
-added the name or type, and a false authoritative `NXDOMAIN`/`NODATA` is worse
-than `SERVFAIL`; current-generation negatives answer normally. The metadata
-carries the zone's mode too, so a serial bump that flips
-`zones.authoritative` takes effect on the next lookup. An
-unchanged serial changes nothing. A serial that went **backwards**, or differs
-by exactly 2^31 (where RFC 1982 leaves the comparison undefined), is refused
-with a `warn` and the old metadata stays — the write contract in
-[sql-zones.md](sql-zones.md). A zone whose row disappears has
-its handler removed, so it answers `SERVFAIL` rather than serving a decommissioned
-zone. One lookup is bounded at 128 RRsets per name, 1024 records per RRset, 4096
-records for an `ANY` and 32 additional targets; names are stored lowercase and
-dot-terminated, which the schema enforces.
+The refresh task polls a change signal on one dedicated connection — `PRAGMA
+data_version` on SQLite (per connection), or a manifest `SELECT` of the
+configured `zones` rows (serial and mode) on PostgreSQL/MySQL, where only a
+serial bump is a change — and re-reads every zone's metadata in one transaction
+when the signal moves, so one round sees one database snapshot. A snapshot
+build then runs in its own transaction with a 300-second budget. A connection
+holds no baseline until a round completes, so a new connection refreshes
+unconditionally on its first round. A failed build backs off by serial (30 s
+doubling to 300 s), so one broken zone cannot starve the others; a zone-local
+build failure does not stop the other builds, and a zone-local metadata error
+does not drop them. A round that fails (error, a failed build or a metadata
+timeout) does not consume the signal; a lost connection ends
+the round and retries over a fresh one on the next poll. The poll still runs a
+round at the backoff deadline.
 
-The refresh task marks the plugin's source down when a change-signal poll, the
-startup metadata read, a metadata round timeout or a commit fails (a single
-zone's schema/data error is not an outage). While it is down, current and
-retired entries keep serving without the `max_stale_secs` bound,
-and a current miss falls back to the retired generation without waiting on the database. A name that was never
-cached still answers `SERVFAIL`; when the source recovers, the normal staleness
-bound resumes.
+A serial that moved up (RFC 1982) advances that zone's epoch and retires the
+previous generation instead of clearing it; the retired generation answers a
+current miss while the source is down, and a second bump drops the older one.
+Retired negatives are never served — an update may have added the name or type,
+and a false authoritative `NXDOMAIN`/`NODATA` is worse than `SERVFAIL`. The
+metadata carries the zone's mode, so a serial bump that flips
+`zones.authoritative` takes effect on the next lookup. An unchanged serial
+changes nothing; a rollback or an exact 2^31 difference is refused with a
+`warn` and the old metadata stays. A deleted `zones` row removes the handler
+(`SERVFAIL`). Serial rules, caps, canonical names and DNSSEC are the writer
+contract in [sql-zones.md](sql-zones.md).
 
-**Caches and the fast path.** `flush_cache` purges both the current and retired
-generations like the resolver caches (`SqlAuthority` implements `CachePurge`);
-a snapshot zone has no cache to purge and ignores it. The XDP cache has no
-invalidation hook for a committed change, so keep the fast path off for
-SQL-served zones; the in-process refresh strategy re-resolves through the same
-chain, so it repopulates them. Answer rotation applies as it does to every other
-authority.
+The refresh task marks the plugin's source down when a poll, the startup
+metadata read, a metadata timeout or a commit fails (a single zone's schema/data
+error is not an outage). While down, current and retired entries keep serving
+without the `max_stale_secs` bound, and a current miss falls back to the retired
+generation without waiting on the database; a never-cached name still answers
+`SERVFAIL`. Recovery resumes the normal staleness bound.
+
+**Caches and the fast path.** `flush_cache` purges both generations; a snapshot
+zone ignores it. The XDP cache has no invalidation hook for a committed change,
+so keep the fast path off for SQL-served zones; the in-process refresh strategy
+repopulates it. Answer rotation applies as it does to every other authority.
 
 ## Nacos integration
 
@@ -338,21 +332,9 @@ authority.
   config before asking for it, so the key never has to carry them.
 - The apex `SOA` and `NS` records are built once at authority construction.
   A negative answer costs no extra lookup after the first.
-- DNS name format: `<service>.<group>.<namespace>.<zone_suffix>.`
-- Example: `dig user-service.DEFAULT_GROUP.public.nacos.local A`
-- The name is split from the right, so the mapping itself accepts dotted service
-  names (`com.example.api.DEFAULT_GROUP.public.nacos.local`) — which the default
-  `service_pattern` rejects, so serving one takes a widened pattern
-- The authority is authoritative for its whole zone: once a name is inside
-  `<zone_suffix>`, a miss never falls through to `native`/`forward`. An unknown
-  service returns `NXDOMAIN`; a service with no instance of the requested
-  family (or a non-`A`/`AAAA` query type) returns `NODATA`
-- `A` queries return only `A` records and `AAAA` queries only `AAAA` records
-- The apex answers `SOA` queries with a synthesized record (MNAME = the first
-  configured `nameservers` entry, or the zone when none is set; RNAME =
-  `hostmaster.<zone>`, minimum TTL = the plugin `ttl`); the same record is
-  attached to `NXDOMAIN`/`NODATA` responses. Apex `NS` queries return the
-  configured nameservers, or `NODATA` when none are configured
+- Name format, `service_pattern`, apex behavior and the authoritative/overlay
+  choice are in
+  [configuration.md#nacos-subscription](configuration.md#nacos-subscription).
 
 ## Server protocols
 
