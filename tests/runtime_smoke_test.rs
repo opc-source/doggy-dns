@@ -36,6 +36,40 @@ endpoints = ["healthz"]
     )
 }
 
+/// A forward-only fixture whose `authoritative` mode is explicit or omitted
+/// (the omitted case pins the default).
+fn forward_mode_config(
+    port: u16,
+    upstream: std::net::SocketAddr,
+    authoritative: Option<bool>,
+) -> String {
+    let mode = authoritative
+        .map(|value| format!("authoritative = {value}\n"))
+        .unwrap_or_default();
+    format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = {port}
+worker_threads = 1
+shutdown_timeout = 2
+
+[middleware]
+log_format = "text"
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 0
+endpoints = ["healthz"]
+
+[[plugins]]
+kind = "forward"
+upstream = ["{upstream}"]
+{mode}"#
+    )
+}
+
 fn temp_config_path(label: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     std::env::temp_dir().join(format!(
@@ -206,9 +240,9 @@ fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label:
     }
 }
 
-/// A loopback upstream: answers every name except `broken.example.com` with a
-/// single A record, so the smoke test can assert a populated `records[]`; the
-/// broken name answers SERVFAIL.
+/// A loopback upstream: answers every name except `broken.example.com`
+/// (SERVFAIL) and `missing.example.com` (NXDOMAIN) with a single A record, so
+/// the smoke test can assert a populated `records[]` and a forwarded negative.
 async fn spawn_mock_upstream() -> std::net::SocketAddr {
     let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -223,20 +257,21 @@ async fn spawn_mock_upstream() -> std::net::SocketAddr {
             let Some(query) = request.queries.first().cloned() else {
                 continue;
             };
-            let broken = query
-                .name()
-                .to_string()
-                .eq_ignore_ascii_case("broken.example.com.");
+            let name = query.name().to_string();
+            let broken = name.eq_ignore_ascii_case("broken.example.com.");
+            let missing = name.eq_ignore_ascii_case("missing.example.com.");
             let mut response =
                 Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
             response.metadata.recursion_available = true;
             response.metadata.response_code = if broken {
                 ResponseCode::ServFail
+            } else if missing {
+                ResponseCode::NXDomain
             } else {
                 ResponseCode::NoError
             };
             response.add_query(query.clone());
-            if !broken {
+            if !broken && !missing {
                 response.add_answer(Record::from_rdata(
                     query.name().clone(),
                     30,
@@ -911,4 +946,54 @@ fn thread_names(pid: u32) -> std::io::Result<Vec<String>> {
         names.push(comm.trim_end().to_string());
     }
     Ok(names)
+}
+
+/// The `authoritative` bit must reach `ZoneAuthority`: with no plugin after it,
+/// a non-authoritative forward's NXDOMAIN is handed on and the empty chain
+/// answers REFUSED (with RA, since a resolver is configured).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_hands_a_non_authoritative_forward_negative_on() {
+    let upstream = spawn_mock_upstream().await;
+    let port = free_udp_port();
+    let (config_path, _config_guard) = write_config_text(
+        "forward-non-authoritative",
+        &forward_mode_config(port, upstream, Some(false)),
+    );
+
+    let (_guard, lines_rx, _readers) = start_binary(&config_path);
+    let _control_port = await_control_port(&lines_rx);
+
+    let response = udp_query(port, "missing.example.com.");
+    assert_eq!(
+        response.metadata.response_code,
+        ResponseCode::Refused,
+        "a non-authoritative forward must hand its NXDOMAIN to the empty rest of the chain"
+    );
+    assert!(!response.metadata.authoritative);
+    assert!(
+        response.metadata.recursion_available,
+        "a configured resolver still advertises RA on the empty-chain REFUSED"
+    );
+}
+
+/// The default stays authoritative: the same upstream NXDOMAIN is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_answers_a_forward_negative_by_default() {
+    let upstream = spawn_mock_upstream().await;
+    let port = free_udp_port();
+    let (config_path, _config_guard) = write_config_text(
+        "forward-authoritative",
+        &forward_mode_config(port, upstream, None),
+    );
+
+    let (_guard, lines_rx, _readers) = start_binary(&config_path);
+    let _control_port = await_control_port(&lines_rx);
+
+    let response = udp_query(port, "missing.example.com.");
+    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        !response.metadata.authoritative,
+        "forward does not own the name"
+    );
+    assert!(response.metadata.recursion_available);
 }

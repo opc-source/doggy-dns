@@ -161,10 +161,17 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                     .await?,
                 );
                 let name = PluginKind::Native.as_str().to_string();
-                tracing::info!(plugin = %name, "loaded plugin");
+                tracing::info!(
+                    plugin = %name,
+                    authoritative = plugin.authoritative,
+                    "loaded plugin"
+                );
                 handlers.push((
                     name.clone(),
-                    Arc::new(ZoneAuthority::external(authority.clone())),
+                    Arc::new(ZoneAuthority::external_with_authoritative(
+                        authority.clone(),
+                        plugin.authoritative,
+                    )),
                 ));
                 caches.push((name, authority));
             }
@@ -195,10 +202,17 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                     )
                     .await?,
                 );
-                tracing::info!(plugin = %name, "loaded plugin");
+                tracing::info!(
+                    plugin = %name,
+                    authoritative = plugin.authoritative,
+                    "loaded plugin"
+                );
                 handlers.push((
                     name.clone(),
-                    Arc::new(ZoneAuthority::external(authority.clone())),
+                    Arc::new(ZoneAuthority::external_with_authoritative(
+                        authority.clone(),
+                        plugin.authoritative,
+                    )),
                 ));
                 caches.push((name, authority));
             }

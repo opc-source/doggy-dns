@@ -105,6 +105,8 @@ struct NativeDetails {
     cache_size: u32,
     min_ttl: u32,
     max_ttl: u32,
+    /// Whether this resolver's negative answer is final (default true).
+    authoritative: bool,
 }
 
 #[derive(Serialize)]
@@ -114,6 +116,8 @@ struct ForwardDetails {
     cache_size: u32,
     min_ttl: u32,
     max_ttl: u32,
+    /// Whether upstream `NXDOMAIN`/`NODATA` is final.
+    authoritative: bool,
 }
 
 /// The database URL is deliberately omitted: it can carry a password.
@@ -180,12 +184,14 @@ impl PluginSnapshot {
                 cache_size: p.cache_size,
                 min_ttl: p.min_ttl,
                 max_ttl: p.max_ttl,
+                authoritative: p.authoritative,
             }),
             PluginKind::Forward => PluginDetails::Forward(ForwardDetails {
                 upstream: p.upstream.as_deref().unwrap_or(&[]).to_vec(),
                 cache_size: p.cache_size,
                 min_ttl: p.min_ttl,
                 max_ttl: p.max_ttl,
+                authoritative: p.authoritative,
             }),
             PluginKind::Sql => {
                 let tuning = p.sql_tuning();

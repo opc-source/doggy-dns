@@ -144,12 +144,6 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
             continue;
         }
         let label = format!("plugins[{index}] ({})", plugin.kind.as_str());
-        // Only a zone owner has names to overlay on; a resolver has no zone a
-        // non-authoritative mode could describe.
-        anyhow::ensure!(
-            plugin.authoritative || plugin.kind.owns_zone(),
-            "{label}.authoritative = false is only valid for a plugin that owns a DNS zone"
-        );
         if plugin.kind.owns_zone() {
             validate_nameservers(&label, &plugin.nameservers)?;
         } else {

@@ -77,6 +77,7 @@ max_ttl = 600
 
 [[plugins]]
 kind = "native"
+authoritative = false
 
 [[plugins]]
 kind = "sql"
@@ -119,9 +120,10 @@ negative_cache_ttl_secs = 30
     assert_eq!(snapshots[1].kind, "forward");
     assert_eq!(
         detail_keys(&snapshots[1].details),
-        ["cacheSize", "maxTtl", "minTtl", "upstream"],
+        ["authoritative", "cacheSize", "maxTtl", "minTtl", "upstream"],
         "forward details keys"
     );
+    assert_eq!(snapshots[1].details["authoritative"], true);
     assert_eq!(snapshots[1].details["upstream"][0], "8.8.8.8:53");
     assert_eq!(snapshots[1].details["cacheSize"], 4096);
     assert_eq!(snapshots[1].details["maxTtl"], 600);
@@ -131,8 +133,12 @@ negative_cache_ttl_secs = 30
     assert_eq!(snapshots[2].kind, "native");
     assert_eq!(
         detail_keys(&snapshots[2].details),
-        ["cacheSize", "maxTtl", "minTtl"],
+        ["authoritative", "cacheSize", "maxTtl", "minTtl"],
         "native details keys"
+    );
+    assert_eq!(
+        snapshots[2].details["authoritative"], false,
+        "the configured resolver mode is reported"
     );
     assert_eq!(snapshots[2].details["cacheSize"], 4096);
     assert_eq!(snapshots[2].details["minTtl"], 10);

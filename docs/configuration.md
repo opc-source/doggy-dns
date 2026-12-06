@@ -108,6 +108,7 @@ enabled = true
 cache_size = 4096         # default 4096
 min_ttl = 10              # seconds, default 10
 max_ttl = 300             # seconds, default 300; also caps the negative (NXDOMAIN/NODATA) cache
+authoritative = false     # forward below owns NXDOMAIN/NODATA; a negative is looked up twice
 
 [[plugins]]
 kind = "forward"
@@ -116,6 +117,7 @@ upstream = ["8.8.8.8:53", "1.1.1.1:53"]   # IP or IP:port; port defaults to 53
 cache_size = 1024
 min_ttl = 30
 max_ttl = 600             # also caps the negative cache entry TTL and the emitted SOA's TTL
+#authoritative = true     # default; false hands NXDOMAIN/NODATA to a later plugin
 
 # Optional: hot-reload config from Nacos config service
 [remote_config]
@@ -168,8 +170,9 @@ interfaces. TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
 If no `[[plugins]]` are configured, defaults to forwarding to `8.8.8.8` and
 `1.1.1.1`. A name every enabled plugin skips is answered `REFUSED`; the server
-does not claim it does not exist. `native` skips its negative answers, so a
-deployment that must resolve external names keeps a `forward` plugin.
+does not claim it does not exist. `authoritative = false` makes any plugin hand
+its negatives on; see
+[Non-authoritative overlay zones](#non-authoritative-overlay-zones).
 
 ## CPU affinity
 
@@ -225,7 +228,9 @@ type. One cursor for the whole process, rather than one per name, costs no
 memory and no eviction policy; concurrent traffic on other names only makes a
 name's step jump further ahead, which spreads no worse. Set it to `false` to
 get the authority's own order on every query — useful when a client or a test
-needs a stable answer set.
+needs a stable answer set. Authoritative deployments usually set it to `false`
+and let the zone's order stand; the default `true` is tuned for service
+discovery, where the address records are interchangeable instances.
 
 Only a trailing run of address records rotates: an answer whose last record is
 something else — a trailing `RRSIG`, for example — is left in the authority's
@@ -380,9 +385,12 @@ re-read when the entry expires, the zone epoch moves, or a near-expiry hit
 spawns a background refresh. Every query for an unknown name still goes through
 the rest of the chain.
 
-`authoritative = false` is rejected on `native` and `forward`, which own no DNS
-zone (validation error: "only valid for a plugin that owns a DNS zone").
-`nacos` and `sql` accept both values.
+Every plugin kind accepts `authoritative`. On a resolver, `false` hands upstream
+`NXDOMAIN`/`NODATA` to the next plugin instead of answering it, so the name is
+looked up by both; the response class stays external (`AA=0`, `RA=1`), a
+non-negative upstream code such as `REFUSED` is still final, and a `native`
+negative carries no SOA. Every kind defaults to `true`; `authoritative = false`
+is the explicit opt-out. A chain no plugin answers still ends as `REFUSED`.
 
 ## Nacos subscription
 
@@ -510,8 +518,7 @@ present, Nacos `server_addr`/`namespace`/`group`/`dns_zone` present with a
 syntactically valid and unique zone, optional `nameservers` syntactically valid,
 unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
 regex syntax is judged when the plugin is built, which aborts startup before any
-Nacos connection), `authoritative = false` only on a plugin that owns a DNS zone
-(nacos/sql), `min_ttl <= max_ttl` for native/forward, forward
+Nacos connection), `min_ttl <= max_ttl` for native/forward, forward
 `upstream` entries parse as IP or IP:port, SQL `database_url` present with a
 non-empty unique `zones` list (each a valid name) and no Nacos-only field,
 `cache_size > 0`, and every other SQL limit above zero when given

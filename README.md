@@ -98,6 +98,8 @@ logging = true
 
 # Plugins are evaluated in order; first Break wins, Continue is a fallback.
 # If no [[plugins]] are configured, defaults to forwarding to 8.8.8.8 / 1.1.1.1.
+# native answers upstream NXDOMAIN/NODATA by default; set authoritative = false
+# to hand them to a later plugin (with none, unknown names answer REFUSED).
 [[plugins]]
 kind = "native"
 enabled = true

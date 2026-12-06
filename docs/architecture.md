@@ -52,7 +52,10 @@ Part of [README](../README.md).
      negatives are `Skip`, not provisional (covered below).
 4. If all handlers skip and no provisional result exists, the response is
    `REFUSED`: the server is not authoritative for the name and will not claim it
-   does not exist. `REFUSED` carries no SOA and is never XDP-cached.
+   does not exist. `REFUSED` carries no SOA and is never XDP-cached. Errors that
+   never reach a handler (this `REFUSED`, `NOTIMP`, `BADVERS`, `FORMERR`) set
+   `RA=1` only when the chain contains a `native`/`forward` resolver; an
+   authoritative-only server answers `AA=0`/`RA=0`.
 5. **Response model, flags and negative caching**: a successful result is an
    `AuthorityResponse`, and its variant states the `AA`/`RA` pair:
    - `Answer { answers, additionals }` -- `AA=1`, `RA=0`; both record sets reach
@@ -89,8 +92,10 @@ Part of [README](../README.md).
    `is_authoritative()`). A `forward` negative arrives there as a `NoRecordsFound` error
    carrying the upstream's own SOA copy, with its TTL (record and RDATA MINIMUM)
    clamped to the plugin's `max_ttl`, so downstream negative caching runs on our
-   window; an upstream negative without an SOA emits none, and `native`'s
-   negatives stay `Skip` by design. Requests carrying EDNS get an OPT record
+   window; an upstream negative without an SOA emits none. A `native` negative
+   `Break`s with the upstream code and no SOA (`AA=0`, `RA=1`) unless
+   `authoritative = false` hands it to a later plugin; a non-authoritative
+   `forward` does the same. Requests carrying EDNS get an OPT record
    echoed (version 0, the requestor's payload size and DO bit); an unsupported
    EDNS version is answered `BADVERS` before resolution.
 6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
@@ -138,14 +143,16 @@ zone whose metadata has not loaded.
 Plugins are evaluated in the order defined in the `[[plugins]]` config array. The first handler that returns `Break` wins; a `Continue` is kept as a fallback in case no later handler breaks.
 
 `ForwardAuthority` keeps upstream semantics: `NXDOMAIN` and `NODATA` responses
-are final negatives and every other upstream response code keeps its value, so
-neither silently falls through nor turns into `NXDOMAIN`. A negative that
-arrives with an SOA is answered with that SOA, TTL-clamped. An upstream
+are final negatives by default and every other upstream response code keeps its
+value, so neither silently falls through nor turns into `NXDOMAIN`. A negative
+that arrives with an SOA is answered with that SOA, TTL-clamped;
+`authoritative = false` hands it to a later plugin instead. An upstream
 `SERVFAIL` or a transport failure (timeout, I/O) is provisional
 (`Continue(SERVFAIL)`): a later plugin may still answer, and the `SERVFAIL` is
 used only if none does.
-`NativeAuthority` skips `NXDOMAIN`/`NODATA` so a later `forward` can answer, and
-answers `Continue(SERVFAIL)` when the resolver itself fails.
+`NativeAuthority` breaks with the upstream `NXDOMAIN`/`NODATA` and no SOA by
+default; `authoritative = false` hands it to a later plugin. A resolver failure
+answers `Continue(SERVFAIL)`.
 
 ## SQL zones
 

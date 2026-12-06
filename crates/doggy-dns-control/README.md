@@ -87,7 +87,11 @@ Returns the instance's identity, version, uptime, and enabled protocols.
 
 ### `list_plugins`
 
-Returns all configured DNS authority plugins in evaluation order.
+Returns all configured DNS authority plugins in evaluation order. Each
+`details.authoritative` is the effective mode: `nacos`'s zone mode, `sql`'s
+plugin-level default (a loaded zone's own mode is reported per zone in the
+live signal), and for `native`/`forward` whether their negative answer is
+final (both default to true).
 
 **Input:** `{}` (no arguments)
 
@@ -118,7 +122,8 @@ Returns all configured DNS authority plugins in evaluation order.
         "upstream": ["8.8.8.8:53", "1.1.1.1:53"],
         "cacheSize": 1024,
         "minTtl": 30,
-        "maxTtl": 600
+        "maxTtl": 600,
+        "authoritative": true
       }
     }
   ]

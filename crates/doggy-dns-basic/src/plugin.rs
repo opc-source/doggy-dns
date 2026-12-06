@@ -72,10 +72,12 @@ pub struct PluginConfig {
     pub kind: PluginKind,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Whether a zone-owning plugin owns its names. `false` makes it an
-    /// overlay: it answers the names it knows (`AA=0`, `RA=1`) and lets every
-    /// negative fall through to a later resolver. Rejected on native/forward,
-    /// which own no zone.
+    /// Whether this plugin's negative answer is final. For a zone owner,
+    /// `false` makes it an overlay: it answers the names it knows (`AA=0`,
+    /// `RA=1`) and lets every negative fall through. For a resolver, `false`
+    /// hands `NXDOMAIN`/`NODATA` to the next plugin; the response class stays
+    /// external (`AA=0`, `RA=1`) either way. Defaults to `true`; a chain no
+    /// plugin answers still ends as `REFUSED`.
     #[serde(default = "default_authoritative")]
     pub authoritative: bool,
     // Nacos-specific
@@ -168,8 +170,8 @@ fn default_enabled() -> bool {
     true
 }
 
-/// Zone-owning plugins default to authoritative; `authoritative = false`
-/// opts one into overlay mode.
+/// Every kind owns its negative answer by default; `false` turns a zone owner
+/// into an overlay or hands a resolver's negatives to the next plugin.
 fn default_authoritative() -> bool {
     true
 }

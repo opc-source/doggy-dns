@@ -161,7 +161,8 @@ diagram leaves out:
 - A negative hit is rebuilt from the query's own header and question: it keeps
   the query's RD bit, sets QR and NXDOMAIN (RCODE 3), and emits no authority
   section. Its flags are rebuilt as QR|RD|RCODE, so AA and RA are 0 on a hit
-  even when the miss was an authoritative NXDOMAIN. Replaying the stored SOA
+  even when the miss was an authoritative NXDOMAIN or a resolver NXDOMAIN that
+  carried `RA=1`. Replaying the stored SOA
   through the positive tail copy is rejected by the verifier on some kernels
   (the merged scalar bounds cannot be related to the packet pointer), so a
   negative hit drops the SOA the miss carried. This is a known limitation;
