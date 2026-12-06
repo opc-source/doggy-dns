@@ -173,6 +173,70 @@ async fn external_negative_keeps_its_error_and_carried_soa() {
 }
 
 #[tokio::test]
+async fn non_authoritative_external_hands_negatives_on() {
+    let nxdomain = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(nxdomain), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let nodata = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Err(LookupError::NameExists))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(nodata), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let carried = doggy_dns_testutil::external_negative_soa(ResponseCode::NXDomain);
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(carried), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let provisional = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Continue(Err(LookupError::NameExists))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(provisional), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+}
+
+#[tokio::test]
+async fn non_authoritative_external_keeps_failures_and_other_codes() {
+    let servfail = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(servfail), false);
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+
+    let refused = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::Refused)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(refused), false);
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::Refused)))
+    ));
+}
+
+#[tokio::test]
+async fn non_authoritative_external_positive_still_breaks() {
+    let mock = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::answers(
+            LookupRecords::Section(vec![a_record("www.example.com.")]),
+            None,
+        )))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(mock), false);
+
+    match lookup(&authority).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::External(lookup))) => {
+            assert_eq!(lookup.iter().count(), 1);
+        }
+        other => panic!("expected a breaking external answer, got {other}"),
+    }
+}
+
+#[tokio::test]
 async fn skip_passes_through_either_adapter() {
     let mock = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
         LookupControlFlow::Skip

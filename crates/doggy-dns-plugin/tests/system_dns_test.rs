@@ -1,13 +1,13 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_plugin::builtin::native::NativeAuthority;
-use hickory_proto::op::ResponseCode;
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions, ZoneHandler};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -54,22 +54,7 @@ async fn native_transport_failure_answers_servfail_instead_of_skipping() {
         .port();
     drop(probe);
 
-    let mut server = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    server
-        .connections
-        .first_mut()
-        .expect("udp nameserver has a connection")
-        .port = closed_port;
-
-    let mut builder = Resolver::builder_with_config(
-        ResolverConfig::from_name_servers(vec![server]),
-        TokioRuntimeProvider::default(),
-    );
-    let options = builder.options_mut();
-    options.timeout = Duration::from_millis(250);
-    options.attempts = 1;
-    let resolver = builder.build().expect("failed to build test resolver");
-    let authority = NativeAuthority::from_resolver(resolver);
+    let authority = native_to(SocketAddr::from((Ipv4Addr::LOCALHOST, closed_port))).await;
 
     let name = LowerName::from(Name::from_str("unreachable.example.").unwrap());
     let result = authority
@@ -82,5 +67,95 @@ async fn native_transport_failure_answers_servfail_instead_of_skipping() {
             LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
         ),
         "a resolver transport error must answer SERVFAIL, not fall through"
+    );
+}
+
+/// Spawn a UDP DNS server that answers every query with `rcode` and no records.
+async fn spawn_mock_dns(rcode: ResponseCode) -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("failed to bind mock DNS socket");
+    let addr = socket.local_addr().expect("failed to read mock DNS addr");
+
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let Ok((n, src)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let Ok(request) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let Some(query) = request.queries.first().cloned() else {
+                continue;
+            };
+
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.metadata.recursion_desired = request.metadata.recursion_desired;
+            response.metadata.recursion_available = true;
+            response.metadata.response_code = rcode;
+            response.add_query(query);
+
+            let bytes = response.to_vec().expect("failed to encode mock response");
+            let _ = socket.send_to(&bytes, src).await;
+        }
+    });
+
+    addr
+}
+
+async fn native_to(upstream: SocketAddr) -> NativeAuthority {
+    let mut server = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    server
+        .connections
+        .first_mut()
+        .expect("udp nameserver has a connection")
+        .port = upstream.port();
+    let mut builder = Resolver::builder_with_config(
+        ResolverConfig::from_name_servers(vec![server]),
+        TokioRuntimeProvider::default(),
+    );
+    let options = builder.options_mut();
+    options.timeout = Duration::from_millis(250);
+    options.attempts = 1;
+    NativeAuthority::from_resolver(builder.build().expect("failed to build test resolver"))
+}
+
+#[tokio::test]
+async fn native_reports_nxdomain() {
+    let upstream = spawn_mock_dns(ResponseCode::NXDomain).await;
+    let authority = native_to(upstream).await;
+
+    let name = LowerName::from(Name::from_str("missing.test.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::A, None, LookupOptions::default())
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+        ),
+        "native must report the upstream NXDOMAIN as a break, got {result}"
+    );
+}
+
+#[tokio::test]
+async fn native_reports_nodata() {
+    let upstream = spawn_mock_dns(ResponseCode::NoError).await;
+    let authority = native_to(upstream).await;
+
+    let name = LowerName::from(Name::from_str("no-data.test.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::AAAA, None, LookupOptions::default())
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::NameExists))
+        ),
+        "native must report the upstream NODATA as a break, got {result}"
     );
 }

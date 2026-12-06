@@ -42,6 +42,14 @@ impl AuthorityChain {
         Self { handlers }
     }
 
+    /// Whether any configured entry is a recursive resolver. Error responses
+    /// that never reach the chain advertise RA only when one is present.
+    pub fn recursion_available(&self) -> bool {
+        self.handlers
+            .iter()
+            .any(|entry| entry.handler.is_recursive())
+    }
+
     /// Resolve a query by iterating the chain.
     ///
     /// Returns the first `Break` with the handler name. If no handler breaks,

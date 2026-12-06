@@ -84,21 +84,30 @@ impl ZoneHandler for NativeAuthority {
                     tracing::debug!(
                         query = %name,
                         qtype = ?rtype,
-                        "system resolver returned an empty answer, falling through"
+                        "system resolver returned an empty answer"
                     );
-                    LookupControlFlow::Skip
+                    LookupControlFlow::Break(Err(LookupError::NameExists))
                 } else {
                     LookupControlFlow::Break(Ok(AuthLookup::Resolved(lookup)))
                 }
             }
-            Err(e) if e.is_nx_domain() || e.is_no_records_found() => {
+            Err(e) if e.is_nx_domain() => {
                 tracing::debug!(
                     query = %name,
                     qtype = ?rtype,
                     detail = %e,
-                    "system resolver returned a negative answer, falling through"
+                    "system resolver returned NXDOMAIN"
                 );
-                LookupControlFlow::Skip
+                LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+            }
+            Err(e) if e.is_no_records_found() => {
+                tracing::debug!(
+                    query = %name,
+                    qtype = ?rtype,
+                    detail = %e,
+                    "system resolver returned NODATA"
+                );
+                LookupControlFlow::Break(Err(LookupError::NameExists))
             }
             Err(e) => {
                 tracing::warn!(

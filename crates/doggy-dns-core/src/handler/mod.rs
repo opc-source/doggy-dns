@@ -62,8 +62,9 @@ impl QueryContext<'_> {
 pub(crate) enum ResponseClass {
     Authoritative,
     Recursive,
+    /// AA=0, RA=0: a referral, or an error that never reached a handler.
+    NoFlags,
     Referral,
-    Refused,
 }
 
 /// The sections and flags one response emits. `soa` goes into the authority
@@ -83,6 +84,7 @@ pub struct DoggyDnsHandler {
     xdp_enabled: bool,
     acl: Arc<Acl>,
     rotation: AnswerRotation,
+    recursion_available: bool,
 }
 
 impl DoggyDnsHandler {
@@ -106,12 +108,25 @@ impl DoggyDnsHandler {
         acl: Arc<Acl>,
         rotation: AnswerRotation,
     ) -> Self {
+        let recursion_available = authority_chain.recursion_available();
         Self {
             middlewares,
             authority_chain,
             xdp_enabled,
             acl,
             rotation,
+            recursion_available,
+        }
+    }
+
+    /// AA/RA class for an error that never reached a handler: only a server
+    /// with a configured resolver advertises RA. An authoritative-only server
+    /// answers AA=0/RA=0.
+    fn error_class(&self) -> ResponseClass {
+        if self.recursion_available {
+            ResponseClass::Recursive
+        } else {
+            ResponseClass::NoFlags
         }
     }
 
@@ -329,7 +344,7 @@ impl DoggyDnsHandler {
                         request,
                         response_handle,
                         ResponseCode::ServFail,
-                        ResponseClass::Recursive,
+                        self.error_class(),
                         None,
                     )
                     .await,
@@ -356,7 +371,7 @@ impl DoggyDnsHandler {
         let class = if ctx.authoritative {
             ResponseClass::Authoritative
         } else {
-            ResponseClass::Recursive
+            self.error_class()
         };
         let soa = carried_soa(error);
         let resp_bytes = if self.xdp_enabled && negative_cacheable {
@@ -408,7 +423,7 @@ impl DoggyDnsHandler {
                 request,
                 response_handle,
                 ResponseCode::Refused,
-                ResponseClass::Recursive,
+                self.error_class(),
                 None,
             )
             .await,
@@ -574,7 +589,7 @@ impl DoggyDnsHandler {
                                 request,
                                 &mut response_handle,
                                 ResponseCode::Refused,
-                                ResponseClass::Refused,
+                                ResponseClass::NoFlags,
                                 0,
                                 start,
                                 &span_for_body,
@@ -593,7 +608,7 @@ impl DoggyDnsHandler {
                         let metadata = response_metadata(
                             request,
                             ResponseCode::Refused,
-                            ResponseClass::Refused,
+                            ResponseClass::NoFlags,
                         );
                         return ResponseInfo::from(Header {
                             metadata,
@@ -620,7 +635,7 @@ impl DoggyDnsHandler {
                         request,
                         &mut response_handle,
                         response_code,
-                        ResponseClass::Recursive,
+                        self.error_class(),
                         0,
                         start,
                         &span_for_body,
@@ -644,7 +659,7 @@ impl DoggyDnsHandler {
                             request,
                             &mut response_handle,
                             ResponseCode::Refused,
-                            ResponseClass::Recursive,
+                            self.error_class(),
                             index + 1,
                             start,
                             &span_for_body,
@@ -667,7 +682,7 @@ impl DoggyDnsHandler {
                             request,
                             &mut response_handle,
                             ResponseCode::FormErr,
-                            ResponseClass::Recursive,
+                            self.error_class(),
                             middleware_count,
                             start,
                             &span_for_body,
@@ -697,7 +712,7 @@ impl DoggyDnsHandler {
                         request,
                         &mut response_handle,
                         response_code,
-                        ResponseClass::Recursive,
+                        self.error_class(),
                         middleware_count,
                         start,
                         &span_for_body,
@@ -959,8 +974,7 @@ fn response_metadata(
     let (authoritative, recursion_available) = match class {
         ResponseClass::Authoritative => (true, false),
         ResponseClass::Recursive => (false, true),
-        ResponseClass::Referral => (false, false),
-        ResponseClass::Refused => (false, false),
+        ResponseClass::Referral | ResponseClass::NoFlags => (false, false),
     };
     metadata.authoritative = authoritative;
     metadata.recursion_available = recursion_available;
@@ -992,11 +1006,7 @@ async fn send_error<R: ResponseHandler>(
                 "failed to send error response"
             );
             Header {
-                metadata: response_metadata(
-                    request,
-                    ResponseCode::ServFail,
-                    ResponseClass::Recursive,
-                ),
+                metadata: response_metadata(request, ResponseCode::ServFail, class),
                 counts: HeaderCounts::default(),
             }
             .into()

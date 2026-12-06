@@ -1211,15 +1211,11 @@ authoritative = false
 }
 
 #[test]
-fn validate_rejects_authoritative_false_on_resolvers() {
-    for kind in ["native", "forward"] {
-        let extra = if kind == "forward" {
-            "upstream = [\"8.8.8.8:53\"]\n"
-        } else {
-            ""
-        };
-        let err = validation_error(&format!(
-            r#"
+fn validate_accepts_authoritative_on_resolvers() {
+    for (kind, extra) in [("native", ""), ("forward", "upstream = [\"8.8.8.8:53\"]\n")] {
+        for value in [true, false] {
+            let config: DoggyDnsConfig = toml::from_str(&format!(
+                r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
@@ -1227,14 +1223,17 @@ port = 53
 [[plugins]]
 kind = "{kind}"
 enabled = true
-{extra}authoritative = false
+{extra}authoritative = {value}
 "#
-        ));
-
-        assert!(
-            err.contains("only valid for a plugin that owns a DNS zone"),
-            "unexpected error for {kind}: {err}"
-        );
+            ))
+            .expect("parse failed");
+            assert_eq!(
+                config.plugins[0].authoritative, value,
+                "the resolver's explicit mode must be recorded"
+            );
+            validate_config(&config)
+                .expect("a resolver may choose whether its negatives are final");
+        }
     }
 }
 

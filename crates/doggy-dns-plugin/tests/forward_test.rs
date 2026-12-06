@@ -188,6 +188,25 @@ async fn forward_maps_upstream_nodata() {
 }
 
 #[tokio::test]
+async fn forward_keeps_an_upstream_refused_final() {
+    let upstream = spawn_mock_dns(ResponseCode::Refused, None).await;
+    let authority = forward_to(upstream).await;
+
+    let name = LowerName::from(Name::from_str("denied.test.").unwrap());
+    let result = authority
+        .lookup(&name, RecordType::A, None, LookupOptions::default())
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::Refused)))
+        ),
+        "a non-negative upstream code must stay final, got {result}"
+    );
+}
+
+#[tokio::test]
 async fn forward_maps_upstream_servfail() {
     let upstream = spawn_mock_dns(ResponseCode::ServFail, None).await;
     let authority = forward_to(upstream).await;

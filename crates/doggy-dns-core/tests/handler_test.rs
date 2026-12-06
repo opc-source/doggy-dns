@@ -157,10 +157,74 @@ async fn handler_all_skip_returns_refused() {
     assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
     let message = mock.message().expect("response not captured");
     assert!(!message.metadata.authoritative);
+    assert!(
+        !message.metadata.recursion_available,
+        "an authoritative-only server must not advertise RA"
+    );
     assert!(message.answers.is_empty());
     assert!(
         message.authorities.is_empty(),
         "REFUSED must not carry an SOA"
+    );
+}
+
+#[tokio::test]
+async fn handler_without_resolver_clears_ra_on_early_errors() {
+    let handler = DoggyDnsHandler::new(
+        vec![],
+        Arc::new(AuthorityChain::new(vec![])),
+        false,
+        AnswerRotation::new(false),
+    );
+
+    let cases = [
+        dns_request_with_opcode(1, "unknown.example.", RecordType::A, None, OpCode::Notify),
+        {
+            let mut edns = Edns::new();
+            edns.set_version(1);
+            dns_request(2, "unknown.example.", RecordType::A, Some(edns))
+        },
+    ];
+
+    for request in cases {
+        let mock = CapturingHandler::new();
+        handler
+            .handle_request::<_, TokioTime>(&request, mock.clone())
+            .await;
+        let message = mock.message().expect("response not captured");
+        assert!(
+            !message.metadata.recursion_available,
+            "an authoritative-only server must clear RA on {:?}",
+            message.metadata.response_code
+        );
+    }
+}
+
+#[tokio::test]
+async fn handler_with_resolver_sets_ra_on_early_errors() {
+    let resolver = external_authority(MockZoneHandler::new(
+        ZoneType::External,
+        ".",
+        |_, _, _, _| LookupControlFlow::Skip,
+    ));
+    let handler = DoggyDnsHandler::new(
+        vec![],
+        Arc::new(AuthorityChain::new(vec![("forward".to_string(), resolver)])),
+        false,
+        AnswerRotation::new(false),
+    );
+
+    let request =
+        dns_request_with_opcode(3, "unknown.example.", RecordType::A, None, OpCode::Notify);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+    let message = mock.message().expect("response not captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
+    assert!(
+        message.metadata.recursion_available,
+        "a configured resolver must advertise RA even on an early error"
     );
 }
 
@@ -653,6 +717,75 @@ async fn transfer_queries_are_refused_before_the_chain() {
     );
 }
 
+/// A resolver's final negative answers the upstream verdict instead of
+/// `REFUSED`, and keeps the external class: no AA, no SOA, RA set.
+#[tokio::test]
+async fn external_negative_answers_nxdomain_with_ra() {
+    let chain = AuthorityChain::new(vec![(
+        "native".to_string(),
+        external_authority(MockZoneHandler::new(
+            ZoneType::External,
+            ".",
+            |_, _, _, _| {
+                LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+            },
+        )),
+    )]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("missing.test.", RecordType::A);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        !message.metadata.authoritative,
+        "native does not own the name"
+    );
+    assert!(message.metadata.recursion_available, "native is a resolver");
+    assert!(
+        message.authorities.is_empty(),
+        "native's negative carries no SOA"
+    );
+}
+
+/// A resolver's NODATA (`NameExists`) answers NOERROR with the external class:
+/// no AA, no records, RA set, and no SOA because native carries none.
+#[tokio::test]
+async fn external_name_exists_answers_nodata_with_ra() {
+    let chain = AuthorityChain::new(vec![(
+        "native".to_string(),
+        external_authority(MockZoneHandler::new(
+            ZoneType::External,
+            ".",
+            |_, _, _, _| LookupControlFlow::Break(Err(LookupError::NameExists)),
+        )),
+    )]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let request = make_dns_request("no-data.test.", RecordType::AAAA);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        !message.metadata.authoritative,
+        "native does not own the name"
+    );
+    assert!(message.metadata.recursion_available, "native is a resolver");
+    assert!(message.answers.is_empty(), "NODATA carries no answers");
+    assert!(
+        message.authorities.is_empty(),
+        "native's negative carries no SOA"
+    );
+}
+
 #[tokio::test]
 async fn forward_negative_soa_reaches_the_wire() {
     let chain = AuthorityChain::new(vec![(
@@ -844,6 +977,10 @@ async fn handler_overlay_with_no_resolver_answers_refused() {
     assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
     let message = mock.message().expect("response not captured");
     assert!(!message.metadata.authoritative, "AA must be clear");
+    assert!(
+        !message.metadata.recursion_available,
+        "an overlay with no resolver must not advertise RA"
+    );
 }
 
 /// A failed overlay is provisional, so a resolver behind it still answers; the
