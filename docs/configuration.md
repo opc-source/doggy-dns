@@ -134,7 +134,20 @@ enabled = true
 listen_addr = "127.0.0.1"
 port = 19090
 token = "change-me"                    # optional Bearer auth; guards /mcp only
+allowed_hosts = ["localhost", "127.0.0.1", "::1"]
+                                       # Host header /mcp accepts; this list is
+                                       # the default. An explicit [] accepts any
+                                       # Host (DNS-rebinding protection off).
 endpoints = ["mcp", "healthz", "readyz"]
+
+# Optional: listener-wide user-space ACL. deny wins, then allow, then default.
+# Runtime changes through set_acl are not persisted.
+[acl]
+enabled = false
+default = "deny"          # allow | deny
+allow = ["10.0.0.0/8"]
+deny = []
+action = "refuse"         # refuse | drop
 
 # Optional: XDP kernel fast path (Linux, requires `--features xdp` build).
 # Usage, semantics and limits: docs/xdp.md
@@ -224,6 +237,74 @@ apex `SOA`. With the XDP fast path enabled the kernel answers a cache hit
 without consulting userspace again, so a hit replays the order that was captured
 when the entry was written until its TTL expires; startup logs one `warn` when
 both settings are on. See [xdp.md](xdp.md#limitations--notes).
+
+## ACL
+
+`[acl]` is a listener-wide, user-space access-control policy. It covers UDP,
+TCP, DoT and DoH and every opcode, and runs before the unsupported-opcode and
+EDNS-version refusals. Matching order is `deny` → `allow` → `default`;
+`action = "refuse"` answers `REFUSED` with `AA=0`/`RA=0`, while
+`action = "drop"` sends nothing. A bare address means `/32` or `/128`.
+
+XDP cache hits are replayed by the kernel and bypass this policy; the ACL
+protects the user-space handler and its Nacos/SQL backends. Runtime changes
+through the MCP `set_acl` tool are process state only: they do not modify this
+file and do not survive a restart.
+
+The lists are matched exactly as written, so use plain IPv4/IPv6 forms: only the
+query source address is normalized, never the literal. An IPv4-mapped IPv6 literal
+(`::ffff:10.0.0.0/104`) is therefore **rejected** — every IPv4 source is
+normalized to an IPv4 address, which an IPv6 block never covers, so such a rule
+could never match and would turn a deny list into a silent fail-open. The error
+tells the operator to write the IPv4 block (`10.0.0.0/8`) instead. A client that
+reaches the listener over IPv4-mapped IPv6 is matched as its IPv4 address.
+
+A malformed entry fails loudly. `validate_config` compiles `[acl]` even when
+`enabled = false`, so a bad CIDR in a dormant table still aborts startup rather
+than surfacing the day the policy is switched on. An unknown key inside `[acl]`
+is a parse error as well — a misspelled `denny` would otherwise leave the deny
+list empty and silently weaken the policy — while an omitted field keeps its
+documented default.
+
+`set_acl` takes exactly one of `policy` (a full replacement) and `reset`
+(restore the startup policy); passing both or neither is rejected, and an
+unknown field in the arguments or in `policy` is an error rather than a
+silently weaker policy. A replacement is not a patch: every omitted field takes
+its default, so `{"policy":{"allow":["10.0.0.0/8"]}}` installs a **disabled**
+policy — one that serves everyone — not an enabled one with that rule added. The
+tool's contract is in
+[crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md#set_acl).
+
+There is no ACL × XDP mutual-exclusion rule: a deployment may enable both, and
+a kernel cache hit is served even to a client the ACL would refuse. The
+policy's counters (`denied`, `dropped`) count user-space decisions only.
+
+### ACL limits
+
+This is admission control, not authentication. A UDP source address is
+spoofable, so a rule set decides which sources the server spends work on, not
+who is entitled to an answer; reflection and amplification remain RRL and
+network concerns. Behind a reverse proxy, DoT and DoH connections arrive from
+the proxy's address, so the ACL decides for the proxy rather than the client
+and per-client policy degenerates — apply it at the proxy instead, or keep the
+listener reachable only by the proxy. `drop` silences the packets that reach
+the handler; a malformed or undecodable packet is answered `FORMERR` by hickory
+before the ACL runs, and `drop` is not flood-proof: the datagram has already
+been received and parsed by the time the policy sees it. On the stream
+transports `drop` is not silent to the client either: a UDP query just times
+out, while a TCP or DoT connection is left hanging open until it, or the
+client, times out — and a DoH request never gets its response headers, so the
+HTTP/2 stream is reset when the handler returns and the client sees an immediate
+stream error rather than waiting out the HTTP timeout.
+
+The `flush_cache` refresh resolves through an internal in-process path that
+bypasses this policy, so a deny-by-default listener can still overwrite its own
+XDP entries and the refresh traffic is not counted in `denied` or `dropped`. The
+bypass covers the tool's result too: the resolved answers are returned to the MCP
+caller in `refreshed`, so a listener that refuses every client still reports what
+its own refresh resolved. No other user-space path skips it: every client request,
+on every transport, is checked before the opcode and EDNS gates (an XDP cache hit
+is still replayed above the whole user-space pipeline).
 
 ## SQL zones
 
@@ -441,7 +522,9 @@ ranges, profile duration/frequency, log level and endpoint format;
 `xdp.cache_size > 0`, `xdp.negative_ttl > 0` and `xdp.attach_mode` is `auto` or
 `manual` when the fast path is enabled; `control.listen_addr` is a valid IP
 literal, `control.endpoints` is non-empty and contains only `mcp`, `healthz`
-and `readyz` (no duplicates) when the control plane is enabled.
+and `readyz` (no duplicates) when the control plane is enabled; every `[acl]`
+`allow`/`deny` entry parses as an address or CIDR, compiled even when
+`enabled = false`.
 
 ## Control plane
 
@@ -450,9 +533,12 @@ disabled by default. `mcp` nests the JSON-RPC tools at `/mcp` over
 Streamable HTTP — `get_status` (instance identity/uptime), `list_plugins`
 (authority chain), `get_config` (TOML with secrets redacted) and
 `get_runtime_status` (live signals sampled at call time, plus the current log
-filter directives) — plus two runtime controls. `set_log_level` replaces or
+filter directives and the effective ACL policy) — plus three runtime controls.
+`set_log_level` replaces or
 resets the log filter of every enabled output (see
-[observability.md](observability.md#runtime-log-level)). `flush_cache` purges
+[observability.md](observability.md#runtime-log-level)). `set_acl` replaces or
+restores the `[acl]` policy for the user-space path (`policy`, or
+`"reset": true`) without touching the file. `flush_cache` purges
 the DNS response caches: pass `names` (optionally `record_types`, default
 `A/AAAA`, case-sensitive) or `all = true`. `strategy = "clear"` (default)
 removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
@@ -472,6 +558,20 @@ so deciding what counts as "not ready" stays with the operator or
 doggy-dns-console. Full
 contract: [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md).
 
+`/mcp` accepts only the `Host` headers listed in `control.allowed_hosts`, so a
+web page the operator's browser loads cannot drive the control port through DNS
+rebinding. The default is the loopback set — `localhost`, `127.0.0.1` and `::1` —
+because the listener binds loopback by default; add the node names or
+`host:port` values a console reaches the node by. An **explicit**
+`allowed_hosts = []` disables the check and accepts any `Host`; that is the
+documented opt-out, not what an omitted field means. `control.token` is the only
+guard on the mutating tools: when `[control]` serves `mcp` without a token the
+server logs one startup `warn`, because any client that can reach the port can
+then call `set_acl` (a single `{"policy":{"enabled":false}}` switches filtering
+off) and read the ACL policy and the redacted configuration. Startup is not
+refused — a loopback-only port with no token is a supported local setup — so set
+a token whenever anything beyond trusted operators can reach the port.
+
 A restart overlaps its predecessor on the DNS port, because every DNS socket
 binds with `SO_REUSEPORT` (see `reuseport_listen_num`). The control port is not
 in that group — two processes answering `/readyz` would report two instances of
@@ -485,5 +585,8 @@ interface IP for a wildcard bind — plus `doggy_dns.dns.port` and
 which endpoints it serves (TLS/HTTPS ports are included when those listeners
 are enabled). doggy-dns-console joins
 `http://{ip_addr}:{control_port}/mcp`, so no static endpoint list is needed.
-If the console reaches nodes through a different address (NAT, reverse proxy),
-configure `MCP_ENDPOINTS` there.
+The console's `Host` header must also be admitted by `[control].allowed_hosts`:
+the default list is the loopback names, so a wildcard bind seen through its
+egress IP needs that IP added (or an explicit empty list, which disables the
+`Host` check). If the console reaches nodes through a different address (NAT,
+reverse proxy), configure `MCP_ENDPOINTS` there.

@@ -1,30 +1,33 @@
 # doggy-dns-control
 
 Node-side service control plane for doggy-dns: one HTTP listener exposing the
-MCP (Model Context Protocol) endpoint — introspection tools plus two runtime
+MCP (Model Context Protocol) endpoint — introspection tools plus three runtime
 controls — and plain health probes backed by live runtime signals.
 
 ## Overview
 
 This crate provides the control plane listener. The MCP protocol side serves
-tools over Streamable HTTP; all but `set_log_level` and `flush_cache` are
-read-only. The health endpoints report live runtime signals sampled at request
-time. It is designed for integration with the doggy-dns-console project and
-other AI-powered management tools, and as a Kubernetes probe target.
+tools over Streamable HTTP; all but `set_log_level`, `flush_cache` and `set_acl`
+are read-only. The health endpoints report live runtime signals sampled at
+request time. It is designed for integration with the doggy-dns-console project
+and other AI-powered management tools, and as a Kubernetes probe target.
 
 **Key properties:**
 
 - **Disabled by default** — set `[control].enabled = true` to activate.
 - **Endpoint selection** — `control.endpoints` decides which routes exist
   (`mcp`, `healthz`, `readyz`); everything else 404s.
-- **Two runtime controls** — `set_log_level` retargets the log filters
-  (`readOnlyHint = false`, non-destructive, idempotent), and `flush_cache`
-  purges the DNS response caches (same annotations). The other four tools are
-  read-only, and the current filters ride along in `get_runtime_status`.
+- **Three runtime controls** — `set_log_level` retargets the log filters
+  (`readOnlyHint = false`, non-destructive, idempotent), `flush_cache`
+  purges the DNS response caches (same annotations), and `set_acl` replaces or
+  restores the listener-wide user-space ACL (same annotations; it writes
+  nothing to disk, so the change does not survive a restart). The other four
+  tools are read-only, and the current filters and ACL policy ride along in
+  `get_runtime_status`.
 - **Non-fatal** — if the control plane port is already in use, the DNS server continues running and the bind is retried every 10s until the port frees (see `BIND_RETRY_INTERVAL`). The control port is deliberately *not* in the `SO_REUSEPORT` group the DNS sockets join: two processes answering `/readyz` for one node would look like two instances.
 - **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`, `database_url`) with `"***"`. A SQL plugin's `database_url` is a DSN that can carry a user and password, so the whole value is masked rather than its parts.
-- **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it.
-- **Discovery** — the node publishes `doggy_dns.ip_addr` and `doggy_dns.control.port` OTel resource attributes so doggy-dns-console can join `http://{ip_addr}:{control_port}/mcp` and discover instances without static configuration.
+- **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it. A listener that serves `mcp` with no token logs one startup `warn`: every mutating tool is then open to any client that can reach the port. `/mcp` also accepts only the `Host` values in `[control].allowed_hosts`, which default to the loopback names (`localhost`, `127.0.0.1`, `::1`); an explicit empty list accepts any `Host`.
+- **Discovery** — the node publishes `doggy_dns.ip_addr` and `doggy_dns.control.port` OTel resource attributes so doggy-dns-console can join `http://{ip_addr}:{control_port}/mcp` and discover instances without static configuration. The join still has to pass the `Host` check: `[control].allowed_hosts` defaults to the loopback names, so a wildcard bind reached through its egress IP must list that IP (or set an explicit empty list to disable the check).
 
 ## Configuration
 
@@ -34,7 +37,7 @@ enabled = true
 listen_addr = "127.0.0.1"
 port = 19090
 token = "change-me"                    # omit for no auth; guards /mcp only
-allowed_hosts = ["dns-node-1", "10.0.0.5:19090"]
+allowed_hosts = ["dns-node-1", "10.0.0.5:19090"]  # default: loopback names
 endpoints = ["mcp", "healthz", "readyz"]
 ```
 
@@ -44,7 +47,7 @@ endpoints = ["mcp", "healthz", "readyz"]
 | `listen_addr` | `"127.0.0.1"` | Bind address; IPv4 or IPv6 literal (`[::1]` also accepted) |
 | `port` | `19090` | Bind port |
 | `token` | `None` | Bearer token for `/mcp` |
-| `allowed_hosts` | `[]` | Allowed `Host` header values for DNS rebinding protection (`/mcp` only) |
+| `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | Allowed `Host` header values for DNS rebinding protection (`/mcp` only). An explicit `[]` accepts any `Host` |
 | `endpoints` | `["mcp", "healthz", "readyz"]` | Which routes the listener serves |
 
 ## Endpoints
@@ -159,8 +162,10 @@ validation normally prevents this):
 Returns the runtime signals the control plane currently holds — the same
 `signals` object `/readyz` serves over GET (the Nacos and XDP probes are
 sampled at call time; a `sql` signal reads the collector's last snapshot) —
-plus the current log filter directives under `logs`. One signal per registered
-source:
+plus the current log filter directives under `logs` and the effective ACL
+policy under `acl`. Only this tool carries `logs` and `acl`: `/readyz` serves
+`signals` alone, because it reports whether the instance serves, not how it
+filters logs or refuses clients. One signal per registered source:
 
 **Input:** `{}` (no arguments)
 
@@ -212,6 +217,17 @@ source:
   "logs": {
     "stdout": "info",
     "otlp": "info"
+  },
+  "acl": {
+    "policy": {
+      "enabled": true,
+      "default": "deny",
+      "allow": ["10.0.0.0/8"],
+      "deny": [],
+      "action": "refuse"
+    },
+    "denied": 12,
+    "dropped": 0
   }
 }
 ```
@@ -318,7 +334,12 @@ never deletes an XDP entry, so a failed resolution leaves the old one in place
 until its TTL expires; the outcome is reported per (name, type) as `status`,
 `answers` and the answer `records` in the response.
 A refresh is an ordinary query: it advances the answer-rotation cursor and is
-visible in logs and metrics as a normal query. One call may schedule at most
+visible in logs and metrics as a normal query. It is internal admin traffic, so
+it bypasses the listener ACL — a deny-by-default `[acl]` refuses clients, not
+the server's own cache refresh, and a refresh never increments `denied` or
+`dropped`. The bypass also means the ACL does not gate what the call returns:
+the resolved answers are handed back to the MCP caller in `refreshed`, even on
+a listener whose policy allows no clients at all. One call may schedule at most
 1024 resolutions (`names` × `record_types`, after de-duplication); a larger
 request is rejected as invalid params.
 
@@ -345,6 +366,69 @@ names are echoed FQDN-normalized, so `a.example.com` comes back as
 `records` as `{name, record_type, ttl, data}` with RDATA in textual form. A
 failed resolution is not a tool error — it is simply what the refresh found.
 
+### `set_acl`
+
+Replaces or restores the listener-wide DNS access-control policy. It touches no
+configuration file and does not survive a restart.
+
+**Input:** exactly one of `policy` and `reset`.
+
+```json
+{
+  "policy": {
+    "enabled": true,
+    "default": "deny",
+    "allow": ["10.0.0.0/8"],
+    "deny": [],
+    "action": "refuse"
+  }
+}
+```
+
+- `policy` — full replacement. `deny` wins, then `allow`, then `default`;
+  `action` is `refuse` or `drop`. An omitted field falls back to the
+  compiled-in default (`enabled = false`, `default = "deny"`, empty lists,
+  `action = "refuse"`), not to the values in the request example above, so send
+  the whole object to get the policy you mean. This is a full replacement, not
+  a patch: a partial policy such as `{"policy":{"allow":["10.0.0.0/8"]}}`
+  leaves `enabled` at `false` and therefore **turns filtering off**, replacing
+  the running policy with one that serves everyone.
+- `"reset": true` — restore the policy loaded at startup.
+- passing both or neither, an invalid CIDR, or an invalid enum is rejected and
+  leaves the current policy untouched. An IPv4-mapped IPv6 literal
+  (`::ffff:10.0.0.0/104`) is rejected as an invalid CIDR: query sources are
+  normalized to IPv4, so such a rule could never match.
+- XDP cache hits bypass the ACL by design.
+
+Unknown fields are rejected, at the top level (`polciy`) and inside `policy`
+(`denny`), so a misspelling is an error rather than a call that quietly applies
+a weaker policy. The policy covers UDP, TCP, DoT and DoH and every opcode, and
+is checked before the opcode and EDNS-version refusals. `denied` and `dropped`
+are cumulative since startup; neither `set` nor `reset` clears them.
+
+**Output:** the effective policy and cumulative userspace counters.
+
+```json
+{
+  "policy": {
+    "enabled": true,
+    "default": "deny",
+    "allow": ["10.0.0.0/8"],
+    "deny": [],
+    "action": "refuse"
+  },
+  "denied": 12,
+  "dropped": 0
+}
+```
+
+`set_acl` exists only on the `/mcp` endpoint — `/healthz` and `/readyz` never
+expose it — and `/mcp` is guarded only when `[control].token` is set. With no
+token configured, any client that can reach the control port can replace or
+disable the listener ACL, a single `{"policy":{"enabled":false}}` being enough
+to switch filtering off, so set a token whenever that port is reachable by
+anything beyond trusted operators.
+
 ## Authentication
 
 When `[control].token` is set, requests to `/mcp` must include:
@@ -356,6 +440,22 @@ Authorization: Bearer <token>
 `/mcp` requests without a valid token receive `401 Unauthorized`.
 `/healthz` and `/readyz` never require auth — kubelets must not hold secrets.
 
+`/mcp` also refuses a request whose `Host` header is not in
+`[control].allowed_hosts`, which stops a page rendered in the operator's browser
+from driving the control port through DNS rebinding. The list defaults to the
+loopback names (`localhost`, `127.0.0.1`, `::1`), matching the default loopback
+bind; add the node names or `host:port` values a console reaches the node by. An
+explicit `allowed_hosts = []` accepts any `Host` — the opt-out for a deployment
+that terminates the `Host` elsewhere.
+
+A listener that serves `mcp` with no token logs one startup `warn`, because the
+token is the only guard on the mutating tools: any client that can reach the port
+can call `set_acl` (a single `{"policy":{"enabled":false}}` disables filtering),
+`set_log_level` and `flush_cache`, and can read the ACL policy and the redacted
+configuration. The server still starts — a token-less loopback port is a
+supported local setup — so set a token whenever anything beyond trusted operators
+can reach the port.
+
 ## Contract Stability
 
 The following JSON field names are part of the stable contract and must not be renamed:
@@ -363,9 +463,12 @@ The following JSON field names are part of the stable contract and must not be r
 - `get_status` → `instanceId`, `host`, `version`, `pid`, `uptimeSeconds`, `startedAt`, `listenAddr`, `protocols`, `status`
 - `list_plugins` → `plugins[].order`, `kind`, `enabled`, `details`
 - `get_config` → `format`, `content`, `redactedKeys`
-- `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`
+- `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`, `acl.policy`,
+  `acl.denied`, `acl.dropped`
 - `GET /readyz` → `signals`
 - `set_log_level` → `stdout`, `otlp`
+- `set_acl` → `policy.enabled`, `policy.default`, `policy.allow`, `policy.deny`,
+  `policy.action`, `denied`, `dropped`
 - `flush_cache` → `strategy`, `record_types`, `xdp.entries_removed`,
   `resolvers`, `refreshed[].name`, `refreshed[].record_type`,
   `refreshed[].status`, `refreshed[].answers`, `refreshed[].records[].name`,
@@ -398,10 +501,13 @@ curl -s http://127.0.0.1:19090/mcp \
 
 ## Mutating Surface
 
-`set_log_level` and `flush_cache` change process state: the first replaces the
-in-memory log filters, the second drops or refills response-cache entries. Both
-declare `readOnlyHint = false`, `destructiveHint = false` and
-`idempotentHint = true`; the other four tools declare `readOnlyHint = true`.
-`flush_cache` does not touch the Nacos naming cache. Neither tool modifies
-configuration on disk, restarts services or performs a destructive action —
-purged entries refill from the next query.
+`set_log_level`, `flush_cache` and `set_acl` change process state: the first
+replaces the in-memory log filters, the second drops or refills response-cache
+entries, the third swaps the in-memory ACL policy. All three declare
+`readOnlyHint = false`, `destructiveHint = false` and `idempotentHint = true`;
+the other four tools declare `readOnlyHint = true`. `flush_cache` does not touch
+the Nacos naming cache, and `set_acl` changes only user-space enforcement — XDP
+cache hits are replayed by the kernel and never consult it. None of the three
+modifies configuration on disk, restarts services or performs a destructive
+action — purged entries refill from the next query, and an ACL change is undone
+by `"reset": true` or a restart.

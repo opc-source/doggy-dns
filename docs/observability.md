@@ -348,7 +348,7 @@ can be turned off.
 
 | Span | Attributes |
 |------|------------|
-| `dns.request` | `request_id`, `dns.question.name`, `dns.question.type`, `network.protocol.name`, `client.address`, `client.port`, `dns.response.code`, `dns.authority`, `dns.answers.count`, `dns.duration_ms`, `otel.kind=server` |
+| `dns.request` | `request_id`, `dns.question.name`, `dns.question.type`, `network.protocol.name`, `client.address`, `client.port`, `dns.acl.action` (denials only), `dns.response.code`, `dns.authority`, `dns.answers.count`, `dns.duration_ms`, `otel.kind=server` |
 | `dns.resolve` | `dns.question.name`, `dns.question.type`, `dns.authority`, `dns.answers.count` |
 | `dns.forward` | `dns.question.name`, `dns.question.type`, `dns.upstream.count`, `dns.answers.count`, `otel.kind=client` |
 | `dns.error` | `error.message`, `error.target`, `code.filepath`, `code.lineno`, `otel.status_code=ERROR`, `doggy.force_sample=true` |

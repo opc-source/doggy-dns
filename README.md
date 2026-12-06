@@ -66,10 +66,13 @@ doggy-dns/                    # Binary entrypoint
   `/dns-query`) when `[server.tls]` / `[server.https]` are enabled.
 - **OTLP observability**: logs/metrics/traces on by default, CPU profiles opt-in;
   presets for OpenObserve, OTel Collector, Vector. → [docs/observability.md](docs/observability.md)
+- **Runtime ACL**: `[acl]` allow/deny/default policy for all DNS protocols,
+  replaceable at runtime through the MCP `set_acl` tool (userspace only; XDP
+  cache hits bypass it).
 - **Service control plane**: one HTTP listener with selectable endpoints —
   MCP tools at `/mcp` (`get_status`, `list_plugins`, `get_config`,
-  `get_runtime_status`, plus the `set_log_level` and `flush_cache` runtime
-  controls), and unauthenticated `/healthz` and `/readyz` probes.
+  `get_runtime_status`, plus the `set_log_level`, `flush_cache` and `set_acl`
+  runtime controls), and unauthenticated `/healthz` and `/readyz` probes.
   → [crates/doggy-dns-control/README.md](crates/doggy-dns-control/README.md)
 - **XDP fast path** (optional, Linux): answers cached DNS queries in the kernel
   via an aya eBPF program. → [docs/xdp.md](docs/xdp.md)
