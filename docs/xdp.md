@@ -269,12 +269,12 @@ diagram leaves out:
 
 ```bash
 cargo check --workspace --features xdp          # userspace crate compiles on any OS
-cargo test -p doggy-dns-xdp                     # pure logic: key hashing, deltas, config
 cargo build -p doggy-dns --features xdp         # full binary incl. eBPF build.rs step
 cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none  # eBPF only
-sudo env "PATH=$PATH" RUST_LOG=debug cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored  # load + attach on loopback (Linux, root)
-cargo bench -p doggy-dns-xdp                    # component benchmarks
 ```
+
+The userspace tests, component benches and the root-only integration command are
+in [development.md](development.md#build-test-bench-coverage).
 
 The `cd xdp` line builds the eBPF crate on its own, for inspecting or iterating
 on it; `crates/doggy-dns-xdp` embeds the ELF that its `build.rs` builds under

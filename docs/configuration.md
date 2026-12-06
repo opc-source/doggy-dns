@@ -199,7 +199,7 @@ ids; worker `i` (thread name `doggy-dns-worker-i`) is pinned to `cpu_affinity[i]
 On a 4-core / 8-vCPU Linux node with the load generator pinned to the *other*
 cores, that is +3.8% ~ +4.6% QPS at `worker_threads = 4`; sharing a core with a
 competitor costs 21% ~ 30% — far more than the gain, which is why
-[cpu-affinity-report-2026-11-02.md](cpu-affinity-report-2026-11-02.md) insists on
+[benchmarks/cpu-affinity-report-2026-11-02.md](benchmarks/cpu-affinity-report-2026-11-02.md) insists on
 pinning the client too.
 
 Two caveats: a core id is a hard mask on Linux/Android, Windows and the BSDs but
@@ -214,34 +214,22 @@ core, including a DNS worker's.
 ## Answer rotation
 
 `rotate_answers` (default `true`) cycles a response's trailing address records —
-the last record and every `A`/`AAAA` record before it, with both families in one
-tail. The *k*-th such query, counted across the whole process, starts at the
-*k*-th address. A client that follows the usual convention of using the first
-record then spreads across the service instead of pinning to whatever the
-registry happened to report first. Everything ahead of the tail keeps its
-position: a `CNAME` stays ahead of the addresses it points at, and no other
-record type is reordered, because only address records form the interchangeable
-instance list rotation exists for; address order within and between the A/AAAA
-RRsets carries no meaning (RFC 4034 §6.3). The cursor only advances when a tail
-with more than one address rotates, and it is shared by every name and query
-type. One cursor for the whole process, rather than one per name, costs no
-memory and no eviction policy; concurrent traffic on other names only makes a
-name's step jump further ahead, which spreads no worse. Set it to `false` to
-get the authority's own order on every query — useful when a client or a test
-needs a stable answer set. Authoritative deployments usually set it to `false`
-and let the zone's order stand; the default `true` is tuned for service
-discovery, where the address records are interchangeable instances.
+the last record and every `A`/`AAAA` record before it, both families in one
+tail. The k-th rotated response starts at the k-th address on one process-wide
+cursor, so clients that use the first record spread across instances. Everything
+ahead keeps its position: a `CNAME` stays ahead of the addresses it points at,
+and no other record type is reordered, because only address records form the
+interchangeable instance list rotation exists for. A tail shorter than two
+records does not rotate and does not advance the cursor; an answer whose last
+record is not an address (a trailing `RRSIG`, for example) is left alone. Set it
+to `false` for the authority's own order on every query — useful when a client
+or a test needs a stable answer set; authoritative deployments usually do.
 
-Only a trailing run of address records rotates: an answer whose last record is
-something else — a trailing `RRSIG`, for example — is left in the authority's
-order.
-
-Rotation happens in the handler, so `nacos`, `native`, `forward` and `sql` all get
-it, and it never touches a single-record answer, a `NODATA`, an `NXDOMAIN` or the
-apex `SOA`. With the XDP fast path enabled the kernel answers a cache hit
-without consulting userspace again, so a hit replays the order that was captured
-when the entry was written until its TTL expires; startup logs one `warn` when
-both settings are on. See [xdp.md](xdp.md#limitations--notes).
+Rotation happens in the handler, so every authority gets it and negatives and
+the apex `SOA` are untouched. With the XDP fast path enabled, a cache hit
+replays the order captured when the entry was written until its TTL expires;
+startup logs one `warn` when both settings are on. See
+[xdp.md](xdp.md#limitations--notes).
 
 ## ACL
 
@@ -397,94 +385,42 @@ is the explicit opt-out. A chain no plugin answers still ends as `REFUSED`.
 The bundled client (nacos-sdk 0.9.0-beta) requires a Nacos server of at least
 2.3.0.
 
-The authority keeps no instance cache of its own. Every answer is the Nacos client's
-naming cache (`get_all_instances`, `subscribe = true`), which the client's pushes and
-periodic refreshes keep current. One table (`entry_of`) picks the source: a name this
-process has subscribed reads that cache, and a name it has *not* subscribed is first
-confirmed by the server (`subscribe = false`) — outside the backoff window described
-below. A cache entry loaded from a previous run, or the absence of one, says nothing
-about a name this process never asked the server about. While the registry has
-never answered this process, though, that confirmation has nothing to give, so the
-cache is read first and the server is asked only when the cache has nothing to
-serve. The price of that start-up rule is an answer that can carry the previous
-run's address until the client refreshes; the gain is that an outage at boot
-resolves names instead of answering `SERVFAIL`. An empty list is never served from
-the cache: it is a miss, not a `NODATA`. The confirmed path costs address parsing per
-query and one round trip per new name; the instance list itself is shared, not
-copied — the SDK hands out the snapshot its cache already holds.
+The authority keeps no instance cache of its own: every answer is the client's
+naming cache. An empty cache read is a miss, not a `NODATA`. A cache entry
+loaded from a previous run serves names during a start-up outage;
+`emergency_start` lets the process start and bind DNS while the registry is
+unreachable. A failed or timed-out lookup answers `SERVFAIL` rather than
+`NXDOMAIN`, so an outage is not negative-cached. The source-selection table, the
+ledger and the SDK behaviour are in
+[architecture.md#nacos-integration](architecture.md#nacos-integration).
 
-`service_pattern` selects which names may reach Nacos at all. A configured
-pattern is a regex wrapped in whole-name anchors (`order-service` therefore
-cannot match `legacy-order-service`), matched case-sensitively against the
-service label as the query asks for it — a `LowerName` label, so already
-lowercase, and a pattern with capitals in it selects nothing. With the field
-omitted, the built-in rule accepts the same names as `[A-Za-z0-9_-]+` (bare
-application names) without running a regex: it rejects dotted identifiers
-(`com.foo.Bar`), non-ASCII names and the `DEFAULT_GROUP@@order` form, so on a
-registry whose server does return that prefixed form the filter has to be
-widened. A name the filter rejects is never subscribed or fetched, and since
-the authority owns its zone, querying it answers `NXDOMAIN` rather than
-falling through to `native`/`forward`.
+`service_pattern` selects which names may reach Nacos. A configured pattern is a
+regex wrapped in whole-name anchors (`order-service` therefore cannot match
+`legacy-order-service`), matched case-sensitively against the service label as
+the query asks for it — a `LowerName` label, so already lowercase, and a pattern
+with capitals in it selects nothing. With the field omitted, the built-in rule
+accepts the same names as `[A-Za-z0-9_-]+` (bare application names) without
+running a regex; it rejects dotted identifiers (`com.foo.Bar`), non-ASCII names
+and the `DEFAULT_GROUP@@order` form. A name the filter rejects is never
+subscribed or fetched, and since the authority owns its zone, querying it
+answers `NXDOMAIN` rather than falling through to `native`/`forward`.
 
-The query that first answers a name also subscribes it — once per name, because the
-SDK keeps every listener it is handed. A service registered after doggy-dns started
-needs no scan: its first query confirms it and subscribes it, and thereafter the
-client's own push/refresh keeps the cache current. A name answered from the client's
-cache has to subscribe itself too: `get_all_instances` returns a cached entry before a
-new subscribe request is sent, so without that call a disk-loaded entry would never be
-refreshed and the name would stay out of the ledger. `subscribe` reports no failure to
-us: it registers the listener and its own retry task, swallows the request error and
-returns `Ok`. `get_all_instances` is the call that can fail: with nacos-sdk's
-fail-fast naming subscribe change, its initial subscribe request fails fast while the
-connection is not ready and falls back to a usable cache snapshot; without one it
-returns the original error. The retry task restores the subscription after reconnect.
+The query that first answers a name also subscribes it; later pushes and the
+periodic refresh keep the cache current, so a service registered after start
+needs no scan. Instance lookups that reach Nacos are bounded at three seconds;
+a cache read taken *instead of* a lookup is bounded at 50 milliseconds. A
+disconnected initial subscribe fails fast inside the SDK, and the 50 ms bound
+still covers a ready connection whose request hangs. Three failures in a row
+open a 30-second backoff window: while it is open, an unledgered name is served
+from the cache or refused with `SERVFAIL` without waiting on the registry, and
+cached names keep serving. These bounds, the threshold and the window are
+constants, not config.
 
-`naming_load_cache_at_start` makes the client load its naming cache from disk, which
-is what a start-up outage reads (see the entry rule above). `emergency_start` lets the
-SDK connect in the background, so the process still starts and binds the DNS port when
-the registry refuses connections or accepts TCP but never answers. Without a usable
-cached snapshot, lookups against such an endpoint answer `SERVFAIL` within their bound.
-
-Every instance lookup that reaches Nacos is bounded to three seconds; the cache read taken
-*instead of* a lookup is bounded to 50 milliseconds, so the instance-lookup part of a
-query that tries the cache and then the server waits 3.05 seconds at most. A disconnected
-initial subscribe now fails fast inside the SDK; the 50 ms bound still covers a ready
-connection whose request hangs. A confirmation or ledgered cache-miss fetch that fails or
-exceeds its bound answers `SERVFAIL` rather than `NXDOMAIN`, so the client retries instead
-of caching "this name does not exist" past the end of the outage. Three such failures in a
-row open a 30-second backoff window: while it is open, a name the client's cache does not
-hold is refused with `SERVFAIL` after that one 50-millisecond read and no wait on the
-registry, and any name the cache holds keeps being served from it. An answer
-that did come from the server closes the window, restarts the count, and is the reply
-that makes later queries ask the server first. A successful read of the client's
-cache counts as neither, because it says nothing about whether the server is up. A
-failed short cache-first read is not counted either, so it cannot keep re-stamping an
-open window. A window whose count has restarted is closed, so a failure counted beside a
-confirmed answer cannot keep it open, and a clock stepping behind the window's start
-lifts it instead of extending it by the whole jump. One failure after a window expires
-reopens it — the outage is already proven. The separate `subscribe()` registration call
-is awaited without a timeout; the bounds above cover instance lookups, not that call.
-The bounds, the threshold and the window are constants, not config knobs:
-`NACOS_LOOKUP_TIMEOUT` and `NACOS_CACHE_READ_TIMEOUT` in
-`crates/doggy-dns-nacos/src/watcher.rs`, `NACOS_FAILURE_THRESHOLD` and
-`NACOS_FAILURE_BACKOFF` in `crates/doggy-dns-nacos/src/backoff.rs`.
-
-One limit follows from the SDK rather than this design: the naming cache is written
-only by a push or the periodic refresh, so a name subscribed moments ago can still miss
-and the SDK re-fetches it inline on the `subscribe = true` path even inside the window.
-A failed fetch falls back to a usable cached snapshot, or returns its original error
-when there is none; DNS answers `SERVFAIL` and counts that ledgered failure. A valid
-empty snapshot is distinct from `hosts: None`, which is never treated as cached data.
-
-Empty-push protection is disabled, so a service losing its last instance empties the
-client's cache instead of continuing to answer the old address.
-
-A service Nacos knows but with no healthy/enabled instance also answers
-`NXDOMAIN`: `get_all_instances` returns an empty list for both that case and an
-unknown name, and the client cache carries no presence flag to tell them apart.
-(The authority itself still distinguishes them: a catalog that reports the
-service with an empty list gets `NODATA`, which is the answer a future catalog
-with a presence flag will be able to give.)
+Empty-push protection is disabled, so a service losing its last instance
+empties the client's cache instead of continuing to answer the old address. A
+known service with no healthy/enabled instance also answers `NXDOMAIN`:
+`get_all_instances` returns an empty list for both that case and an unknown
+name.
 
 `nameservers` gives the zone a public apex: `NS` queries at the apex return the
 configured set, and the first entry becomes the SOA MNAME. Glue belongs to the

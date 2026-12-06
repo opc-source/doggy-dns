@@ -334,15 +334,12 @@ start a cold start on a fresh path rather than mixing formats.
   compiled out (`:main` instead of `:main-xdp`), or the container is not root, or
   bpffs is not mounted at the pin path. The server logs a warning at startup and
   keeps serving from userspace; look for the XDP lines in `kubectl logs`.
-- **`bpffs` and pin errors mentioning `Operation not permitted`** — bpffs refuses
-  object names containing a `.`. `pin_path` must be dot-free, and `validate_config`
-  rejects a dotted one at startup rather than failing when the program attaches.
 - **Config edits not taking effect** — a `subPath` mount is bound at mount time.
   `kubectl rollout restart` after editing a ConfigMap.
-- **Changing `cache_size` has no effect** — the capacity is fixed when the pinned
-  map is created; editing the config changes nothing until the pin file is
-  removed. The server warns at startup when the pinned map's capacity and the
-  config disagree, and keeps running on the pinned map.
+- **`bpffs` and pin errors mentioning `Operation not permitted`** — bpffs refuses
+  object names containing a `.`; `validate_config` rejects a dotted `pin_path`
+  at startup, and a changed `cache_size` likewise has no effect until the pin
+  file is removed. See [xdp.md#limitations--notes](xdp.md#limitations--notes).
 - **DoT/DoH not reachable** — the manifests publish 53 and the control plane only.
   `[server.tls]` binds 853 and `[server.https]` binds 443; add those container
   ports and host ports yourself if you turn them on.

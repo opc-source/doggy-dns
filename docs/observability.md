@@ -45,41 +45,24 @@ podman run -d --name openobserve -p 5080:5080 \
   public.ecr.aws/zinclabs/openobserve:latest
 ```
 
-Configure doggy-dns (`config/doggy-dns.toml`):
+Configure doggy-dns with the minimal enabled block, then export the password
+(never commit it) and run:
 
 ```toml
 [observability]
 enabled = true
 backend = "openobserve"
 endpoint = "http://127.0.0.1:5080/api/default"
-service_name = "doggy-dns"
-environment = "production"
-headers = { "stream-name" = "doggy-dns" }
 basic_auth = { username = "root@example.com", password = "${OPENOBSERVE_PASSWORD}" }
-
-[observability.logs]
-enabled = true
-level = "warn"
-stdout = true
-
-[observability.metrics]
-enabled = true
-interval_secs = 15
-
-[observability.traces]
-enabled = true
-sample_ratio = 0.05            # tracing::error! spans are always captured
-
-[observability.profiles]
-enabled = false
 ```
-
-Export the password (never commit it):
 
 ```bash
 export OPENOBSERVE_PASSWORD='Complexpass#123'
 cargo run --release -- config/doggy-dns.toml
 ```
+
+Signal toggles, intervals, sampling and per-signal endpoint overrides are in
+[Configuration reference](#configuration-reference).
 
 In OpenObserve, open **Logs / Metrics / Traces / Profiles** and select the
 `doggy-dns` stream (or `default` if `stream-name` is not set). OpenObserve
