@@ -646,6 +646,7 @@ port = 53
     assert!(!config.xdp.enabled);
     assert_eq!(config.xdp.interface, "");
     assert_eq!(config.xdp.cache_size, 65536);
+    assert_eq!(config.xdp.positive_ttl, 30);
     assert_eq!(config.xdp.negative_ttl, 30);
     assert_eq!(config.xdp.attach_mode, "auto");
     assert_eq!(config.xdp.pin_path, "/sys/fs/bpf/doggy-dns/dns_cache");
@@ -662,6 +663,7 @@ port = 53
 enabled = true
 interface = "eth0"
 cache_size = 32768
+positive_ttl = 45
 negative_ttl = 60
 attach_mode = "manual"
 pin_path = "/sys/fs/bpf/custom/dns_cache"
@@ -670,6 +672,7 @@ pin_path = "/sys/fs/bpf/custom/dns_cache"
     assert!(config.xdp.enabled);
     assert_eq!(config.xdp.interface, "eth0");
     assert_eq!(config.xdp.cache_size, 32768);
+    assert_eq!(config.xdp.positive_ttl, 45);
     assert_eq!(config.xdp.negative_ttl, 60);
     assert_eq!(config.xdp.attach_mode, "manual");
     assert_eq!(config.xdp.pin_path, "/sys/fs/bpf/custom/dns_cache");
@@ -689,6 +692,22 @@ cache_size = 0
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
     assert!(err.to_string().contains("cache_size"));
+}
+
+#[test]
+fn validate_xdp_positive_ttl_zero_rejected() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+positive_ttl = 0
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
+    let err = validate_config(&config).unwrap_err();
+    assert!(err.to_string().contains("positive_ttl"));
 }
 
 #[test]

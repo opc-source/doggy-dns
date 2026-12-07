@@ -28,7 +28,12 @@ command reference; the subset here covers most tasks.
   contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
 - XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`). A
   hit replays the stored reply, including a negative reply's AA/RA and SOA. The
-  live query's ID, question, RD and CD are kept. See [docs/xdp.md](docs/xdp.md).
+  live query's ID, question, RD and CD are kept. A NoError positive reply
+  (answer or referral) is capped by `xdp.positive_ttl` when it exposes a TTL;
+  otherwise it falls back to `xdp.negative_ttl`. NXDOMAIN and NODATA are cached
+  as negative entries and live `xdp.negative_ttl`; a NODATA hit counts as
+  `negative_hit`. The replayed record TTLs are not rewritten. See
+  [docs/xdp.md](docs/xdp.md).
 
 ### Chain and response model
 

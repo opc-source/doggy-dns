@@ -127,7 +127,13 @@ impl Middleware for OutcomeCaptureMiddleware {
 async fn handler_resolves_query_returns_no_error() {
     let authority = make_nacos_authority_with_hit();
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
-    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
 
     let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
@@ -136,6 +142,10 @@ async fn handler_resolves_query_returns_no_error() {
         .await;
 
     assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    assert!(
+        !capture.outcome().expect("outcome not captured").negative,
+        "a positive answer is not negative"
+    );
     let message = mock.message().expect("response not captured");
     assert!(
         message.edns.is_none(),
@@ -240,7 +250,13 @@ async fn handler_authority_error_returns_servfail() {
             60,
         ),
     )]);
-    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
 
     let request = make_dns_request("anything.example.com.", RecordType::A);
     let mock = CapturingHandler::new();
@@ -249,6 +265,10 @@ async fn handler_authority_error_returns_servfail() {
         .await;
 
     assert_eq!(mock.response_code(), Some(ResponseCode::ServFail));
+    assert!(
+        !capture.outcome().expect("outcome not captured").negative,
+        "SERVFAIL is an error, not a negative verdict"
+    );
     let message = mock.message().expect("response not captured");
     assert!(
         message.metadata.authoritative,
@@ -471,7 +491,13 @@ async fn handler_authority_name_exists_returns_nodata() {
             60,
         ),
     )]);
-    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
 
     let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::AAAA);
     let mock = CapturingHandler::new();
@@ -480,6 +506,10 @@ async fn handler_authority_name_exists_returns_nodata() {
         .await;
 
     assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    assert!(
+        capture.outcome().expect("outcome not captured").negative,
+        "a NODATA is a negative verdict"
+    );
 }
 
 #[tokio::test]
@@ -501,6 +531,7 @@ async fn handler_authoritative_nxdomain_is_cached_for_xdp() {
 
     assert_eq!(mock.response_code(), Some(ResponseCode::NXDomain));
     let outcome = capture.outcome().expect("outcome not captured");
+    assert!(outcome.negative, "NXDOMAIN is a negative verdict");
     let bytes = outcome
         .response_bytes
         .expect("authoritative NXDOMAIN should be cached");
@@ -540,6 +571,7 @@ async fn all_skip_refused_is_not_cached_for_xdp() {
     assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
     let outcome = capture.outcome().expect("outcome not captured");
     assert_eq!(outcome.response_code, ResponseCode::Refused);
+    assert!(!outcome.negative, "REFUSED is not a negative verdict");
     assert!(
         outcome.response_bytes.is_none(),
         "REFUSED must not enter the XDP cache"
@@ -741,7 +773,13 @@ async fn external_negative_answers_nxdomain_with_ra() {
             },
         )),
     )]);
-    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
 
     let request = make_dns_request("missing.test.", RecordType::A);
     let mock = CapturingHandler::new();
@@ -751,6 +789,10 @@ async fn external_negative_answers_nxdomain_with_ra() {
 
     let message = mock.message().expect("response captured");
     assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        capture.outcome().expect("outcome not captured").negative,
+        "a resolver NXDOMAIN is a negative verdict"
+    );
     assert!(
         !message.metadata.authoritative,
         "native does not own the name"
@@ -774,7 +816,13 @@ async fn external_name_exists_answers_nodata_with_ra() {
             |_, _, _, _| LookupControlFlow::Break(Err(LookupError::NameExists)),
         )),
     )]);
-    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
 
     let request = make_dns_request("no-data.test.", RecordType::AAAA);
     let mock = CapturingHandler::new();
@@ -784,6 +832,10 @@ async fn external_name_exists_answers_nodata_with_ra() {
 
     let message = mock.message().expect("response captured");
     assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        capture.outcome().expect("outcome not captured").negative,
+        "a resolver NODATA is a negative verdict"
+    );
     assert!(
         !message.metadata.authoritative,
         "native does not own the name"
@@ -833,7 +885,13 @@ async fn forward_nodata_soa_reaches_the_wire() {
         "forward".to_string(),
         external_authority(external_negative_soa(ResponseCode::NoError)),
     )]);
-    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
 
     let request = make_dns_request("no-data.test.", RecordType::AAAA);
     let mock = CapturingHandler::new();
@@ -843,6 +901,10 @@ async fn forward_nodata_soa_reaches_the_wire() {
 
     let message = mock.message().expect("response captured");
     assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    assert!(
+        capture.outcome().expect("outcome not captured").negative,
+        "a forward NODATA with an SOA is a negative verdict"
+    );
     assert!(!message.metadata.authoritative);
     assert!(message.answers.is_empty(), "NODATA carries no answers");
     let soas = soa_records(&message);

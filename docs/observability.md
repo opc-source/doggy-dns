@@ -290,10 +290,12 @@ runtime is instrumented; the management runtime's tasks are not represented.
 
 The `dns.xdp.queries` instrument is created whenever metrics are enabled, but
 only emits data points when `xdp.enabled` is also true on Linux with the `xdp`
-feature built in. Kernel-served answers never appear in `dns.queries`, so total
-demand is `dns.queries` plus `dns.xdp.queries{result=hit|negative_hit}`; do not
-add `miss`/`expired`, which also appear in `dns.queries`. Values come from a
-per-CPU map polled once per `interval_secs`, so they lag by up to one poll plus
+feature built in. `negative_hit` covers both NXDOMAIN and NODATA entries;
+`hit` is a positive answer. Kernel-served answers never appear in `dns.queries`,
+so total demand is `dns.queries` plus
+`dns.xdp.queries{result=hit|negative_hit}`; do not add `miss`/`expired`,
+which also appear in `dns.queries`. Values come from a per-CPU map polled once
+per `interval_secs`, so they lag by up to one poll plus
 one export interval but are exact counts, not a sample, unless the program was
 reloaded (a counter that went backwards starts fresh, so deltas stay
 non-negative while the counts since the last poll are lost). Kernel-side

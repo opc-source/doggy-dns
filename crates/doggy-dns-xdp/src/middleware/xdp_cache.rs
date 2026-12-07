@@ -23,6 +23,7 @@ pub struct XdpCacheMiddleware {
     /// exists so each worker thread can duplicate it once (a duplicated file
     /// descriptor, i.e. the same kernel map) and then write without a lock.
     template: Arc<DnsCacheMap>,
+    positive_ttl: u64,
     negative_ttl: u64,
     /// Set by the first failed duplication so the warning is emitted once per
     /// process instead of once per query: the failure repeats on every write
@@ -55,6 +56,7 @@ impl XdpCacheMiddleware {
     pub fn new(cache: DnsCacheMap, config: &XdpConfig) -> Self {
         Self {
             template: Arc::new(cache),
+            positive_ttl: config.positive_ttl,
             negative_ttl: config.negative_ttl,
             warned_clone_failure: AtomicBool::new(false),
         }
@@ -67,7 +69,7 @@ impl Middleware for XdpCacheMiddleware {
     }
 
     fn after_request(&self, request: &Request, _duration_ms: u64, outcome: &RequestOutcome) {
-        // Only cache successful and NXDomain responses
+        // Only cache NoError (positive or NODATA) and NXDomain responses
         if outcome.response_code != ResponseCode::NoError
             && outcome.response_code != ResponseCode::NXDomain
         {
@@ -97,9 +99,10 @@ impl Middleware for XdpCacheMiddleware {
             qname,
             qtype,
             qclass,
-            outcome.response_code,
+            outcome.negative,
             resp_bytes,
             outcome.min_answer_ttl,
+            self.positive_ttl,
             self.negative_ttl,
             now_ns,
         );

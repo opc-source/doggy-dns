@@ -8,7 +8,6 @@ mod linux_tests {
     use doggy_dns_xdp::cache::now_ktime_ns;
     use doggy_dns_xdp::cache::{DnsCacheMap, PurgeFilter, make_cache_key, name_hash};
     use doggy_dns_xdp::middleware::compute_cache_entry;
-    use hickory_proto::op::ResponseCode;
     use hickory_proto::rr::Name;
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -49,9 +48,10 @@ mod linux_tests {
             &name,
             qtype,
             1,
-            ResponseCode::NoError,
+            false,
             &[0u8; 12],
             Some(30),
+            30,
             30,
             now_ktime_ns(),
         );

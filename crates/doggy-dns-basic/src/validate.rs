@@ -73,6 +73,10 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
             "xdp.cache_size must be greater than 0"
         );
         anyhow::ensure!(
+            config.xdp.positive_ttl > 0,
+            "xdp.positive_ttl must be greater than 0"
+        );
+        anyhow::ensure!(
             config.xdp.negative_ttl > 0,
             "xdp.negative_ttl must be greater than 0"
         );

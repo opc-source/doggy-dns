@@ -48,7 +48,8 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `enabled` | `false` | Master switch; a failed init degrades to running without the fast path. |
 | `interface` | `""` | Resolve order: config value → `XDP_INTERFACE` env → default route parsed from `/proc/net/route`. |
 | `cache_size` | `65536` | Maximum entries in the kernel cache. Applied when the map is created at load time (`EbpfLoader::map_max_entries`); the eBPF program only declares the default size. A restart reuses the pinned map, so it keeps the capacity it was created with — startup logs a `warn` naming both numbers when they differ. |
-| `negative_ttl` | `30` | Seconds a cached NXDOMAIN is served. Also the fallback TTL when a positive answer exposes none. |
+| `positive_ttl` | `30` | Upper bound on a positive answer's entry lifetime (answer or referral). A positive reply with no TTL falls back to `negative_ttl`. The replayed record TTLs are not rewritten. |
+| `negative_ttl` | `30` | Seconds a cached negative answer (NXDOMAIN or NODATA) is served. Also the fallback TTL when a positive answer exposes none. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
 | `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache layout version, so the bpffs file is `<pin_path>_v1`: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
 
@@ -88,8 +89,8 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
     |   UDP :port -> middleware chain -> AuthorityChain                    |
     |                                   (nacos / native / forward / sql)   |
     |   XdpCacheMiddleware.after_request -> DNS_CACHE.insert               |
-    |       NoError entry : min answer TTL                                 |
-    |       NXDomain entry: negative_ttl                                   |
+    |      NoError entry : min(min answer TTL, positive_ttl)               |
+    |      NXDomain/NODATA entry: negative_ttl                             |
     |   observability: XDP_STATS poller -> OTLP dns.xdp.queries{result=..} |
     +======================================================================+
 ```
@@ -189,10 +190,18 @@ diagram leaves out:
   detaches the program, but leaves the pinned map and its entries in bpffs.
 - **`XdpCacheMiddleware`** is appended to the middleware chain on success. In
   `after_request` it caches only `NoError` and `NXDomain` responses that carry
-  the serialized reply: positive entries expire at the minimum TTL across the
-  answer, authority and additional sections, negative entries at
-  `negative_ttl`. (A NODATA that carries the SOA is stored as a positive entry
-  but has no answer records, so it too expires at `negative_ttl`.) Expiry uses
+  the serialized reply: a positive entry expires at the smaller of the minimum
+  TTL across the answer, authority and additional sections and `positive_ttl`
+  (this applies to every positive entry, authoritative or resolver; a positive
+  reply that exposes no TTL falls back to `negative_ttl`); a negative entry
+  expires at `negative_ttl`. (A NODATA is cached as a negative entry: the
+  entry is built with `FLAG_NEGATIVE`, so its kernel hit counts as
+  `negative_hit`, not `hit`.) The stored reply is replayed as recorded: only
+  the entry's deadline
+  is capped, so a hit answers with the same RR TTLs as the response that filled
+  the entry. A downstream cache can therefore hold a record longer than
+  `positive_ttl`, and a hit near the deadline re-advertises the full recorded
+  TTL; `positive_ttl` bounds only this cache's own entry lifetime. Expiry uses
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
   clock. A cache write failure is logged and the request still succeeds.
 - **Stats**: the program counts `hit` / `negative_hit` / `miss` / `expired` /

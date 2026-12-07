@@ -157,6 +157,7 @@ action = "refuse"         # refuse | drop
 enabled = false
 interface = ""              # empty = XDP_INTERFACE env, else default-route interface
 cache_size = 65536          # kernel cache entries; applied when the map is created
+positive_ttl = 30           # seconds, default 30
 negative_ttl = 30           # seconds, default 30
 attach_mode = "auto"        # "auto" attaches at startup, "manual" loads only
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
@@ -462,10 +463,11 @@ non-empty unique `zones` list (each a valid name) and no Nacos-only field,
 PostgreSQL/MySQL database path and TLS stance are checked here, and sqlx opens
 the database when the plugin is built); observability signal
 ranges, profile duration/frequency, log level and endpoint format;
-`xdp.cache_size > 0`, `xdp.negative_ttl > 0` and `xdp.attach_mode` is `auto` or
-`manual` when the fast path is enabled; `control.listen_addr` is a valid IP
-literal, `control.endpoints` is non-empty and contains only `mcp`, `healthz`
-and `readyz` (no duplicates) when the control plane is enabled; every `[acl]`
+`xdp.cache_size > 0`, `xdp.positive_ttl > 0`, `xdp.negative_ttl > 0` and
+`xdp.attach_mode` is `auto` or `manual` when the fast path is enabled;
+`control.listen_addr` is a valid IP literal, `control.endpoints` is non-empty
+and contains only `mcp`, `healthz` and `readyz` (no duplicates) when the
+control plane is enabled; every `[acl]`
 `allow`/`deny` entry parses as an address or CIDR, compiled even when
 `enabled = false`.
 
