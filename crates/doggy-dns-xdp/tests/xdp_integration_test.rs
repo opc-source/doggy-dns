@@ -13,10 +13,10 @@ mod linux_tests {
     use doggy_dns_xdp::XdpManager;
     use doggy_dns_xdp::cache::make_cache_key;
     use doggy_dns_xdp::cache::now_ktime_ns;
-    use doggy_dns_xdp::middleware::compute_cache_entry;
+    use doggy_dns_xdp::middleware::compute_cache_entry as build_cache_entry;
     use doggy_dns_xdp::pin::versioned_pin_path;
     use doggy_dns_xdp::stats::XdpStatsReader;
-    use doggy_dns_xdp::types::XdpStats;
+    use doggy_dns_xdp::types::{CacheKey, CacheValue, XdpStats};
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{
         DNSClass, Name, RData, Record, RecordType,
@@ -29,6 +29,33 @@ mod linux_tests {
     /// Transaction id the helpers below stamp on cached responses; the query
     /// helper takes its own id so a test can prove the id gets rewritten.
     const CACHED_ID: u16 = 0x1234;
+
+    /// Kernel fixtures build entries with fixed TTLs; this adapter keeps their
+    /// signature and leaves the positive cap open so their expiry assertions
+    /// stay valid. The production verdict/TTL policy is covered by the core
+    /// and middleware tests.
+    fn fixture_entry(
+        qname: &Name,
+        qtype: u16,
+        qclass: u16,
+        response_code: ResponseCode,
+        resp_bytes: &[u8],
+        min_answer_ttl: Option<u32>,
+        negative_ttl: u64,
+        now_ns: u64,
+    ) -> (CacheKey, CacheValue) {
+        build_cache_entry(
+            qname,
+            qtype,
+            qclass,
+            response_code == ResponseCode::NXDomain,
+            resp_bytes,
+            min_answer_ttl,
+            u64::MAX,
+            negative_ttl,
+            now_ns,
+        )
+    }
 
     fn query_for(name: &Name, id: u16) -> Vec<u8> {
         query_for_class(name, id, DNSClass::IN)
@@ -87,19 +114,20 @@ mod linux_tests {
         response_for(&Name::from_str(name).expect("valid name"), code)
     }
 
-    /// An NXDOMAIN with the zone SOA in the authority section, the shape
-    /// userspace stores. `authoritative`/`recursion_available` select the
+    /// An NXDOMAIN or NODATA with the zone SOA in the authority section, the
+    /// shape userspace stores. `authoritative`/`recursion_available` select the
     /// zone-owner and forward-resolver verdicts; a cache hit has to replay the
     /// chosen AA/RA and the SOA, not rebuild a bare header from the query.
-    fn nxdomain_response_with_soa(
+    fn negative_response_with_soa(
         name: &Name,
+        response_code: ResponseCode,
         authoritative: bool,
         recursion_available: bool,
     ) -> Vec<u8> {
         let mut message = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
         message.metadata.authoritative = authoritative;
         message.metadata.recursion_available = recursion_available;
-        message.metadata.response_code = ResponseCode::NXDomain;
+        message.metadata.response_code = response_code;
         let mut query = Query::new();
         query.set_name(name.clone());
         query.set_query_type(RecordType::A);
@@ -112,6 +140,19 @@ mod linux_tests {
             RData::SOA(SOA::new(zone, admin, 1, 3600, 600, 86400, 60)),
         ));
         message.to_vec().expect("serialize response")
+    }
+
+    fn nxdomain_response_with_soa(
+        name: &Name,
+        authoritative: bool,
+        recursion_available: bool,
+    ) -> Vec<u8> {
+        negative_response_with_soa(
+            name,
+            ResponseCode::NXDomain,
+            authoritative,
+            recursion_available,
+        )
     }
 
     /// Pin path for one test's maps. Unique per test so the ignored suite can
@@ -132,6 +173,7 @@ mod linux_tests {
             enabled: true,
             interface: "lo".to_string(),
             cache_size: 1024,
+            positive_ttl: 30,
             negative_ttl: 30,
             attach_mode: "auto".to_string(),
             pin_path: pin_path.to_string(),
@@ -210,7 +252,7 @@ mod linux_tests {
 
         let name = "positive.example.";
         let cached = response_bytes(name, ResponseCode::NoError);
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             1,
@@ -259,7 +301,7 @@ mod linux_tests {
 
         let name = "edns.example.";
         let cached = response_bytes(name, ResponseCode::NoError);
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             1,
@@ -328,7 +370,7 @@ mod linux_tests {
 
         let name = "opcode.example.";
         let cached = response_bytes(name, ResponseCode::NoError);
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             1,
@@ -397,7 +439,7 @@ mod linux_tests {
         // An entry an older build could have written for a CHAOS query: the
         // class is part of the key, so only a non-IN query reaches it. The
         // kernel must now pass that query to userspace instead of replaying.
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             u16::from(DNSClass::CH),
@@ -443,7 +485,7 @@ mod linux_tests {
 
         let name = Name::from_str("nx.example.").expect("name");
         let cached = nxdomain_response_with_soa(&name, authoritative, recursion_available);
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &name,
             1,
             1,
@@ -510,6 +552,66 @@ mod linux_tests {
         negative_replay_case(5545, "nxr", false, true);
     }
 
+    /// A NODATA is a NoError reply cached as a negative entry; a kernel hit
+    /// has to replay the NoError+SOA payload and count as `negative_hit`.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_cache_hit_nodata_replays_soa() {
+        let port: u16 = 5548;
+        let pin = pin_path("nodata-hit", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+        let name = Name::from_str("nodata.example.").expect("name");
+        let cached = negative_response_with_soa(&name, ResponseCode::NoError, true, false);
+        let (key, value) = build_cache_entry(
+            &name,
+            1,
+            1,
+            true,
+            &cached,
+            None,
+            u64::MAX,
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert NODATA entry");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let query_id: u16 = 0x7777;
+        let mut query = query_for(&name, query_id);
+        query[2] |= 0x01; // RD
+        socket
+            .send_to(&query, ("127.0.0.1", port))
+            .expect("send query");
+
+        let reply = recv_datagram(&socket).expect("NODATA reply not answered in time");
+        let mut expected = cached.clone();
+        expected[0..2].copy_from_slice(&query_id.to_be_bytes());
+        expected[2] |= 0x01;
+        assert_eq!(reply, expected, "a NODATA hit must replay the stored SOA");
+
+        let message = Message::from_vec(&reply).expect("reply parses");
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(message.metadata.authoritative);
+        assert!(!message.metadata.recursion_available);
+        assert!(message.metadata.recursion_desired);
+        assert_eq!(message.authorities.len(), 1);
+        assert_eq!(message.authorities[0].record_type(), RecordType::SOA);
+
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.negative_hit >= 1);
+        assert!(
+            snapshot.negative_hit >= 1,
+            "a NODATA hit must count as negative_hit: {snapshot:?}"
+        );
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn positive_hit_echoes_live_rd() {
@@ -534,7 +636,7 @@ mod linux_tests {
         ));
         let cached = cached.to_vec().expect("serialize response");
         assert_eq!(cached[2] & 0x01, 1, "the cached reply must carry RD");
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &name,
             1,
             1,
@@ -592,7 +694,7 @@ mod linux_tests {
             if cached_cd { 0x10 } else { 0 },
             "the cached reply's CD setup"
         );
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &name,
             1,
             1,
@@ -658,7 +760,7 @@ mod linux_tests {
         let stats = attach.manager.take_stats();
 
         let name = "expired.example.";
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             1,
@@ -795,7 +897,7 @@ mod linux_tests {
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
         for (index, (name, reply)) in cases.iter().enumerate() {
-            let (key, value) = compute_cache_entry(
+            let (key, value) = fixture_entry(
                 name,
                 1,
                 1,
@@ -840,7 +942,7 @@ mod linux_tests {
         // QDCOUNT=1 above a truncated question, so the kernel must pass the
         // query and leave the hit counter alone.
         let short_name = Name::from_str("short.example.").expect("name");
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &short_name,
             1,
             1,
@@ -887,7 +989,7 @@ mod linux_tests {
         let now = now_ktime_ns();
 
         let hit_name = "hit.example.";
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(hit_name).expect("name"),
             1,
             1,
@@ -900,7 +1002,7 @@ mod linux_tests {
         cache.insert(&key, &value).expect("insert positive entry");
 
         let nx_name = "nx.example.";
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(nx_name).expect("name"),
             1,
             1,
@@ -913,7 +1015,7 @@ mod linux_tests {
         cache.insert(&key, &value).expect("insert negative entry");
 
         let expired_name = "expired.example.";
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(expired_name).expect("name"),
             1,
             1,
@@ -965,7 +1067,7 @@ mod linux_tests {
 
         /// Write one real positive entry for `name` through `cache`.
         fn insert_named(cache: &mut DnsCacheMap, name: &str, now: u64) {
-            let (key, value) = compute_cache_entry(
+            let (key, value) = fixture_entry(
                 &Name::from_str(name).expect("name"),
                 1,
                 1,
@@ -1111,7 +1213,7 @@ mod linux_tests {
         let _drain = doggy_dns_xdp::kernel_log::spawn_log_flush(logger);
 
         let poison_name = "poison.example.";
-        let (key, mut value) = compute_cache_entry(
+        let (key, mut value) = fixture_entry(
             &Name::from_str(poison_name).expect("name"),
             1,
             1,
@@ -1173,7 +1275,7 @@ mod linux_tests {
         {
             let mut attach = attach_lo(&config_for(&pin), port);
             let mut cache = attach.manager.take_cache();
-            let (key, value) = compute_cache_entry(
+            let (key, value) = fixture_entry(
                 &Name::from_str(name).expect("name"),
                 1,
                 1,
@@ -1370,7 +1472,7 @@ mod linux_tests {
         let mut cached = positive_response_with_answer(&writer_name);
         let writer_case = b"\x04TeSt\x07ExAmPlE\x00";
         cached[12..12 + writer_case.len()].copy_from_slice(writer_case);
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &writer_name,
             1,
             1,
@@ -1630,7 +1732,7 @@ mod linux_tests {
         // instead of passing.
         let name = "fragmented.example.";
         let cached = response_bytes(name, ResponseCode::NoError);
-        let (key, value) = compute_cache_entry(
+        let (key, value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             1,

@@ -25,6 +25,7 @@ libc = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tracing-subscriber = { workspace = true }
+doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 
 [dev-dependencies]
 criterion = { workspace = true }

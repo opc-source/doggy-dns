@@ -13,7 +13,7 @@
 
 use core::mem::MaybeUninit;
 
-/// Cache-value flag: the entry holds an NXDOMAIN answer.
+/// Cache-value flag: the entry holds a negative answer (NXDOMAIN or NODATA).
 pub const FLAG_NEGATIVE: u16 = 0x01;
 
 /// Largest DNS response that fits in the cache value.
@@ -132,7 +132,7 @@ pub struct XdpRuntimeConfig {
 pub struct XdpStats {
     /// Queries answered from the cache (`XDP_TX`, positive entry).
     pub hit: u64,
-    /// Queries answered from the cache with a cached NXDOMAIN.
+    /// Queries answered from the cache with a cached negative answer (NXDOMAIN or NODATA).
     pub negative_hit: u64,
     /// Queries whose key was absent from the cache.
     pub miss: u64,

@@ -214,6 +214,9 @@ impl DoggyDnsHandler {
                 self.emit(request, response_handle, &sections, ctx).await
             }
             AuthorityResponse::External(lookup) => {
+                // native/forward map an empty or negative lookup to Err
+                // (NameExists / NoRecordsFound), so an Ok External here is a
+                // positive answer.
                 let view = ExternalView::from(&lookup);
                 let (answers, authorities, additionals) = view.parts();
                 let sections = Sections {
@@ -318,6 +321,7 @@ impl DoggyDnsHandler {
                         sections.response_code,
                         ctx.authority_owned(),
                     );
+                    outcome.negative = true;
                     outcome.response_bytes = resp_bytes;
                     outcome
                 } else {
@@ -395,6 +399,7 @@ impl DoggyDnsHandler {
         }
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
+        outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
         (
             send_error(request, response_handle, response_code, class, soa.as_ref()).await,

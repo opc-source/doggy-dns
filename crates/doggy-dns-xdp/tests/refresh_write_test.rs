@@ -5,15 +5,22 @@
 
 #[cfg(target_os = "linux")]
 mod linux_tests {
+    use doggy_dns_basic::XdpConfig;
     use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, resolve_in_process};
     use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
     use doggy_dns_plugin::authority_chain::AuthorityChain;
     use doggy_dns_plugin::builtin::forward::ForwardAuthority;
-    use doggy_dns_xdp::cache::{DnsCacheMap, now_ktime_ns};
+    use doggy_dns_testutil::{
+        MockZoneHandler, authoritative_authority, external_authority, external_negative_soa,
+        test_soa,
+    };
+    use doggy_dns_xdp::cache::{DnsCacheMap, make_cache_key, now_ktime_ns};
     use doggy_dns_xdp::middleware::{XdpCacheMiddleware, compute_cache_entry};
+    use doggy_dns_xdp::types::FLAG_NEGATIVE;
     use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
     use hickory_proto::rr::rdata::A;
     use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_server::zone_handler::{LookupControlFlow, LookupError, ZoneType};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
     use std::str::FromStr;
@@ -95,9 +102,10 @@ mod linux_tests {
             &name,
             1,
             1,
-            ResponseCode::NoError,
+            false,
             &[0u8; 12],
             Some(300),
+            300,
             30,
             now_ktime_ns(),
         );
@@ -141,6 +149,152 @@ mod linux_tests {
         assert_eq!(message.answers.len(), 1);
         assert_eq!(message.answers[0].data.to_string(), "192.0.2.9");
         assert!(entry.expires_at > now_ktime_ns());
+        let _ = std::fs::remove_file(&f.pin);
+    }
+
+    /// The entry deadline is capped by `positive_ttl`; the replay itself keeps
+    /// the TTLs the reply was recorded with, exactly like `negative_ttl`.
+    #[tokio::test]
+    #[ignore] // Requires root, Linux, bpffs.
+    async fn handler_pipeline_caps_positive_ttl() {
+        let f = setup("clamp");
+        let name = Name::from_str("clamp.example.com.").expect("name");
+
+        let upstream = spawn_mock().await;
+        let forward = ForwardAuthority::new(
+            vec![upstream],
+            128,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("forward authority");
+        let zone_handler: Arc<dyn AuthorityHandler> =
+            Arc::new(ZoneAuthority::external(Arc::new(forward)));
+        let chain = AuthorityChain::new(vec![("forward".to_string(), zone_handler)]);
+        let mut reader = f.cache.try_clone().expect("dup map handle");
+        let config = XdpConfig {
+            positive_ttl: 5,
+            ..Default::default()
+        };
+        let middleware = XdpCacheMiddleware::new(f.cache, &config);
+        let handler = DoggyDnsHandler::new(
+            vec![Arc::new(middleware)],
+            Arc::new(chain),
+            true,
+            AnswerRotation::new(false),
+        );
+
+        let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
+        assert_eq!(resolution.rcode, ResponseCode::NoError);
+
+        let key = make_cache_key(&name, 1, 1);
+        let entry = reader.get(&key).expect("get").expect("entry");
+        let remaining = entry.expires_at.saturating_sub(now_ktime_ns());
+        assert!(
+            remaining > 0 && remaining <= 5 * 1_000_000_000,
+            "entry lifetime must be capped at 5 s, remaining {remaining} ns"
+        );
+
+        let message = Message::from_vec(&entry.resp_data[..entry.resp_len as usize])
+            .expect("cached payload is a DNS message");
+        assert!(
+            message.answers[0].ttl > 5,
+            "the stored reply keeps its recorded TTL, got {}",
+            message.answers[0].ttl
+        );
+        let _ = std::fs::remove_file(&f.pin);
+    }
+
+    /// A NODATA is structurally a `NoError` with no answers, so the cache value
+    /// alone cannot tell it apart from an empty positive reply. The outcome's
+    /// `negative` bit is what marks the entry, and a kernel hit must count it as
+    /// `negative_hit`.
+    #[tokio::test]
+    #[ignore] // Requires root, Linux, bpffs.
+    async fn handler_pipeline_flags_nodata_as_negative() {
+        let f = setup("nodata");
+        let authority = authoritative_authority(
+            MockZoneHandler::new(ZoneType::Primary, "test.", |_, _, _, _| {
+                LookupControlFlow::Continue(Err(LookupError::NameExists))
+            }),
+            test_soa("test.", 60),
+            30,
+        );
+        let chain = AuthorityChain::new(vec![("authority".to_string(), authority)]);
+        let mut reader = f.cache.try_clone().expect("dup map handle");
+        let config = XdpConfig {
+            negative_ttl: 5,
+            ..Default::default()
+        };
+        let middleware = XdpCacheMiddleware::new(f.cache, &config);
+        let handler = DoggyDnsHandler::new(
+            vec![Arc::new(middleware)],
+            Arc::new(chain),
+            true,
+            AnswerRotation::new(false),
+        );
+
+        let name = Name::from_str("nodata.test.").expect("name");
+        let resolution = resolve_in_process(&handler, &name, RecordType::AAAA).await;
+        assert_eq!(resolution.rcode, ResponseCode::NoError);
+        assert!(resolution.answers.is_empty());
+
+        let key = make_cache_key(&name, 28, 1); // AAAA, IN
+        let entry = reader.get(&key).expect("get").expect("NODATA entry");
+        assert_eq!(
+            entry.flags & FLAG_NEGATIVE,
+            FLAG_NEGATIVE,
+            "a NODATA entry must be flagged negative"
+        );
+        let remaining = entry.expires_at.saturating_sub(now_ktime_ns());
+        assert!(
+            remaining > 0 && remaining <= 5 * 1_000_000_000,
+            "NODATA uses negative_ttl, remaining {remaining} ns"
+        );
+        let _ = std::fs::remove_file(&f.pin);
+    }
+
+    /// The resolver path reaches the same flag through `send_lookup_error`
+    /// rather than the authoritative `Negative` variant.
+    #[tokio::test]
+    #[ignore] // Requires root, Linux, bpffs.
+    async fn resolver_nodata_is_flagged_negative() {
+        let f = setup("resolver-nodata");
+        let chain = AuthorityChain::new(vec![(
+            "forward".to_string(),
+            external_authority(external_negative_soa(ResponseCode::NoError)),
+        )]);
+        let mut reader = f.cache.try_clone().expect("dup map handle");
+        let config = XdpConfig {
+            negative_ttl: 5,
+            ..Default::default()
+        };
+        let middleware = XdpCacheMiddleware::new(f.cache, &config);
+        let handler = DoggyDnsHandler::new(
+            vec![Arc::new(middleware)],
+            Arc::new(chain),
+            true,
+            AnswerRotation::new(false),
+        );
+
+        let name = Name::from_str("no-data.test.").expect("name");
+        let resolution = resolve_in_process(&handler, &name, RecordType::AAAA).await;
+        assert_eq!(resolution.rcode, ResponseCode::NoError);
+        assert!(resolution.answers.is_empty());
+
+        let key = make_cache_key(&name, 28, 1); // AAAA, IN
+        let entry = reader.get(&key).expect("get").expect("NODATA entry");
+        assert_eq!(
+            entry.flags & FLAG_NEGATIVE,
+            FLAG_NEGATIVE,
+            "a resolver NODATA entry must be flagged negative"
+        );
+        let remaining = entry.expires_at.saturating_sub(now_ktime_ns());
+        assert!(
+            remaining > 0 && remaining <= 5 * 1_000_000_000,
+            "NODATA uses negative_ttl, remaining {remaining} ns"
+        );
         let _ = std::fs::remove_file(&f.pin);
     }
 }

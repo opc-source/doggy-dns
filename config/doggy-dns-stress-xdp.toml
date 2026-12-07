@@ -7,6 +7,7 @@ worker_threads = 4
 enabled = true
 interface = "lo"
 cache_size = 65536
+positive_ttl = 300
 negative_ttl = 300
 
 [[plugins]]

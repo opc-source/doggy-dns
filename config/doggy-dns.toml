@@ -158,7 +158,8 @@ data_id = "doggy-dns.toml"
 # enabled = false
 # interface = ""              # Empty = auto-detect default route interface
 # cache_size = 65536          # BPF LRU hash map max entries
-# negative_ttl = 30           # NXDomain cache TTL in seconds
+# positive_ttl = 30           # Max lifetime of a positive cache entry, seconds
+# negative_ttl = 30           # Negative-answer TTL (NXDOMAIN/NODATA), seconds
 # attach_mode = "auto"        # "auto" or "manual"
 # pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 #                             # bpffs file is <pin_path>_v1; a restart reuses

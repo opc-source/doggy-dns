@@ -471,6 +471,7 @@ enabled = true
 interface = "lo"
 pin_path = {json.dumps(str(xdp_pin))}
 cache_size = 65536
+positive_ttl = 300
 negative_ttl = 30
 """
     if observability_endpoint is None:

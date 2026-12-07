@@ -35,6 +35,10 @@ pub struct RequestOutcome {
     /// empty. Authority and additionals count because a referral has no answer
     /// records but still expires.
     pub min_answer_ttl: Option<u32>,
+    /// True when the authority returned a negative verdict (NXDOMAIN or
+    /// NODATA). A NODATA is structurally a `NoError` with no answers, so the
+    /// XDP cache needs this bit to flag the entry as negative.
+    pub negative: bool,
 }
 
 impl RequestOutcome {
@@ -46,6 +50,7 @@ impl RequestOutcome {
             answers: 0,
             response_bytes: None,
             min_answer_ttl: None,
+            negative: false,
         }
     }
 
@@ -57,6 +62,7 @@ impl RequestOutcome {
             answers: 0,
             response_bytes: None,
             min_answer_ttl: None,
+            negative: false,
         }
     }
 
@@ -73,6 +79,7 @@ impl RequestOutcome {
             answers,
             response_bytes,
             min_answer_ttl,
+            negative: false,
         }
     }
 }

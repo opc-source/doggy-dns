@@ -275,6 +275,7 @@ worker_threads = {worker_threads}
 enabled = {enabled}
 interface = "{interface}"
 cache_size = 65536
+positive_ttl = 300
 negative_ttl = 300
 attach_mode = "auto"
 pin_path = "{pin_path}"

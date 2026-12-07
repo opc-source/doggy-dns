@@ -40,7 +40,6 @@ mod linux_bench {
     use doggy_dns_xdp::cache::DnsCacheMap;
     use doggy_dns_xdp::middleware::compute_cache_entry;
     use doggy_dns_xdp::types::{CacheKey, CacheValue};
-    use hickory_proto::op::ResponseCode;
     use hickory_proto::rr::Name;
     use tokio::sync::Mutex;
 
@@ -133,7 +132,7 @@ mod linux_bench {
     /// One pre-built positive entry for a name unique to `tag`.
     fn entry(tag: &str) -> (CacheKey, CacheValue) {
         let name = Name::from_ascii(format!("{tag}.bench.example.")).expect("valid bench name");
-        compute_cache_entry(&name, 1, 1, ResponseCode::NoError, &[], Some(60), 30, 0)
+        compute_cache_entry(&name, 1, 1, false, &[], Some(60), 60, 30, 0)
     }
 
     /// Distinct entries for one shape, dished out run by run: each thread of
