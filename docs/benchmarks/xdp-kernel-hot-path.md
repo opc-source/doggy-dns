@@ -36,6 +36,9 @@ built inside `localhost/xdp-gcc:snap` (aarch64 container, kernel
 | `xdp` section bytes | 44,576 (`0xae20`) | 46,688 (`0xb660`) | +2,112 |
 | eBPF instructions | 5,572 | 5,836 | +264 (+4.7%) |
 
+The counts above are from that comparison commit; the later negative-replay
+change altered the program shape and is not re-measured in this report.
+
 The program grew because it gained code it never had: the byte-at-a-time tail
 for frames with fewer than eight bytes left, the SWAR constants and masks, and
 a post-block length check on the terminator path. The hot loops themselves do
@@ -108,16 +111,23 @@ cannot show what a kernel round changed — and the same-code spread across runs
 nanosecond change can move.
 
 What backs the change instead: the static counts above, the component
-benchmarks, and the seven `xdp_integration_test` cases, which load and attach
-the real program on loopback and assert the bytes the client receives:
+benchmarks, and the `xdp_integration_test` cases, which load and attach the
+real program on loopback and assert the bytes the client receives:
 
 - `xdp_cache_hit_positive` — the cached reply comes back byte for byte with
-  only the transaction id patched.
-- `xdp_cache_hit_negative_nxdomain` — the synthesised NXDOMAIN is the query's
-  own header with QR=1, RCODE=3, empty other sections, and the question echoed.
+  only the transaction id patched (both the cached and live RD bits are 0).
+- `positive_hit_echoes_live_rd` — a cached RD=1 reply replayed to an RD=0 query
+  answers with RD=0.
+- `positive_hit_echoes_live_cd` / `positive_hit_clears_cached_cd` — CD is
+  overlaid from the live query in both directions.
+- `xdp_cache_hit_negative_replays_soa` — an authoritative NXDOMAIN comes back
+  with the stored AA, SOA authority section, and the live query's ID, question
+  and RD.
+- `xdp_cache_hit_resolver_negative_replays_soa` — the same replay for a
+  forward-resolver NXDOMAIN keeps AA=0/RA=1 and the stored SOA.
 - `xdp_cached_reply_edge_lengths` — a root query (a 17-byte DNS message, so the
   byte-at-a-time QNAME fallback runs), a 17-byte cached reply
-  (`MIN_POSITIVE_LEN`), and a 32-byte one (a whole number of copy chunks).
+  (`MIN_CACHED_LEN`), and a 32-byte one (a whole number of copy chunks).
 - `xdp_cache_ttl_expiry` — an expired entry is passed on, counted, and never
   served stale.
 - `xdp_non_dns_passthrough` — a missed query reaches a userspace socket

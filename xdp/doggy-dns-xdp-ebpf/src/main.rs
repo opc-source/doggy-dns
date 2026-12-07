@@ -34,10 +34,14 @@ const DNS_CLASS_IN: u16 = 1;
 // Largest UDP/L4 length the fast path will touch. Only queries that carry a
 // single question ever match the cache, so anything above this is passed on.
 const MAX_UDP_DNS_LEN: usize = 1500;
-// The shortest possible positive reply: header, a one-byte QNAME (the root)
-// and QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
+// The shortest possible cached reply: header, a one-byte QNAME (the root) and
+// QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
 // resize; the tail copy guards its whole-chunk writes on its own.
-const MIN_POSITIVE_LEN: usize = DNS_HDR_LEN + 1 + 4;
+const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
+// Client-owned header bits: recursion desired and checking disabled. Every hit
+// echoes the live query's values; neither bit is part of the cache key.
+const DNS_FLAG_RD: u16 = 0x0100;
+const DNS_FLAG_CD: u16 = 0x0010;
 
 /// Why a packet fetched or matched nothing in the cache.
 enum Outcome {
@@ -229,37 +233,34 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
 
     let negative = entry.flags & FLAG_NEGATIVE != 0;
     let resp_len = entry.resp_len as usize;
-    // A negative entry is rebuilt from its header and the incoming question:
-    // replaying its stored authority section through the positive tail copy
-    // is rejected by the verifier on kernels where the merged scalar bounds
-    // cannot be related to the packet pointer. The SOA is therefore not
-    // replayed on a negative hit; userspace still emits it on every miss.
-    let new_dns_len = if negative {
-        DNS_HDR_LEN + question_len
-    } else {
-        // The duplicate bound inside `write_positive` exists for the verifier
-        // and stays silent; this is the diagnostic site for a poisoned entry.
-        //
-        // A cached reply shorter than this query's own question can only come
-        // from another name's entry under a hash collision: copying it would
-        // leave QDCOUNT=1 above a truncated question. Treat it like the other
-        // poisoned lengths and let userspace answer.
-        if resp_len < MIN_POSITIVE_LEN
-            || resp_len > MAX_RESPONSE_SIZE
-            || resp_len < DNS_HDR_LEN + question_len
-        {
-            warn!(
-                ctx,
-                "cached response length out of range: {} for question length {} (txid {:x}, hash {:x})",
-                resp_len as u64,
-                question_len as u64,
-                txid as u64,
-                name_hash
-            );
-            return Ok((xdp_action::XDP_PASS, None));
-        }
-        resp_len
-    };
+    // A negative reply is replayed like a positive one: its header carries
+    // AA/RA and its tail carries the SOA. The duplicate bound inside
+    // `write_cached_reply` exists for the verifier and stays silent; this is
+    // the diagnostic site for a poisoned entry.
+    //
+    // A cached reply shorter than this query's own question can only come
+    // from another name's entry under a hash collision: copying it would
+    // leave QDCOUNT=1 above a truncated question. Treat it like the other
+    // poisoned lengths and let userspace answer.
+    if resp_len < MIN_CACHED_LEN
+        || resp_len > MAX_RESPONSE_SIZE
+        || resp_len < DNS_HDR_LEN + question_len
+    {
+        warn!(
+            ctx,
+            "cached response length out of range: {} for question length {} (txid {:x}, hash {:x})",
+            resp_len as u64,
+            question_len as u64,
+            txid as u64,
+            name_hash
+        );
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+    let new_dns_len = resp_len;
+
+    // RD and CD are not part of the cache key, so every hit echoes the live
+    // query's bits rather than the bits the cached reply was built with.
+    let query_flags = flags;
 
     // 8. Resize the frame to the new DNS message length.
     //
@@ -288,7 +289,16 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // query no longer exists.
     let data = ctx.data();
     let end = ctx.data_end();
-    if data + dns_offset + new_dns_len > end {
+    let dns = data + dns_offset;
+
+    write_cached_reply(ctx, dns, end, entry, resp_len, question_len, query_flags)?;
+
+    // The inbound UDP length is untrusted and may overclaim the frame, in
+    // which case adjust_tail shrinks it below resp_len. The tail guards cover
+    // a reply with a tail, but a no-tail reply writes only the header, so the
+    // whole resized frame must be proven before finalize_headers publishes its
+    // lengths.
+    if dns + new_dns_len > end {
         error!(
             ctx,
             "frame too small after resize (need {} bytes at offset {}, txid {:x}, hash {:x}, qtype {})",
@@ -299,13 +309,6 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
             qtype as u64
         );
         return Err(());
-    }
-    let dns = data + dns_offset;
-
-    if negative {
-        write_nxdomain(ctx, dns, end, txid)?;
-    } else {
-        write_positive(ctx, dns, end, entry, resp_len, question_len)?;
     }
 
     // 9. Swap headers for reply, fix lengths, and recompute checksums.
@@ -447,41 +450,6 @@ fn parse_dns_question(ctx: &XdpContext, dns_offset: usize) -> Option<(u64, u16, 
 // Response construction
 // ---------------------------------------------------------------------------
 
-/// Rewrite the DNS header for a cached NXDOMAIN answer.
-///
-/// Failures happen after the frame was resized, so the packet is dropped and
-/// each site logs at error level before returning.
-#[inline(always)]
-fn write_nxdomain(ctx: &XdpContext, dns: usize, end: usize, txid: u16) -> Result<(), ()> {
-    // A constant offset keeps the packet register's id, so the range proven by
-    // this comparison also covers every access below.
-    if dns + DNS_HDR_LEN > end {
-        error!(
-            ctx,
-            "nxdomain header does not fit after resize ({} bytes, txid {:x})",
-            DNS_HDR_LEN as u64,
-            txid as u64
-        );
-        return Err(());
-    }
-
-    // Keep the RD bit from the query, set QR=1 and RCODE=3 (NXDomain).
-    let orig_flags = read_u16_be(dns as *const u8, 2);
-    let new_flags = 0x8000 | (orig_flags & 0x0100) | 0x0003;
-    write_u16_be(dns as *mut u8, 2, new_flags);
-
-    // ANCOUNT, NSCOUNT, ARCOUNT = 0.
-    //
-    // Byte-wise on purpose: wider stores here were tried and the verifier's
-    // state exploration went over its 1,000,000-instruction budget (the tail
-    // copy loop below is already near it), so the program failed to load.
-    write_u16_be(dns as *mut u8, 6, 0);
-    write_u16_be(dns as *mut u8, 8, 0);
-    write_u16_be(dns as *mut u8, 10, 0);
-
-    Ok(())
-}
-
 /// Copy a cached reply into the packet, keeping the query's transaction id
 /// and question section intact.
 ///
@@ -499,45 +467,52 @@ fn write_nxdomain(ctx: &XdpContext, dns: usize, end: usize, txid: u16) -> Result
 /// fixed offset, and a chunk larger than one byte keeps the compiler from
 /// folding the comparison into the rangeless `p >= end` form.
 #[inline(always)]
-fn write_positive(
+fn write_cached_reply(
     ctx: &XdpContext,
     dns: usize,
     end: usize,
     entry: &CacheValue,
     resp_len: usize,
     question_len: usize,
+    query_flags: u16,
 ) -> Result<(), ()> {
     // Verifier bound only: the poisoned-entry case is diagnosed and passed
     // before the resize, and reaching this point means the frame was resized
     // and must be answered or dropped.
-    if resp_len < MIN_POSITIVE_LEN || resp_len > MAX_RESPONSE_SIZE {
+    if resp_len < MIN_CACHED_LEN || resp_len > MAX_RESPONSE_SIZE {
         return Err(());
     }
 
     // A constant offset keeps the packet register's id, so the range proven
-    // by this comparison also covers every header-word access below.
+    // by this comparison also covers every header-word access below. The tail
+    // copy proves its own range in constant-sized chunks: a variable-length
+    // `dns + resp_len` check here would let LLVM delete those chunk guards
+    // without giving the verifier a range it can use.
     if dns + DNS_HDR_LEN > end {
-        error!(ctx, "positive header does not fit after resize");
+        error!(ctx, "cached reply header does not fit after resize");
         return Err(());
     }
 
     let src = entry.resp_data.as_ptr();
     // Copy the cached header words, but not offset 0: the incoming query's
-    // transaction id is already there and must survive the replay.
+    // transaction id is already there and must survive the replay. RD and CD
+    // are overlaid from the live query; AA/RA/AD/RCODE and the counts stay
+    // with the cached reply.
     //
     // Byte-wise on purpose: wide moves here were tried and the verifier's
     // state exploration went over its 1,000,000-instruction budget (the tail
     // copy loop below is already near it), so the program failed to load.
-    write_u16_be(dns as *mut u8, 2, read_u16_be(src, 2));
+    let client_bits = DNS_FLAG_RD | DNS_FLAG_CD;
+    let flags = (read_u16_be(src, 2) & !client_bits) | (query_flags & client_bits);
+    write_u16_be(dns as *mut u8, 2, flags);
     write_u16_be(dns as *mut u8, 4, read_u16_be(src, 4));
     write_u16_be(dns as *mut u8, 6, read_u16_be(src, 6));
     write_u16_be(dns as *mut u8, 8, read_u16_be(src, 8));
     write_u16_be(dns as *mut u8, 10, read_u16_be(src, 10));
 
     // [DNS_HDR_LEN, DNS_HDR_LEN + question_len) is the incoming question:
-    // leave it untouched, case intact. A real cached response always reaches
-    // at least that far (a NODATA positive ends exactly there); a shorter
-    // entry has no tail to copy.
+    // leave it untouched, case intact. A reply without a tail (a NODATA
+    // without an SOA, or an NXDOMAIN that carried none) ends exactly there.
     let s = DNS_HDR_LEN + question_len;
     if resp_len <= s {
         return Ok(());

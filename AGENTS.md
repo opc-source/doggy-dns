@@ -27,8 +27,8 @@ command reference; the subset here covers most tasks.
   `BADVERS`, `FORMERR`, the empty-chain `REFUSED`) set `RA=1` only when the chain
   contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
 - XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`). A
-  positive hit replays the stored reply; a negative hit is rebuilt from the
-  query and keeps no stored SOA and no AA/RA. See [docs/xdp.md](docs/xdp.md).
+  hit replays the stored reply, including a negative reply's AA/RA and SOA. The
+  live query's ID, question, RD and CD are kept. See [docs/xdp.md](docs/xdp.md).
 
 ### Chain and response model
 

@@ -66,9 +66,9 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |   4  FNV-1a over qname wire bytes, 8 per round; qtype|qclass packed  |
         |   5  DNS_CACHE.get(key)      miss/expired -> XDP_PASS (counted)      |
         |   6  bpf_xdp_adjust_tail, then:                                      |
-        |         positive hit : cached header words + tail after the live     |
-        |                        question (<= 512 B); TXID and QNAME kept      |
-        |         negative hit : synthesise the NXDOMAIN header                |
+        |         hit : cached header words + tail after the live question     |
+        |               (<= 512 B; a negative tail carries the SOA); TXID,     |
+        |               QNAME, RD and CD kept from the query                   |
         |         pre-resize failure  -> XDP_PASS                              |
         |         post-resize failure -> XDP_DROP (query already rewritten)    |
         |   7  swap MAC/IP/ports, fix lengths, RFC1624 incremental checksum    |
@@ -147,26 +147,19 @@ diagram leaves out:
 - Only the standard `QUERY` opcode is replayed. `NOTIFY`, `UPDATE`, `STATUS`
   and reserved opcodes are passed to userspace, which answers `NOTIMP`; a hit
   must not bypass that verdict.
-- Cached positive replies keep the incoming query's transaction ID and question
-  untouched (the question's case included) and overwrite the cached header
-  words at offsets 2..12. The tail is copied from the cached reply at
+- A hit replays the stored reply. The incoming query's transaction ID and
+  question (case included) are untouched, the cached header words at offsets
+  2..12 are copied, and the tail is copied from the cached reply at
   `12 + question_len` through `resp_len` in 16-byte chunks (two `u64` moves)
-  with a length and bounds check per chunk, capped at 512 bytes. A NoError
-  negative without an SOA (native's `NameExists`) ends exactly at the question,
-  so it has no tail; a NODATA that carries the zone SOA is stored and replayed
-  with it. A cached reply shorter than the live question can only be another
-  name's entry under a hash collision — copying it would leave `QDCOUNT=1`
-  above a truncated question — so it is rejected with a warning and the query
-  is passed, as is any length outside [17, 512].
-- A negative hit is rebuilt from the query's own header and question: it keeps
-  the query's RD bit, sets QR and NXDOMAIN (RCODE 3), and emits no authority
-  section. Its flags are rebuilt as QR|RD|RCODE, so AA and RA are 0 on a hit
-  even when the miss was an authoritative NXDOMAIN or a resolver NXDOMAIN that
-  carried `RA=1`. Replaying the stored SOA
-  through the positive tail copy is rejected by the verifier on some kernels
-  (the merged scalar bounds cannot be related to the packet pointer), so a
-  negative hit drops the SOA the miss carried. This is a known limitation;
-  userspace still emits it on every miss.
+  with a length and bounds check per chunk, capped at 512 bytes. RD and CD always
+  come from the live query: neither is part of the cache key, so the cached
+  reply's bits may belong to a different client. A NoError negative without an
+  SOA (native's `NameExists`) ends exactly at the question, so it has no tail;
+  a NODATA or an NXDOMAIN that carries the zone SOA is stored and replayed with
+  it, so the cached AA/RA survive as well. A cached reply shorter than the live
+  question can only be another name's entry under a hash collision — copying it
+  would leave `QDCOUNT=1` above a truncated question — so it is rejected with a
+  warning and the query is passed, as is any length outside [17, 512].
 - Header rewrite swaps the MAC, IP addresses and ports with `u32`/`u16` moves
   (the 6-byte MAC takes one `u32` and one `u16`), fixes IP total length and UDP
   length, and updates the IPv4 checksum incrementally (RFC 1624).
