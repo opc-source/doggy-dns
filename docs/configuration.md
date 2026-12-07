@@ -159,6 +159,9 @@ interface = ""              # empty = XDP_INTERFACE env, else default-route inte
 cache_size = 65536          # kernel cache entries; applied when the map is created
 positive_ttl = 30           # seconds, default 30
 negative_ttl = 30           # seconds, default 30
+refresh_mode = "stale"      # "stale" replays an expired entry while one query
+                            # refreshes it; "off" passes every expired query
+refresh_lease_secs = 2      # one refresh leader per entry per lease, seconds
 attach_mode = "auto"        # "auto" attaches at startup, "manual" loads only
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
                             # the bpffs file is <pin_path>_v1; a restart reuses
@@ -463,8 +466,10 @@ non-empty unique `zones` list (each a valid name) and no Nacos-only field,
 PostgreSQL/MySQL database path and TLS stance are checked here, and sqlx opens
 the database when the plugin is built); observability signal
 ranges, profile duration/frequency, log level and endpoint format;
-`xdp.cache_size > 0`, `xdp.positive_ttl > 0`, `xdp.negative_ttl > 0` and
-`xdp.attach_mode` is `auto` or `manual` when the fast path is enabled;
+`xdp.cache_size > 0`, `xdp.positive_ttl > 0`, `xdp.negative_ttl > 0`, and
+`xdp.refresh_lease_secs` is between 1 and 3600 when the mode is `stale`, when
+the fast path is enabled; `xdp.refresh_mode` and `xdp.attach_mode` are serde
+enums, so an unknown value fails at parse time rather than here;
 `control.listen_addr` is a valid IP literal, `control.endpoints` is non-empty
 and contains only `mcp`, `healthz` and `readyz` (no duplicates) when the
 control plane is enabled; every `[acl]`

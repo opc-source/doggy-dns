@@ -123,6 +123,8 @@ data:
     interface = ""
     cache_size = 65536
     negative_ttl = 30
+    refresh_mode = "stale"
+    refresh_lease_secs = 2
     attach_mode = "auto"
     pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 ---

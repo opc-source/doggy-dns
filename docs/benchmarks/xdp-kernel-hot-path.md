@@ -128,8 +128,11 @@ real program on loopback and assert the bytes the client receives:
 - `xdp_cached_reply_edge_lengths` — a root query (a 17-byte DNS message, so the
   byte-at-a-time QNAME fallback runs), a 17-byte cached reply
   (`MIN_CACHED_LEN`), and a 32-byte one (a whole number of copy chunks).
-- `xdp_cache_ttl_expiry` — an expired entry is passed on, counted, and never
-  served stale.
+- `xdp_cache_ttl_expiry` — with `refresh_mode = "off"`, an expired entry is
+  passed on, counted, and never served stale.
+- `xdp_stale_entry_*` / `xdp_stale_negative_*` — in stale mode an expired entry
+  is replayed while the elected leader is counted as `expired` and the replays
+  as `hit`/`negative_hit` plus `stale_hit`.
 - `xdp_non_dns_passthrough` — a missed query reaches a userspace socket
   unchanged and is counted once; a packet to another port is untouched.
 - `xdp_stats_reflect_cache_outcomes` — hit, negative hit, expired and miss

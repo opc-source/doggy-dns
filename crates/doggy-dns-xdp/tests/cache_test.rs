@@ -177,6 +177,7 @@ fn cache_value_zeroes_the_tail_beyond_the_payload() {
     assert!(value.resp_data[64..].iter().all(|&b| b == 0));
     assert_eq!(value.resp_len, 64);
     assert_eq!(value.flags, 0);
+    assert_eq!(value.refresh_until_secs, 0);
     assert_eq!(value.expires_at, 42);
 }
 
