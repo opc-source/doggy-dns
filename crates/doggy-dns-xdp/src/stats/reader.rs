@@ -36,10 +36,13 @@ impl XdpStatsReader {
             .get(&0, 0)
             .context("failed to read XDP stats map")?;
 
+        // Keep every `XdpStats` counter summed here: the struct's size assert
+        // cannot catch a field this loop forgets.
         let mut total = XdpStats::default();
         for value in values.iter() {
             total.hit += value.hit;
             total.negative_hit += value.negative_hit;
+            total.stale_hit += value.stale_hit;
             total.miss += value.miss;
             total.expired += value.expired;
             total.drop += value.drop;

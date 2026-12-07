@@ -75,7 +75,9 @@ doggy-dns/                    # Binary entrypoint
   runtime controls), and unauthenticated `/healthz` and `/readyz` probes.
   → [crates/doggy-dns-control/README.md](crates/doggy-dns-control/README.md)
 - **XDP fast path** (optional, Linux): answers cached DNS queries in the kernel
-  via an aya eBPF program. → [docs/xdp.md](docs/xdp.md)
+  via an aya eBPF program; an expired entry keeps serving while one query per
+  `refresh_lease_secs` lease refreshes it (`refresh_mode = "stale"`).
+  → [docs/xdp.md](docs/xdp.md)
 - **Optional jemalloc allocator** (Linux/glibc and macOS, feature `jemalloc`,
   off by default): on the forward path with a warm resolver cache it measured
   +13% QPS and −15% CPU per query on Linux aarch64, and ≈ parity (~+1%, within

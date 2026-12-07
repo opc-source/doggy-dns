@@ -3,6 +3,7 @@
 use crate::DoggyDnsConfig;
 use crate::observability::ObservabilityConfig;
 use crate::plugin::{PluginConfig, PluginKind};
+use crate::xdp::XdpRefreshMode;
 use std::collections::HashSet;
 
 pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
@@ -80,10 +81,12 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
             config.xdp.negative_ttl > 0,
             "xdp.negative_ttl must be greater than 0"
         );
-        anyhow::ensure!(
-            matches!(config.xdp.attach_mode.as_str(), "auto" | "manual"),
-            "xdp.attach_mode must be 'auto' or 'manual'"
-        );
+        if config.xdp.refresh_mode == XdpRefreshMode::Stale {
+            anyhow::ensure!(
+                (1..=3600).contains(&config.xdp.refresh_lease_secs),
+                "xdp.refresh_lease_secs must be between 1 and 3600 in stale mode"
+            );
+        }
         anyhow::ensure!(
             config.xdp.pin_path.starts_with("/sys/fs/bpf/"),
             "xdp.pin_path must be under /sys/fs/bpf/"

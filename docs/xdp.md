@@ -50,6 +50,8 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `cache_size` | `65536` | Maximum entries in the kernel cache. Applied when the map is created at load time (`EbpfLoader::map_max_entries`); the eBPF program only declares the default size. A restart reuses the pinned map, so it keeps the capacity it was created with — startup logs a `warn` naming both numbers when they differ. |
 | `positive_ttl` | `30` | Upper bound on a positive answer's entry lifetime (answer or referral). A positive reply with no TTL falls back to `negative_ttl`. The replayed record TTLs are not rewritten. |
 | `negative_ttl` | `30` | Seconds a cached negative answer (NXDOMAIN or NODATA) is served. Also the fallback TTL when a positive answer exposes none. |
+| `refresh_mode` | `"stale"` | `stale`: an expired entry keeps answering while one query per lease is passed to userspace to refresh it. `off`: every expired query is passed, restoring the pre-refresh behaviour. |
+| `refresh_lease_secs` | `2` | How long one refresh leader owns an entry, in seconds (`1..=3600`, stale mode only). The lease is written when a leader is elected (at or after expiry) and stored in whole seconds, so it bounds retries — one leader per lease, not one per query. 2 s means a stale Nacos entry (6 s TTL) attempts a refresh every 2 s. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
 | `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache layout version, so the bpffs file is `<pin_path>_v1`: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
 
@@ -65,7 +67,10 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |   2  dport == XDP_CONFIG.dns_port?         no -> XDP_PASS            |
         |   3  QR=0 and QDCOUNT=1?                   no -> XDP_PASS            |
         |   4  FNV-1a over qname wire bytes, 8 per round; qtype|qclass packed  |
-        |   5  DNS_CACHE.get(key)      miss/expired -> XDP_PASS (counted)      |
+        |   5  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)              |
+        |      expired, stale mode:    one leader per lease PASSes to         |
+        |                              userspace, the rest replay the entry   |
+        |      expired, off mode:      XDP_PASS (counted)                     |
         |   6  bpf_xdp_adjust_tail, then:                                      |
         |         hit : cached header words + tail after the live question     |
         |               (<= 512 B; a negative tail carries the SOA); TXID,     |
@@ -76,9 +81,10 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |   8  XDP_TX  (no context switch; userspace never sees the query)     |
         +======================================================================+
              BPF maps     DNS_CACHE  LruHashMap, 65536 entries
-                         XDP_CONFIG Array[1] {dns_port}, written pre-attach
-                         XDP_STATS  PerCpuArray {hit, negative_hit, miss,
-                                                  expired, drop}
+                         XDP_CONFIG Array[1] {dns_port, refresh_mode, _pad,
+                                              refresh_lease_secs}
+                         XDP_STATS  PerCpuArray {hit, negative_hit, stale_hit,
+                                                  miss, expired, drop}
                kernel reads ^   userspace writes (map pinned at pin_path)
                              |
       miss -> stack -> socket|       ^ hit -> XDP_TX straight to the client
@@ -134,6 +140,16 @@ diagram leaves out:
   bits still set.
 - Freshness uses `expires_at` against `bpf_ktime_get_ns`, the same monotonic
   clock userspace timestamps with.
+- **Stale refresh** (`refresh_mode = "stale"`): an expired entry keeps being
+  replayed. The first expired query inside each `refresh_lease_secs` lease
+  writes `now + lease` into the entry's `refresh_until_secs` and passes to
+  userspace to refresh; every other query in that lease replays the entry and
+  counts as a normal `hit` / `negative_hit`. A successful refresh rewrites the
+  entry with a zero lease; a failed one leaves the entry alone, so the next
+  lease elects another leader. The lease write is deliberately not atomic:
+  concurrent CPUs can each elect one leader, which bounds the burst at the CPU
+  count rather than the query rate. `refresh_mode = "off"` passes every expired
+  query, as before.
 - **Do not enable the fast path for SQL zones.** Nothing in the SQL path
   invalidates the kernel map, so a committed zone change can be answered from
   the XDP cache until the entry's TTL expires; keep `xdp.enabled = false` when a
@@ -179,7 +195,8 @@ diagram leaves out:
 
 - **`XdpManager`** loads the embedded ELF, hands `DNS_CACHE` and its versioned
   pin path to the loader (`EbpfLoader::map_pin_path`), wraps `XDP_STATS`, writes
-  `XDP_CONFIG { dns_port }`, then loads the program and (in `auto` mode)
+  `XDP_CONFIG { dns_port, refresh_mode, refresh_lease_secs }`, then loads the
+  program and (in `auto` mode)
   attaches it to the interface. The loader opens the pin path before creating
   anything: an existing map there is reused — that is how the cache survives a
   restart — and only a missing path is created and pinned. Startup logs which of
@@ -194,7 +211,10 @@ diagram leaves out:
   TTL across the answer, authority and additional sections and `positive_ttl`
   (this applies to every positive entry, authoritative or resolver; a positive
   reply that exposes no TTL falls back to `negative_ttl`); a negative entry
-  expires at `negative_ttl`. (A NODATA is cached as a negative entry: the
+  expires at `negative_ttl`. Every written entry starts with
+  `refresh_until_secs = 0`; in stale mode the kernel raises that lease when it
+  elects a refresh leader, and a successful refresh writes a fresh entry with
+  the lease back at zero. (A NODATA is cached as a negative entry: the
   entry is built with `FLAG_NEGATIVE`, so its kernel hit counts as
   `negative_hit`, not `hit`.) The stored reply is replayed as recorded: only
   the entry's deadline
@@ -204,8 +224,11 @@ diagram leaves out:
   TTL; `positive_ttl` bounds only this cache's own entry lifetime. Expiry uses
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
   clock. A cache write failure is logged and the request still succeeds.
-- **Stats**: the program counts `hit` / `negative_hit` / `miss` / `expired` /
-  `drop` in a per-CPU array. A poller snapshots the map every
+- **Stats**: the program counts `hit` / `negative_hit` / `stale_hit` / `miss` /
+  `expired` / `drop` in a per-CPU array. In stale mode a replay of an expired
+  entry increments `hit` / `negative_hit` **and** `stale_hit`, so `stale_hit` is
+  a subset of the hits; `expired` counts only the refresh leader, so it measures
+  elected refreshes rather than stale traffic. A poller snapshots the map every
   `observability.metrics.interval_secs`, converts snapshots to deltas
   (reload-safe: counters that went backwards are treated as a fresh map), and
   exports them as the OTLP metric `dns.xdp.queries`, labelled by result. If
@@ -231,6 +254,13 @@ diagram leaves out:
   (EDNS, TSIG) or a class other than `IN` is answered in userspace and its
   reply is never admitted. The kernel applies the same ARCOUNT and class rules
   before the lookup.
+- **Stale mode can serve past `expires_at` indefinitely** — with
+  `refresh_mode = "stale"` the entry keeps answering until a refresh succeeds.
+  If userspace is down or the upstream keeps failing, that can last far beyond
+  the original TTL, and there is no max-stale bound. The replayed RR TTLs are
+  not rewritten, so a stale answer advertises its original full TTL and a
+  downstream resolver can re-cache it for that long; negative answers are
+  replayed the same way. XDP hits bypass the ACL for the whole stale period.
 - **Cache admission is limited to 512-byte replies** — a plain query's response
   is cached only if its actual wire length is ≤512 bytes and the reply is not
   truncated; larger or truncated answers are served from userspace and never

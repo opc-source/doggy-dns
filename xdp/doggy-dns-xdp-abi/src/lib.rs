@@ -49,7 +49,10 @@ pub struct CacheValue {
     pub resp_data: [u8; MAX_RESPONSE_SIZE],
     pub resp_len: u16,
     pub flags: u16,
-    pub _pad: u32,
+    /// Monotonic seconds before which no new refresh leader may be elected.
+    /// Zero on a freshly written entry; the kernel moves it forward when it
+    /// lets one expired query through to refresh the entry.
+    pub refresh_until_secs: u32,
     pub expires_at: u64,
 }
 
@@ -71,7 +74,7 @@ impl CacheValue {
                 resp_data: data.assume_init(),
                 resp_len: len as u16,
                 flags: if negative { FLAG_NEGATIVE } else { 0 },
-                _pad: 0,
+                refresh_until_secs: 0,
                 expires_at,
             }
         }
@@ -116,6 +119,12 @@ pub fn lower_word(word: u64) -> u64 {
     word | ((ge_a & !gt_z) >> 2)
 }
 
+/// Expired entries are passed to userspace and never replayed.
+pub const REFRESH_MODE_OFF: u8 = 0;
+/// One expired query per lease is passed to userspace to refresh the entry;
+/// the other queries keep replaying the expired entry until it is rewritten.
+pub const REFRESH_MODE_STALE: u8 = 1;
+
 /// Configuration written into the eBPF program's config map before attach.
 ///
 /// This is the channel for settings the program cannot know at compile time.
@@ -124,6 +133,11 @@ pub fn lower_word(word: u64) -> u64 {
 pub struct XdpRuntimeConfig {
     /// UDP port the userspace DNS server listens on.
     pub dns_port: u16,
+    /// One of [`REFRESH_MODE_OFF`] / [`REFRESH_MODE_STALE`].
+    pub refresh_mode: u8,
+    pub _pad: u8,
+    /// How long one refresh leader owns the entry, in monotonic seconds.
+    pub refresh_lease_secs: u32,
 }
 
 /// Per-CPU fast-path counters written by the XDP program.
@@ -134,9 +148,12 @@ pub struct XdpStats {
     pub hit: u64,
     /// Queries answered from the cache with a cached negative answer (NXDOMAIN or NODATA).
     pub negative_hit: u64,
+    /// Stale replays; a subset of `hit` + `negative_hit`.
+    pub stale_hit: u64,
     /// Queries whose key was absent from the cache.
     pub miss: u64,
-    /// Queries whose key was present but already expired.
+    /// Queries passed because the entry was expired: every one in `off` mode, and
+    /// only the elected refresh leader in `stale` mode.
     pub expired: u64,
     /// Packets dropped after the frame was resized (rewrite failure).
     pub drop: u64,
@@ -160,10 +177,10 @@ const _: () = {
     // error here and force a `CACHE_FORMAT_VERSION` bump too.
     assert!(core::mem::size_of::<CacheKey>() == 16);
     assert!(core::mem::size_of::<CacheValue>() == 528);
-    assert!(core::mem::size_of::<XdpRuntimeConfig>() == 2);
-    assert!(core::mem::size_of::<XdpStats>() == 40);
+    assert!(core::mem::size_of::<XdpRuntimeConfig>() == 8);
+    assert!(core::mem::size_of::<XdpStats>() == 48);
     assert!(core::mem::align_of::<CacheKey>() == 8);
     assert!(core::mem::align_of::<CacheValue>() == 8);
-    assert!(core::mem::align_of::<XdpRuntimeConfig>() == 2);
+    assert!(core::mem::align_of::<XdpRuntimeConfig>() == 4);
     assert!(core::mem::align_of::<XdpStats>() == 8);
 };

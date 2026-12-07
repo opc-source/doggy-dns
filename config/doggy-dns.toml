@@ -160,6 +160,8 @@ data_id = "doggy-dns.toml"
 # cache_size = 65536          # BPF LRU hash map max entries
 # positive_ttl = 30           # Max lifetime of a positive cache entry, seconds
 # negative_ttl = 30           # Negative-answer TTL (NXDOMAIN/NODATA), seconds
+# refresh_mode = "stale"      # Replay an expired entry while one query refreshes
+# refresh_lease_secs = 2      # One refresh leader per entry per lease, seconds
 # attach_mode = "auto"        # "auto" or "manual"
 # pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 #                             # bpffs file is <pin_path>_v1; a restart reuses

@@ -14,7 +14,7 @@ mod protocol;
 
 use doggy_dns_xdp_abi::{
     BYTE_HIGHS, BYTE_ONES, CacheKey, CacheValue, FLAG_NEGATIVE, FNV_OFFSET_BASIS,
-    MAX_RESPONSE_SIZE, XdpRuntimeConfig, XdpStats, fnv1a_word, lower_word,
+    MAX_RESPONSE_SIZE, REFRESH_MODE_STALE, XdpRuntimeConfig, XdpStats, fnv1a_word, lower_word,
 };
 use protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IpHdr, UDP_HDR_LEN, UdpHdr, copy_chunk,
@@ -46,7 +46,9 @@ const DNS_FLAG_CD: u16 = 0x0010;
 /// Why a packet fetched or matched nothing in the cache.
 enum Outcome {
     Hit,
+    StaleHit,
     NegativeHit,
+    StaleNegativeHit,
     Miss,
     Expired,
     Drop,
@@ -98,7 +100,15 @@ fn record(outcome: Outcome) {
     unsafe {
         match outcome {
             Outcome::Hit => (*stats).hit += 1,
+            Outcome::StaleHit => {
+                (*stats).hit += 1;
+                (*stats).stale_hit += 1;
+            }
             Outcome::NegativeHit => (*stats).negative_hit += 1,
+            Outcome::StaleNegativeHit => {
+                (*stats).negative_hit += 1;
+                (*stats).stale_hit += 1;
+            }
             Outcome::Miss => (*stats).miss += 1,
             Outcome::Expired => (*stats).expired += 1,
             Outcome::Drop => (*stats).drop += 1,
@@ -225,8 +235,31 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
 
     // 7. TTL check
     let now = unsafe { bpf_ktime_get_ns() };
+    let mut stale = false;
     if entry.expires_at <= now {
-        return Ok((xdp_action::XDP_PASS, Some(Outcome::Expired)));
+        if config.refresh_mode != REFRESH_MODE_STALE {
+            return Ok((xdp_action::XDP_PASS, Some(Outcome::Expired)));
+        }
+        // Serve-stale refresh election: the first expired query inside each
+        // lease goes to userspace to refresh, the rest keep replaying the
+        // stale entry. The lease write is deliberately not atomic: concurrent
+        // CPUs can each elect one leader, but the rate stays bounded by the
+        // lease instead of the query rate.
+        let now_secs = (now / 1_000_000_000) as u32;
+        if now_secs >= entry.refresh_until_secs {
+            if let Some(entry) = DNS_CACHE.get_ptr_mut(&key) {
+                // Safety: the pointer belongs to this CPU's map lookup result
+                // and stays valid for the duration of the program.
+                unsafe {
+                    (*entry).refresh_until_secs =
+                        now_secs.saturating_add(config.refresh_lease_secs);
+                }
+            }
+            return Ok((xdp_action::XDP_PASS, Some(Outcome::Expired)));
+        }
+        // A refresh is already in flight: replay the stale entry until
+        // userspace rewrites it (or the lease expires).
+        stale = true;
     }
 
     let txid = read_u16_be(dns_ptr, 0);
@@ -314,10 +347,11 @@ fn try_dns_xdp(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // 9. Swap headers for reply, fix lengths, and recompute checksums.
     finalize_headers(ctx, ip_hdr_len, udp_offset, new_dns_len, txid)?;
 
-    let outcome = if negative {
-        Outcome::NegativeHit
-    } else {
-        Outcome::Hit
+    let outcome = match (negative, stale) {
+        (true, true) => Outcome::StaleNegativeHit,
+        (true, false) => Outcome::NegativeHit,
+        (false, true) => Outcome::StaleHit,
+        (false, false) => Outcome::Hit,
     };
 
     Ok((xdp_action::XDP_TX, Some(outcome)))

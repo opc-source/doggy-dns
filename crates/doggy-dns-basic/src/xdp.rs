@@ -1,4 +1,45 @@
 use serde::Deserialize;
+use std::fmt;
+
+/// Whether the loaded XDP program attaches itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XdpAttachMode {
+    /// Attach to the configured interface at startup.
+    #[default]
+    Auto,
+    /// Load only; leave attachment to an external tool.
+    Manual,
+}
+
+impl fmt::Display for XdpAttachMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        })
+    }
+}
+
+/// What an expired cache entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XdpRefreshMode {
+    /// Pass every expired query to userspace.
+    Off,
+    /// Replay the expired entry while one query per lease refreshes it.
+    #[default]
+    Stale,
+}
+
+impl fmt::Display for XdpRefreshMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Stale => "stale",
+        })
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -8,7 +49,9 @@ pub struct XdpConfig {
     pub cache_size: u32,
     pub positive_ttl: u64,
     pub negative_ttl: u64,
-    pub attach_mode: String,
+    pub refresh_mode: XdpRefreshMode,
+    pub refresh_lease_secs: u64,
+    pub attach_mode: XdpAttachMode,
     pub pin_path: String,
 }
 
@@ -20,7 +63,11 @@ impl Default for XdpConfig {
             cache_size: 65536,
             positive_ttl: 30,
             negative_ttl: 30,
-            attach_mode: "auto".to_string(),
+            // Nacos advertises a 6 s TTL; a 2 s lease bounds retries of an
+            // expired hot entry to one leader per lease, not one per query.
+            refresh_mode: XdpRefreshMode::Stale,
+            refresh_lease_secs: 2,
+            attach_mode: XdpAttachMode::Auto,
             pin_path: "/sys/fs/bpf/doggy-dns/dns_cache".to_string(),
         }
     }

@@ -18,8 +18,8 @@ use crate::interface::resolve_interface;
 use crate::kernel_log::{TracingLog, XdpKernelLogger, kernel_log_level};
 use crate::pin::{cache_shape_mismatch, declared_cache_shape, versioned_pin_path};
 use crate::stats::XdpStatsReader;
-use crate::types::XdpRuntimeConfig;
-use doggy_dns_basic::XdpConfig;
+use crate::types::{REFRESH_MODE_OFF, REFRESH_MODE_STALE, XdpRuntimeConfig};
+use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
 
 /// Manages the XDP eBPF program lifecycle: loading, map setup, and attach.
 ///
@@ -140,15 +140,32 @@ impl XdpManager {
                 .context("XDP_CONFIG map not found in ELF")?,
         )
         .context("XDP_CONFIG has an unexpected value type")?;
+        let (refresh_mode, refresh_lease_secs) = match config.refresh_mode {
+            XdpRefreshMode::Stale => (
+                REFRESH_MODE_STALE,
+                u32::try_from(config.refresh_lease_secs)
+                    .context("xdp.refresh_lease_secs does not fit the kernel's u32 field")?,
+            ),
+            XdpRefreshMode::Off => (REFRESH_MODE_OFF, 0),
+        };
         config_map
-            .set(0, &XdpRuntimeConfig { dns_port }, 0)
+            .set(
+                0,
+                &XdpRuntimeConfig {
+                    dns_port,
+                    refresh_mode,
+                    _pad: 0,
+                    refresh_lease_secs,
+                },
+                0,
+            )
             .context("failed to write XDP runtime configuration")?;
 
         // Load the program; attach only in auto mode (manual mode leaves it
         // loaded but unattached for an external binder).
         let program = load_dns_program(&mut ebpf)?;
         program.load().context("failed to load XDP program")?;
-        let link_id = if config.attach_mode == "auto" {
+        let link_id = if config.attach_mode == XdpAttachMode::Auto {
             // `attach` takes a `NetworkInterface`, which borrows a C string.
             let iface_c =
                 CString::new(iface.as_str()).context("interface name contains a NUL byte")?;

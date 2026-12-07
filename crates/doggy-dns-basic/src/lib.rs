@@ -41,7 +41,7 @@ pub use plugin::{
 pub use remote::RemoteConfig;
 pub use server::{HttpsConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
-pub use xdp::XdpConfig;
+pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DoggyDnsConfig {

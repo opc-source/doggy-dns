@@ -6,6 +6,7 @@ fn delta_of_the_first_snapshot_is_the_snapshot() {
     let current = XdpStats {
         hit: 3,
         negative_hit: 1,
+        stale_hit: 6,
         miss: 2,
         expired: 4,
         drop: 5,
@@ -15,6 +16,7 @@ fn delta_of_the_first_snapshot_is_the_snapshot() {
 
     assert_eq!(delta.hit, 3);
     assert_eq!(delta.negative_hit, 1);
+    assert_eq!(delta.stale_hit, 6);
     assert_eq!(delta.miss, 2);
     assert_eq!(delta.expired, 4);
     assert_eq!(delta.drop, 5);
@@ -26,6 +28,7 @@ fn delta_subtracts_previous_counts() {
     let previous = XdpStats {
         hit: 10,
         negative_hit: 2,
+        stale_hit: 4,
         miss: 5,
         expired: 1,
         drop: 0,
@@ -33,6 +36,7 @@ fn delta_subtracts_previous_counts() {
     let current = XdpStats {
         hit: 13,
         negative_hit: 2,
+        stale_hit: 7,
         miss: 8,
         expired: 1,
         drop: 1,
@@ -42,6 +46,7 @@ fn delta_subtracts_previous_counts() {
 
     assert_eq!(delta.hit, 3);
     assert_eq!(delta.negative_hit, 0);
+    assert_eq!(delta.stale_hit, 3);
     assert_eq!(delta.miss, 3);
     assert_eq!(delta.expired, 0);
     assert_eq!(delta.drop, 1);
@@ -72,6 +77,7 @@ fn entries_skip_zero_counters() {
     let delta = XdpStatsDelta {
         hit: 2,
         negative_hit: 0,
+        stale_hit: 3,
         miss: 1,
         expired: 0,
         drop: 0,
@@ -80,7 +86,7 @@ fn entries_skip_zero_counters() {
 
     let entries: Vec<_> = delta.entries().collect();
 
-    assert_eq!(entries, vec![("hit", 2), ("miss", 1)]);
+    assert_eq!(entries, vec![("hit", 2), ("stale_hit", 3), ("miss", 1)]);
 }
 
 #[test]

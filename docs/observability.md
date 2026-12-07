@@ -238,7 +238,7 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `dns.queries` | counter | `1` | `dns.question.type`, `network.protocol.name`, `dns.response.code`, `dns.authority` |
 | `dns.query.duration` | histogram | `ms` | same |
 | `dns.queries.in_flight` | up/down counter | `1` | — |
-| `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `miss`, `expired`, `drop`) |
+| `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `stale_hit`, `miss`, `expired`, `drop`) |
 | `sql.zones` | gauge | `1` | `dns.authority`, `sql.state` (`loaded`, `unloaded`) |
 | `sql.lazy.entries`, `sql.lazy.bytes`, `sql.lazy.retired_entries`, `sql.lazy.retired_bytes` | gauge | `1`, `By`, `1`, `By` | `dns.authority`, `dns.zone` |
 | `sql.lazy.in_flight` | gauge | `1` | same |
@@ -294,7 +294,10 @@ feature built in. `negative_hit` covers both NXDOMAIN and NODATA entries;
 `hit` is a positive answer. Kernel-served answers never appear in `dns.queries`,
 so total demand is `dns.queries` plus
 `dns.xdp.queries{result=hit|negative_hit}`; do not add `miss`/`expired`,
-which also appear in `dns.queries`. Values come from a per-CPU map polled once
+which also appear in `dns.queries`. With `xdp.refresh_mode = "stale"`,
+`hit`/`negative_hit` also include replayed expired entries and `stale_hit` is
+their stale subset (do not add it to the demand total), while `expired` counts
+only the refresh leaders passed to userspace. Values come from a per-CPU map polled once
 per `interval_secs`, so they lag by up to one poll plus
 one export interval but are exact counts, not a sample, unless the program was
 reloaded (a counter that went backwards starts fresh, so deltas stay

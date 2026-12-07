@@ -10,6 +10,7 @@ use crate::types::XdpStats;
 pub struct XdpStatsDelta {
     pub hit: u64,
     pub negative_hit: u64,
+    pub stale_hit: u64,
     pub miss: u64,
     pub expired: u64,
     pub drop: u64,
@@ -24,6 +25,7 @@ impl XdpStatsDelta {
         [
             ("hit", self.hit),
             ("negative_hit", self.negative_hit),
+            ("stale_hit", self.stale_hit),
             ("miss", self.miss),
             ("expired", self.expired),
             ("drop", self.drop),
@@ -58,6 +60,7 @@ impl XdpStatsExt for XdpStats {
 
         let (hit, hit_reset) = step(self.hit, previous.hit);
         let (negative_hit, negative_reset) = step(self.negative_hit, previous.negative_hit);
+        let (stale_hit, stale_reset) = step(self.stale_hit, previous.stale_hit);
         let (miss, miss_reset) = step(self.miss, previous.miss);
         let (expired, expired_reset) = step(self.expired, previous.expired);
         let (drop, drop_reset) = step(self.drop, previous.drop);
@@ -65,10 +68,16 @@ impl XdpStatsExt for XdpStats {
         XdpStatsDelta {
             hit,
             negative_hit,
+            stale_hit,
             miss,
             expired,
             drop,
-            reset: hit_reset || negative_reset || miss_reset || expired_reset || drop_reset,
+            reset: hit_reset
+                || negative_reset
+                || stale_reset
+                || miss_reset
+                || expired_reset
+                || drop_reset,
         }
     }
 }

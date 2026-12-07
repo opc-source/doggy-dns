@@ -202,7 +202,14 @@ def xdp_stats_snapshot(raw_path: Path) -> dict | None:
         return None
     try:
         entries = json.loads(result.stdout)
-        totals = {"hit": 0, "negative_hit": 0, "miss": 0, "expired": 0, "drop": 0}
+        totals = {
+            "hit": 0,
+            "negative_hit": 0,
+            "stale_hit": 0,
+            "miss": 0,
+            "expired": 0,
+            "drop": 0,
+        }
         for entry in entries:
             per_cpu = entry.get("values")
             if per_cpu is None:
@@ -212,18 +219,22 @@ def xdp_stats_snapshot(raw_path: Path) -> dict | None:
                 if isinstance(value, dict):
                     totals["hit"] += int(value.get("hit", 0))
                     totals["negative_hit"] += int(value.get("negative_hit", 0))
+                    totals["stale_hit"] += int(value.get("stale_hit", 0))
                     totals["miss"] += int(value.get("miss", 0))
                     totals["expired"] += int(value.get("expired", 0))
                     totals["drop"] += int(value.get("drop", 0))
                 else:
                     raw = _stats_bytes(value)
-                    for offset in range(0, len(raw), 40):
-                        chunk = raw[offset : offset + 40]
-                        if len(chunk) != 40:
+                    for offset in range(0, len(raw), 48):
+                        chunk = raw[offset : offset + 48]
+                        if len(chunk) != 48:
                             break
-                        hit, negative, miss, expired, drop = struct.unpack("<5Q", chunk)
+                        hit, negative, stale, miss, expired, drop = struct.unpack(
+                            "<6Q", chunk
+                        )
                         totals["hit"] += hit
                         totals["negative_hit"] += negative
+                        totals["stale_hit"] += stale
                         totals["miss"] += miss
                         totals["expired"] += expired
                         totals["drop"] += drop
@@ -648,9 +659,10 @@ def render_report(
         "completed count mean the warm-up did not populate the cache and the run measured "
         "the upstream path instead.",
         "- `XDP hits` is the delta of the eBPF program's per-CPU `hit` + `negative_hit` "
-        "counters. `Server CPU` is the userspace process's CPU time across the measured "
-        "window. Together they show the kernel answered: hits close to the completed "
-        "count, and a server process that was nearly idle.",
+        "counters. `stale_hit` is a subset of those hits (stale replays) and is not "
+        "added to the total. `Server CPU` is the userspace process's CPU time across the "
+        "measured window. Together they show the kernel answered: hits close to the "
+        "completed count, and a server process that was nearly idle.",
         "- Both arms share this host with `dnsperf` and the upstream process. Absolute QPS "
         "is therefore a loopback/generic-XDP number, not NIC-native XDP throughput.",
         "- `Log lines` counts what the server wrote to its log during the run at the "

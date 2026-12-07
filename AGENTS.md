@@ -32,7 +32,13 @@ command reference; the subset here covers most tasks.
   (answer or referral) is capped by `xdp.positive_ttl` when it exposes a TTL;
   otherwise it falls back to `xdp.negative_ttl`. NXDOMAIN and NODATA are cached
   as negative entries and live `xdp.negative_ttl`; a NODATA hit counts as
-  `negative_hit`. The replayed record TTLs are not rewritten. See
+  `negative_hit`. The replayed record TTLs are not rewritten. With
+  `xdp.refresh_mode = "stale"` an expired entry keeps being replayed: one
+  expired query per `refresh_lease_secs` lease goes to userspace to refresh it,
+  and the rest stay `hit`/`negative_hit` and also count `stale_hit`, while
+  `expired` counts only the elected leaders; the leader burst is bounded by CPU
+  count, not query rate, and there is no max-stale bound. A failed refresh
+  leaves the old entry in service; `"off"` passes every expired query. See
   [docs/xdp.md](docs/xdp.md).
 
 ### Chain and response model

@@ -101,6 +101,8 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
             tracing::info!(
                 interface = %mgr.interface,
                 attach_mode = %config.xdp.attach_mode,
+                refresh_mode = %config.xdp.refresh_mode,
+                refresh_lease_secs = config.xdp.refresh_lease_secs,
                 "XDP fast path enabled"
             );
             Xdp {

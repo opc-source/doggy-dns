@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_basic::{DoggyDnsConfig, PluginKind, load_config, validate_config};
+use doggy_dns_basic::{
+    DoggyDnsConfig, PluginKind, XdpAttachMode, XdpRefreshMode, load_config, validate_config,
+};
 
 #[test]
 fn parse_full_config() {
@@ -648,7 +650,9 @@ port = 53
     assert_eq!(config.xdp.cache_size, 65536);
     assert_eq!(config.xdp.positive_ttl, 30);
     assert_eq!(config.xdp.negative_ttl, 30);
-    assert_eq!(config.xdp.attach_mode, "auto");
+    assert_eq!(config.xdp.refresh_mode, XdpRefreshMode::Stale);
+    assert_eq!(config.xdp.refresh_lease_secs, 2);
+    assert_eq!(config.xdp.attach_mode, XdpAttachMode::Auto);
     assert_eq!(config.xdp.pin_path, "/sys/fs/bpf/doggy-dns/dns_cache");
 }
 
@@ -665,6 +669,8 @@ interface = "eth0"
 cache_size = 32768
 positive_ttl = 45
 negative_ttl = 60
+refresh_mode = "off"
+refresh_lease_secs = 9
 attach_mode = "manual"
 pin_path = "/sys/fs/bpf/custom/dns_cache"
 "#;
@@ -674,7 +680,9 @@ pin_path = "/sys/fs/bpf/custom/dns_cache"
     assert_eq!(config.xdp.cache_size, 32768);
     assert_eq!(config.xdp.positive_ttl, 45);
     assert_eq!(config.xdp.negative_ttl, 60);
-    assert_eq!(config.xdp.attach_mode, "manual");
+    assert_eq!(config.xdp.refresh_mode, XdpRefreshMode::Off);
+    assert_eq!(config.xdp.refresh_lease_secs, 9);
+    assert_eq!(config.xdp.attach_mode, XdpAttachMode::Manual);
     assert_eq!(config.xdp.pin_path, "/sys/fs/bpf/custom/dns_cache");
 }
 
@@ -727,7 +735,7 @@ negative_ttl = 0
 }
 
 #[test]
-fn validate_xdp_invalid_attach_mode_rejected() {
+fn parse_xdp_invalid_attach_mode_rejected() {
     let toml = r#"
 [server]
 listen_addr = "0.0.0.0"
@@ -737,9 +745,79 @@ port = 53
 enabled = true
 attach_mode = "invalid"
 "#;
+    let err = toml::from_str::<DoggyDnsConfig>(toml).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown variant"),
+        "invalid attach mode must fail at parse time: {err}"
+    );
+}
+
+#[test]
+fn parse_xdp_invalid_refresh_mode_rejected() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+refresh_mode = "refresh"
+"#;
+    let err = toml::from_str::<DoggyDnsConfig>(toml).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown variant"),
+        "invalid mode must fail at parse time: {err}"
+    );
+}
+
+#[test]
+fn validate_xdp_stale_refresh_lease_zero_rejected() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+refresh_mode = "stale"
+refresh_lease_secs = 0
+"#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
-    assert!(err.to_string().contains("attach_mode"));
+    assert!(err.to_string().contains("refresh_lease_secs"));
+}
+
+#[test]
+fn validate_xdp_stale_refresh_lease_too_large_rejected() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+refresh_mode = "stale"
+refresh_lease_secs = 3601
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
+    let err = validate_config(&config).unwrap_err();
+    assert!(err.to_string().contains("refresh_lease_secs"));
+}
+
+#[test]
+fn validate_xdp_off_refresh_lease_zero_allowed() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+refresh_mode = "off"
+refresh_lease_secs = 0
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
+    validate_config(&config).expect("off mode ignores the lease");
 }
 
 #[test]
