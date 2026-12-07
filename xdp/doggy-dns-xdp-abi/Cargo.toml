@@ -18,4 +18,4 @@ workspace = true
 # the `xdp/` workspace, which has no `[workspace.dependencies]`; keep the pin
 # in sync with the root workspace's `aya` entry.
 [target.'cfg(target_os = "linux")'.dependencies]
-aya = { git = "https://github.com/aya-rs/aya", tag = "aya-v0.16.0" }
+aya = "0.16"
