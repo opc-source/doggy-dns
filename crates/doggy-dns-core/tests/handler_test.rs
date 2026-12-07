@@ -506,6 +506,16 @@ async fn handler_authoritative_nxdomain_is_cached_for_xdp() {
         .expect("authoritative NXDOMAIN should be cached");
     let decoded = Message::from_vec(&bytes).expect("cached bytes must be a valid DNS message");
     assert_eq!(decoded.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        decoded.metadata.authoritative,
+        "the cached NXDOMAIN must keep AA"
+    );
+    assert_eq!(
+        decoded.authorities.len(),
+        1,
+        "the cached NXDOMAIN lost its SOA"
+    );
+    assert_eq!(decoded.authorities[0].record_type(), RecordType::SOA);
 }
 
 /// REFUSED is not cacheable: the XDP middleware stores only NOERROR/NXDOMAIN

@@ -74,8 +74,9 @@ script. The dnsperf rows above supersede those numbers.
   change is not invalidated in the kernel map. The server warns at startup when
   both are enabled. This fixture is static, so the comparison is valid here
   only.
-- An XDP negative hit rebuilds the header and drops the stored SOA, and its
-  rebuilt flags leave AA/RA at 0 (`docs/xdp.md`). Userspace still emits both.
+- *Historical, fixed after this report:* an XDP negative hit rebuilt the header
+  and dropped the stored SOA, leaving AA/RA at 0. Current behavior is in
+  `docs/xdp.md`.
 - UDP only, no EDNS, no TCP, no TLS.
 
 Reproduce on macOS:

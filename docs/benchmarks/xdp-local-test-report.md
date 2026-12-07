@@ -138,9 +138,10 @@ The upstream appends one line per answered query, so "count" below means
 
 Things that only come out of a warn-level run:
 
-- Row 5: the kernel-synthesised NXDOMAIN carries `RA=0`, so `dig` prints
-  "WARNING: recursion requested but not available" on a kernel hit. The
-  userspace answer (row 8) keeps `ra`.
+- *Historical, fixed after this report:* row 5's kernel-synthesised NXDOMAIN
+  carried `RA=0`, so `dig` printed "WARNING: recursion requested but not
+  available" on a kernel hit. Current negative hits replay the cached RA; see
+  `docs/xdp.md`.
 - Rows 6–7: the cached TTL is not the upstream's. `compute_cache_entry` uses the
   answer's minimum TTL, and the forward plugin floors it with
   `positive_min_ttl`, whose default is `min_ttl = 10`. A 2-second answer is

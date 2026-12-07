@@ -18,7 +18,10 @@ mod linux_tests {
     use doggy_dns_xdp::stats::XdpStatsReader;
     use doggy_dns_xdp::types::XdpStats;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, rdata::A};
+    use hickory_proto::rr::{
+        DNSClass, Name, RData, Record, RecordType,
+        rdata::{A, SOA},
+    };
     use std::net::{Ipv4Addr, UdpSocket};
     use std::str::FromStr;
     use std::time::Duration;
@@ -82,6 +85,33 @@ mod linux_tests {
 
     fn response_bytes(name: &str, code: ResponseCode) -> Vec<u8> {
         response_for(&Name::from_str(name).expect("valid name"), code)
+    }
+
+    /// An NXDOMAIN with the zone SOA in the authority section, the shape
+    /// userspace stores. `authoritative`/`recursion_available` select the
+    /// zone-owner and forward-resolver verdicts; a cache hit has to replay the
+    /// chosen AA/RA and the SOA, not rebuild a bare header from the query.
+    fn nxdomain_response_with_soa(
+        name: &Name,
+        authoritative: bool,
+        recursion_available: bool,
+    ) -> Vec<u8> {
+        let mut message = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
+        message.metadata.authoritative = authoritative;
+        message.metadata.recursion_available = recursion_available;
+        message.metadata.response_code = ResponseCode::NXDomain;
+        let mut query = Query::new();
+        query.set_name(name.clone());
+        query.set_query_type(RecordType::A);
+        message.add_query(query);
+        let zone = Name::from_str("example.").expect("zone");
+        let admin = Name::from_str("hostmaster.example.").expect("admin");
+        message.add_authority(Record::from_rdata(
+            zone.clone(),
+            60,
+            RData::SOA(SOA::new(zone, admin, 1, 3600, 600, 86400, 60)),
+        ));
+        message.to_vec().expect("serialize response")
     }
 
     /// Pin path for one test's maps. Unique per test so the ignored suite can
@@ -402,23 +432,23 @@ mod linux_tests {
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
 
-    #[test]
-    #[ignore] // Requires root, Linux, and XDP support on lo.
-    fn xdp_cache_hit_negative_nxdomain() {
-        let port: u16 = 5532;
-        let pin = pin_path("nx", port);
+    /// Run one negative-hit replay case. `authoritative`/`recursion_available`
+    /// are the cached verdict's flags; the live query always asks for RD.
+    fn negative_replay_case(port: u16, tag: &str, authoritative: bool, recursion_available: bool) {
+        let pin = pin_path(tag, port);
         let _ = std::fs::remove_file(pinned_file(&pin));
 
         let mut attach = attach_lo(&config_for(&pin), port);
         let mut cache = attach.manager.take_cache();
 
-        let name = "nx.example.";
+        let name = Name::from_str("nx.example.").expect("name");
+        let cached = nxdomain_response_with_soa(&name, authoritative, recursion_available);
         let (key, value) = compute_cache_entry(
-            &Name::from_str(name).expect("name"),
+            &name,
             1,
             1,
             ResponseCode::NXDomain,
-            &response_bytes(name, ResponseCode::NXDomain),
+            &cached,
             Some(60),
             30,
             now_ktime_ns(),
@@ -427,29 +457,193 @@ mod linux_tests {
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
         let query_id: u16 = 0x8888;
-        let query = query_for(&Name::from_str(name).expect("name"), query_id);
+        let mut query = query_for(&name, query_id);
+        // RD is not part of the cache key, so a hit must echo the live query's
+        // RD rather than the cached reply's.
+        query[2] |= 0x01;
         socket
             .send_to(&query, ("127.0.0.1", port))
             .expect("send query");
 
-        // The kernel does not copy the cached bytes for a negative hit: it
-        // rewrites the query's header in place, so the answer is the query's
-        // own id, QR=1, RCODE=3, empty answer/authority/additional sections,
-        // and the question echoed verbatim.
+        // A negative hit replays the stored reply: the live query's ID, question
+        // and RD, plus the cached flags, counts and authority section.
         let reply = recv_datagram(&socket).expect("nxdomain reply not answered in time");
-        let mut expected = query[..12].to_vec();
-        expected[2] = 0x80 | (query[2] & 0x01); // set QR, keep RD
-        expected[3] = 0x03;
-        expected[6..12].fill(0);
-        expected.extend_from_slice(&query[12..]);
+        let mut expected = cached.clone();
+        expected[0..2].copy_from_slice(&query_id.to_be_bytes());
+        expected[2] |= 0x01;
         assert_eq!(
             reply, expected,
-            "synthesised NXDOMAIN must echo the question and clear the other sections"
+            "an NXDOMAIN hit must replay the stored authority section"
         );
+
+        let message = Message::from_vec(&reply).expect("reply parses");
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(
+            message.metadata.authoritative, authoritative,
+            "the replay must keep the cached AA"
+        );
+        assert_eq!(
+            message.metadata.recursion_available, recursion_available,
+            "the replay must keep the cached RA"
+        );
+        assert!(
+            message.metadata.recursion_desired,
+            "the replay must echo the live query's RD"
+        );
+        assert_eq!(message.authorities.len(), 1);
+        assert_eq!(message.authorities[0].record_type(), RecordType::SOA);
 
         drop(cache);
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_cache_hit_negative_replays_soa() {
+        negative_replay_case(5532, "nx", true, false);
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_cache_hit_resolver_negative_replays_soa() {
+        negative_replay_case(5545, "nxr", false, true);
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn positive_hit_echoes_live_rd() {
+        let port: u16 = 5544;
+        let pin = pin_path("rd", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+
+        let name = Name::from_str("rd.example.").expect("name");
+        let mut cached = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
+        cached.metadata.recursion_desired = true;
+        let mut query = Query::new();
+        query.set_name(name.clone());
+        query.set_query_type(RecordType::A);
+        cached.add_query(query);
+        cached.add_answer(Record::from_rdata(
+            name.clone(),
+            60,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+        ));
+        let cached = cached.to_vec().expect("serialize response");
+        assert_eq!(cached[2] & 0x01, 1, "the cached reply must carry RD");
+        let (key, value) = compute_cache_entry(
+            &name,
+            1,
+            1,
+            ResponseCode::NoError,
+            &cached,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let query_id: u16 = 0x7777;
+        let query = query_for(&name, query_id);
+        assert_eq!(query[2] & 0x01, 0, "the live query must not ask for RD");
+        socket
+            .send_to(&query, ("127.0.0.1", port))
+            .expect("send query");
+
+        // RD is not part of the cache key, so a hit must echo the live query's
+        // RD rather than the bit the cached reply was built with.
+        let reply = recv_datagram(&socket).expect("positive reply not answered in time");
+        assert_eq!(reply[0..2], query_id.to_be_bytes());
+        assert_eq!(
+            reply[2] & 0x01,
+            0,
+            "the replay must echo the live query's RD"
+        );
+        let message = Message::from_vec(&reply).expect("reply parses");
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(message.answers[0].record_type(), RecordType::A);
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// Run one CD-overlay case. `cached_cd` seeds the stored reply, `live_cd`
+    /// seeds the query; the replay must take the live bit in both directions.
+    fn positive_cd_case(port: u16, tag: &str, cached_cd: bool, live_cd: bool) {
+        let pin = pin_path(tag, port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+
+        let name = Name::from_str("cd.example.").expect("name");
+        let mut cached = positive_response_with_answer(&name);
+        if cached_cd {
+            cached[3] |= 0x10;
+        }
+        assert_eq!(
+            cached[3] & 0x10,
+            if cached_cd { 0x10 } else { 0 },
+            "the cached reply's CD setup"
+        );
+        let (key, value) = compute_cache_entry(
+            &name,
+            1,
+            1,
+            ResponseCode::NoError,
+            &cached,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let query_id: u16 = 0x6666;
+        let mut query = query_for(&name, query_id);
+        if live_cd {
+            query[3] |= 0x10;
+        }
+        socket
+            .send_to(&query, ("127.0.0.1", port))
+            .expect("send query");
+
+        // CD is client-owned and, like RD, not part of the cache key.
+        let reply = recv_datagram(&socket).expect("positive reply not answered in time");
+        let mut expected = cached.clone();
+        expected[0..2].copy_from_slice(&query_id.to_be_bytes());
+        expected[3] = (expected[3] & !0x10) | (query[3] & 0x10);
+        assert_eq!(reply, expected, "the replay must overlay only the live CD");
+        assert_eq!(
+            reply[3] & 0x10,
+            if live_cd { 0x10 } else { 0 },
+            "the replay must echo the live query's CD"
+        );
+        let message = Message::from_vec(&reply).expect("reply parses");
+        assert_eq!(message.metadata.checking_disabled, live_cd);
+        assert_eq!(message.answers.len(), 1);
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn positive_hit_echoes_live_cd() {
+        positive_cd_case(5546, "cd0", false, true);
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn positive_hit_clears_cached_cd() {
+        positive_cd_case(5547, "cd1", true, false);
     }
 
     #[test]
@@ -574,7 +768,7 @@ mod linux_tests {
         // 1. A root query's DNS message is 17 bytes, so fewer than eight bytes
         //    follow the QNAME start: the kernel takes its byte-at-a-time
         //    fallback instead of the 8-byte block scan, and the reply is
-        //    exactly MIN_POSITIVE_LEN (17), the shortest the copy admits.
+        //    exactly MIN_CACHED_LEN (17), the shortest the copy admits.
         // 2. A named question longer than the minimum, with a reply that ends
         //    exactly at the question: the no-tail path, header words only.
         // 3. A tail of exactly one copy chunk after the question, so `lead`
@@ -621,10 +815,12 @@ mod linux_tests {
             let answered = recv_datagram(&socket).expect("edge-length reply not answered in time");
 
             // The replay keeps the query's id and question bytes; everything
-            // else comes from the cached reply. A reply shorter than the
-            // question only carries the question's leading bytes.
+            // else comes from the cached reply. RD/CD are covered by their
+            // dedicated cases. A reply shorter than the question only carries
+            // the question's leading bytes.
             let mut expected = reply.clone();
             expected[..2].copy_from_slice(&query_id.to_be_bytes());
+            expected[2] = (expected[2] & !0x01) | (query[2] & 0x01);
             let question_end = query.len().min(reply.len());
             expected[12..question_end].copy_from_slice(&query[12..question_end]);
             assert_eq!(
