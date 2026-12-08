@@ -7,7 +7,10 @@
 //! as the verifier-oriented comments in `main.rs` describe.
 
 pub(crate) const ETH_P_IP: u16 = 0x0800;
+pub(crate) const ETH_P_IPV6: u16 = 0x86DD;
 pub(crate) const IPPROTO_UDP: u8 = 17;
+pub(crate) const IPV6_HDR_LEN: usize = 40;
+pub(crate) const IPV6_NH_UDP: u8 = 17;
 
 pub(crate) const ETH_HDR_LEN: usize = core::mem::size_of::<EthHdr>();
 pub(crate) const UDP_HDR_LEN: usize = core::mem::size_of::<UdpHdr>();
@@ -42,6 +45,16 @@ impl IpHdr {
     pub(crate) fn ihl(&self) -> u8 {
         self.ihl_ver & 0x0F
     }
+}
+
+#[repr(C)]
+pub(crate) struct Ipv6Hdr {
+    pub ver_tc_flow: u32,
+    pub payload_len: u16,
+    pub next_header: u8,
+    pub hop_limit: u8,
+    pub saddr: [u8; 16],
+    pub daddr: [u8; 16],
 }
 
 #[repr(C)]
@@ -97,6 +110,21 @@ pub(crate) fn swap_u32(p: *mut u8, a: usize, b: usize) {
         let y = *(p.add(b) as *const u32);
         *(p.add(a) as *mut u32) = y;
         *(p.add(b) as *mut u32) = x;
+    }
+}
+
+/// Swap two 16-byte addresses (four `u64` moves).
+#[inline(always)]
+pub(crate) fn swap_addr16(p: *mut u8, a: usize, b: usize) {
+    unsafe {
+        let a0 = *(p.add(a) as *const u64);
+        let a1 = *(p.add(a + 8) as *const u64);
+        let b0 = *(p.add(b) as *const u64);
+        let b1 = *(p.add(b + 8) as *const u64);
+        *(p.add(a) as *mut u64) = b0;
+        *(p.add(a + 8) as *mut u64) = b1;
+        *(p.add(b) as *mut u64) = a0;
+        *(p.add(b + 8) as *mut u64) = a1;
     }
 }
 

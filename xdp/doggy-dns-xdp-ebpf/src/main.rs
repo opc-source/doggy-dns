@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod acl;
 mod cache;
 mod dns;
 mod protocol;
@@ -8,10 +9,12 @@ mod protocol;
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{Array, LruHashMap, PerCpuArray},
+    maps::{Array, LpmTrie, LruHashMap, PerCpuArray, ProgramArray},
     programs::XdpContext,
 };
-use doggy_dns_xdp_abi::{CacheKey, CacheValue, XdpRuntimeConfig, XdpStats};
+use doggy_dns_xdp_abi::{
+    ACL_TRIE_MAX_ENTRIES, AclRuntimeConfig, CacheKey, CacheValue, XdpRuntimeConfig, XdpStats,
+};
 
 #[map]
 static DNS_CACHE: LruHashMap<CacheKey, CacheValue> = LruHashMap::with_max_entries(65536, 0);
@@ -24,6 +27,26 @@ static XDP_CONFIG: Array<XdpRuntimeConfig> = Array::with_max_entries(1, 0);
 #[map]
 static XDP_STATS: PerCpuArray<XdpStats> = PerCpuArray::with_max_entries(1, 0);
 
+/// Kernel ACL switch and default action.
+#[map]
+static ACL_CONFIG: Array<AclRuntimeConfig> = Array::with_max_entries(1, 0);
+
+#[map]
+static ACL_ALLOW_V4: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
+#[map]
+static ACL_DENY_V4: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
+#[map]
+static ACL_ALLOW_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
+#[map]
+static ACL_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
+/// Tail-call targets; index [`doggy_dns_xdp_abi::PROG_INDEX_CACHE`].
+#[map]
+static PROGS: ProgramArray = ProgramArray::with_max_entries(1, 0);
+
 /// Why a packet fetched or matched nothing in the cache.
 pub(crate) enum Outcome {
     Hit,
@@ -33,6 +56,20 @@ pub(crate) enum Outcome {
     Miss,
     Expired,
     Drop,
+    AclRefused,
+    AclDropped,
+}
+
+#[xdp]
+pub fn dns_xdp_acl(ctx: XdpContext) -> u32 {
+    let (action, outcome) = match acl::run(&ctx) {
+        Ok(result) => result,
+        Err(()) => (xdp_action::XDP_DROP, Some(Outcome::Drop)),
+    };
+    if let Some(outcome) = outcome {
+        record(outcome);
+    }
+    action
 }
 
 #[xdp]
@@ -74,6 +111,8 @@ pub(crate) fn record(outcome: Outcome) {
             Outcome::Miss => (*stats).miss += 1,
             Outcome::Expired => (*stats).expired += 1,
             Outcome::Drop => (*stats).drop += 1,
+            Outcome::AclRefused => (*stats).acl_refused += 1,
+            Outcome::AclDropped => (*stats).acl_dropped += 1,
         }
     }
 }
