@@ -1,0 +1,43 @@
+# Centralized authoritative deployment: one SQL-backed zone, no resolver
+# plugins. Every replica reads the same read-only database and sees a change
+# once the zone's serial moves forward (see docs/sql-zones.md).
+
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+worker_threads = 2
+# One UDP receive path regardless of worker count; on Linux raise this to one
+# socket per worker if UDP ingress is the bottleneck.
+reuseport_listen_num = 1
+shutdown_timeout = 5
+rotate_answers = false   # authoritative deployments keep the stored order
+
+[middleware]
+# Every query is logged at INFO with the client address and qname. Turn this
+# off (and rely on the dns.* metrics) if log volume or client-IP retention is
+# a concern for a publicly reachable listener.
+logging = true
+
+[observability]
+enabled = false          # point this at an OTLP endpoint to get dns.* and sql.* series
+
+[control]
+enabled = true
+listen_addr = "0.0.0.0"  # cluster-reachable on the pod IP; no Service publishes this port
+port = 19090
+endpoints = ["healthz", "readyz"]
+
+[acl]
+enabled = true
+default = "allow"        # a public authoritative listener admits everyone
+action = "refuse"        # add deny = ["203.0.113.0/24"] as needed
+
+[[plugins]]
+kind = "sql"
+enabled = true
+database_url = "${DOGGY_DB_URL}"   # grant this role SELECT only
+zones = ["example.com."]
+# Bounded well below the container's memory limit: the defaults (4096 entries,
+# 256 MiB) would let the cache grow to the whole pod limit.
+cache_size = 16384
+max_cache_bytes = 67108864

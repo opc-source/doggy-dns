@@ -149,7 +149,7 @@ cargo tarpaulin --config tarpaulin.toml
 | [docs/xdp.md](docs/xdp.md) | XDP kernel fast path: build, enable, how it works, limits |
 | [docs/benchmarks/allocator-ab.md](docs/benchmarks/allocator-ab.md) | Local system-vs-jemalloc A/B: method, numbers, caveats |
 | [docs/deployment.md](docs/deployment.md) | Container images, ghcr publishing, image smoke test, Docker/podman & Kubernetes deployment |
-| [examples/deploy/README.md](examples/deploy/README.md) | Ready-to-edit manifests (ConfigMap + two DaemonSets) and their apply order |
+| [examples/deploy/README.md](examples/deploy/README.md) | Ready-to-edit manifests for two topologies: `daemonset/` (node-local proxy, userspace + XDP) and `authoritative/` (centralized deployment over a shared SQL database) |
 | [docs/development.md](docs/development.md) | Build/test/bench commands, coding rules, CI, test & benchmark structure, dependencies |
 | [AGENTS.md](AGENTS.md) | Behavior contract and guidance for AI coding agents |
 
