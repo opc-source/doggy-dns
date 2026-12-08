@@ -1,0 +1,251 @@
+//! DNS question parsing and cached-reply writing.
+//!
+//! Split out of the XDP entry point so the cache stage and the ACL stage can
+//! share the parser and replay code without sharing a verifier budget.
+
+use crate::protocol::{COPY_CHUNK, copy_chunk, read_u16_be, write_u16_be};
+use aya_ebpf::programs::XdpContext;
+use aya_log_ebpf::error;
+use doggy_dns_xdp_abi::{
+    BYTE_HIGHS, BYTE_ONES, CacheValue, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, fnv1a_word, lower_word,
+};
+
+// A QNAME is at most 255 bytes on the wire, including the root label.
+pub(crate) const MAX_QNAME_LEN: usize = 255;
+pub(crate) const DNS_HDR_LEN: usize = 12;
+// The shortest possible cached reply: header, a one-byte QNAME (the root) and
+// QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
+// resize; the tail copy guards its whole-chunk writes on its own.
+pub(crate) const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
+// Client-owned header bits: recursion desired and checking disabled. Every hit
+// echoes the live query's values; neither bit is part of the cache key.
+pub(crate) const DNS_FLAG_RD: u16 = 0x0100;
+pub(crate) const DNS_FLAG_CD: u16 = 0x0010;
+
+/// Index of the first zero byte in `word`, or 8 if there is none.
+///
+/// Only called for the block that holds the root label, so the eight-way
+/// scan runs once per packet rather than once per word.
+#[inline(always)]
+fn zero_index(word: u64) -> usize {
+    let mut i = 0;
+    while i < 8 {
+        if ((word >> (i * 8)) & 0xFF) == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    8
+}
+
+pub(crate) fn parse_dns_question(
+    ctx: &XdpContext,
+    dns_offset: usize,
+) -> Option<(u64, u16, u16, usize)> {
+    let data = ctx.data();
+    let end = ctx.data_end();
+    // The QNAME is hashed as its wire bytes (length-prefixed labels,
+    // lowercased, root label's zero included) zero-padded to a whole 8-byte
+    // word and folded in one little-endian u64 at a time — the same shape as
+    // `fnv1a_64` in the userspace key builder. Besides running one multiply
+    // per eight bytes instead of one per byte, a word read needs a single
+    // bounds check instead of one per byte.
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut pos = dns_offset + DNS_HDR_LEN;
+    let mut name_len = 0usize;
+
+    loop {
+        if name_len >= MAX_QNAME_LEN {
+            return None;
+        }
+        let cur = data + pos;
+        if cur + 8 <= end {
+            // Safety: the comparison above proves eight readable bytes.
+            // A plain deref, not `read_unaligned`: LLVM spills the latter
+            // into eight byte loads, while the verifier accepts unaligned
+            // packet accesses and emits one `ldxdw`.
+            let word = unsafe { *(cur as *const u64) };
+            let zeros = word.wrapping_sub(BYTE_ONES) & !word & BYTE_HIGHS;
+            if zeros == 0 {
+                hash = fnv1a_word(hash, lower_word(word));
+                pos += 8;
+                name_len += 8;
+                continue;
+            }
+            // This block holds the root label: keep the bytes up to the
+            // terminator and drop everything after it, which is the zero
+            // padding the userspace side hashes.
+            let consumed = zero_index(word) + 1;
+            // The terminator can sit up to seven bytes past the top-of-loop
+            // check, so the block path is the one place a name past the wire
+            // limit would slip through: bound the post-block length here.
+            if name_len + consumed > MAX_QNAME_LEN {
+                return None;
+            }
+            let first = zeros & zeros.wrapping_neg();
+            hash = fnv1a_word(hash, lower_word(word) & (first - 1));
+            pos += consumed;
+            name_len += consumed;
+            break;
+        }
+        // Fewer than eight bytes remain in the frame: assemble the same
+        // little-endian word one byte at a time.
+        let mut word = 0u64;
+        let mut i = 0usize;
+        let mut terminated = false;
+        while i < 8 {
+            if name_len >= MAX_QNAME_LEN {
+                return None;
+            }
+            let p = data + pos;
+            if p + 2 > end {
+                return None;
+            }
+            let byte = unsafe { *(p as *const u8) };
+            word |= (byte.to_ascii_lowercase() as u64) << (i * 8);
+            pos += 1;
+            name_len += 1;
+            i += 1;
+            if byte == 0 {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return None;
+        }
+        hash = fnv1a_word(hash, word);
+        break;
+    }
+
+    // QTYPE follows the QNAME (pos is already past the root label). Read both
+    // fields byte-by-byte to avoid misaligned reads.
+    let q_ptr = data + pos;
+    if q_ptr + 4 > end {
+        return None;
+    }
+    let qtype = unsafe {
+        let p = q_ptr as *const u8;
+        (u16::from(*p) << 8) | u16::from(*p.add(1))
+    };
+    let qclass = unsafe {
+        let p = q_ptr as *const u8;
+        (u16::from(*p.add(2)) << 8) | u16::from(*p.add(3))
+    };
+
+    // Length of the question section itself (QNAME + QTYPE + QCLASS), which
+    // starts right after the DNS header. `name_len` counts the QNAME's wire
+    // bytes, so this stays a bounded scalar instead of a pointer difference.
+    let question_len = name_len + 4;
+
+    Some((hash, qtype, qclass, question_len))
+}
+
+/// Copy a cached reply into the packet, keeping the query's transaction id
+/// and question section intact.
+///
+/// The cache key hashes lowercased wire bytes, so a hit matches any 0x20 case
+/// of the name — and hash equality means the cached question has exactly the
+/// incoming `question_len` wire bytes. Only the cached header words (minus the
+/// id at offset 0) and the tail after the question are copied; the question
+/// itself is left as the query wrote it, so a case-validating client sees its
+/// own case echoed back. `bpf_xdp_adjust_tail` preserves the front of the
+/// frame, so the incoming question is still there after the resize.
+///
+/// The tail copy runs in [`COPY_CHUNK`]-sized pieces, each guarded by a
+/// `p + COPY_CHUNK > end` comparison. The constant addend is what makes the
+/// guard useful to the verifier: it derives a packet range from the pointer's
+/// fixed offset, and a chunk larger than one byte keeps the compiler from
+/// folding the comparison into the rangeless `p >= end` form.
+#[inline(always)]
+pub(crate) fn write_cached_reply(
+    ctx: &XdpContext,
+    dns: usize,
+    end: usize,
+    entry: &CacheValue,
+    resp_len: usize,
+    question_len: usize,
+    query_flags: u16,
+) -> Result<(), ()> {
+    // Verifier bound only: the poisoned-entry case is diagnosed and passed
+    // before the resize, and reaching this point means the frame was resized
+    // and must be answered or dropped.
+    if resp_len < MIN_CACHED_LEN || resp_len > MAX_RESPONSE_SIZE {
+        return Err(());
+    }
+
+    // A constant offset keeps the packet register's id, so the range proven
+    // by this comparison also covers every header-word access below. The tail
+    // copy proves its own range in constant-sized chunks: a variable-length
+    // `dns + resp_len` check here would let LLVM delete those chunk guards
+    // without giving the verifier a range it can use.
+    if dns + DNS_HDR_LEN > end {
+        error!(ctx, "cached reply header does not fit after resize");
+        return Err(());
+    }
+
+    let src = entry.resp_data.as_ptr();
+    // Copy the cached header words, but not offset 0: the incoming query's
+    // transaction id is already there and must survive the replay. RD and CD
+    // are overlaid from the live query; AA/RA/AD/RCODE and the counts stay
+    // with the cached reply.
+    //
+    // Byte-wise on purpose: wide moves here were tried and the verifier's
+    // state exploration went over its 1,000,000-instruction budget (the tail
+    // copy loop below is already near it), so the program failed to load.
+    let client_bits = DNS_FLAG_RD | DNS_FLAG_CD;
+    let flags = (read_u16_be(src, 2) & !client_bits) | (query_flags & client_bits);
+    write_u16_be(dns as *mut u8, 2, flags);
+    write_u16_be(dns as *mut u8, 4, read_u16_be(src, 4));
+    write_u16_be(dns as *mut u8, 6, read_u16_be(src, 6));
+    write_u16_be(dns as *mut u8, 8, read_u16_be(src, 8));
+    write_u16_be(dns as *mut u8, 10, read_u16_be(src, 10));
+
+    // [DNS_HDR_LEN, DNS_HDR_LEN + question_len) is the incoming question:
+    // leave it untouched, case intact. A reply without a tail (a NODATA
+    // without an SOA, or an NXDOMAIN that carried none) ends exactly there.
+    let s = DNS_HDR_LEN + question_len;
+    if resp_len <= s {
+        return Ok(());
+    }
+    let tail_len = resp_len - s;
+
+    if tail_len < COPY_CHUNK {
+        // Short tail: a byte loop bounded by the constant chunk size, each
+        // write re-proving its own range against data_end.
+        for k in 0..tail_len {
+            if dns + s + k + 1 > end {
+                error!(ctx, "truncated frame while copying cached response tail");
+                return Err(());
+            }
+            // Safety: the comparison above proves one writable byte, and
+            // `s + k < resp_len <= MAX_RESPONSE_SIZE` stays inside resp_data.
+            unsafe { *((dns + s + k) as *mut u8) = *src.add(s + k) };
+        }
+        return Ok(());
+    }
+
+    // Copy the leading chunk so that the loop below is aligned to it and ends
+    // exactly at resp_len. tail_len >= COPY_CHUNK, so a full chunk is always
+    // available even when tail_len is not a multiple of it.
+    let lead = tail_len & (COPY_CHUNK - 1);
+    if lead != 0 {
+        if dns + s + COPY_CHUNK > end {
+            error!(ctx, "truncated frame while copying cached response tail");
+            return Err(());
+        }
+        copy_chunk(dns + s, src, s);
+    }
+    let mut i = s + lead;
+    while i < resp_len {
+        let p = dns + i;
+        if p + COPY_CHUNK > end {
+            error!(ctx, "truncated frame while copying cached response tail");
+            return Err(());
+        }
+        copy_chunk(p, src, i);
+        i += COPY_CHUNK;
+    }
+
+    Ok(())
+}
