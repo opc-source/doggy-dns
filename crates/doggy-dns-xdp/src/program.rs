@@ -6,20 +6,23 @@
 
 use anyhow::{Context as _, Result};
 use aya::EbpfLoader;
-use aya::maps::{Array, MapData, MapInfo};
+use aya::maps::{Array, MapData, MapInfo, ProgramArray};
 use aya::programs::{Xdp, XdpMode};
 use aya_log::EbpfLogger;
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::acl::XdpAcl;
 use crate::cache::DnsCacheMap;
 use crate::interface::resolve_interface;
 use crate::kernel_log::{TracingLog, XdpKernelLogger, kernel_log_level};
 use crate::pin::{cache_shape_mismatch, declared_cache_shape, versioned_pin_path};
 use crate::stats::XdpStatsReader;
 use crate::types::{REFRESH_MODE_OFF, REFRESH_MODE_STALE, XdpRuntimeConfig};
+use doggy_dns_basic::acl::AclConfig;
 use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
+use doggy_dns_xdp_abi::PROG_INDEX_CACHE;
 
 /// Manages the XDP eBPF program lifecycle: loading, map setup, and attach.
 ///
@@ -31,6 +34,8 @@ pub struct XdpManager {
     _link: Option<aya::programs::xdp::XdpLinkId>,
     cache: Option<DnsCacheMap>,
     stats: Option<XdpStatsReader>,
+    acl: Option<XdpAcl>,
+    _progs: ProgramArray<MapData>,
     logger: Option<XdpKernelLogger>,
     pub interface: String,
 }
@@ -41,7 +46,7 @@ impl XdpManager {
     ///
     /// `dns_port` must be the UDP port the userspace server listens on: the
     /// program only answers queries addressed to it.
-    pub fn new(config: &XdpConfig, dns_port: u16) -> Result<Self> {
+    pub fn new(config: &XdpConfig, dns_port: u16, acl: &AclConfig) -> Result<Self> {
         let iface =
             resolve_interface(&config.interface).context("failed to resolve XDP interface")?;
 
@@ -161,10 +166,43 @@ impl XdpManager {
             )
             .context("failed to write XDP runtime configuration")?;
 
-        // Load the program; attach only in auto mode (manual mode leaves it
+        // Fill the ACL maps before anything can run: the userspace policy is
+        // the source of truth, and a half-installed kernel copy must not filter.
+        let mut acl_maps = XdpAcl::from_ebpf(&mut ebpf)?;
+        let compiled = acl
+            .compile()
+            .map_err(|error| anyhow::anyhow!("invalid acl config: {error}"))?;
+        acl_maps
+            .apply(&compiled)
+            .map_err(|error| anyhow::anyhow!("failed to seed kernel ACL: {error}"))?;
+
+        let mut progs: ProgramArray<MapData> = ProgramArray::try_from(
+            ebpf.take_map("PROGS")
+                .context("PROGS map not found in ELF")?,
+        )
+        .context("PROGS has an unexpected value type")?;
+
+        // The cache program is the tail-call target; load it first so PROGS can
+        // point at it before the ACL stage is attached.
+        let cache_program = load_program(&mut ebpf, "dns_xdp")?;
+        cache_program
+            .load()
+            .context("failed to load dns_xdp cache program")?;
+        {
+            let fd = cache_program
+                .fd()
+                .context("dns_xdp has no program file descriptor")?;
+            progs
+                .set(PROG_INDEX_CACHE, fd, 0)
+                .context("failed to fill PROGS with the cache program")?;
+        }
+
+        // Load the ACL stage; attach only in auto mode (manual mode leaves it
         // loaded but unattached for an external binder).
-        let program = load_dns_program(&mut ebpf)?;
-        program.load().context("failed to load XDP program")?;
+        let program = load_program(&mut ebpf, "dns_xdp_acl")?;
+        program
+            .load()
+            .context("failed to load dns_xdp_acl program")?;
         let link_id = if config.attach_mode == XdpAttachMode::Auto {
             // `attach` takes a `NetworkInterface`, which borrows a C string.
             let iface_c =
@@ -183,6 +221,8 @@ impl XdpManager {
             _link: link_id,
             cache: Some(cache),
             stats: Some(stats),
+            acl: Some(acl_maps),
+            _progs: progs,
             logger,
             interface: iface,
         })
@@ -203,6 +243,14 @@ impl XdpManager {
             .expect("XDP stats reader already taken or was never initialized")
     }
 
+    /// Take ownership of the kernel ACL maps so `set_acl` can push policy.
+    /// Panics (via `expect`) if called more than once.
+    pub fn take_acl(&mut self) -> XdpAcl {
+        self.acl
+            .take()
+            .expect("XDP ACL maps already taken or were never initialized")
+    }
+
     /// Take the kernel log consumer, if the loaded program exposes the
     /// `AYA_LOGS` map. Returns `None` at most once, and immediately when the
     /// build carries no log statements.
@@ -211,14 +259,14 @@ impl XdpManager {
     }
 }
 
-/// Fetch the `dns_xdp` program from a loaded ELF object, verifying it is an
-/// XDP program. The program is returned unloaded; the caller decides whether
-/// to attach it after [`Xdp::load`].
-fn load_dns_program(ebpf: &mut aya::Ebpf) -> Result<&mut Xdp> {
-    ebpf.program_mut("dns_xdp")
-        .context("dns_xdp program not found")?
+/// Fetch the named program from a loaded ELF object, verifying it is an XDP
+/// program. The program is returned unloaded; the caller decides whether to
+/// attach it after [`Xdp::load`].
+fn load_program<'a>(ebpf: &'a mut aya::Ebpf, name: &str) -> Result<&'a mut Xdp> {
+    ebpf.program_mut(name)
+        .with_context(|| format!("{name} program not found"))?
         .try_into()
-        .context("dns_xdp is not an XDP program")
+        .with_context(|| format!("{name} is not an XDP program"))
 }
 
 /// Say which map the fast path ended up on, and what that means for the

@@ -190,6 +190,11 @@ async fn async_main(
     // this same instance, so a change affects the next query.
     let acl = doggy_dns_core::security::Acl::new(config.acl.clone())
         .map_err(|error| anyhow::anyhow!("invalid acl config: {error}"))?;
+    // Mirror the policy into the XDP maps before any query can arrive. A missing
+    // sink (no fast path) leaves userspace enforcing the policy alone.
+    if let Some(sink) = xdp.take_acl_sink() {
+        acl.attach_kernel(sink);
+    }
 
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod acl;
 pub mod cache;
 pub mod interface;
 pub mod kernel_log;
@@ -8,6 +10,8 @@ pub mod program;
 pub mod stats;
 pub mod types;
 
+#[cfg(target_os = "linux")]
+pub use acl::XdpAcl;
 #[cfg(target_os = "linux")]
 pub use middleware::XdpCacheMiddleware;
 #[cfg(target_os = "linux")]
