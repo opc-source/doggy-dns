@@ -10,6 +10,8 @@ fn delta_of_the_first_snapshot_is_the_snapshot() {
         miss: 2,
         expired: 4,
         drop: 5,
+        acl_refused: 7,
+        acl_dropped: 0,
     };
 
     let delta = current.delta_from(&XdpStats::default());
@@ -20,6 +22,8 @@ fn delta_of_the_first_snapshot_is_the_snapshot() {
     assert_eq!(delta.miss, 2);
     assert_eq!(delta.expired, 4);
     assert_eq!(delta.drop, 5);
+    assert_eq!(delta.acl_refused, 7);
+    assert_eq!(delta.acl_dropped, 0);
     assert!(!delta.reset);
 }
 
@@ -32,6 +36,8 @@ fn delta_subtracts_previous_counts() {
         miss: 5,
         expired: 1,
         drop: 0,
+        acl_refused: 2,
+        acl_dropped: 5,
     };
     let current = XdpStats {
         hit: 13,
@@ -40,6 +46,8 @@ fn delta_subtracts_previous_counts() {
         miss: 8,
         expired: 1,
         drop: 1,
+        acl_refused: 5,
+        acl_dropped: 12,
     };
 
     let delta = current.delta_from(&previous);
@@ -50,6 +58,8 @@ fn delta_subtracts_previous_counts() {
     assert_eq!(delta.miss, 3);
     assert_eq!(delta.expired, 0);
     assert_eq!(delta.drop, 1);
+    assert_eq!(delta.acl_refused, 3);
+    assert_eq!(delta.acl_dropped, 7);
     assert!(!delta.reset);
 }
 
@@ -73,6 +83,47 @@ fn delta_flags_reset_when_a_counter_goes_backwards() {
 }
 
 #[test]
+fn delta_flags_reset_when_acl_refused_goes_backwards() {
+    // Only `acl_refused` moves backwards; every other counter is flat or
+    // forward, so `reset` can only come from the `acl_refused` step.
+    let previous = XdpStats {
+        hit: 10,
+        acl_refused: 9,
+        ..Default::default()
+    };
+    let current = XdpStats {
+        hit: 12,
+        acl_refused: 4,
+        ..Default::default()
+    };
+
+    let delta = current.delta_from(&previous);
+
+    assert!(delta.reset);
+    assert_eq!(delta.acl_refused, 4);
+    assert_eq!(delta.hit, 2);
+}
+
+#[test]
+fn delta_flags_reset_when_acl_dropped_goes_backwards() {
+    // Only `acl_dropped` moves backwards; every other counter is flat, so
+    // `reset` can only come from the `acl_dropped` step.
+    let previous = XdpStats {
+        acl_dropped: 7,
+        ..Default::default()
+    };
+    let current = XdpStats {
+        acl_dropped: 2,
+        ..Default::default()
+    };
+
+    let delta = current.delta_from(&previous);
+
+    assert!(delta.reset);
+    assert_eq!(delta.acl_dropped, 2);
+}
+
+#[test]
 fn entries_skip_zero_counters() {
     let delta = XdpStatsDelta {
         hit: 2,
@@ -81,12 +132,23 @@ fn entries_skip_zero_counters() {
         miss: 1,
         expired: 0,
         drop: 0,
+        acl_refused: 2,
+        acl_dropped: 4,
         reset: false,
     };
 
     let entries: Vec<_> = delta.entries().collect();
 
-    assert_eq!(entries, vec![("hit", 2), ("stale_hit", 3), ("miss", 1)]);
+    assert_eq!(
+        entries,
+        vec![
+            ("hit", 2),
+            ("stale_hit", 3),
+            ("miss", 1),
+            ("acl_refused", 2),
+            ("acl_dropped", 4)
+        ]
+    );
 }
 
 #[test]
