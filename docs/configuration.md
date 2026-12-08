@@ -249,14 +249,12 @@ and a plain-query-shaped packet is answered with a kernel `REFUSED`; that
 includes non-`QUERY` opcodes, matching the userspace ACL-first order. EDNS/TSIG
 and malformed UDP reach userspace. The kernel copy is rebuilt on every
 `set_acl`/`reset`; while it is being rebuilt,
-and after a failed map write, `bypass_cache` sends allowed IPv4 traffic to
-userspace instead of the cache, so the userspace policy gates it (a WARN is
-logged). If the very first write (the disable) fails, the kernel keeps its
-previous header, so the previous kernel policy stays in force until a later
-sync succeeds. IPv6 cache hits are not implemented yet, so an allowed IPv6
-query is answered by userspace (still subject to this policy). Runtime changes
-through the MCP `set_acl` tool are process state only: they do not modify this
-file and do not survive a restart.
+and after a failed map write, `bypass_cache` sends allowed IPv4 and IPv6
+traffic to userspace instead of the cache, so the userspace policy gates it (a
+WARN is logged). If the very first write (the disable) fails, the kernel keeps
+its previous header, so the previous kernel policy stays in force until a later
+sync succeeds. Runtime changes through the MCP `set_acl` tool are process state
+only: they do not modify this file and do not survive a restart.
 
 The lists are matched exactly as written, so use plain IPv4/IPv6 forms: only the
 query source address is normalized, never the literal. An IPv4-mapped IPv6 literal

@@ -13,6 +13,16 @@
 > 执行修订（2026-12-08）：IPv6 缓存回放因 verifier 限制延期（见 spec §17）。
 > 实际交付为 ACL 阶段 + 尾调用 + 内核 IPv4/IPv6 过滤；本计划 Task 5 的
 > `xdp_ipv6_test.rs` 不再落地，IPv6 行为由 ACL 用例覆盖。
+>
+> 后续修订（2026-12-08）：IPv6 回放已实现。缓存程序按地址族拆成
+> `dns_xdp` / `dns_xdp_v6`，IPv6 重写头后再尾调用 `dns_xdp_v6_finish`
+> 计算 UDP 校验和；IPv6 用例落在 `xdp_integration_test.rs`（正/负/stale/
+> 大小写/未命中）与 `xdp_acl_test.rs`（放行命中、拒绝优先、bypass 透传）。
+> 源码随后拆为 `cache.rs`（入口与共享常量）+ `cache/v4.rs` + `cache/v6.rs`。
+> 实测修订：lo 上“能收到回包”不等于校验和正确（本地查询的线缆校验和是
+> offload 占位值），已用 AF_PACKET 抓帧重算并新增
+> `xdp_cache_hit_ipv6_checksum`；IPv6 ACL 拒绝实际走 RFC 1624 增量更新，
+> 未复用 `finalize_headers_v6`。
 
 ## Global Constraints
 

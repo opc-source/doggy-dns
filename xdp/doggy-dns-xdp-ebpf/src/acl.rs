@@ -1,16 +1,17 @@
 //! ACL stage: parse L2-L4, enforce the listener policy, refuse or drop in
-//! kernel, and hand allowed IPv4 queries to the cache program.
+//! kernel, and hand allowed queries to the cache program for their family.
 //!
 //! Deny-wins is set membership, not longest-prefix priority, so allow and deny
 //! live in separate LPM tries and deny is looked up first. `set_acl` rebuilds
 //! the maps with the kernel filter disabled (see `XdpAcl::apply`), so a policy
 //! in flight never under-denies.
 
-use crate::cache::{MAX_UDP_DNS_LEN, finalize_headers_v4};
+use crate::cache::finalize_headers_v4;
 use crate::dns::{DNS_FLAG_CD, DNS_FLAG_RD, DNS_HDR_LEN, MIN_CACHED_LEN};
 use crate::protocol::{
-    ETH_HDR_LEN, ETH_P_IP, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_HDR_LEN, IpHdr, Ipv6Hdr,
-    UDP_HDR_LEN, UdpHdr, read_u16_be, swap_addr16, swap_u16, swap_u32, write_u16_be,
+    ETH_HDR_LEN, ETH_P_IP, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_DADDR_OFF, IPV6_HDR_LEN,
+    IPV6_SADDR_OFF, IpHdr, Ipv6Hdr, MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr, read_u16_be, swap_addr16,
+    swap_mac, swap_u16, write_u16_be,
 };
 use crate::{
     ACL_ALLOW_V4, ACL_ALLOW_V6, ACL_CONFIG, ACL_DENY_V4, ACL_DENY_V6, Outcome, PROGS, XDP_CONFIG,
@@ -21,7 +22,7 @@ use aya_ebpf::programs::XdpContext;
 use aya_log_ebpf::{error, warn};
 use doggy_dns_xdp_abi::{
     ACL_DENY_ACTION_DROP, ACL_DENY_ACTION_REFUSE, AclRuntimeConfig, PROG_INDEX_CACHE,
-    checksum_replace,
+    PROG_INDEX_CACHE_V6, checksum_replace,
 };
 
 const DNS_FLAG_QR: u16 = 0x8000;
@@ -100,12 +101,17 @@ pub(crate) fn run(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     if acl.enabled == 0 {
         // Two different states share `enabled = 0`: the steady configuration
         // with no ACL (cache stays on) and the rebuild/failed-sync window
-        // (`bypass_cache = 1`), where allowed IPv4 must reach userspace so its
-        // policy still gates the query.
-        if acl.bypass_cache != 0 || ipv6 {
+        // (`bypass_cache = 1`), where allowed traffic must reach userspace so
+        // its policy still gates the query.
+        if acl.bypass_cache != 0 {
             return Ok((xdp_action::XDP_PASS, None));
         }
-        unsafe { PROGS.tail_call(ctx, PROG_INDEX_CACHE) };
+        let index = if ipv6 {
+            PROG_INDEX_CACHE_V6
+        } else {
+            PROG_INDEX_CACHE
+        };
+        unsafe { PROGS.tail_call(ctx, index) };
         return Ok((xdp_action::XDP_PASS, None));
     }
 
@@ -113,11 +119,14 @@ pub(crate) fn run(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         ACL_DENY_ACTION_REFUSE => refuse(ctx, data, end, ip_hdr_len, udp_offset, ipv6),
         ACL_DENY_ACTION_DROP => Ok((xdp_action::XDP_DROP, Some(Outcome::AclDropped))),
         _ => {
-            // Allowed. IPv6 cache replay is not implemented yet, so userspace
-            // answers it (with the same ACL policy still applied there).
-            if !ipv6 {
-                unsafe { PROGS.tail_call(ctx, PROG_INDEX_CACHE) };
-            }
+            // Allowed: hand the query to the cache program for its family. A
+            // failed tail call returns XDP_PASS, so userspace still answers.
+            let index = if ipv6 {
+                PROG_INDEX_CACHE_V6
+            } else {
+                PROG_INDEX_CACHE
+            };
+            unsafe { PROGS.tail_call(ctx, index) };
             Ok((xdp_action::XDP_PASS, None))
         }
     }
@@ -276,15 +285,14 @@ fn refuse_v6(
         return Err(());
     }
     let eth = data as *mut u8;
-    swap_u32(eth, 0, 6);
-    swap_u16(eth, 4, 10);
+    swap_mac(eth);
 
     if data + ETH_HDR_LEN + IPV6_HDR_LEN > end {
         error!(ctx, "ipv6 header missing while refusing");
         return Err(());
     }
     let ip = (data + ETH_HDR_LEN) as *mut u8;
-    swap_addr16(ip, 8, 24);
+    swap_addr16(ip, IPV6_SADDR_OFF, IPV6_DADDR_OFF);
 
     if data + udp_offset + UDP_HDR_LEN > end {
         error!(ctx, "udp header missing while refusing");

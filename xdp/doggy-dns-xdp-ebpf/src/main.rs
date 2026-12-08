@@ -27,6 +27,11 @@ static XDP_CONFIG: Array<XdpRuntimeConfig> = Array::with_max_entries(1, 0);
 #[map]
 static XDP_STATS: PerCpuArray<XdpStats> = PerCpuArray::with_max_entries(1, 0);
 
+/// Outcome code handed from the IPv6 cache stage to its checksum stage, so a
+/// replay is counted as a hit only after the checksum stage transmits it.
+#[map]
+static XDP_PENDING: PerCpuArray<u32> = PerCpuArray::with_max_entries(1, 0);
+
 /// Kernel ACL switch and default action.
 #[map]
 static ACL_CONFIG: Array<AclRuntimeConfig> = Array::with_max_entries(1, 0);
@@ -43,9 +48,11 @@ static ACL_ALLOW_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE
 #[map]
 static ACL_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
 
-/// Tail-call targets; index [`doggy_dns_xdp_abi::PROG_INDEX_CACHE`].
+/// Tail-call targets; indexes [`doggy_dns_xdp_abi::PROG_INDEX_CACHE`],
+/// [`doggy_dns_xdp_abi::PROG_INDEX_CACHE_V6`] and
+/// [`doggy_dns_xdp_abi::PROG_INDEX_CACHE_V6_FINISH`].
 #[map]
-static PROGS: ProgramArray = ProgramArray::with_max_entries(1, 0);
+static PROGS: ProgramArray = ProgramArray::with_max_entries(3, 0);
 
 /// Why a packet fetched or matched nothing in the cache.
 pub(crate) enum Outcome {
@@ -74,7 +81,7 @@ pub fn dns_xdp_acl(ctx: XdpContext) -> u32 {
 
 #[xdp]
 pub fn dns_xdp(ctx: XdpContext) -> u32 {
-    let (action, outcome) = match cache::run(&ctx) {
+    let (action, outcome) = match cache::run_v4(&ctx) {
         Ok(result) => result,
         // Errors only happen after the frame has been resized, so the packet
         // can no longer be handed on as the original query. Every failure site
@@ -85,6 +92,79 @@ pub fn dns_xdp(ctx: XdpContext) -> u32 {
         record(outcome);
     }
     action
+}
+
+#[xdp]
+pub fn dns_xdp_v6(ctx: XdpContext) -> u32 {
+    let (action, outcome) = match cache::run_v6(&ctx) {
+        Ok(result) => result,
+        // Same contract as `dns_xdp`: resized frames are answered or dropped.
+        Err(()) => (xdp_action::XDP_DROP, Some(Outcome::Drop)),
+    };
+    if let Some(outcome) = outcome {
+        record(outcome);
+    }
+    action
+}
+
+/// Finishes a replayed IPv6 reply: computes the mandatory UDP checksum and
+/// transmits. Reached only through the cache program's tail call.
+#[xdp]
+pub fn dns_xdp_v6_finish(ctx: XdpContext) -> u32 {
+    match cache::finish_v6(&ctx) {
+        Ok(action) => {
+            record_pending();
+            action
+        }
+        Err(()) => {
+            record(Outcome::Drop);
+            xdp_action::XDP_DROP
+        }
+    }
+}
+
+// Codes start at 1: 0 is the map's zeroed default, so a lost write cannot
+// fabricate a hit.
+const PENDING_HIT: u32 = 1;
+const PENDING_NEGATIVE_HIT: u32 = 2;
+const PENDING_STALE_HIT: u32 = 3;
+const PENDING_STALE_NEGATIVE_HIT: u32 = 4;
+
+/// Hand the replay's classification to the checksum stage. The cache stage
+/// runs before that stage can still fail, so counting the hit here would make
+/// a dropped frame look answered.
+#[inline(always)]
+pub(crate) fn set_pending(outcome: Outcome) {
+    let code = match outcome {
+        Outcome::Hit => PENDING_HIT,
+        Outcome::NegativeHit => PENDING_NEGATIVE_HIT,
+        Outcome::StaleHit => PENDING_STALE_HIT,
+        Outcome::StaleNegativeHit => PENDING_STALE_NEGATIVE_HIT,
+        _ => return,
+    };
+    if let Some(slot) = XDP_PENDING.get_ptr_mut(0) {
+        // Safety: the per-CPU value belongs to the current CPU, and XDP runs
+        // with bottom halves disabled.
+        unsafe { *slot = code };
+    }
+}
+
+/// Count the outcome stored by [`set_pending`] once the checksum stage has
+/// successfully transmitted the reply.
+#[inline(always)]
+pub(crate) fn record_pending() {
+    let Some(slot) = XDP_PENDING.get_ptr_mut(0) else {
+        return;
+    };
+    // Safety: as in `record`; the value is read on the same CPU that wrote it.
+    let outcome = match unsafe { *slot } {
+        PENDING_HIT => Outcome::Hit,
+        PENDING_NEGATIVE_HIT => Outcome::NegativeHit,
+        PENDING_STALE_HIT => Outcome::StaleHit,
+        PENDING_STALE_NEGATIVE_HIT => Outcome::StaleNegativeHit,
+        _ => return,
+    };
+    record(outcome);
 }
 
 /// Increment the current CPU's counter. One map lookup per classified packet;

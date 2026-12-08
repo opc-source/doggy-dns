@@ -80,7 +80,7 @@ impl XdpAcl {
     ///
     /// `apply` composes the policy through this; it is also how the rebuild /
     /// failed-sync state is stated (and tested): `enabled = 0, bypass_cache = 1`
-    /// takes the filter down and sends allowed IPv4 to userspace.
+    /// takes the filter down and sends allowed traffic to userspace.
     pub fn write_switch(&mut self, config: AclRuntimeConfig) -> Result<(), String> {
         self.config.set(0, &config, 0).map_err(|error| {
             format!(

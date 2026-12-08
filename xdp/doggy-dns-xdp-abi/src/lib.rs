@@ -130,8 +130,22 @@ pub const ACL_DENY_ACTION_REFUSE: u8 = 1;
 /// `deny` hit or default deny drops the packet without a reply.
 pub const ACL_DENY_ACTION_DROP: u8 = 2;
 
-/// Index of the cache stage in `PROGS`.
+/// Index of the IPv4 cache stage in `PROGS`.
 pub const PROG_INDEX_CACHE: u32 = 0;
+
+/// Index of the IPv6 cache stage in `PROGS`.
+///
+/// The two families share one cache map: a cached reply is DNS bytes, so the
+/// only family-specific work is the packet rewrite and, for IPv6, the
+/// mandatory UDP checksum. A separate tail-call target keeps each family's
+/// verifier budget to itself.
+pub const PROG_INDEX_CACHE_V6: u32 = 1;
+
+/// Index of the IPv6 checksum stage in `PROGS`.
+///
+/// The checksum loops over the reply payload; keeping it out of the cache
+/// stage gives it its own 1,000,000-instruction verifier budget.
+pub const PROG_INDEX_CACHE_V6_FINISH: u32 = 2;
 
 /// Per-trie entry cap; nodes are allocated as rules are inserted.
 pub const ACL_TRIE_MAX_ENTRIES: u32 = 65536;

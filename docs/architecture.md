@@ -24,12 +24,15 @@ Part of [README](../README.md).
    checks. `deny` wins, then `allow`, then `default`; `refuse` answers
    `REFUSED` with `AA=0`/`RA=0`, `drop` sends nothing. For UDP the same policy
    is mirrored into XDP: `dns_xdp_acl` drops or refuses before the cache and
-   tail-calls the IPv4 cache program for allowed traffic only while the filter
-   is in force; during a rebuild or after a failed sync it passes IPv4 to
-   userspace. EDNS and malformed UDP still reach userspace; a non-`QUERY`
-   packet with the plain-query shape is refused in kernel, matching the
-   userspace ACL-first order. Allowed IPv6 queries are not cached yet. The policy can be replaced through the
-   control-plane `set_acl` tool, which also rebuilds the kernel maps.
+   tail-calls the family's cache program (`dns_xdp` or `dns_xdp_v6`) for
+   allowed traffic only while the filter is in force; once the rebuild's
+   disable header takes effect, and after a later failed write, it passes IPv4
+   and IPv6 to userspace. If the disable write itself fails, the previous
+   kernel policy stays in force. EDNS and malformed UDP
+   still reach userspace; a non-`QUERY` packet with the plain-query shape is
+   refused in kernel, matching the userspace ACL-first order. The policy can be
+   replaced through the control-plane `set_acl` tool, which also rebuilds the
+   kernel maps.
 1. **EDNS and opcode checks**: an EDNS version above 0 is answered `BADVERS`
    before the opcode check. A supported request echoes OPT (version 0, the
    requestor's payload size and DO bit). Only the standard `QUERY` opcode is

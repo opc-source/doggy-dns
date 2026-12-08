@@ -4,12 +4,21 @@
 //! structs here describe the on-wire layout we parse. The `read`/`write`/
 //! `swap`/`copy` helpers take raw packet pointers and perform NO bounds
 //! checking: every caller must prove `ptr + len <= data_end` first, exactly
-//! as the verifier-oriented comments in `main.rs` describe.
+//! as the verifier-oriented comments in `cache/*.rs` describe.
+
+// The helpers below rely on little-endian loads for their byte-order tricks;
+// the eBPF target is bpfel, so a mistargeted build fails here instead of
+// parsing packets wrongly.
+const _: () = assert!(cfg!(target_endian = "little"));
 
 pub(crate) const ETH_P_IP: u16 = 0x0800;
 pub(crate) const ETH_P_IPV6: u16 = 0x86DD;
 pub(crate) const IPPROTO_UDP: u8 = 17;
 pub(crate) const IPV6_HDR_LEN: usize = 40;
+
+/// Largest UDP/L4 length the fast path will touch. Only queries that carry a
+/// single question ever match the cache, so anything above this is passed on.
+pub(crate) const MAX_UDP_DNS_LEN: usize = 1500;
 
 pub(crate) const ETH_HDR_LEN: usize = core::mem::size_of::<EthHdr>();
 pub(crate) const UDP_HDR_LEN: usize = core::mem::size_of::<UdpHdr>();
@@ -55,6 +64,11 @@ pub(crate) struct Ipv6Hdr {
     pub saddr: [u8; 16],
     pub daddr: [u8; 16],
 }
+
+// Derived from the struct so a field reorder cannot silently misplace them.
+pub(crate) const IPV6_PAYLOAD_LEN_OFF: usize = core::mem::offset_of!(Ipv6Hdr, payload_len);
+pub(crate) const IPV6_SADDR_OFF: usize = core::mem::offset_of!(Ipv6Hdr, saddr);
+pub(crate) const IPV6_DADDR_OFF: usize = core::mem::offset_of!(Ipv6Hdr, daddr);
 
 #[repr(C)]
 pub(crate) struct UdpHdr {
@@ -125,6 +139,14 @@ pub(crate) fn swap_addr16(p: *mut u8, a: usize, b: usize) {
         *(p.add(b) as *mut u64) = a0;
         *(p.add(b + 8) as *mut u64) = a1;
     }
+}
+
+/// Swap the source and destination MAC addresses. Two 4-byte halves of each
+/// 6-byte address: dst[0..4] <-> src[0..4] and dst[4..6] <-> src[4..6].
+#[inline(always)]
+pub(crate) fn swap_mac(eth: *mut u8) {
+    swap_u32(eth, 0, 6);
+    swap_u16(eth, 4, 10);
 }
 
 #[inline]

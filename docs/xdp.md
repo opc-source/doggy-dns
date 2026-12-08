@@ -67,15 +67,16 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |  0  eth / IPv4 or IPv6 / UDP, no fragment?   no -> XDP_PASS          |
         |     dport == XDP_CONFIG.dns_port?            no -> XDP_PASS          |
         |     ACL enabled? 0 + bypass_cache -> XDP_PASS (userspace decides)    |
-        |                  0 + no bypass    -> tail call (cache, steady off)   |
+        |                  0 + no bypass    -> tail call by family             |
         |  1  deny trie hit? -> action; else allow trie; else default          |
         |     drop   -> XDP_DROP + acl_dropped                                 |
         |     refuse -> plain query: kernel REFUSED + acl_refused              |
-        |     allow  -> IPv4: bpf_tail_call(PROGS, 0); IPv6: XDP_PASS          |
+        |     allow  -> IPv4: bpf_tail_call(PROGS, 0);                         |
+        |               IPv6: bpf_tail_call(PROGS, 1)                          |
         +----------------------------------------------------------------------+
-        | CACHE PROGRAM `dns_xdp` (tail-call target, IPv4 only)                |
-        |  2  QR=0 and QDCOUNT=1?                      no -> XDP_PASS           |
-        |     opcode QUERY / ARCOUNT=0?                no -> XDP_PASS           |
+        | CACHE PROGRAMS `dns_xdp` (IPv4) / `dns_xdp_v6` (IPv6)                |
+        |  2  QR=0 and QDCOUNT=1?                      no -> XDP_PASS          |
+        |     opcode QUERY / ARCOUNT=0?                no -> XDP_PASS          |
         |  3  hash the QNAME (word-wise FNV-1a), pack qtype|qclass             |
         |  4  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)               |
         |     expired, stale mode: one leader per lease PASSes to userspace,   |
@@ -87,20 +88,27 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |             QNAME, RD and CD kept from the query                     |
         |       pre-resize failure  -> XDP_PASS                                |
         |       post-resize failure -> XDP_DROP (query already rewritten)      |
-        |  6  swap MAC/IP/ports, fix lengths, RFC 1624 incremental checksum    |
-        |  7  XDP_TX  (no context switch; userspace never sees the query)      |
+        |  6  swap MAC/IP/ports, fix lengths; IPv4 also writes an RFC 1624     |
+        |     incremental header+UDP checksum and returns XDP_TX               |
+        |  7  IPv6: bpf_tail_call(PROGS, 2); a failed call drops the frame     |
+        +----------------------------------------------------------------------+
+        | CHECKSUM PROGRAM `dns_xdp_v6_finish` (IPv6 tail-call target)         |
+        |  8  UDP checksum over pseudo-header + header + payload, then XDP_TX  |
         +======================================================================+
-             BPF maps     DNS_CACHE  LruHashMap, 65536 entries
+             BPF maps     DNS_CACHE  LruHashMap, 65536 entries (both families)
                          XDP_CONFIG Array[1] {dns_port, refresh_mode, _pad,
                                               refresh_lease_secs}
                          ACL_CONFIG Array[1] {enabled, default_deny,
                                               deny_action, bypass_cache}
                          ACL_ALLOW_V4 / ACL_DENY_V4  LpmTrie<[u8; 4], u32>
                          ACL_ALLOW_V6 / ACL_DENY_V6  LpmTrie<[u8; 16], u32>
-                         PROGS      ProgramArray[1] -> dns_xdp
+                         PROGS      ProgramArray[3] -> dns_xdp, dns_xdp_v6,
+                                                      dns_xdp_v6_finish
                          XDP_STATS  PerCpuArray {hit, negative_hit, stale_hit,
                                                   miss, expired, drop,
                                                   acl_refused, acl_dropped}
+                         XDP_PENDING PerCpuArray<u32>, the hit class the IPv6
+                                     cache stage hands to the checksum stage
                kernel reads ^   userspace writes (cache map pinned at pin_path)
                              |
       miss -> stack -> socket|       ^ hit -> XDP_TX straight to the client
@@ -138,9 +146,11 @@ sequenceDiagram
 ### Kernel side (`xdp/doggy-dns-xdp-ebpf`)
 
 The numbered path in the runtime diagram above is the whole pipeline: anything
-it does not recognise is `XDP_PASS`ed to the network stack untouched. The two
+it does not recognise is `XDP_PASS`ed to the network stack untouched. The
 programs are separate verifier units (a tail call resets the 1,000,000-instruction
-processed budget). Details the diagram leaves out:
+processed budget). The IPv6 checksum is its own tail-call program because a
+replay loop and a checksum loop in one program exceed that budget. Details the
+diagram leaves out:
 
 - **ACL maps.** `ACL_CONFIG` {enabled, default_deny, deny_action, bypass_cache}
   plus four LPM
@@ -153,16 +163,30 @@ processed budget). Details the diagram leaves out:
   (`QDCOUNT` and the question kept, `AN/NS/AR=0`, `AA=RA=0`, opcode/RD/CD
   preserved). Non-`QUERY` opcodes with that shape are refused too, matching the
   userspace order (its ACL runs before the opcode check). The IPv6 UDP checksum
-  is updated incrementally (RFC 1624) over the three changed header words
-  (`flags`, `ANCOUNT`, `NSCOUNT`; `ARCOUNT` is already zero). EDNS/TSIG and
-  malformed headers are passed to userspace.
-- **Tail call.** Allowed IPv4 traffic is tail-called into the cache program; a
-  failed tail call returns `XDP_PASS`, never a drop. Allowed IPv6 traffic is
-  passed to userspace (no v6 cache yet).
+  of that refusal is updated incrementally (RFC 1624) over the three changed
+  header words (`flags`, `ANCOUNT`, `NSCOUNT`; `ARCOUNT` is already zero).
+  Replayed cache replies compute their checksum from scratch in the finish
+  stage, not incrementally. EDNS/TSIG and malformed headers are passed to
+  userspace.
+- **Tail calls.** Allowed traffic is tail-called into the cache program for its
+  family; a failed tail call returns `XDP_PASS`, so userspace still answers. The
+  IPv6 cache program then tail-calls `dns_xdp_v6_finish`: a successful call
+  never returns, and a failed one drops the already-rewritten frame rather than
+  passing a reply without its checksum.
+- **IPv6 replay.** Both families use the same `DNS_CACHE` entries: a cached
+  reply is DNS bytes, so an entry written on an IPv4 miss serves an IPv6 query
+  and vice versa. The IPv6 cache program applies the same gates and replays the
+  same bytes, then swaps the MAC and the two 16-byte addresses, writes the
+  IPv6 payload and UDP lengths, and tail-calls the finish program. The UDP
+  checksum is mandatory there and covers the pseudo-header, the UDP header and
+  the final payload bytes — including the live question's case, not the cached
+  question. IPv6 packets whose `next_header` is not UDP (extension headers,
+  fragments) go to userspace.
 
 - The cache key is FNV-1a over the QNAME's raw wire bytes (length prefixes
   included, lowercased) plus `qtype`/`qclass`; the userspace key builder
-  produces the identical hash. The hash runs one **little-endian word per eight
+  produces the identical hash. It carries no address family, so both families
+  share every entry. The hash runs one **little-endian word per eight
   bytes** — `hash = (hash ^ word) * prime` — with the final partial word
   zero-padded, so the program multiplies once per block instead of once per
   byte. The QNAME is scanned in the same 8-byte blocks: a word with no zero
@@ -282,11 +306,18 @@ processed budget). Details the diagram leaves out:
 
 - **UDP only** — XDP sees inbound UDP queries; TCP/DoT/DoH always go through
   userspace.
-- **IPv6 is filtered but not cached** — the ACL stage parses IPv6 UDP (bare
-  `next_header = 17`, no extension headers or fragments) and can drop or refuse
-  it in kernel, but cache replay covers IPv4 only; an allowed IPv6 query is
-  answered by userspace. The cache key itself has no address family, so adding
-  the v6 replay later needs no key change.
+- **IPv6 needs a bare UDP next header** — extension headers and fragments are
+  not parsed, so those packets go to userspace. Cache replay covers both
+  families; the key carries no address family, so one entry serves both.
+- **A cached reply must fit the frame's tailroom** — `bpf_xdp_adjust_tail`
+  cannot grow a packet beyond what the device/mode allows. When a cached reply
+  does not fit, the query is passed to userspace and the entry is kept. On
+  generic XDP over `lo` this capped DNS payloads at about 320 bytes; native
+  XDP on a real NIC has more tailroom. This bounds replay, not what is cached.
+- **IPv6 program loading is best-effort** — if the kernel or verifier rejects
+  `dns_xdp_v6` or `dns_xdp_v6_finish`, both `PROGS` v6 slots stay empty, the
+  IPv4 cache keeps working, and IPv6 is answered by userspace. A startup `warn`
+  is the only signal; no counter is exported for this state.
 - **Kernel ACL counters are metrics, not MCP state** — `get_runtime_status`
   still reports the userspace `denied`/`dropped` counters only.
 - **One XDP program per interface** in default mode — a second attach fails
