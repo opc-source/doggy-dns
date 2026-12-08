@@ -172,10 +172,10 @@ pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 be written bare (`::1`, `::`) or bracketed (`[::1]`); `::` listens on all
 interfaces. TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
-If no `[[plugins]]` are configured, defaults to forwarding to `8.8.8.8` and
-`1.1.1.1`. A name every enabled plugin skips is answered `REFUSED`; the server
-does not claim it does not exist. `authoritative = false` makes any plugin hand
-its negatives on; see
+At least one plugin must be enabled: a config with no `[[plugins]]`, or one whose
+entries are all disabled, is rejected at startup. A name every enabled plugin
+skips is answered `REFUSED`; the server does not claim it does not exist.
+`authoritative = false` makes any plugin hand its negatives on; see
 [Non-authoritative overlay zones](#non-authoritative-overlay-zones).
 
 ## CPU affinity
@@ -281,8 +281,10 @@ tool's contract is in
 [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md#set_acl).
 
 There is no ACL × XDP mutual-exclusion rule: a deployment may enable both, and
-a kernel cache hit is served even to a client the ACL would refuse. The
-policy's counters (`denied`, `dropped`) count user-space decisions only.
+with both on the kernel copy is what gates UDP before the cache. The policy's
+counters (`denied`, `dropped`) count user-space decisions only; kernel
+refusals and drops are counted separately as
+`dns.xdp.queries{result=acl_refused}` and `{result=acl_dropped}`.
 
 ### ACL limits
 
@@ -461,8 +463,9 @@ Startup validation (`validate_config()`) checks: `worker_threads > 0`;
 when given, its length equal to `worker_threads`, its core ids unique (one outside
 the available set aborts startup when the runtime is built); TLS and HTTPS cert
 files exist when enabled; `remote_config` fields non-empty when
-enabled; plugin rules — at least one enabled plugin when `[[plugins]]` is
-present, Nacos `server_addr`/`namespace`/`group`/`dns_zone` present with a
+enabled; plugin rules — at least one enabled plugin (a config with no
+`[[plugins]]` at all is rejected, and so is one whose entries are all disabled),
+Nacos `server_addr`/`namespace`/`group`/`dns_zone` present with a
 syntactically valid and unique zone, optional `nameservers` syntactically valid,
 unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
 regex syntax is judged when the plugin is built, which aborts startup before any

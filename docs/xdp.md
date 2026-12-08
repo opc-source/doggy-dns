@@ -209,10 +209,14 @@ diagram leaves out:
   concurrent CPUs can each elect one leader, which bounds the burst at the CPU
   count rather than the query rate. `refresh_mode = "off"` passes every expired
   query, as before.
-- **Do not enable the fast path for SQL zones.** Nothing in the SQL path
-  invalidates the kernel map, so a committed zone change can be answered from
-  the XDP cache until the entry's TTL expires; keep `xdp.enabled = false` when a
-  `kind = "sql"` plugin is configured.
+- **SQL zones may run with the fast path on.** Nothing in the SQL path
+  invalidates the kernel map, so a committed zone change is answered from the XDP
+  cache until the entry's own deadline — `min(smallest answer TTL, positive_ttl)`
+  for a positive entry, `negative_ttl` for a negative one — after which userspace
+  refreshes it. That is eventual consistency, not immediate: `refresh_mode =
+  "stale"` adds one `refresh_lease_secs` lease, and keeps replaying the old entry
+  for as long as a refresh keeps failing. `flush_cache` with `clear` purges the
+  map at once. See [sql-zones.md](sql-zones.md#xdp-and-sql-zones).
 - Queries with a non-zero ARCOUNT (EDNS, TSIG) are passed to userspace before
   the cache lookup: entries carry no OPT, so replaying one would drop a record
   the client asked for. Userspace refuses to store those replies for the same

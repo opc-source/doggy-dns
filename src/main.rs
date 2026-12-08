@@ -218,8 +218,10 @@ async fn async_main(
     }
     if xdp.enabled() && has_sql {
         tracing::warn!(
-            "the XDP cache is not invalidated by SQL zone commits: a sql plugin's stale entries \
-             are replayed until their TTL expires; do not enable the fast path for sql zones"
+            "the XDP cache is not invalidated by SQL zone commits: a sql plugin's entries are \
+             replayed until their own deadline (min(answer TTL, xdp.positive_ttl), or \
+             xdp.negative_ttl for a negative), so a committed change converges after one entry \
+             lifetime; flush_cache clears the kernel map at once"
         );
     }
 

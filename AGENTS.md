@@ -128,9 +128,13 @@ command reference; the subset here covers most tasks.
 - Names must be canonical (lowercase, dot-terminated). DNSSEC rows fail closed.
   One lookup is capped at 128 RRsets per name, 1024 records per RRset, 4096
   records for `ANY` and 32 additional targets.
-- Keep the XDP fast path off for SQL zones: a commit does not invalidate the
-  kernel cache. `flush_cache` clears both generations; a snapshot zone ignores
-  it.
+- The XDP fast path may be on for SQL zones: a commit does not invalidate the
+  kernel cache, but every entry expires on its own deadline
+  (`min(smallest answer TTL, xdp.positive_ttl)`, or `xdp.negative_ttl` for a
+  negative), so a change converges after one entry lifetime — plus one
+  `refresh_lease_secs` lease in `stale` mode, and with no max-stale bound while
+  a refresh keeps failing. `flush_cache` `clear` purges the kernel map too; a
+  snapshot zone ignores it.
 - Mechanism: [architecture.md](docs/architecture.md#sql-zones); writer/ops:
   [sql-zones.md](docs/sql-zones.md); fields:
   [configuration.md](docs/configuration.md#sql-zones).
@@ -271,7 +275,8 @@ kind, `PluginKind`, `AclConfig`); `doggy-dns-core` re-exports the module as
 
 `validate_config()` enforces: `worker_threads` and TLS/HTTPS file rules;
 remote-config fields; every `[acl]` entry as a CIDR (even when disabled); plugin
-rules (at least one enabled plugin when `[[plugins]]` exists, Nacos fields and
+rules (at least one enabled plugin — a config with no `[[plugins]]` at all is
+rejected, and so is one whose entries are all disabled — Nacos fields and
 zone, `nameservers` only on zone owners, `service_pattern` non-blank,
 `min_ttl <= max_ttl`, forward upstream as IP or IP:port, SQL `database_url` and
 unique zones, Nacos-only fields rejected on SQL, limits above zero); observability

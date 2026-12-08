@@ -7,6 +7,10 @@ const SERVER: &str = r#"
 [server]
 listen_addr = "127.0.0.1"
 port = 15353
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
 #[test]

@@ -32,6 +32,10 @@ enabled = true
 listen_addr = "127.0.0.1"
 port = 0
 endpoints = ["healthz"]
+
+[[plugins]]
+kind = "forward"
+upstream = ["127.0.0.1:9"]
 "#
     )
 }
@@ -140,6 +144,10 @@ endpoints = ["mcp"]
 
 [acl]
 enabled = false
+
+[[plugins]]
+kind = "forward"
+upstream = ["127.0.0.1:9"]
 "#
     .to_string()
 }

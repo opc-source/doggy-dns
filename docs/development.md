@@ -282,8 +282,10 @@ the fixture copy and `--keep-running` leaves the server up. Its own unit tests
 run in CI. `--observability-endpoint http://127.0.0.1:5080/api/default` exports
 the `sql.*` series (credentials from `OO_USER`/`OO_PASS`).
 `--xdp` enables the fast path on `lo` (root, `--features xdp`) and requires
-`/readyz` to report `xdp.attached`; a committed SQL change is not invalidated in
-the kernel map, so SQL + XDP is not a supported production configuration.
+`/readyz` to report `xdp.attached`; the kernel map has no invalidation hook for
+a committed SQL change, so an entry keeps answering until its own deadline
+(`min(smallest answer TTL, positive_ttl)`, or `negative_ttl` for a negative) —
+eventual consistency, not immediate.
 A recorded run and the userspace-vs-XDP A/B are in
 [benchmarks/sql-load-report-2026-12-04.md](benchmarks/sql-load-report-2026-12-04.md).
 

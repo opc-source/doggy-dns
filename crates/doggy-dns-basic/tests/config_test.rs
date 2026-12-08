@@ -317,6 +317,10 @@ port = 53
 enabled = false
 cert_path = "/nonexistent/cert.pem"
 key_path = "/nonexistent/key.pem"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -364,6 +368,10 @@ enabled = true
 interval_secs = 120
 duration_secs = 15
 frequency_hz = 199
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -463,6 +471,10 @@ enabled = false
 
 [observability.traces]
 enabled = false
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -483,6 +495,10 @@ endpoint = "http://127.0.0.1:5080/api/default"
 
 [observability.traces]
 sample_ratio = 1.5
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -500,6 +516,10 @@ port = 53
 [observability]
 enabled = true
 endpoint = "http://127.0.0.1:5080/api/default/v1/logs"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -523,6 +543,10 @@ endpoint = "http://127.0.0.1:5080/api/default"
 
 [observability.logs]
 level = "verbose"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -545,6 +569,10 @@ endpoint = "http://127.0.0.1:5080/api/default"
 enabled = true
 interval_secs = 10
 duration_secs = 20
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -566,6 +594,10 @@ endpoint = "http://127.0.0.1:5080/api/default"
 [observability.traces]
 max_queue_size = 128
 max_export_batch_size = 256
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -628,6 +660,10 @@ port = 53
 [observability]
 enabled = true
 endpoint = "http://127.0.0.1:5080/api/default?token=secret"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -696,6 +732,10 @@ port = 53
 [xdp]
 enabled = true
 cache_size = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -712,6 +752,10 @@ port = 53
 [xdp]
 enabled = true
 positive_ttl = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -728,6 +772,10 @@ port = 53
 [xdp]
 enabled = true
 negative_ttl = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -781,6 +829,10 @@ port = 53
 enabled = true
 refresh_mode = "stale"
 refresh_lease_secs = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -798,6 +850,10 @@ port = 53
 enabled = true
 refresh_mode = "stale"
 refresh_lease_secs = 3601
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -815,6 +871,10 @@ port = 53
 enabled = true
 refresh_mode = "off"
 refresh_lease_secs = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     validate_config(&config).expect("off mode ignores the lease");
@@ -830,6 +890,10 @@ port = 53
 [xdp]
 enabled = true
 pin_path = "/tmp/dns_cache"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -850,6 +914,10 @@ port = 53
 [xdp]
 enabled = true
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache.v1"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     let err = validate_config(&config).unwrap_err();
@@ -869,6 +937,10 @@ port = 53
 [xdp]
 enabled = false
 cache_size = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
     validate_config(&config).expect("disabled XDP should skip validation");
@@ -925,6 +997,10 @@ port = 15353
 enabled = true
 listen_addr = "{listen_addr}"
 port = 19090
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#
         );
         let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
@@ -984,6 +1060,10 @@ port = 15353
 enabled = true
 listen_addr = "not an ip"
 port = 19090
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
     let err = validate_config(&config).unwrap_err().to_string();
@@ -1003,6 +1083,10 @@ port = 15353
 [control]
 enabled = true
 endpoints = {endpoints}
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#
     );
     let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
@@ -1041,6 +1125,10 @@ port = 15353
 [control]
 enabled = false
 endpoints = []
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
     validate_config(&config).expect("disabled control should skip validation");
@@ -1049,6 +1137,21 @@ endpoints = []
 fn validation_error(toml_str: &str) -> String {
     let config: DoggyDnsConfig = toml::from_str(toml_str).expect("parse failed");
     validate_config(&config).unwrap_err().to_string()
+}
+
+#[test]
+fn validate_rejects_config_without_plugins() {
+    let err = validation_error(
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+"#,
+    );
+    assert!(
+        err.contains("at least one plugin must be enabled"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -1414,6 +1517,10 @@ port = 15353
 
 [observability]
 service_name = "${PATH}"
+
+[[plugins]]
+kind = "native"
+enabled = true
 "#,
     )
     .unwrap();
