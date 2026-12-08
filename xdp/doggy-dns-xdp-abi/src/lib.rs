@@ -182,7 +182,7 @@ pub struct XdpStats {
     /// Queries passed because the entry was expired: every one in `off` mode, and
     /// only the elected refresh leader in `stale` mode.
     pub expired: u64,
-    /// Packets dropped after the frame was resized (rewrite failure).
+    /// Packets dropped after a rewrite failed (a resize or a kernel refusal).
     pub drop: u64,
     /// 内核 ACL 构造了 `REFUSED` 回包的查询数。
     pub acl_refused: u64,

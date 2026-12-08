@@ -10,7 +10,6 @@ pub(crate) const ETH_P_IP: u16 = 0x0800;
 pub(crate) const ETH_P_IPV6: u16 = 0x86DD;
 pub(crate) const IPPROTO_UDP: u8 = 17;
 pub(crate) const IPV6_HDR_LEN: usize = 40;
-pub(crate) const IPV6_NH_UDP: u8 = 17;
 
 pub(crate) const ETH_HDR_LEN: usize = core::mem::size_of::<EthHdr>();
 pub(crate) const UDP_HDR_LEN: usize = core::mem::size_of::<UdpHdr>();

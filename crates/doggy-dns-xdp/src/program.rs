@@ -35,6 +35,8 @@ pub struct XdpManager {
     cache: Option<DnsCacheMap>,
     stats: Option<XdpStatsReader>,
     acl: Option<XdpAcl>,
+    /// Kept open on purpose: dropping the PROGS fd while the program runs makes
+    /// the tail call fail in practice (verified: three cache-hit ACL tests).
     _progs: ProgramArray<MapData>,
     logger: Option<XdpKernelLogger>,
     pub interface: String,

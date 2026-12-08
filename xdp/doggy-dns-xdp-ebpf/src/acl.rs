@@ -9,8 +9,8 @@
 use crate::cache::{MAX_UDP_DNS_LEN, finalize_headers_v4};
 use crate::dns::{DNS_FLAG_CD, DNS_FLAG_RD, DNS_HDR_LEN, MIN_CACHED_LEN};
 use crate::protocol::{
-    ETH_HDR_LEN, ETH_P_IP, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_HDR_LEN, IPV6_NH_UDP, IpHdr,
-    Ipv6Hdr, UDP_HDR_LEN, UdpHdr, read_u16_be, swap_addr16, swap_u16, swap_u32, write_u16_be,
+    ETH_HDR_LEN, ETH_P_IP, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_HDR_LEN, IpHdr, Ipv6Hdr,
+    UDP_HDR_LEN, UdpHdr, read_u16_be, swap_addr16, swap_u16, swap_u32, write_u16_be,
 };
 use crate::{
     ACL_ALLOW_V4, ACL_ALLOW_V6, ACL_CONFIG, ACL_DENY_V4, ACL_DENY_V6, Outcome, PROGS, XDP_CONFIG,
@@ -71,7 +71,7 @@ pub(crate) fn run(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
             let ip6 = unsafe { &*((data + ETH_HDR_LEN) as *const Ipv6Hdr) };
             // Extension headers and fragments are not parsed; they reach
             // userspace, which applies the same policy.
-            if ip6.next_header != IPV6_NH_UDP {
+            if ip6.next_header != IPPROTO_UDP {
                 return Ok((xdp_action::XDP_PASS, None));
             }
             (ETH_HDR_LEN, IPV6_HDR_LEN, 1u8, [0u8; 4], ip6.saddr)
@@ -241,7 +241,6 @@ fn refuse(
     write_u16_be(dns_mut, 6, 0);
     write_u16_be(dns_mut, 8, 0);
     // ARCOUNT is already zero (gate above); QDCOUNT and the question stay.
-    write_u16_be(dns_mut, 10, 0);
 
     if ipv6 {
         refuse_v6(
