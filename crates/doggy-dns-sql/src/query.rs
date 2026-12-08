@@ -4,19 +4,21 @@ use crate::error::SignedZoneError;
 use crate::limits::{MAX_ADDITIONAL_TARGETS, MAX_ANY_RECORDS, MAX_CNAME_LINKS};
 use crate::zone::ZoneRow;
 use anyhow::{Context, Result};
+use doggy_dns_basic::{AnyPolicy, MINIMAL_ANY_TTL};
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
+use hickory_proto::rr::rdata::HINFO;
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::warn;
 
 /// The limits one answer is derived under. `Default` is the test configuration;
-/// a plugin builds this from its `[[plugins]]` limits (`negative_cache_ttl_secs`
-/// is the only field today).
+/// a plugin builds this from its `[[plugins]]` fields.
 #[derive(Clone, Copy, Default)]
 pub struct SqlSourceConfig {
     pub negative_ttl_cap: Option<u32>,
+    pub any: AnyPolicy,
 }
 
 /// The data one answer is derived from. Lazy lookups implement this over the
@@ -110,8 +112,9 @@ fn is_dnssec_type(record_type: RecordType) -> bool {
 }
 
 /// One in-zone name, in this order: a delegation cut (the NS call yields the
-/// referral, every name at or below it is routed by the lazy handler); all
-/// RRsets for `ANY`; the exact RRset of the queried type; an in-zone CNAME
+/// referral, every name at or below it is routed by the lazy handler); `ANY`
+/// (one synthesized `HINFO`, or all RRsets under `any = "full"`); the exact
+/// RRset of the queried type; an in-zone CNAME
 /// chased to the queried type; NODATA when the name exists without any of
 /// those; then wildcard synthesis — a synthesized CNAME is chased like an exact
 /// one — and NXDOMAIN when no wildcard matches.
@@ -172,12 +175,12 @@ pub(crate) async fn answer<S: ZoneStore>(
     // the zone and answer NXDOMAIN for every non-SOA type.
     if at_apex || store.names_has(name).await? {
         if record_type == RecordType::ANY {
-            return all_rrsets_at(store, config, zone, name, name).await;
+            return any_answer(config, store, zone, name).await;
         }
         // A CNAME query is answered with the CNAME alone: following the chain
         // would answer a question the client did not ask.
         if record_type != RecordType::CNAME
-            && let Some(response) = chase_cname(store, zone, name, record_type).await?
+            && let Some(response) = chase_cname(config, store, zone, name, record_type).await?
         {
             return Ok(response);
         }
@@ -186,7 +189,7 @@ pub(crate) async fn answer<S: ZoneStore>(
     let Some(WildcardMatch {
         mut answers,
         cname_target,
-    }) = wildcard_synthesis(store, zone, name, record_type).await?
+    }) = wildcard_synthesis(config, store, zone, name, record_type).await?
     else {
         return Ok(negative(config, zone, ResponseCode::NXDomain));
     };
@@ -199,7 +202,7 @@ pub(crate) async fn answer<S: ZoneStore>(
                 // link it owns.
                 return positive_answer(store, zone, answers).await;
             }
-            chase_chain(store, zone, &mut answers, target, record_type).await?;
+            chase_chain(config, store, zone, &mut answers, target, record_type).await?;
             positive_answer(store, zone, answers).await
         }
         // A wildcard without the queried type is NODATA, not NXDOMAIN: the name
@@ -224,6 +227,7 @@ struct WildcardMatch {
 /// path and a CNAME chase whose target has no `names` row of its own (RFC 4592:
 /// the wildcard applies wherever the name does not exist).
 async fn wildcard_synthesis<S: ZoneStore>(
+    config: &SqlSourceConfig,
     store: &mut S,
     zone: &ZoneRow,
     qname: &LowerName,
@@ -251,6 +255,19 @@ async fn wildcard_synthesis<S: ZoneStore>(
         return Ok(None);
     }
     if qtype == RecordType::ANY {
+        if config.any == AnyPolicy::Minimal {
+            // Same CNAME carve-out as the exact-name path: the wildcard's CNAME
+            // is synthesized at the qname instead of the HINFO, and not chased
+            // (the full-`ANY` answer never chases either).
+            let answers = match store.rrset(&wildcard, qname, RecordType::CNAME).await? {
+                Some(cname) => cname,
+                None => vec![minimal_any_record(qname)],
+            };
+            return Ok(Some(WildcardMatch {
+                answers,
+                cname_target: None,
+            }));
+        }
         let rrsets = store.all_rrsets(&wildcard, qname).await?;
         let answers = collect_any(rrsets, qname)?;
         return Ok(Some(WildcardMatch {
@@ -298,13 +315,14 @@ fn cname_target_of(records: &[Record]) -> Result<LowerName> {
 /// Follows an in-zone CNAME chain for a non-CNAME qtype. Returns `None` when
 /// the start name has no CNAME, so the caller can answer the question directly.
 async fn chase_cname<S: ZoneStore>(
+    config: &SqlSourceConfig,
     store: &mut S,
     zone: &ZoneRow,
     start: &LowerName,
     qtype: RecordType,
 ) -> Result<Option<AuthorityResponse>> {
     let mut answers = Vec::new();
-    if !chase_chain(store, zone, &mut answers, start.clone(), qtype).await? {
+    if !chase_chain(config, store, zone, &mut answers, start.clone(), qtype).await? {
         return Ok(None);
     }
     Ok(Some(positive_answer(store, zone, answers).await?))
@@ -314,6 +332,7 @@ async fn chase_cname<S: ZoneStore>(
 /// CNAME) from `current` to the queried type. Returns `false` only when the start
 /// name has no CNAME and nothing was added, so the caller answers `NODATA`.
 async fn chase_chain<S: ZoneStore>(
+    config: &SqlSourceConfig,
     store: &mut S,
     zone: &ZoneRow,
     answers: &mut Vec<Record>,
@@ -364,7 +383,7 @@ async fn chase_chain<S: ZoneStore>(
                 let Some(WildcardMatch {
                     answers: synthesized,
                     cname_target,
-                }) = wildcard_synthesis(store, zone, &current, qtype).await?
+                }) = wildcard_synthesis(config, store, zone, &current, qtype).await?
                 else {
                     return Ok(true);
                 };
@@ -429,6 +448,38 @@ async fn all_rrsets_at<S: ZoneStore>(
     };
     answers.extend(collect_any(rrsets, lookup_name)?);
     positive_answer(store, zone, answers).await
+}
+
+/// The `ANY` answer at a name that exists: the full expansion, or the RFC 8482
+/// minimal `HINFO` — which keeps one small query from expanding the whole name
+/// while still giving a client something cacheable, so it is not retried
+/// elsewhere.
+async fn any_answer<S: ZoneStore>(
+    config: &SqlSourceConfig,
+    store: &mut S,
+    zone: &ZoneRow,
+    name: &LowerName,
+) -> Result<AuthorityResponse> {
+    if config.any == AnyPolicy::Full {
+        return all_rrsets_at(store, config, zone, name, name).await;
+    }
+    // RFC 8482 §4.2 only synthesizes the HINFO when the name has no CNAME; a
+    // CNAME answers every qtype, ANY included.
+    if let Some(cname) = store.rrset(name, name, RecordType::CNAME).await? {
+        return positive_answer(store, zone, cname).await;
+    }
+    Ok(AuthorityResponse::Answer {
+        answers: vec![minimal_any_record(name)].into(),
+        additionals: [].into(),
+    })
+}
+
+fn minimal_any_record(qname: &LowerName) -> Record {
+    Record::from_rdata(
+        Name::from(qname.clone()),
+        MINIMAL_ANY_TTL,
+        RData::HINFO(HINFO::new("RFC8482".to_owned(), String::new())),
+    )
 }
 
 /// Apply the `ANY` record cap to the records every RRset at one name holds.

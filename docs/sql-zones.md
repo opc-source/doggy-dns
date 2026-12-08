@@ -65,9 +65,9 @@ moved up.
 - *Store canonical names.* `zones.name`, `names.name` and `rrsets.name` must be
   lowercase and dot-terminated (the schema `CHECK` enforces it; lookups bind
   `LowerName`).
-- *Stay inside the per-lookup caps.* 128 RRsets per name, 1024 records per RRset,
-  4096 records for `ANY`; past that the query answers `SERVFAIL`. Glue covers at
-  most 32 targets.
+- *Stay inside the per-lookup caps.* 128 RRsets per name, 1024 records per RRset
+  and 32 glue targets; a `full` `ANY` is additionally capped at 4096 records,
+  past which the query answers `SERVFAIL`.
 - *Keep the serial as the change signal.* On PostgreSQL/MySQL the poll reads
   only the `zones` rows, so a data change with an unchanged serial is not
   detected; SQLite's `data_version` sees the commit and runs a metadata round,

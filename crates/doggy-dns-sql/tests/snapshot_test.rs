@@ -198,10 +198,10 @@ async fn an_empty_rrset_is_absent_in_both_modes() {
         .await
         .expect("snapshot")
         .expect("zone");
-    for (qname, qtype) in [
-        ("empty.example.com.", RecordType::A),
-        ("empty.example.com.", RecordType::ANY),
-    ] {
+    // `ANY` is left out: under the default minimal policy an existing name
+    // answers a synthesized HINFO, not NODATA, so it cannot show a missing
+    // rrset; `A` is the query that must stay NODATA.
+    for (qname, qtype) in [("empty.example.com.", RecordType::A)] {
         let lazy = source
             .lookup(&origin, &lower(qname), qtype)
             .await
@@ -563,6 +563,7 @@ async fn a_snapshot_clamps_a_negative_ttl() {
         .expect("zone");
     let config = SqlSourceConfig {
         negative_ttl_cap: Some(5),
+        ..SqlSourceConfig::default()
     };
     match snapshot
         .answer(&config, &lower("missing.example.com."), RecordType::A)

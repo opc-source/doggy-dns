@@ -186,12 +186,14 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
             PluginKind::Sql => {
                 let url = plugin.database_url.as_deref().unwrap_or_default();
                 let tuning = plugin.sql_tuning();
+                let any = plugin.any.unwrap_or_default();
                 let source = Arc::new(
                     SqlZoneSource::connect(
                         url,
                         tuning.max_connections,
                         SqlSourceConfig {
                             negative_ttl_cap: tuning.negative_cache_ttl_secs,
+                            any,
                         },
                     )
                     .with_context(|| format!("plugins[{i}].database_url"))?,
@@ -219,6 +221,7 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                     max_stale: Duration::from_secs(tuning.max_stale_secs),
                     min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
                     negative_ttl_cap: tuning.negative_cache_ttl_secs,
+                    any,
                 };
                 let source_health = Arc::new(SourceHealth::default());
                 // The plugin index is part of the label: two plugins listing the

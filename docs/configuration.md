@@ -90,6 +90,7 @@ ttl = 6
 #database_url = "postgres://doggy:doggy@127.0.0.1:5432/doggy"
 #database_url = "mysql://doggy:doggy@127.0.0.1:3306/doggy"
 #zones = ["example.com.", "internal.example.com."]
+#any = "minimal"                      # QTYPE=ANY: one RFC 8482 HINFO by default; "full" expands every RRset
 #authoritative = true                 # plugin-level default, used only while a zone's metadata is unloaded;
 #                                     # the per-zone zones.authoritative column decides once it loads (see below)
 #metadata_refresh_interval_secs = 5   # change-probe interval; default 5
@@ -345,10 +346,13 @@ load-mode flip is a zone change like any other and needs a serial bump.
 | `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see [sql-zones.md](sql-zones.md#availability-during-a-source-outage) |
 | `min_cache_ttl_secs` | 0 | Floor on a positive or referral entry's lifetime |
 | `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
+| `any` | `"minimal"` | How `QTYPE=ANY` is answered at an existing name: `"minimal"` returns one synthesized `HINFO` (`RFC8482`, empty OS, TTL 300), and a CNAME still answers ANY, so a small query cannot expand every RRset; `"full"` expands every RRset at the name (still under the per-lookup caps). A missing name stays `NXDOMAIN` either way |
 
 `nameservers`, `dns_zone`, `server_addr`, `namespace`, `group` and
 `service_pattern` are Nacos fields: validation rejects them on a SQL plugin,
-because the apex `NS`/`SOA` are database rows, not config.
+because the apex `NS`/`SOA` are database rows, not config. `any` is the
+reverse: only the `sql` kind reads it today, and validation rejects it on a
+kind that does not support it.
 
 **Not served.** DNSSEC records are not synthesized or validated, and `AXFR`/`IXFR`
 are answered `REFUSED` for every plugin (see "Validation" and

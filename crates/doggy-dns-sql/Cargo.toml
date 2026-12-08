@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
 hickory-server = { workspace = true }
 hickory-proto = { workspace = true }

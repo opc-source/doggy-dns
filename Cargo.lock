@@ -947,6 +947,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "doggy-dns-basic",
  "doggy-dns-plugin",
  "futures-util",
  "hickory-proto",

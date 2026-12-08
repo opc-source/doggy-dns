@@ -1,5 +1,6 @@
 //! Lazy-zone tuning.
 
+use doggy_dns_basic::AnyPolicy;
 use std::time::Duration;
 
 /// Tuning knobs for one lazy zone, mapped from `[[plugins]]`.
@@ -15,6 +16,9 @@ pub struct LazyZoneConfig {
     /// the same cap to the wire TTL; this one keeps the cache entry in step
     /// even when a source hands back a longer negative TTL.
     pub negative_ttl_cap: Option<u32>,
+    /// Shared with the source for lazy zones and handed to the snapshot
+    /// handler, so both modes answer `QTYPE=ANY` the same way.
+    pub any: AnyPolicy,
 }
 
 impl Default for LazyZoneConfig {
@@ -27,6 +31,7 @@ impl Default for LazyZoneConfig {
             max_stale: Duration::from_secs(3_600),
             min_cache_ttl: Duration::ZERO,
             negative_ttl_cap: None,
+            any: AnyPolicy::Minimal,
         }
     }
 }

@@ -226,8 +226,11 @@ also returns the serial the answer was derived from:
 2. `SOA` at the apex → the record synthesized from the `zones` row (owner = the
    origin, TTL = the row's `soa_ttl`). That row is the only SOA source, so a
    stored `SOA` RRset is ignored with a `warn`;
-3. `ANY` → every RRset at the name; at the apex the synthesized `SOA` leads the
-   answer, since the apex always exists;
+3. `ANY` → one synthesized `HINFO` at a name that exists, so one small query
+   cannot expand every RRset; a wildcard match synthesizes it at the qname and a
+   CNAME still answers as the link. `any = "full"` instead expands every RRset
+   (at the apex the synthesized `SOA` leads it), and a name that does not exist
+   stays `NXDOMAIN` under either policy;
 4. the exact queried type → that RRset plus in-bailiwick additionals for its
    `MX`/`SRV`/`NS` targets (tried before the chain; a compliant node never
    holds a CNAME beside other data, so the order only decides what a

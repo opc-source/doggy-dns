@@ -146,9 +146,9 @@ kubectl -n doggy-dns rollout restart deployment/doggy-dns-authoritative
 - **No DNSSEC, no zone transfer.** Signed zones are refused at load, so keep the
   zone unsigned. `AXFR`/`IXFR` are refused and `NOTIFY`/`UPDATE` answer
   `NOTIMP`; replicas converge through the database, not DNS.
-- **Rate limiting is the edge's job.** There is no RRL and no DNS Cookies, and
-  `ANY` returns every RRset at the name (capped at 4096 records). Put a rate
-  limiter / DDoS protection in front of the LoadBalancer.
+- **Rate limiting is the edge's job.** There is no RRL and no DNS Cookies.
+  `ANY` is minimal by default, so it is not an amplifier; `"full"` would be.
+  Put a rate limiter / DDoS protection in front of the LoadBalancer.
 - **Publish UDP and TCP.** Keep both Service ports; a truncated UDP answer is
   retried over TCP.
 - **The control plane is unpublished, not private.** No Service selects port

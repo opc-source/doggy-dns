@@ -236,6 +236,7 @@ impl<DB: SqlBackend> Inner<DB> {
             snapshot,
             SqlSourceConfig {
                 negative_ttl_cap: self.zone_config.negative_ttl_cap,
+                any: self.zone_config.any,
             },
         );
         self.zones

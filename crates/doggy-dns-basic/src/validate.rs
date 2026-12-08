@@ -156,6 +156,10 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 "{label}.nameservers is only valid for a plugin that owns a DNS zone"
             );
         }
+        anyhow::ensure!(
+            plugin.any.is_none() || plugin.kind.supports_any_policy(),
+            "{label}.any is not supported by this plugin kind"
+        );
         match plugin.kind {
             PluginKind::Nacos => {
                 for (field, value) in [
