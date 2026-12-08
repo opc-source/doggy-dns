@@ -20,7 +20,8 @@ and other AI-powered management tools, and as a Kubernetes probe target.
 - **Three runtime controls** — `set_log_level` retargets the log filters
   (`readOnlyHint = false`, non-destructive, idempotent), `flush_cache`
   purges the DNS response caches (same annotations), and `set_acl` replaces or
-  restores the listener-wide user-space ACL (same annotations; it writes
+  restores the listener-wide ACL and, when the XDP fast path is enabled, rebuilds
+the kernel ACL maps in the same call (same annotations; it writes
   nothing to disk, so the change does not survive a restart). The other four
   tools are read-only, and the current filters and ACL policy ride along in
   `get_runtime_status`.

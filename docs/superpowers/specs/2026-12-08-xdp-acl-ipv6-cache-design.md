@@ -50,14 +50,17 @@
   deny 命中        -> action: XDP_DROP，或构造 REFUSED 后 XDP_TX
   allow 命中       -> 放行
   都未命中         -> default: allow 放行，deny 走 action
-放行 -> 尾调用缓存阶段（IPv4 与 IPv6 都进）
+放行 -> IPv4 尾调用缓存阶段；IPv6 交给用户态
 ```
 
 - `drop` 不需要解析 DNS 头：目的端口匹配即丢。
-- `refuse` 只对 `QR=0`、`QDCOUNT=1`、`ARCOUNT=0` 的普通查询在内核构造回应；
-  EDNS/TSIG、非 `QUERY` opcode 或头部不完整的包 PASS 给用户态，由用户态 ACL 返回
-  `REFUSED`（用户态检查位于 `early_refusal` 之前，语义不变）。
-- 被允许的 IPv4 查询尾调用缓存阶段；被允许的 IPv6 查询同样尾调用缓存阶段。
+- `refuse` 只对 `QR=0`、`QDCOUNT=1`、`ARCOUNT=0`、消息至少 17 字节且整条声明长度都在帧内的查询
+  在内核构造回应；非 `QUERY` opcode 若满足该形状也在内核拒绝（与用户态 ACL 位于
+  opcode 检查之前的顺序一致）；EDNS/TSIG 或头部不完整的包 PASS 给用户态，由用户态
+  ACL 返回 `REFUSED`/`FORMERR`。
+- 内核过滤在重建窗口或同步失败后处于关闭状态，此时 `bypass_cache=1` 使放行的 IPv4
+  查询进入用户态而不是缓存，保证用户态策略仍是事实源。
+- 被允许的 IPv4 查询尾调用缓存阶段；被允许的 IPv6 查询交给用户态（缓存回放延期，见 §17）。
 - 尾调用失败（目标缺失）时返回 `XDP_PASS`，绝不丢包。
 - 用户态 handler 顶部的 ACL 检查保留：它是 TCP/DoT/DoH 的唯一防线，也是 UDP 的
   兜底。被内核拒绝的包不会到达用户态，也不计入用户态计数。
@@ -67,7 +70,7 @@
 - `AGENTS.md` 中“ACL 在 opcode/EDNS 检查之前、XDP 缓存命中绕过 ACL”改为：
   UDP 在 XDP 内先过 ACL；内核只对普通查询构造 `REFUSED`，其余拒绝仍由用户态发出。
 - XDP 命中现在遵守 ACL，不再是绕过路径。
-- XDP 不再是 IPv4-only；缓存回放覆盖 IPv6 UDP。
+- XDP 缓存回放仍只覆盖 IPv4；IPv6 UDP 在内核过 ACL，但回放延期（见 §17）。
 - 用户态 `acl.denied` / `acl.dropped` 收窄为“用户态路径的拒绝数”；内核拒绝数进入
   `dns.xdp.queries{result="acl_refused"|"acl_dropped"}`。
 
@@ -422,3 +425,18 @@ attach 通过 `sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test ... -- -
 - 两个 eBPF 程序在目标内核上通过 verifier 并成功 attach。
 - 新增计数进入 `dns.xdp.queries`；`get_runtime_status` 与 `/readyz` 形状不变。
 - 上文全部校验门通过，集成测试与 red-check 通过。
+
+## 17. 执行记录（2026-12-08）
+
+- 已实现：ABI ACL 配置与计数、`XdpStats` 导出、`CompiledAcl` 访问器、eBPF 拆分为
+  ACL/缓存两个尾调用程序、内核 IPv4/IPv6 ACL（drop/refuse，IPv6 拒绝用 RFC 1624
+  增量校验和）、`XdpAcl` 用户态句柄、core `AclKernelSink`、二进制接线、6 个内核
+  ACL 用例与 23 个既有用例。
+- 延期：IPv6 缓存回放（§8）。实测 verifier 在共享回放路径的 IPv6 实例上反复触发
+  `pkt_end` 算术、拷贝循环的 map 偏移范围丢失与 1M 状态预算；按地址族拆分、增量
+  校验和和 scratch map 都未能稳定通过。IPv6 UDP 仍在 ACL 阶段过滤，v6 查询交给
+  用户态。后续需要常量偏移的按族复制或 map staging buffer。
+- 因此 §8 的 IPv6 回放设计保留为后续；`CacheValue` 不增加 `tail_sum`，
+  `CACHE_FORMAT_VERSION` 保持 1。
+- 实测程序规模：`dns_xdp` 47,264 B / 5,908 条指令；`dns_xdp_acl` 21,632 B /
+  2,704 条指令（容器内核 7.2.7）。

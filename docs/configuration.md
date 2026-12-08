@@ -243,8 +243,18 @@ EDNS-version refusals. Matching order is `deny` → `allow` → `default`;
 `action = "refuse"` answers `REFUSED` with `AA=0`/`RA=0`, while
 `action = "drop"` sends nothing. A bare address means `/32` or `/128`.
 
-XDP cache hits are replayed by the kernel and bypass this policy; the ACL
-protects the user-space handler and its Nacos/SQL backends. Runtime changes
+When `[xdp]` is enabled, the policy is also written into the kernel ACL maps:
+UDP IPv4/IPv6 queries are filtered before the cache, `drop` becomes `XDP_DROP`,
+and a plain-query-shaped packet is answered with a kernel `REFUSED`; that
+includes non-`QUERY` opcodes, matching the userspace ACL-first order. EDNS/TSIG
+and malformed UDP reach userspace. The kernel copy is rebuilt on every
+`set_acl`/`reset`; while it is being rebuilt,
+and after a failed map write, `bypass_cache` sends allowed IPv4 traffic to
+userspace instead of the cache, so the userspace policy gates it (a WARN is
+logged). If the very first write (the disable) fails, the kernel keeps its
+previous header, so the previous kernel policy stays in force until a later
+sync succeeds. IPv6 cache hits are not implemented yet, so an allowed IPv6
+query is answered by userspace (still subject to this policy). Runtime changes
 through the MCP `set_acl` tool are process state only: they do not modify this
 file and do not survive a restart.
 

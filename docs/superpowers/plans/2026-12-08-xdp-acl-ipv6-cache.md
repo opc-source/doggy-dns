@@ -10,6 +10,10 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-08-xdp-acl-ipv6-cache-design.md`
 
+> 执行修订（2026-12-08）：IPv6 缓存回放因 verifier 限制延期（见 spec §17）。
+> 实际交付为 ACL 阶段 + 尾调用 + 内核 IPv4/IPv6 过滤；本计划 Task 5 的
+> `xdp_ipv6_test.rs` 不再落地，IPv6 行为由 ACL 用例覆盖。
+
 ## Global Constraints
 
 - 编辑后运行 `cargo fmt --all`，最终门为 `cargo fmt --all -- --check`。

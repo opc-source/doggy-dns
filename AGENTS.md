@@ -14,8 +14,15 @@ command reference; the subset here covers most tasks.
   → class/transfer gate → authority chain → `after_request`.
 - ACL: listener-wide, `deny` wins, then `allow`, then `default`. `refuse`
   answers `REFUSED` with `AA=0`/`RA=0`; `drop` sends nothing. It runs before the
-  opcode and EDNS checks, and XDP cache hits bypass it. Runtime `set_acl`/reset is
-  not persisted.
+  opcode and EDNS checks. UDP is also enforced in XDP before the cache: `drop`
+  is a kernel `XDP_DROP` and a plain-query-shaped packet is answered in kernel
+  (non-`QUERY` opcodes included, matching the userspace ACL-first order);
+  EDNS/TSIG and malformed UDP are passed to userspace, where the same policy
+  refuses them. While the kernel filter is being rebuilt (or after a failed
+  sync) `bypass_cache` routes allowed IPv4 to userspace, never to the cache.
+  Runtime `set_acl`/reset is not persisted; a failed kernel sync is logged and
+  the kernel keeps its previous header (or stays disabled) until a later sync
+  succeeds, while userspace keeps enforcing for traffic that reaches it.
 - EDNS: version above 0 answers `BADVERS` before the opcode check. A supported
   request echoes OPT (version 0, the requestor's payload size and DO bit).
   Queries with any additional section (EDNS, TSIG) bypass the XDP cache.
@@ -26,6 +33,12 @@ command reference; the subset here covers most tasks.
 - Requests that never reach a handler (middleware short-circuit, `NOTIMP`,
   `BADVERS`, `FORMERR`, the empty-chain `REFUSED`) set `RA=1` only when the chain
   contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
+- XDP is two programs: `dns_xdp_acl` (attached) parses IPv4/IPv6 UDP, applies
+  the ACL LPM tries (deny first), and tail-calls `dns_xdp` (the IPv4 cache) for
+  allowed traffic; a failed tail call passes the packet. IPv6 UDP is filtered in
+  kernel but not cached yet: an allowed IPv6 query goes to userspace. `set_acl`
+  and `reset` rebuild the maps (disable, rebuild, enable) inside the ACL writer
+  lock.
 - XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`). A
   hit replays the stored reply, including a negative reply's AA/RA and SOA. The
   live query's ID, question, RD and CD are kept. A NoError positive reply
@@ -164,7 +177,7 @@ DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
   --test sql_backend_lifecycle_test -- --ignored
 cargo build --release && python3 scripts/sql_e2e_load.py --duration 30 --workers 4
 cargo build --release --features jemalloc
-sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored
+sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test --test xdp_acl_test -- --ignored
 ```
 
 Full matrix and caveats: [development.md](docs/development.md).

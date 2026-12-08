@@ -238,7 +238,7 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `dns.queries` | counter | `1` | `dns.question.type`, `network.protocol.name`, `dns.response.code`, `dns.authority` |
 | `dns.query.duration` | histogram | `ms` | same |
 | `dns.queries.in_flight` | up/down counter | `1` | — |
-| `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `stale_hit`, `miss`, `expired`, `drop`) |
+| `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `stale_hit`, `miss`, `expired`, `drop`, `acl_refused`, `acl_dropped`) |
 | `sql.zones` | gauge | `1` | `dns.authority`, `sql.state` (`loaded`, `unloaded`) |
 | `sql.lazy.entries`, `sql.lazy.bytes`, `sql.lazy.retired_entries`, `sql.lazy.retired_bytes` | gauge | `1`, `By`, `1`, `By` | `dns.authority`, `dns.zone` |
 | `sql.lazy.in_flight` | gauge | `1` | same |
@@ -287,6 +287,9 @@ The `tokio.runtime.*` gauges come from Tokio's stable `RuntimeMetrics` API and
 are read by the metric reader at each export, so a point is a snapshot taken at
 the `interval_secs` tick rather than a continuously updated value. Only the DNS
 runtime is instrumented; the management runtime's tasks are not represented.
+
+`acl_refused` counts kernel-generated `REFUSED` replies and `acl_dropped` counts
+kernel drops; refusals and drops that reach userspace are not included.
 
 The `dns.xdp.queries` instrument is created whenever metrics are enabled, but
 only emits data points when `xdp.enabled` is also true on Linux with the `xdp`
