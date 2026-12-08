@@ -46,6 +46,8 @@ impl XdpStatsReader {
             total.miss += value.miss;
             total.expired += value.expired;
             total.drop += value.drop;
+            total.acl_refused += value.acl_refused;
+            total.acl_dropped += value.acl_dropped;
         }
         Ok(total)
     }

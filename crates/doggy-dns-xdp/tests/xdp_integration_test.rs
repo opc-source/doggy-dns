@@ -239,7 +239,7 @@ mod linux_tests {
         let shared = LO_XDP_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match XdpManager::new(config, port) {
+        match XdpManager::new(config, port, &doggy_dns_basic::acl::AclConfig::default()) {
             Ok(manager) => LoXdpGuard {
                 manager,
                 _shared: shared,

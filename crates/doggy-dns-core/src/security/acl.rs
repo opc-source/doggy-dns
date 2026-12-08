@@ -26,7 +26,15 @@ use doggy_dns_basic::acl::{AclConfig, AclDecision, CompiledAcl};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Kernel-ACL sync sink. An implementation must leave the kernel filter down
+/// (or on its previous header when even the disable write fails) when it
+/// errors, so the userspace policy stays the one authority.
+pub trait AclKernelSink: Send + Sync {
+    fn apply(&self, policy: &CompiledAcl) -> Result<(), String>;
+}
 
 /// The config that is in force together with its compiled form, swapped as one
 /// pointer so a reader never pairs one policy's lists with another's action.
@@ -45,6 +53,7 @@ pub struct Acl {
     /// Serializes writers, so the policy store and the flag store of one
     /// `set`/`reset` cannot interleave with another's.
     writer: Mutex<()>,
+    kernel: OnceLock<Arc<dyn AclKernelSink>>,
     denied: AtomicU64,
     dropped: AtomicU64,
 }
@@ -96,6 +105,7 @@ impl Acl {
             startup: Arc::clone(&effective),
             effective: ArcSwap::from(effective),
             writer: Mutex::new(()),
+            kernel: OnceLock::new(),
             denied: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }))
@@ -127,8 +137,27 @@ impl Acl {
     fn install(&self, effective: Arc<Effective>) {
         let _writer = self.writer.lock().expect("acl writer lock is not poisoned");
         let enabled = effective.config.enabled;
-        self.effective.store(effective);
+        self.effective.store(Arc::clone(&effective));
         self.enabled.store(enabled, Ordering::Relaxed);
+        // In the same writer lock: two concurrent set/reset calls must not let
+        // the older policy be the last one written to the kernel maps.
+        if let Some(sink) = self.kernel.get()
+            && let Err(error) = sink.apply(&effective.compiled)
+        {
+            tracing::warn!(
+                %error,
+                "failed to sync ACL to the XDP kernel map; the kernel keeps its previous \
+                 header (or stays disabled) and is logged here, not retried"
+            );
+        }
+    }
+
+    /// Attach the kernel sync sink. Called once at startup; later `set`/`reset`
+    /// calls push through it inside the writer lock.
+    pub fn attach_kernel(&self, sink: Arc<dyn AclKernelSink>) {
+        if self.kernel.set(sink).is_err() {
+            tracing::warn!("acl kernel sink already attached; keeping the first one");
+        }
     }
 
     /// Installs a replacement policy. The current one stays in force, counters

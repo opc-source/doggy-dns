@@ -149,3 +149,32 @@ fn ipv4_mapped_cidr_literal_is_rejected() {
     Cidr::parse("2001:db8::/32").expect("native v6 block still parses");
     Cidr::parse("10.0.0.0/8").expect("plain v4 block still parses");
 }
+
+#[test]
+fn compiled_policy_exposes_its_rules_for_kernel_sync() {
+    let config = AclConfig {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow: vec!["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()],
+        deny: vec!["10.1.0.0/16".to_string()],
+        action: AclAction::Drop,
+    };
+    let compiled = config.compile().expect("policy compiles");
+
+    assert!(compiled.enabled());
+    assert_eq!(compiled.default(), AclDefault::Deny);
+    assert_eq!(compiled.action(), AclAction::Drop);
+    assert_eq!(compiled.allow().len(), 2);
+    assert_eq!(
+        compiled.allow()[0].network(),
+        "10.0.0.0".parse::<IpAddr>().expect("v4")
+    );
+    assert_eq!(compiled.allow()[0].prefix(), 8);
+    assert_eq!(
+        compiled.allow()[1].network(),
+        "2001:db8::".parse::<IpAddr>().expect("v6")
+    );
+    assert_eq!(compiled.allow()[1].prefix(), 32);
+    assert_eq!(compiled.deny().len(), 1);
+    assert_eq!(compiled.deny()[0].prefix(), 16);
+}

@@ -63,29 +63,45 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         +======================================================================+
         | INGRESS on <iface>   (XDP_DEFAULT hook; UDP traffic only)            |
         |                                                                      |
-        |   1  eth / IPv4 / UDP, no fragment?        no -> XDP_PASS            |
-        |   2  dport == XDP_CONFIG.dns_port?         no -> XDP_PASS            |
-        |   3  QR=0 and QDCOUNT=1?                   no -> XDP_PASS            |
-        |   4  FNV-1a over qname wire bytes, 8 per round; qtype|qclass packed  |
-        |   5  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)              |
-        |      expired, stale mode:    one leader per lease PASSes to         |
-        |                              userspace, the rest replay the entry   |
-        |      expired, off mode:      XDP_PASS (counted)                     |
-        |   6  bpf_xdp_adjust_tail, then:                                      |
-        |         hit : cached header words + tail after the live question     |
-        |               (<= 512 B; a negative tail carries the SOA); TXID,     |
-        |               QNAME, RD and CD kept from the query                   |
-        |         pre-resize failure  -> XDP_PASS                              |
-        |         post-resize failure -> XDP_DROP (query already rewritten)    |
-        |   7  swap MAC/IP/ports, fix lengths, RFC1624 incremental checksum    |
-        |   8  XDP_TX  (no context switch; userspace never sees the query)     |
+        | ACL PROGRAM `dns_xdp_acl` (attached)                                 |
+        |  0  eth / IPv4 or IPv6 / UDP, no fragment?   no -> XDP_PASS          |
+        |     dport == XDP_CONFIG.dns_port?            no -> XDP_PASS          |
+        |     ACL enabled? 0 + bypass_cache -> XDP_PASS (userspace decides)    |
+        |                  0 + no bypass    -> tail call (cache, steady off)   |
+        |  1  deny trie hit? -> action; else allow trie; else default          |
+        |     drop   -> XDP_DROP + acl_dropped                                 |
+        |     refuse -> plain query: kernel REFUSED + acl_refused              |
+        |     allow  -> IPv4: bpf_tail_call(PROGS, 0); IPv6: XDP_PASS          |
+        +----------------------------------------------------------------------+
+        | CACHE PROGRAM `dns_xdp` (tail-call target, IPv4 only)                |
+        |  2  QR=0 and QDCOUNT=1?                      no -> XDP_PASS           |
+        |     opcode QUERY / ARCOUNT=0?                no -> XDP_PASS           |
+        |  3  hash the QNAME (word-wise FNV-1a), pack qtype|qclass             |
+        |  4  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)               |
+        |     expired, stale mode: one leader per lease PASSes to userspace,   |
+        |                           the rest replay the entry                  |
+        |     expired, off mode:   XDP_PASS (counted)                          |
+        |  5  bpf_xdp_adjust_tail, then:                                       |
+        |       hit : cached header words + tail after the live question       |
+        |             (<= 512 B; a negative tail carries the SOA); TXID,       |
+        |             QNAME, RD and CD kept from the query                     |
+        |       pre-resize failure  -> XDP_PASS                                |
+        |       post-resize failure -> XDP_DROP (query already rewritten)      |
+        |  6  swap MAC/IP/ports, fix lengths, RFC 1624 incremental checksum    |
+        |  7  XDP_TX  (no context switch; userspace never sees the query)      |
         +======================================================================+
              BPF maps     DNS_CACHE  LruHashMap, 65536 entries
                          XDP_CONFIG Array[1] {dns_port, refresh_mode, _pad,
                                               refresh_lease_secs}
+                         ACL_CONFIG Array[1] {enabled, default_deny,
+                                              deny_action, bypass_cache}
+                         ACL_ALLOW_V4 / ACL_DENY_V4  LpmTrie<[u8; 4], u32>
+                         ACL_ALLOW_V6 / ACL_DENY_V6  LpmTrie<[u8; 16], u32>
+                         PROGS      ProgramArray[1] -> dns_xdp
                          XDP_STATS  PerCpuArray {hit, negative_hit, stale_hit,
-                                                  miss, expired, drop}
-               kernel reads ^   userspace writes (map pinned at pin_path)
+                                                  miss, expired, drop,
+                                                  acl_refused, acl_dropped}
+               kernel reads ^   userspace writes (cache map pinned at pin_path)
                              |
       miss -> stack -> socket|       ^ hit -> XDP_TX straight to the client
                              v       |
@@ -121,9 +137,28 @@ sequenceDiagram
 
 ### Kernel side (`xdp/doggy-dns-xdp-ebpf`)
 
-The numbered path in the runtime diagram above is the whole program: anything it
-does not recognise is `XDP_PASS`ed to the network stack untouched. Details the
-diagram leaves out:
+The numbered path in the runtime diagram above is the whole pipeline: anything
+it does not recognise is `XDP_PASS`ed to the network stack untouched. The two
+programs are separate verifier units (a tail call resets the 1,000,000-instruction
+processed budget). Details the diagram leaves out:
+
+- **ACL maps.** `ACL_CONFIG` {enabled, default_deny, deny_action, bypass_cache}
+  plus four LPM
+  tries (allow/deny × IPv4/IPv6). Deny is looked up before allow, matching the
+  userspace `deny` → `allow` → `default` order; `::ffff:a.b.c.d` sources use the
+  IPv4 tries. The maps are not pinned: a restart reseeds them from `[acl]`.
+- **Kernel refusal.** A query with `QR=0`, `QDCOUNT=1`, `ARCOUNT=0`, at least
+  a minimum-length message (`17` bytes) whose whole claimed length is in the
+  frame is rewritten into `REFUSED`
+  (`QDCOUNT` and the question kept, `AN/NS/AR=0`, `AA=RA=0`, opcode/RD/CD
+  preserved). Non-`QUERY` opcodes with that shape are refused too, matching the
+  userspace order (its ACL runs before the opcode check). The IPv6 UDP checksum
+  is updated incrementally (RFC 1624) over the three changed header words
+  (`flags`, `ANCOUNT`, `NSCOUNT`; `ARCOUNT` is already zero). EDNS/TSIG and
+  malformed headers are passed to userspace.
+- **Tail call.** Allowed IPv4 traffic is tail-called into the cache program; a
+  failed tail call returns `XDP_PASS`, never a drop. Allowed IPv6 traffic is
+  passed to userspace (no v6 cache yet).
 
 - The cache key is FNV-1a over the QNAME's raw wire bytes (length prefixes
   included, lowercased) plus `qtype`/`qclass`; the userspace key builder
@@ -225,7 +260,7 @@ diagram leaves out:
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
   clock. A cache write failure is logged and the request still succeeds.
 - **Stats**: the program counts `hit` / `negative_hit` / `stale_hit` / `miss` /
-  `expired` / `drop` in a per-CPU array. In stale mode a replay of an expired
+  `expired` / `drop` / `acl_refused` / `acl_dropped` in a per-CPU array. In stale mode a replay of an expired
   entry increments `hit` / `negative_hit` **and** `stale_hit`, so `stale_hit` is
   a subset of the hits; `expired` counts only the refresh leader, so it measures
   elected refreshes rather than stale traffic. A poller snapshots the map every
@@ -247,6 +282,13 @@ diagram leaves out:
 
 - **UDP only** — XDP sees inbound UDP queries; TCP/DoT/DoH always go through
   userspace.
+- **IPv6 is filtered but not cached** — the ACL stage parses IPv6 UDP (bare
+  `next_header = 17`, no extension headers or fragments) and can drop or refuse
+  it in kernel, but cache replay covers IPv4 only; an allowed IPv6 query is
+  answered by userspace. The cache key itself has no address family, so adding
+  the v6 replay later needs no key change.
+- **Kernel ACL counters are metrics, not MCP state** — `get_runtime_status`
+  still reports the userspace `denied`/`dropped` counters only.
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
 - **EDNS and non-IN queries bypass the cache** — entries are keyed by
@@ -260,7 +302,7 @@ diagram leaves out:
   the original TTL, and there is no max-stale bound. The replayed RR TTLs are
   not rewritten, so a stale answer advertises its original full TTL and a
   downstream resolver can re-cache it for that long; negative answers are
-  replayed the same way. XDP hits bypass the ACL for the whole stale period.
+  replayed the same way. XDP hits obey the ACL: the ACL stage refuses or drops them before the cache.
 - **Cache admission is limited to 512-byte replies** — a plain query's response
   is cached only if its actual wire length is ≤512 bytes and the reply is not
   truncated; larger or truncated answers are served from userspace and never

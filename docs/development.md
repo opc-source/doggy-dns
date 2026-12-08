@@ -61,6 +61,7 @@ cd xdp && cargo build --target bpfel-unknown-none --release  # eBPF program
 cargo test -p doggy-dns-xdp                    # XDP userspace crate tests
 cargo bench -p doggy-dns-xdp                   # XDP components
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored  # Integration (root)
+sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignored  # Kernel ACL (root)
 ```
 
 > The `cd xdp && cargo build …` line builds the eBPF crate on its own, for

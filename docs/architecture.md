@@ -20,11 +20,16 @@ Part of [README](../README.md).
 
 ## Request flow
 
-0. **ACL check**: a user-space ACL, when enabled, runs before the opcode and
-   EDNS checks. `deny` wins, then `allow`, then `default`; `refuse` answers
-   `REFUSED` with `AA=0`/`RA=0`, `drop` sends nothing. XDP cache hits never
-   reach userspace and bypass it. The policy can be replaced through the
-   control-plane `set_acl` tool.
+0. **ACL check**: the listener-wide policy runs before the opcode and EDNS
+   checks. `deny` wins, then `allow`, then `default`; `refuse` answers
+   `REFUSED` with `AA=0`/`RA=0`, `drop` sends nothing. For UDP the same policy
+   is mirrored into XDP: `dns_xdp_acl` drops or refuses before the cache and
+   tail-calls the IPv4 cache program for allowed traffic only while the filter
+   is in force; during a rebuild or after a failed sync it passes IPv4 to
+   userspace. EDNS and malformed UDP still reach userspace; a non-`QUERY`
+   packet with the plain-query shape is refused in kernel, matching the
+   userspace ACL-first order. Allowed IPv6 queries are not cached yet. The policy can be replaced through the
+   control-plane `set_acl` tool, which also rebuilds the kernel maps.
 1. **EDNS and opcode checks**: an EDNS version above 0 is answered `BADVERS`
    before the opcode check. A supported request echoes OPT (version 0, the
    requestor's payload size and DO bit). Only the standard `QUERY` opcode is

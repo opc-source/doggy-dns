@@ -209,6 +209,8 @@ def xdp_stats_snapshot(raw_path: Path) -> dict | None:
             "miss": 0,
             "expired": 0,
             "drop": 0,
+            "acl_refused": 0,
+            "acl_dropped": 0,
         }
         for entry in entries:
             per_cpu = entry.get("values")
@@ -223,21 +225,32 @@ def xdp_stats_snapshot(raw_path: Path) -> dict | None:
                     totals["miss"] += int(value.get("miss", 0))
                     totals["expired"] += int(value.get("expired", 0))
                     totals["drop"] += int(value.get("drop", 0))
+                    totals["acl_refused"] += int(value.get("acl_refused", 0))
+                    totals["acl_dropped"] += int(value.get("acl_dropped", 0))
                 else:
                     raw = _stats_bytes(value)
-                    for offset in range(0, len(raw), 48):
-                        chunk = raw[offset : offset + 48]
-                        if len(chunk) != 48:
+                    for offset in range(0, len(raw), 64):
+                        chunk = raw[offset : offset + 64]
+                        if len(chunk) != 64:
                             break
-                        hit, negative, stale, miss, expired, drop = struct.unpack(
-                            "<6Q", chunk
-                        )
+                        (
+                            hit,
+                            negative,
+                            stale,
+                            miss,
+                            expired,
+                            drop,
+                            acl_refused,
+                            acl_dropped,
+                        ) = struct.unpack("<8Q", chunk)
                         totals["hit"] += hit
                         totals["negative_hit"] += negative
                         totals["stale_hit"] += stale
                         totals["miss"] += miss
                         totals["expired"] += expired
                         totals["drop"] += drop
+                        totals["acl_refused"] += acl_refused
+                        totals["acl_dropped"] += acl_dropped
         return totals
     except (ValueError, TypeError, KeyError, BenchError):
         return None

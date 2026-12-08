@@ -156,3 +156,21 @@ cargo bench -p doggy-dns-xdp --bench xdp_component_bench
 # behaviour (Linux, root, bpffs mounted)
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored
 ```
+
+## ACL stage and tail-call split
+
+Measured on 2026-12-08 with the pinned toolchain in `localhost/xdp-gcc:snap`
+(kernel 7.2.7-200.fc44.aarch64).
+
+| Program | Symbol size | Instructions |
+|---------|-------------|--------------|
+| `dns_xdp_acl` (attached) | 21,632 B | 2,704 |
+| `dns_xdp` (IPv4 cache, tail-call target) | 47,264 B | 5,908 |
+
+The two entry points share one `xdp` section (aya-obj creates one program per
+text symbol); `readelf -sW` gives the per-program sizes. Splitting them is what
+keeps each under the verifier's 1,000,000-instruction processed budget: one
+program carrying both families exceeded it. The ACL stage adds two LPM lookups
+per packet (deny, then allow) and, only for a refused plain query, a header
+rewrite plus one checksum update. IPv6 cache replay is deferred; the ACL stage
+still parses and filters IPv6.

@@ -125,6 +125,33 @@ pub const REFRESH_MODE_OFF: u8 = 0;
 /// the other queries keep replaying the expired entry until it is rewritten.
 pub const REFRESH_MODE_STALE: u8 = 1;
 
+/// `deny` hit or default deny answers `REFUSED`.
+pub const ACL_DENY_ACTION_REFUSE: u8 = 1;
+/// `deny` hit or default deny drops the packet without a reply.
+pub const ACL_DENY_ACTION_DROP: u8 = 2;
+
+/// Index of the cache stage in `PROGS`.
+pub const PROG_INDEX_CACHE: u32 = 0;
+
+/// Per-trie entry cap; nodes are allocated as rules are inserted.
+pub const ACL_TRIE_MAX_ENTRIES: u32 = 65536;
+
+/// Kernel ACL switch and default action, written into `ACL_CONFIG`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AclRuntimeConfig {
+    /// 0 disables kernel enforcement, 1 enables it.
+    pub enabled: u8,
+    /// 1 when `default` is deny.
+    pub default_deny: u8,
+    /// `ACL_DENY_ACTION_REFUSE` or `ACL_DENY_ACTION_DROP`.
+    pub deny_action: u8,
+    /// 1 while the filter is being rebuilt (or after a sync failure): allowed
+    /// IPv4 traffic must go to userspace, not the cache, so the userspace
+    /// policy still gates it. 0 when the final header is written.
+    pub bypass_cache: u8,
+}
+
 /// Configuration written into the eBPF program's config map before attach.
 ///
 /// This is the channel for settings the program cannot know at compile time.
@@ -155,8 +182,12 @@ pub struct XdpStats {
     /// Queries passed because the entry was expired: every one in `off` mode, and
     /// only the elected refresh leader in `stale` mode.
     pub expired: u64,
-    /// Packets dropped after the frame was resized (rewrite failure).
+    /// Packets dropped after a rewrite failed (a resize or a kernel refusal).
     pub drop: u64,
+    /// 内核 ACL 构造了 `REFUSED` 回包的查询数。
+    pub acl_refused: u64,
+    /// 内核 ACL 直接丢弃的查询数。
+    pub acl_dropped: u64,
 }
 
 // Safety: each layout is `#[repr(C)]` with no padding — the size and alignment
@@ -170,6 +201,8 @@ unsafe impl aya::Pod for CacheValue {}
 unsafe impl aya::Pod for XdpRuntimeConfig {}
 #[cfg(target_os = "linux")]
 unsafe impl aya::Pod for XdpStats {}
+#[cfg(target_os = "linux")]
+unsafe impl aya::Pod for AclRuntimeConfig {}
 
 const _: () = {
     // Literal sizes, not expressions over the constants: a pinned map keeps
@@ -178,9 +211,77 @@ const _: () = {
     assert!(core::mem::size_of::<CacheKey>() == 16);
     assert!(core::mem::size_of::<CacheValue>() == 528);
     assert!(core::mem::size_of::<XdpRuntimeConfig>() == 8);
-    assert!(core::mem::size_of::<XdpStats>() == 48);
+    assert!(core::mem::size_of::<XdpStats>() == 64);
+    assert!(core::mem::size_of::<AclRuntimeConfig>() == 4);
     assert!(core::mem::align_of::<CacheKey>() == 8);
     assert!(core::mem::align_of::<CacheValue>() == 8);
     assert!(core::mem::align_of::<XdpRuntimeConfig>() == 4);
     assert!(core::mem::align_of::<XdpStats>() == 8);
+    assert!(core::mem::align_of::<AclRuntimeConfig>() == 1);
 };
+
+/// Fold a 32-bit one's-complement sum to 16 bits and complement it.
+#[inline]
+pub fn fold16(mut sum: u32) -> u16 {
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    let checksum = !(sum as u16);
+    if checksum == 0 { 0xFFFF } else { checksum }
+}
+
+/// RFC 1624 update for a checksum whose covered words changed in place:
+/// `HC' = ~(~HC + sum(~old + new))`. Address and port swaps cancel out
+/// (the sum is commutative) and a refusal keeps the datagram length.
+pub fn checksum_replace(checksum: u16, old: &[u16], new: &[u16]) -> u16 {
+    debug_assert_eq!(old.len(), new.len(), "checksum word lists must align");
+    let mut sum = (!checksum) as u32;
+    let mut i = 0usize;
+    while i < old.len() {
+        sum += (!old[i]) as u32 + new[i] as u32;
+        i += 1;
+    }
+    fold16(sum)
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod tests {
+    use super::{checksum_replace, fold16};
+
+    /// Reference: fold a word list and complement it.
+    fn reference(words: &[u16]) -> u16 {
+        let mut sum = 0u32;
+        for word in words {
+            sum += u32::from(*word);
+        }
+        fold16(sum)
+    }
+
+    #[test]
+    fn replace_matches_a_full_recomputation() {
+        // Arbitrary packet words; the RFC 1624 delta must equal recomputing
+        // the checksum after replacing the same words in place.
+        let mut words = [
+            0x1234u16, 0xabcd, 0x0001, 0x8000, 0x0100, 0x0005, 0x0000, 0x0000,
+        ];
+        let checksum = reference(&words);
+        let old = [0x8000u16, 0x0100, 0x0005];
+        let new = [0x8000u16, 0x0000, 0x0000];
+        let replaced = checksum_replace(checksum, &old, &new);
+
+        words[3] = new[0];
+        words[4] = new[1];
+        words[5] = new[2];
+        assert_eq!(replaced, reference(&words));
+    }
+
+    #[test]
+    fn a_zero_complement_is_written_as_all_ones() {
+        // A checksum of 0xFFFF in the packet means the computed complement was
+        // all ones, which UDP transmits as 0xFFFF rather than 0.
+        assert_eq!(fold16(0), 0xFFFF);
+        assert_eq!(fold16(0xFFFF), 0xFFFF);
+    }
+}

@@ -24,6 +24,11 @@ impl Xdp {
     pub fn take_cache_purge(&mut self) -> Option<Arc<dyn crate::cache_admin::XdpCachePurge>> {
         None
     }
+
+    /// No fast path, so no kernel ACL to sync.
+    pub fn take_acl_sink(&mut self) -> Option<Arc<dyn doggy_dns_core::security::AclKernelSink>> {
+        None
+    }
 }
 
 pub fn init(_config: &DoggyDnsConfig, _middlewares: &mut Vec<Arc<dyn Middleware>>) -> Xdp {

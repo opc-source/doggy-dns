@@ -1,3 +1,3 @@
 mod acl;
 
-pub use acl::{Acl, AclStatus};
+pub use acl::{Acl, AclKernelSink, AclStatus};

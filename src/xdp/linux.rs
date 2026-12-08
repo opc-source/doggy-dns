@@ -5,10 +5,12 @@
 
 use crate::cache_admin::XdpCachePurge;
 use doggy_dns_core::config::DoggyDnsConfig;
+use doggy_dns_core::config::acl::CompiledAcl;
+use doggy_dns_core::security::AclKernelSink;
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
 use doggy_dns_xdp::cache::{DnsCacheMap, PurgeFilter, name_hash};
-use doggy_dns_xdp::{XdpCacheMiddleware, XdpManager};
+use doggy_dns_xdp::{XdpAcl, XdpCacheMiddleware, XdpManager};
 use hickory_server::proto::rr::{Name, RecordType};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +24,19 @@ use tokio::task::JoinHandle;
 pub struct Xdp {
     manager: Option<XdpManager>,
     purge: Option<Arc<dyn XdpCachePurge>>,
+    acl: Option<XdpAcl>,
+}
+
+/// Serialises kernel-map writes behind the core ACL writer lock.
+struct KernelAcl(Mutex<XdpAcl>);
+
+impl AclKernelSink for KernelAcl {
+    fn apply(&self, policy: &CompiledAcl) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|_| "XDP ACL handle poisoned".to_string())?
+            .apply(policy)
+    }
 }
 
 impl Xdp {
@@ -33,6 +48,13 @@ impl Xdp {
     /// Hand the control plane its purge handle, once.
     pub fn take_cache_purge(&mut self) -> Option<Arc<dyn XdpCachePurge>> {
         self.purge.take()
+    }
+
+    /// Hand `Acl` its kernel sync sink, once.
+    pub fn take_acl_sink(&mut self) -> Option<Arc<dyn AclKernelSink>> {
+        self.acl
+            .take()
+            .map(|maps| Arc::new(KernelAcl(Mutex::new(maps))) as Arc<dyn AclKernelSink>)
     }
 }
 
@@ -71,10 +93,12 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
         return Xdp {
             manager: None,
             purge: None,
+            acl: None,
         };
     }
-    match XdpManager::new(&config.xdp, config.server.port) {
+    match XdpManager::new(&config.xdp, config.server.port, &config.acl) {
         Ok(mut mgr) => {
+            let acl_maps = mgr.take_acl();
             let cache = mgr.take_cache();
             // A second descriptor on the same BPF map. The middleware keeps the
             // original, so the kill switch stays available if this fails.
@@ -103,11 +127,13 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
                 attach_mode = %config.xdp.attach_mode,
                 refresh_mode = %config.xdp.refresh_mode,
                 refresh_lease_secs = config.xdp.refresh_lease_secs,
+                acl_enabled = config.acl.enabled,
                 "XDP fast path enabled"
             );
             Xdp {
                 manager: Some(mgr),
                 purge,
+                acl: Some(acl_maps),
             }
         }
         Err(e) => {
@@ -118,6 +144,7 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
             Xdp {
                 manager: None,
                 purge: None,
+                acl: None,
             }
         }
     }

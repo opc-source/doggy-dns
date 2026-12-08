@@ -62,6 +62,8 @@ jobs:
         run: |
           sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test purge_test -- --ignored --nocapture
           sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test refresh_write_test -- --ignored --nocapture
+      - name: Run XDP ACL tests
+        run: sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignored --nocapture
       - name: Cleanup
         if: always()
         run: sudo ip netns delete doggy-dns-test || true
