@@ -35,6 +35,23 @@ pub struct SqlTuning {
     pub negative_cache_ttl_secs: Option<u32>,
 }
 
+/// The TTL on the RFC 8482 minimal `ANY` answer. RFC 8482 §4.2 leaves the value
+/// to the operator: long enough that a resolver caches it and stops repeating
+/// the query, short enough that a policy change is not pinned for long.
+pub const MINIMAL_ANY_TTL: u32 = 300;
+
+/// How a zone owner answers a `QTYPE=ANY` query. `Minimal` — the default —
+/// returns one synthesized `HINFO` (`RFC8482`, empty OS) at the qname instead
+/// of expanding every RRset, which removes the amplification lever RFC 8482
+/// describes. `Full` expands every RRset at the name.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AnyPolicy {
+    #[default]
+    Minimal,
+    Full,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
@@ -61,6 +78,13 @@ impl PluginKind {
     /// join this set; resolver-only kinds never will.
     pub fn owns_zone(&self) -> bool {
         matches!(self, Self::Nacos | Self::Sql)
+    }
+
+    /// Whether this kind reads `[[plugins]].any`. SQL is the only data source
+    /// answering `ANY` from zone data today; a future one joins here rather
+    /// than in the validator.
+    pub fn supports_any_policy(&self) -> bool {
+        matches!(self, Self::Sql)
     }
 }
 
@@ -102,6 +126,9 @@ pub struct PluginConfig {
     pub upstream: Option<Vec<String>>,
     // SQL-specific
     pub database_url: Option<String>,
+    /// SQL: how `QTYPE=ANY` is answered. `minimal` (the default) is one
+    /// synthesized `HINFO`; `full` expands every RRset at the name.
+    pub any: Option<AnyPolicy>,
     /// The zones this plugin serves. A SQL plugin owns all of them, so the
     /// apex NS and SOA come from the database, not from config.
     #[serde(default)]

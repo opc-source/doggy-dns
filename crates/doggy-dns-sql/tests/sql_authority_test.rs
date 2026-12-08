@@ -1083,6 +1083,32 @@ async fn a_backoff_deferred_build_is_retried_without_a_new_write() {
         .expect("the refresh task does not panic");
 }
 
+/// The handler inherits the source's `ANY` policy: the default minimal HINFO
+/// comes back through `AuthorityHandler::lookup`, not just the raw source.
+#[tokio::test]
+async fn the_authority_answers_any_with_the_minimal_hinfo() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_a(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    conn.close().await.expect("close");
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+
+    match query(&authority, "www.example.com.", RecordType::ANY).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].record_type(), RecordType::HINFO);
+        }
+        other => panic!("expected the minimal ANY answer, got {other}"),
+    }
+}
+
 #[tokio::test]
 async fn the_negative_ttl_cap_bounds_a_cached_negative() {
     let db = TempDb::new().await;

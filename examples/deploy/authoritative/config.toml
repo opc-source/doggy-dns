@@ -37,6 +37,7 @@ kind = "sql"
 enabled = true
 database_url = "${DOGGY_DB_URL}"   # grant this role SELECT only
 zones = ["example.com."]
+any = "minimal"          # RFC 8482 HINFO; "full" expands every RRset at the name
 # Bounded well below the container's memory limit: the defaults (4096 entries,
 # 256 MiB) would let the cache grow to the whole pod limit.
 cache_size = 16384

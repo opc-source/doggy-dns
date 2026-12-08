@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
+use doggy_dns_basic::AnyPolicy;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::rdata;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
@@ -20,6 +21,12 @@ async fn lookup(source: &SqlZoneSource, qname: &str, rtype: RecordType) -> Looku
         .await
         .expect("lookup")
 }
+
+/// The pre-RFC-8482 expansion, still reachable with `any = "full"`.
+const FULL_ANY: SqlSourceConfig = SqlSourceConfig {
+    negative_ttl_cap: None,
+    any: AnyPolicy::Full,
+};
 
 #[test]
 fn rdata_blob_round_trips_txt_mx_and_a() {
@@ -89,6 +96,7 @@ async fn a_missing_name_is_nxdomain_with_a_clamped_soa() {
 
     let config = SqlSourceConfig {
         negative_ttl_cap: Some(30),
+        ..SqlSourceConfig::default()
     };
     let source = SqlZoneSource::connect(&db.url(), 4, config).expect("connect");
     let result = lookup(&source, "missing.example.com.", RecordType::A).await;
@@ -243,7 +251,48 @@ async fn a_cname_chain_stays_inside_the_zone() {
 }
 
 #[tokio::test]
-async fn any_returns_every_rrset_at_the_name() {
+async fn full_any_returns_every_rrset_at_the_name() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "www.example.com.", false).await;
+    insert_a_record(
+        &mut conn,
+        zone_id,
+        "www.example.com.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    insert_rrset(
+        &mut conn,
+        zone_id,
+        "www.example.com.",
+        RecordType::MX,
+        60,
+        &[RData::MX(MX::new(
+            10,
+            Name::from_str("mail.example.com.").unwrap(),
+        ))],
+    )
+    .await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
+    let result = lookup(&source, "www.example.com.", RecordType::ANY).await;
+    match result.response {
+        AuthorityResponse::Answer { answers, .. } => {
+            let mut types: Vec<RecordType> = answers.iter().map(|r| r.record_type()).collect();
+            types.sort_by_key(|t| u16::from(*t));
+            assert_eq!(types, vec![RecordType::A, RecordType::MX]);
+        }
+        other => panic!("expected an ANY answer, got {other:?}"),
+    }
+}
+
+/// The default policy: one RFC 8482 HINFO instead of every RRset, so a single
+/// small query cannot expand the whole name.
+#[tokio::test]
+async fn the_default_any_is_a_minimal_hinfo() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
@@ -270,14 +319,161 @@ async fn any_returns_every_rrset_at_the_name() {
     conn.close().await.expect("close");
 
     let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
-    let result = lookup(&source, "www.example.com.", RecordType::ANY).await;
-    match result.response {
-        AuthorityResponse::Answer { answers, .. } => {
-            let mut types: Vec<RecordType> = answers.iter().map(|r| r.record_type()).collect();
-            types.sort_by_key(|t| u16::from(*t));
-            assert_eq!(types, vec![RecordType::A, RecordType::MX]);
+    match lookup(&source, "www.example.com.", RecordType::ANY)
+        .await
+        .response
+    {
+        AuthorityResponse::Answer {
+            answers,
+            additionals,
+        } => {
+            assert!(additionals.is_empty());
+            assert_eq!(answers.len(), 1, "the answer is synthesized, not expanded");
+            let record = &answers[0];
+            assert_eq!(
+                record.name,
+                Name::from_str("www.example.com.").expect("owner")
+            );
+            assert_eq!(record.ttl, 300, "the documented minimal-ANY TTL");
+            match &record.data {
+                RData::HINFO(hinfo) => {
+                    assert_eq!(&hinfo.cpu[..], b"RFC8482");
+                    assert!(hinfo.os.is_empty());
+                }
+                other => panic!("expected the RFC 8482 HINFO, got {other:?}"),
+            }
         }
-        other => panic!("expected an ANY answer, got {other:?}"),
+        other => panic!("expected a minimal ANY answer, got {other:?}"),
+    }
+}
+
+/// The apex exists without a `names` row, so it still answers — with the
+/// minimal HINFO rather than the expanded zone data.
+#[tokio::test]
+async fn the_default_any_at_the_apex_is_the_minimal_hinfo() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    match lookup(&source, "example.com.", RecordType::ANY)
+        .await
+        .response
+    {
+        AuthorityResponse::Answer { answers, .. } => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].record_type(), RecordType::HINFO);
+            assert_eq!(
+                answers[0].name,
+                Name::from_str("example.com.").expect("apex")
+            );
+        }
+        other => panic!("expected a minimal ANY answer, got {other:?}"),
+    }
+}
+
+/// A qname answered by a wildcard also gets the minimal HINFO, stamped with
+/// the qname rather than the `*` label.
+#[tokio::test]
+async fn the_default_any_synthesizes_at_a_wildcard() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "*.example.com.", false).await;
+    insert_a_record(
+        &mut conn,
+        zone_id,
+        "*.example.com.",
+        Ipv4Addr::new(192, 0, 2, 7),
+    )
+    .await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    match lookup(&source, "host.example.com.", RecordType::ANY)
+        .await
+        .response
+    {
+        AuthorityResponse::Answer { answers, .. } => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].record_type(), RecordType::HINFO);
+            assert_eq!(
+                answers[0].name,
+                Name::from_str("host.example.com.").expect("qname")
+            );
+        }
+        other => panic!("expected a wildcard minimal ANY answer, got {other:?}"),
+    }
+}
+
+/// RFC 8482 only replaces the RRset expansion. A CNAME answers every qtype,
+/// so an ANY at a CNAME still returns the link rather than the HINFO.
+#[tokio::test]
+async fn the_default_any_at_a_cname_returns_the_link() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_names(
+        &mut conn,
+        zone_id,
+        &["alias.example.com.", "target.example.com."],
+    )
+    .await;
+    insert_cname(
+        &mut conn,
+        zone_id,
+        "alias.example.com.",
+        "target.example.com.",
+    )
+    .await;
+    insert_a_record(
+        &mut conn,
+        zone_id,
+        "target.example.com.",
+        Ipv4Addr::new(192, 0, 2, 8),
+    )
+    .await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    match lookup(&source, "alias.example.com.", RecordType::ANY)
+        .await
+        .response
+    {
+        AuthorityResponse::Answer { answers, .. } => {
+            assert_eq!(answers.len(), 1, "the link, not the target's address");
+            assert_eq!(answers[0].record_type(), RecordType::CNAME);
+            assert_eq!(
+                answers[0].name,
+                Name::from_str("alias.example.com.").expect("owner")
+            );
+        }
+        other => panic!("expected the CNAME alone, got {other:?}"),
+    }
+}
+
+/// Minimal ANY suppresses data, not the zone's negative semantics: an unknown
+/// name is still NXDOMAIN with the SOA, so resolvers keep negative-caching it.
+#[tokio::test]
+async fn the_default_any_keeps_nxdomain_for_a_missing_name() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    match lookup(&source, "missing.example.com.", RecordType::ANY)
+        .await
+        .response
+    {
+        AuthorityResponse::Negative {
+            response_code, soa, ..
+        } => {
+            assert_eq!(response_code, ResponseCode::NXDomain);
+            assert_eq!(soa.name, Name::from_str("example.com.").expect("zone"));
+        }
+        other => panic!("expected NXDOMAIN, got {other:?}"),
     }
 }
 
@@ -647,7 +843,7 @@ async fn apex_any_includes_the_soa() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
     let result = lookup(&source, "example.com.", RecordType::ANY).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -703,7 +899,7 @@ async fn a_stored_soa_rrset_is_ignored() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
     for record_type in [RecordType::SOA, RecordType::ANY] {
         let result = lookup(&source, "example.com.", record_type).await;
         match result.response {
@@ -864,6 +1060,7 @@ async fn a_negative_ttl_cap_above_the_soa_minimum_keeps_the_minimum() {
 
     let config = SqlSourceConfig {
         negative_ttl_cap: Some(120),
+        ..SqlSourceConfig::default()
     };
     let source = SqlZoneSource::connect(&db.url(), 4, config).expect("connect");
     let result = lookup(&source, "missing.example.com.", RecordType::A).await;
@@ -966,7 +1163,7 @@ async fn an_apex_without_a_names_row_still_exists() {
     // Deliberately no `names` row for the apex: the zones row alone makes it.
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
     for record_type in [RecordType::A, RecordType::NS, RecordType::TXT] {
         let result = lookup(&source, "example.com.", record_type).await;
         match result.response {

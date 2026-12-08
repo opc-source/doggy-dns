@@ -1,7 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_basic::{
-    DoggyDnsConfig, PluginKind, XdpAttachMode, XdpRefreshMode, load_config, validate_config,
+    AnyPolicy, DoggyDnsConfig, PluginKind, XdpAttachMode, XdpRefreshMode, load_config,
+    validate_config,
 };
 
 #[test]
@@ -1679,6 +1680,11 @@ fn centralized_authoritative_example_config_validates() {
     assert_eq!(config.plugins[0].kind, PluginKind::Sql);
     assert!(config.plugins[0].enabled);
     assert_eq!(config.plugins[0].zones, ["example.com."]);
+    assert_eq!(
+        config.plugins[0].any,
+        Some(AnyPolicy::Minimal),
+        "the public example opts into the minimal ANY explicitly"
+    );
     assert!(!config.server.rotate_answers);
     assert_eq!(config.control.endpoints, ["healthz", "readyz"]);
 }
@@ -1707,6 +1713,66 @@ zones = ["example.com.", "corp.internal."]
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
     assert_eq!(config.plugins[0].kind, PluginKind::Sql);
     validate_config(&config).unwrap();
+}
+
+#[test]
+fn a_sql_plugin_accepts_any_full() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
+zones = ["example.com."]
+any = "full"
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    assert_eq!(config.plugins[0].any, Some(AnyPolicy::Full));
+    validate_config(&config).unwrap();
+
+    // Unset is not an error: the binary applies the minimal default.
+    let default: DoggyDnsConfig =
+        toml::from_str(&toml_str.replace("any = \"full\"\n", "")).unwrap();
+    assert_eq!(default.plugins[0].any, None);
+    validate_config(&default).unwrap();
+}
+
+#[test]
+fn an_unknown_any_policy_is_a_parse_error() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "sql"
+database_url = "sqlite:///tmp/zones.db"
+zones = ["example.com."]
+any = "sometimes"
+"#;
+    assert!(toml::from_str::<DoggyDnsConfig>(toml_str).is_err());
+}
+
+#[test]
+fn any_is_rejected_on_a_non_sql_plugin() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "forward"
+any = "full"
+upstream = ["8.8.8.8"]
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    let error = validate_config(&config).unwrap_err().to_string();
+    assert!(
+        error.contains(".any is not supported by this plugin kind"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]

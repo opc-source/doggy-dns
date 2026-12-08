@@ -126,8 +126,10 @@ command reference; the subset here covers most tasks.
   generation serves positives and referrals only, never negatives. Deleting a
   zone's `zones` row decommissions it (`SERVFAIL`).
 - Names must be canonical (lowercase, dot-terminated). DNSSEC rows fail closed.
-  One lookup is capped at 128 RRsets per name, 1024 records per RRset, 4096
-  records for `ANY` and 32 additional targets.
+  `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
+  RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
+  per name, 1024 records per RRset, 4096 records for a full `ANY` and 32
+  additional targets.
 - The XDP fast path may be on for SQL zones: a commit does not invalidate the
   kernel cache, but every entry expires on its own deadline
   (`min(smallest answer TTL, xdp.positive_ttl)`, or `xdp.negative_ttl` for a
