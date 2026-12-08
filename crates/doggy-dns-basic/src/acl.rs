@@ -98,6 +98,14 @@ impl Cidr {
         })
     }
 
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
     /// Whether `ip` falls inside the block. The source address is normalized
     /// first, so an IPv4-mapped IPv6 client matches an IPv4 rule.
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -197,6 +205,26 @@ impl AclConfig {
 }
 
 impl CompiledAcl {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn default(&self) -> AclDefault {
+        self.default
+    }
+
+    pub fn action(&self) -> AclAction {
+        self.action
+    }
+
+    pub fn allow(&self) -> &[Cidr] {
+        &self.allow
+    }
+
+    pub fn deny(&self) -> &[Cidr] {
+        &self.deny
+    }
+
     pub fn decide(&self, ip: IpAddr) -> AclDecision {
         if !self.enabled {
             return AclDecision::Allow;
