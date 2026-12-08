@@ -185,13 +185,14 @@ token = "change-me"          # Bearer token; guards /mcp only; omit for no auth
                              # "::1"]; an explicit [] accepts any Host.
 endpoints = ["mcp", "healthz", "readyz"]
 
-# Listener-wide user-space ACL (UDP/TCP/DoT/DoH, every opcode). Disabled by
-# default. Matching order: deny -> allow -> default. Runtime changes made
-# through the MCP `set_acl` tool are process state only: they rewrite neither
-# this file nor anything else on disk, and a restart restores this table.
+# Listener-wide ACL (UDP/TCP/DoT/DoH, every opcode). Disabled by default.
+# Matching order: deny -> allow -> default. With [xdp] enabled the same policy is
+# written into the kernel ACL maps, so UDP is filtered before the cache. Runtime
+# changes made through the MCP `set_acl` tool are process state only: they
+# rewrite neither this file nor anything else on disk, and a restart restores
+# this table.
 # Write plain IPv4/IPv6 CIDRs: an IPv4-mapped literal (::ffff:10.0.0.0/104)
-# can never match a query source and is rejected. XDP cache hits bypass the
-# policy (docs/configuration.md).
+# can never match a query source and is rejected (docs/configuration.md).
 #[acl]
 #enabled = false
 #default = "deny"            # allow | deny

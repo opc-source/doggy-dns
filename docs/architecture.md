@@ -304,8 +304,14 @@ generation without waiting on the database; a never-cached name still answers
 
 **Caches and the fast path.** `flush_cache` purges both generations; a snapshot
 zone ignores it. The XDP cache has no invalidation hook for a committed change,
-so keep the fast path off for SQL-served zones; the in-process refresh strategy
-repopulates it. Answer rotation applies as it does to every other authority.
+but every kernel entry expires on its own deadline — `min(smallest answer TTL,
+xdp.positive_ttl)` for a positive one, `xdp.negative_ttl` for a negative — so
+the fast path may stay on for SQL-served zones and a change converges after one
+entry lifetime (plus one `refresh_lease_secs` lease in `stale` mode, and with no
+max-stale bound while a refresh keeps failing); the in-process refresh strategy
+repopulates it, and `flush_cache` `clear` purges the kernel map. Answer rotation
+applies as it does to every other authority. See
+[sql-zones.md](sql-zones.md#xdp-and-sql-zones).
 
 ## Nacos integration
 

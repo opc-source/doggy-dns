@@ -23,25 +23,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The upstreams a forward plugin falls back to when `[[plugins]].upstream` is
-/// unset and when no `[[plugins]]` section exists at all.
+/// unset.
 const DEFAULT_FORWARD_UPSTREAM: [&str; 2] = ["8.8.8.8:53", "1.1.1.1:53"];
 
-/// [`DEFAULT_FORWARD_UPSTREAM`] in the shape `ForwardAuthority::new` takes, so
-/// neither fallback site repeats the conversion.
+/// [`DEFAULT_FORWARD_UPSTREAM`] in the shape `ForwardAuthority::new` takes.
 fn default_forward_upstreams() -> Result<Vec<SocketAddr>> {
     DEFAULT_FORWARD_UPSTREAM
         .iter()
         .map(|upstream| parse_upstream(upstream).context("invalid built-in forward upstream"))
         .collect()
 }
-
-/// Cache size and TTLs of the default forward plugin `build_authority_chain`
-/// builds when no `[[plugins]]` section is configured. Nothing reads the
-/// `[[plugins]]` field defaults (`cache_size` 4096, `min_ttl` 10, `max_ttl` 300)
-/// for this built-in, so they live here instead.
-const DEFAULT_FORWARD_CACHE_SIZE: u64 = 1024;
-const DEFAULT_FORWARD_MIN_TTL: Duration = Duration::from_secs(30);
-const DEFAULT_FORWARD_MAX_TTL: Duration = Duration::from_secs(600);
 
 /// Everything `build_authority_chain` produces, kept together because three
 /// consumers need a different part of it: the handler takes `chain`, the live
@@ -62,30 +53,6 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
     let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::new();
     let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::new();
     let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::new();
-
-    if config.plugins.is_empty() {
-        tracing::info!("no plugins configured, defaulting to forward");
-        let forward = ForwardAuthority::new(
-            default_forward_upstreams()?,
-            DEFAULT_FORWARD_CACHE_SIZE,
-            DEFAULT_FORWARD_MIN_TTL,
-            DEFAULT_FORWARD_MAX_TTL,
-        )
-        .await?;
-        let forward = Arc::new(forward);
-        let name = format!("{}[default]", PluginKind::Forward.as_str());
-        handlers.push((
-            name.clone(),
-            Arc::new(ZoneAuthority::external(forward.clone())),
-        ));
-        caches.push((name, forward));
-        return Ok(AuthorityBuild {
-            watchers,
-            sql,
-            chain: AuthorityChain::new(handlers),
-            caches,
-        });
-    }
 
     for (i, plugin) in config.plugins.iter().enumerate() {
         if !plugin.enabled {

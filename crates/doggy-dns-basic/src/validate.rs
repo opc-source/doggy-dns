@@ -137,12 +137,9 @@ fn ensure_path_exists(label: &str, path: &str) -> anyhow::Result<()> {
 }
 
 fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
-    if plugins.is_empty() {
-        return Ok(());
-    }
     anyhow::ensure!(
         plugins.iter().any(|plugin| plugin.enabled),
-        "at least one plugin must be enabled when [[plugins]] is configured"
+        "at least one plugin must be enabled: configure [[plugins]] with an enabled entry"
     );
 
     let mut zones: HashSet<String> = HashSet::new();

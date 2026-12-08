@@ -103,8 +103,10 @@ there is no size cap, and `sql.snapshot.records`/`bytes` plus `/readyz` report
 the footprint; a rebuild peaks near twice the reported size (plus
 intermediates). A rebuild — and only a serial bump triggers one — is also the
 only way the zone sees rows committed after its load, DNSSEC included; until
-then it keeps answering its previous data. `flush_cache` has nothing to purge,
-and the XDP fast path stays off.
+then it keeps answering its previous data, and `flush_cache` has nothing to
+purge. The XDP fast path adds no invalidation of its own either: a kernel entry
+expires on its own deadline and then reads whatever the snapshot holds (see
+[XDP and SQL zones](#xdp-and-sql-zones)).
 
 ## Startup
 
@@ -114,8 +116,28 @@ not: the zones start configured but unloaded, answer `SERVFAIL` (never
 installs them once the database answers. A lazy zone reads only metadata; a
 snapshot zone reads the whole zone.
 
-## Keep XDP off for these zones
+## XDP and SQL zones
 
-Nothing in the SQL path invalidates the kernel cache, so a committed change can
-be answered from the XDP map until its TTL expires. `[server] rotate_answers`
-does apply (see [Answer rotation](configuration.md#answer-rotation)).
+The fast path may be enabled for SQL zones. Nothing in the SQL path invalidates
+the kernel cache, so a committed change is not visible at the moment it
+commits — but every kernel entry carries its own deadline, so the two converge:
+
+- A positive entry (an answer or a referral) lives `min(smallest answer TTL,
+  xdp.positive_ttl)`; a negative one (NXDOMAIN or NODATA) lives
+  `xdp.negative_ttl`. The replayed record TTLs are not rewritten.
+- With `refresh_mode = "off"` every expired query is passed to userspace, so a
+  committed change is visible after at most one entry lifetime.
+- With `refresh_mode = "stale"` (the default) an expired entry keeps being
+  replayed while one query per `refresh_lease_secs` lease refreshes it, so the
+  change lands after about one entry lifetime plus one lease.
+- There is no max-stale bound: while userspace keeps failing to refresh — the
+  database is down, say — the expired entry keeps serving the old answer. A
+  `flush_cache` with `clear` purges the kernel map as well as the plugin caches
+  and forces convergence at once; `refresh` re-resolves the named entries in
+  process, which overwrites them. A snapshot zone ignores both, since its own
+  rebuild is what it waits for.
+
+So the fast path costs at most one entry lifetime of staleness on top of what
+the zone already does: a lazy zone's own cache and serve-stale window, or a
+snapshot zone's wait for the next serial bump. `[server] rotate_answers` does
+apply (see [Answer rotation](configuration.md#answer-rotation)).
