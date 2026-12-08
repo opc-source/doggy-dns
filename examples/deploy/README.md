@@ -4,30 +4,18 @@ Bare manifests for running the published images. There is no Helm chart and no
 operator here on purpose: these are the smallest thing that works, and every
 field that a real cluster would need to change is visible in the file.
 
-| File | What it is |
+Two topologies, each with its own README, prerequisites and apply order:
+
+| Path | What it is |
 |------|------------|
-| `container-default.toml` | The config baked into every image at `/app/config/doggy-dns.toml`. |
-| `configmap.yaml` | Three ConfigMaps: the userspace config, the XDP config, and the env vars. |
-| `daemonset.yaml` | The userspace resolver, one pod per node, on port 53 in the node's netns. |
-| `daemonset-xdp.yaml` | The same with the kernel fast path, plus the capabilities and bpffs mount it needs. |
+| `daemonset/` | Node-local proxy: one pod per node on port 53 in the node's network namespace, with an optional XDP fast path. See [its README](daemonset/README.md). |
+| `authoritative/` | Centralized authoritative: a Deployment behind a LoadBalancer serving one SQL-backed zone from a shared read-only PostgreSQL database. See [its README](authoritative/README.md). |
+| `container-default.toml` | The config baked into every image at `/app/config/doggy-dns.toml`; shared by both topologies. |
 
 The image names point at `ghcr.io/opc-source/doggy-dns`; change them if you
 mirror the images into your own registry. See
 [`docs/deployment.md`](../../docs/deployment.md) for how the images are built
 and published, and for running them outside Kubernetes.
-
-## Apply order
-
-```bash
-kubectl create namespace doggy-dns
-kubectl apply -f examples/deploy/configmap.yaml
-kubectl apply -f examples/deploy/daemonset.yaml        # userspace
-# or, on nodes that have bpffs mounted (see the header of daemonset-xdp.yaml):
-kubectl apply -f examples/deploy/daemonset-xdp.yaml
-```
-
-Both DaemonSets can run at once only if they use different ports; a node has one
-port 53. Pick one variant per cluster.
 
 ## Which image
 
@@ -40,55 +28,21 @@ root with `BPF` + `PERFMON` + `NET_ADMIN` + `NET_BIND_SERVICE`, because loading 
 program and setting an interface's XDP fd are privileged, and dropping all
 capabilities takes away root's own right to bind port 53. The two `xdp` variants
 are the only ones that read the `[xdp]` block; with `enabled = false` they
-behave exactly like their userspace counterparts.
+behave exactly like their userspace counterparts. The authoritative example uses
+`:main`: it runs no fast path.
 
 `:main-jemalloc` and `:main-xdp-jemalloc` are drop-in replacements for
 `:main`/`:main-xdp` with jemalloc as the global allocator. The user and
-capabilities are unchanged, so swapping the image tag in a DaemonSet is the
+capabilities are unchanged, so swapping the image tag in a pod spec is the
 whole change; the local A/B is in `docs/benchmarks/allocator-ab.md`.
 
-## Config
+## Baked default config
 
-The image's baked default (`container-default.toml`) is forward-only to
-`8.8.8.8` / `1.1.1.1`, with observability off and the control plane on. It exists
-so a container answers DNS with zero configuration; the repository's
-`config/doggy-dns.toml` is a development sample and cannot even start there,
-because its OTLP block needs `${OPENOBSERVE_PASSWORD}` to be set.
-
-The DaemonSets mount a ConfigMap over that path, so the config in the cluster is
-the one in `configmap.yaml`. Two consequences worth knowing:
-
-- Any `${ENV_VAR}` in the config is expanded by the server at startup, and a
-  missing variable is fatal. `configmap.yaml` keeps the expansion in one place:
-  the `doggy-dns-env` ConfigMap is loaded with `envFrom`, so `DOGGY_NACOS_ADDR`
-  and `DOGGY_UPSTREAM` are defined for both DaemonSets.
-- A `subPath` mount is a bind of the ConfigMap's content at mount time, so
-  editing the ConfigMap does **not** reach a running pod. Refresh with:
-
-  ```bash
-  kubectl -n doggy-dns rollout restart daemonset/doggy-dns
-  ```
-
-## XDP notes
-
-`daemonset-xdp.yaml` mounts the node's `/sys/fs/bpf` and does not create it;
-mounting a filesystem needs `CAP_SYS_ADMIN` in the host's mount namespace, which
-this pod deliberately does not have. The systemd unit in the file's header is the
-prerequisite. Without bpffs the server still starts — the fast path logs a warning
-and the pod serves from userspace.
-
-The cache map is pinned at `<pin_path>_v1`, and a restart reuses that map instead
-of creating an empty one, so answers already in the cache survive the pod being
-replaced. Three rules follow from that:
-
-- `pin_path` must not contain a `.`: bpffs refuses to pin an object whose name
-  has a dot, and the server rejects such a config at startup rather than failing
-  when it attaches.
-- `cache_size` is fixed when the map is first created. Changing it later changes
-  nothing until the pin file is removed; the server warns at startup when the
-  pinned map and the config disagree, and keeps running on the pinned map.
-- The version suffix is the cache layout version. Bumping it is how a release
-  forces a cold start after an incompatible change to the cached entry format.
+`container-default.toml` is forward-only to `8.8.8.8` / `1.1.1.1`, with
+observability off and the control plane on. It exists so a container answers DNS
+with zero configuration; the repository's `config/doggy-dns.toml` is a
+development sample and cannot even start there, because its OTLP block needs
+`${OPENOBSERVE_PASSWORD}` to be set.
 
 ## Verifying an image before you deploy it
 
@@ -144,7 +98,8 @@ trade-off explicit — pin a `:sha-*` tag if you would rather control the rollou
 Publishing needs no manual step: the workflow's `GITHUB_TOKEN` links the
 repository to the package on the first push. What needs one is pulling — a new
 package is **private**. Make it public (package page → Package settings →
-Danger Zone → Change visibility) so nodes pull it anonymously, or keep it
-private and add an `imagePullSecret` to the DaemonSets. A push only fails with
-`denied` when a package of that name exists without this repository linked to
-it; Manage Actions access → Add repository → Write resolves that.
+Danger Zone → Change visibility) so pods pull it anonymously, or keep it
+private and add an `imagePullSecret` to the DaemonSets or the authoritative
+Deployment. A push only fails with `denied` when a package of that name exists
+without this repository linked to it; Manage Actions access → Add repository →
+Write resolves that.

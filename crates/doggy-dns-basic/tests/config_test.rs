@@ -1655,6 +1655,35 @@ fn container_default_config_loads_with_no_environment() {
 }
 
 #[test]
+fn centralized_authoritative_example_config_validates() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/deploy/authoritative/config.toml"
+    );
+    let raw =
+        std::fs::read_to_string(path).expect("read the centralized authoritative example config");
+    // The shipped file references the Deployment's environment; substitute a
+    // literal DSN so this test needs no process environment.
+    let raw = raw.replace(
+        "${DOGGY_DB_URL}",
+        "postgres://doggy_ro:secret@postgres.doggy-dns:5432/doggy",
+    );
+    assert!(
+        !raw.contains("${"),
+        "the example must not leave another placeholder after the DSN is substituted"
+    );
+    let config: DoggyDnsConfig =
+        toml::from_str(&raw).expect("parse the centralized authoritative example");
+    validate_config(&config).expect("the centralized authoritative example must validate");
+    assert_eq!(config.plugins.len(), 1);
+    assert_eq!(config.plugins[0].kind, PluginKind::Sql);
+    assert!(config.plugins[0].enabled);
+    assert_eq!(config.plugins[0].zones, ["example.com."]);
+    assert!(!config.server.rotate_answers);
+    assert_eq!(config.control.endpoints, ["healthz", "readyz"]);
+}
+
+#[test]
 fn plugin_kind_as_str_matches_the_config_spelling() {
     for spelled in ["nacos", "native", "forward", "sql"] {
         let config: doggy_dns_basic::PluginConfig =

@@ -1,0 +1,77 @@
+# One-shot database initialisation for the centralized authoritative example:
+# applies the schema when it is missing, then loads the demo zone.
+# Run it before the Deployment: a zone listed in the config with no `zones`
+# row aborts startup. Apply this file on its own — `kubectl apply -f
+# authoritative/` would create the Deployment in the same pass.
+#
+# Both ConfigMaps are created from files (see README.md), so the schema has a
+# single source of truth in crates/doggy-dns-sql/schema.postgres.sql and the
+# seed stays editable as SQL.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: doggy-dns-db-init
+  namespace: doggy-dns
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+      containers:
+        - name: init
+          image: docker.io/library/postgres:15
+          env:
+            - name: ADMIN_URL
+              valueFrom:
+                secretKeyRef:
+                  name: doggy-dns-db
+                  key: admin-url
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              # Fail here, not in the guard below, when the database is unreachable.
+              psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null
+              # All four tables: a half-applied schema must not look complete.
+              have=$(psql "$ADMIN_URL" -tAc "SELECT
+                to_regclass('public.zones') IS NOT NULL AND
+                to_regclass('public.names') IS NOT NULL AND
+                to_regclass('public.rrsets') IS NOT NULL AND
+                to_regclass('public.records') IS NOT NULL")
+              if [ "$have" != "t" ]; then
+                echo "applying schema"
+                # One transaction: a dropped connection rolls the whole schema
+                # back, so the next attempt can apply it from scratch.
+                psql "$ADMIN_URL" -v ON_ERROR_STOP=1 --single-transaction \
+                  -f /schema/schema.postgres.sql
+              fi
+              echo "loading demo zone"
+              psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -f /seed/demo-zone.sql
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: schema
+              mountPath: /schema
+              readOnly: true
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+      volumes:
+        - name: schema
+          configMap:
+            name: doggy-dns-schema
+        - name: seed
+          configMap:
+            name: doggy-dns-demo-zone

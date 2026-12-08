@@ -1,0 +1,161 @@
+# Centralized authoritative Deployment: fixed-size replicas behind one
+# LoadBalancer, every replica reading the same read-only SQL zone database.
+# Apply db-init.yaml (and wait for it) before this: a listed zone with no
+# `zones` row aborts startup.
+#
+# Prerequisites: a LoadBalancer controller (cloud provider, MetalLB, or k3s
+# servicelb). Without one, switch the Service to NodePort and expose it
+# yourself. See README.md for the apply order and the public-exposure checklist.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: doggy-dns-authoritative
+  namespace: doggy-dns
+  labels:
+    app: doggy-dns
+    app.kubernetes.io/component: authoritative
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: doggy-dns
+      app.kubernetes.io/component: authoritative
+  template:
+    metadata:
+      labels:
+        app: doggy-dns
+        app.kubernetes.io/component: authoritative
+    spec:
+      # Spread replicas across nodes on a best-effort basis: losing one node
+      # should not take the zone off the air.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: doggy-dns
+                    app.kubernetes.io/component: authoritative
+      containers:
+        - name: doggy-dns
+          image: ghcr.io/opc-source/doggy-dns:main
+          # Pin a :sha-<7> tag if you would rather choose the update moment.
+          imagePullPolicy: Always
+          # No args: the binary reads /app/config/doggy-dns.toml, which the
+          # ConfigMap mounts over the image's baked default.
+          env:
+            - name: DOGGY_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: doggy-dns-db
+                  key: ro-url
+          ports:
+            - name: dns-udp
+              containerPort: 53
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 53
+              protocol: TCP
+            # The control plane is pod-local: no Service selects this port.
+            - name: control
+              containerPort: 19090
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: control
+            periodSeconds: 2
+            failureThreshold: 30
+          # `/readyz` is a report and always answers 200 (AGENTS.md), so these
+          # probes gate the process, not the zone data: a replica whose source
+          # is down stays Ready and answers SERVFAIL. Alarm on query results,
+          # not on `kubectl get pods`.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: control
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: control
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            # The image runs as uid 65532; port 53 comes from NET_BIND_SERVICE
+            # rather than from root.
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /app/config/doggy-dns.toml
+              subPath: doggy-dns.toml
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: doggy-dns-authoritative-config
+      terminationGracePeriodSeconds: 10
+---
+# Both transports are published: a client that gets a truncated UDP answer
+# retries over TCP, and a zone that only listens on UDP breaks large answers.
+apiVersion: v1
+kind: Service
+metadata:
+  name: doggy-dns-authoritative
+  namespace: doggy-dns
+  labels:
+    app: doggy-dns
+    app.kubernetes.io/component: authoritative
+spec:
+  type: LoadBalancer
+  # Local keeps the client's source address intact, so source-address rules in
+  # [acl] see the querier rather than the node that forwarded the packet. The
+  # trade-off: traffic only reaches replicas on the node the LB picked, so keep
+  # replicas spread across every node that receives public traffic.
+  externalTrafficPolicy: Local
+  selector:
+    app: doggy-dns
+    app.kubernetes.io/component: authoritative
+  ports:
+    - name: dns
+      port: 53
+      targetPort: dns-udp
+      protocol: UDP
+    - name: dns-tcp
+      port: 53
+      targetPort: dns-tcp
+      protocol: TCP
+---
+# The anti-affinity above is soft, so all three replicas may land on one node.
+# On a cluster with only one such node a drain then blocks forever (the budget
+# allows one eviction, the scheduler has nowhere to put it): scale down or
+# delete the PDB before draining, or use a required anti-affinity/topology
+# spread when you know you have three nodes.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: doggy-dns-authoritative
+  namespace: doggy-dns
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: doggy-dns
+      app.kubernetes.io/component: authoritative

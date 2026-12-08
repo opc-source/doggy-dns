@@ -268,7 +268,7 @@ docker run -d --cap-drop ALL --cap-add NET_BIND_SERVICE -p 53:53/udp -p 53:53/tc
 ```
 
 The XDP variant needs `--privileged`-adjacent access that is easier to express as
-the capabilities in `examples/deploy/daemonset-xdp.yaml`, the host's bpffs
+the capabilities in `examples/deploy/daemonset/daemonset-xdp.yaml`, the host's bpffs
 mounted in, and the host's network namespace. It runs as root, but still passes
 `NET_BIND_SERVICE`: `--cap-drop ALL` strips root's implicit right to bind a
 privileged port, so port 53 needs that capability back.
@@ -284,12 +284,17 @@ docker run -d --network host --user 0:0 \
 
 ## Kubernetes
 
-`examples/deploy/` holds the bare manifests — three ConfigMaps (the userspace
-config, the XDP config, and the shared env vars), and one DaemonSet per variant —
-with the apply order, the bpffs prerequisite and the config-refresh caveat
-documented in [`examples/deploy/README.md`](../examples/deploy/README.md).
+`examples/deploy/` holds two topologies, each in its own directory with the
+apply order, the prerequisites and the caveats that shape needs. The node-local
+set in `examples/deploy/daemonset/` is three ConfigMaps (the userspace config,
+the XDP config, and the shared env vars) and one DaemonSet per variant; its
+README covers the apply order, the bpffs prerequisite and the config-refresh
+caveat. The centralized authoritative set is `examples/deploy/authoritative/`,
+described below. The image and registry notes in
+[`examples/deploy/README.md`](../examples/deploy/README.md) apply to both.
 
-They are DaemonSets because doggy-dns answers in the **node's** network namespace
+The DaemonSet manifests are node-local because doggy-dns answers in the
+**node's** network namespace
 (`hostNetwork: true`): a per-cluster service ClusterIP would put a resolver in
 front of the kubelet's own DNS, and a node that cannot resolve anything cannot
 pull the image that fixes it. `priorityClassName: system-cluster-critical` plus
@@ -300,6 +305,25 @@ Nothing here wires the cluster to use it. Point kubelet, node-local DNS or
 CoreDNS's upstream at the DaemonSet's address as your cluster's DNS setup
 requires; the manifests only run the server.
 
+### Centralized authoritative deployment
+
+The DaemonSet above is the node-local proxy shape. For a zone you serve to the
+outside world, [`examples/deploy/authoritative/`](../examples/deploy/authoritative/README.md)
+holds the other topology: a fixed-size `Deployment` (3 replicas) behind one
+`LoadBalancer` Service on UDP + TCP 53, serving a single SQL-backed zone read
+from a shared PostgreSQL database. There is no `hostNetwork` and no XDP: every
+replica is an ordinary pod, and the database is the sync plane — a change is
+visible once the zone's serial moves forward and each replica's metadata poll
+picks it up. `externalTrafficPolicy: Local` keeps the client source address for
+`[acl]`.
+
+Its `README.md` carries the apply order (Secret, read-only role, ConfigMaps,
+init Job, Deployment), verification queries, and the public-exposure checklist:
+no `native`/`forward`, unsigned zones only, no RRL or cookies, edge rate
+limiting, control plane not published, `SELECT`-only database role over a
+cleartext connection, and a serial bump on every write. The shipped
+`demo-zone.sql` makes the example answer `www.example.com` end to end.
+
 ## Upgrading and rolling back
 
 Because `:main` is overwritten by the next merge, the upgrade is a rollout:
@@ -307,6 +331,10 @@ Because `:main` is overwritten by the next merge, the upgrade is a rollout:
 ```bash
 kubectl -n doggy-dns rollout restart daemonset/doggy-dns       # picks up current :main
 kubectl -n doggy-dns rollout undo daemonset/doggy-dns          # back to the previous pod spec
+
+# The centralized authoritative shape is a Deployment:
+kubectl -n doggy-dns rollout restart deployment/doggy-dns-authoritative
+kubectl -n doggy-dns rollout undo deployment/doggy-dns-authoritative
 ```
 
 `rollout undo` returns to the previous *spec*, and with a rolling tag the previous
@@ -329,7 +357,8 @@ start a cold start on a fresh path rather than mixing formats.
   classic token that has `read:packages`:
   `kubectl -n doggy-dns create secret docker-registry ghcr --docker-server=ghcr.io
   --docker-username=<github-user> --docker-password=<token>`, then add
-  `imagePullSecrets: [{name: ghcr}]` to both DaemonSets.
+  `imagePullSecrets: [{name: ghcr}]` to the DaemonSets (and to the centralized
+  authoritative Deployment's pod spec).
 - **Pod starts and answers, but the `[xdp]` block did nothing** — the fast path is
   compiled out (`:main` instead of `:main-xdp`), or the container is not root, or
   bpffs is not mounted at the pin path. The server logs a warning at startup and
