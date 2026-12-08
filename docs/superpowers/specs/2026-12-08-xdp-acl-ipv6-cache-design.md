@@ -60,7 +60,8 @@
   ACL 返回 `REFUSED`/`FORMERR`。
 - 内核过滤在重建窗口或同步失败后处于关闭状态，此时 `bypass_cache=1` 使放行的 IPv4
   查询进入用户态而不是缓存，保证用户态策略仍是事实源。
-- 被允许的 IPv4 查询尾调用缓存阶段；被允许的 IPv6 查询交给用户态（缓存回放延期，见 §17）。
+- 被允许的 IPv4 查询尾调用缓存阶段；被允许的 IPv6 查询交给用户态（缓存回放延期，见 §17；
+  后续修订已取代：IPv6 现在同样尾调用缓存阶段）。
 - 尾调用失败（目标缺失）时返回 `XDP_PASS`，绝不丢包。
 - 用户态 handler 顶部的 ACL 检查保留：它是 TCP/DoT/DoH 的唯一防线，也是 UDP 的
   兜底。被内核拒绝的包不会到达用户态，也不计入用户态计数。
@@ -70,7 +71,8 @@
 - `AGENTS.md` 中“ACL 在 opcode/EDNS 检查之前、XDP 缓存命中绕过 ACL”改为：
   UDP 在 XDP 内先过 ACL；内核只对普通查询构造 `REFUSED`，其余拒绝仍由用户态发出。
 - XDP 命中现在遵守 ACL，不再是绕过路径。
-- XDP 缓存回放仍只覆盖 IPv4；IPv6 UDP 在内核过 ACL，但回放延期（见 §17）。
+- XDP 缓存回放仍只覆盖 IPv4；IPv6 UDP 在内核过 ACL，但回放延期（见 §17；
+  后续修订已取代：IPv6 回放已实现）。
 - 用户态 `acl.denied` / `acl.dropped` 收窄为“用户态路径的拒绝数”；内核拒绝数进入
   `dns.xdp.queries{result="acl_refused"|"acl_dropped"}`。
 
@@ -440,3 +442,9 @@ attach 通过 `sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test ... -- -
   `CACHE_FORMAT_VERSION` 保持 1。
 - 实测程序规模：`dns_xdp` 47,264 B / 5,908 条指令；`dns_xdp_acl` 21,632 B /
   2,704 条指令（容器内核 7.2.7）。
+- 后续修订（2026-12-08）：IPv6 缓存回放已实现。`dns_xdp_v6` 作为独立缓存
+  程序（与 IPv4 共用条目与 key），重写头后尾调用 `dns_xdp_v6_finish` 计算
+  必需的 UDP 校验和；校验和按 16 字节块读取最终包体，分块边界用不透明比较
+  保留 verifier 所需的分支。`CacheValue` 与 `CACHE_FORMAT_VERSION` 不变。
+  当前规模：`dns_xdp_v6` 43,480 B / 5,435 条指令，`dns_xdp_v6_finish`
+  26,096 B / 3,262 条指令（含 review 修复与 `cache/v4`、`cache/v6` 拆分后的版本）。

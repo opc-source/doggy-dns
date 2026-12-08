@@ -140,6 +140,17 @@ real program on loopback and assert the bytes the client receives:
   kernel hash agree, and the map uses the configured capacity.
 - `xdp_kernel_logs_reach_userspace` — a poisoned entry's warning is forwarded
   through the ring buffer and drain task.
+- `xdp_cache_hit_ipv6_positive` / `_negative` / `_long_reply` — the IPv6 stage
+  replays the same cached bytes behind the mandatory UDP checksum; the negative
+  case keeps AA/RA and the SOA, and the long case exercises every 16-byte copy
+  and checksum chunk.
+- `xdp_cache_hit_ipv6_checksum` — a tapped raw frame is re-summed over the
+  pseudo-header, UDP header and payload, so a bad checksum cannot pass.
+- `xdp_cache_hit_ipv4_then_ipv6_shares_entry` — one entry serves both stages.
+- `cache_gates_bypass_ipv6` — EDNS, non-QUERY opcode and non-IN class bypass
+  the IPv6 cache; the class case inserts a CH entry that a missing gate would
+  let hit.
+- `xdp_stale_ipv6_entry_*` — stale replay and the one-leader election on IPv6.
 
 ## Reproduce
 
@@ -147,8 +158,8 @@ real program on loopback and assert the bytes the client receives:
 # eBPF object (nightly, bpf-linker)
 cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
 
-# instruction count: one slot per 8 bytes of the xdp section
-readelf -SW target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf | grep ' xdp '
+# per-program instruction count (one slot per 8 bytes of each symbol)
+readelf -sW target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf | grep 'dns_xdp'
 
 # component benchmarks
 cargo bench -p doggy-dns-xdp --bench xdp_component_bench
@@ -164,13 +175,35 @@ Measured on 2026-12-08 with the pinned toolchain in `localhost/xdp-gcc:snap`
 
 | Program | Symbol size | Instructions |
 |---------|-------------|--------------|
-| `dns_xdp_acl` (attached) | 21,632 B | 2,704 |
-| `dns_xdp` (IPv4 cache, tail-call target) | 47,264 B | 5,908 |
+| `dns_xdp_acl` (attached) | 21,392 B | 2,674 |
+| `dns_xdp` (IPv4 cache, tail-call target) | 40,304 B | 5,038 |
+| `dns_xdp_v6` (IPv6 cache, tail-call target) | 43,480 B | 5,435 |
+| `dns_xdp_v6_finish` (IPv6 checksum stage) | 26,096 B | 3,262 |
 
-The two entry points share one `xdp` section (aya-obj creates one program per
+The four entry points share one `xdp` section (aya-obj creates one program per
 text symbol); `readelf -sW` gives the per-program sizes. Splitting them is what
 keeps each under the verifier's 1,000,000-instruction processed budget: one
-program carrying both families exceeded it. The ACL stage adds two LPM lookups
+program carrying both families exceeded it, and so did the IPv6 replay and
+payload-checksum loops sharing one program (their combined state exploration
+hit the budget, even though the final programs are small). The byte counts
+include inline expansion; the budget is the processed-instruction count, and
+these programs are far below it. The ACL stage adds two LPM lookups
 per packet (deny, then allow) and, only for a refused plain query, a header
-rewrite plus one checksum update. IPv6 cache replay is deferred; the ACL stage
-still parses and filters IPv6.
+rewrite plus one checksum update.
+
+## Dual-stack e2e load
+
+Release binary, `listen_addr = "::"`, a local mock upstream, and the pinned
+container kernel above; dnsperf, 10 s per run, 4 clients, three warm names:
+
+| Serving path | IPv4 | IPv6 |
+|--------------|------|------|
+| XDP cache | 605,986 QPS | 480,188 QPS |
+| userspace, `[xdp]` off | 270,697 QPS | 263,702 QPS |
+
+Every XDP run completed 100 % with 0 lost, and the `hit` delta equalled the
+completed count exactly (6,059,901 IPv4 / 4,801,913 IPv6). The userspace arm
+answers from the forward resolver's own warm cache, so this compares the two
+serving caches, not resolution. The IPv6 arm is lower because it adds the
+checksum finish tail call. Numbers are for this 2-CPU container; a real NIC
+with more queues scales differently.

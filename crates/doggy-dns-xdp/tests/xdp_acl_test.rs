@@ -169,6 +169,25 @@ mod linux_tests {
         assert_eq!(&buf[..len], query_bytes.as_slice());
         drop(listener);
 
+        // The same window must route IPv6 to userspace too: with the kernel
+        // filter down, a cache hit would skip the userspace policy.
+        let v6_listener = UdpSocket::bind(("::1", port)).expect("bind IPv6 dns port");
+        v6_listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let v6_query = query("bypass.example.", 0x5563);
+        let v6_passed = send_from("[::1]:0", &format!("[::1]:{port}"), &v6_query);
+        assert!(
+            v6_passed.is_none(),
+            "IPv6 bypass must not replay the cache; userspace decides"
+        );
+        let mut v6_buf = [0u8; 2048];
+        let (v6_len, _) = v6_listener
+            .recv_from(&mut v6_buf)
+            .expect("bypassed IPv6 query must reach userspace, not be dropped");
+        assert_eq!(&v6_buf[..v6_len], v6_query.as_slice());
+        drop(v6_listener);
+
         // A normal apply restores the steady state.
         acl_maps
             .apply(&open.compile().expect("policy compiles"))
@@ -248,6 +267,33 @@ mod linux_tests {
             &query("drop.example.", 0x5556),
         );
         assert!(reply.is_none(), "drop must not answer");
+        let snapshot = wait_for_stats(&stats, |s| s.acl_dropped >= 1);
+        assert!(snapshot.acl_dropped >= 1);
+
+        drop(manager);
+        cleanup(&pin);
+    }
+
+    #[test]
+    #[ignore]
+    fn acl_drop_sends_nothing_ipv6() {
+        let port: u16 = 5710;
+        let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-drop6-{port}");
+        cleanup(&pin);
+        let lock = LO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let acl = policy(AclDefault::Deny, &[], &[], AclAction::Drop);
+        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let stats = manager.take_stats();
+
+        let reply = send_from(
+            "[::1]:0",
+            &format!("[::1]:{port}"),
+            &query("drop6.example.", 0x5561),
+        );
+        assert!(reply.is_none(), "drop must not answer IPv6");
         let snapshot = wait_for_stats(&stats, |s| s.acl_dropped >= 1);
         assert!(snapshot.acl_dropped >= 1);
 
@@ -405,6 +451,99 @@ mod linux_tests {
 
     #[test]
     #[ignore]
+    fn acl_allowed_ipv6_hits_the_v6_cache() {
+        let port: u16 = 5708;
+        let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-v6-hit-{port}");
+        cleanup(&pin);
+        let lock = LO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let acl = policy(AclDefault::Allow, &[], &[], AclAction::Refuse);
+        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let stats = manager.take_stats();
+        let mut cache = manager.take_cache();
+        insert_cached(&mut cache, "v6allow.example.");
+
+        let reply = send_from(
+            "[::1]:0",
+            &format!("[::1]:{port}"),
+            &query("v6allow.example.", 0x555E),
+        )
+        .expect("an allowed IPv6 query should hit the v6 cache");
+        let mut expected = cached_reply("v6allow.example.");
+        expected[..2].copy_from_slice(&0x555Eu16.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "the allowed IPv6 hit must replay the cached reply"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
+        assert_eq!(snapshot.hit, 1, "IPv6 ACL hit counter: {snapshot:?}");
+
+        drop(cache);
+        drop(manager);
+        cleanup(&pin);
+    }
+
+    #[test]
+    #[ignore]
+    fn acl_allow_hits_and_deny_wins_for_ipv6() {
+        let port: u16 = 5709;
+        let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-v6-cidr-{port}");
+        cleanup(&pin);
+        let lock = LO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Allow everything, then deny the only source address we can use:
+        // deny must win, exactly as it does on the IPv4 tries.
+        let deny = policy(
+            AclDefault::Allow,
+            &["::/0"],
+            &["::1/128"],
+            AclAction::Refuse,
+        );
+        let mut manager = attach(&config_for(&pin), port, &deny, &lock);
+        let mut cache = manager.take_cache();
+        insert_cached(&mut cache, "v6cidr.example.");
+
+        let refused = send_from(
+            "[::1]:0",
+            &format!("[::1]:{port}"),
+            &query("v6cidr.example.", 0x555F),
+        )
+        .expect("deny must win over allow for IPv6");
+        assert_refused(&refused);
+
+        // Dropping the deny rule leaves the allow rule, so the same cached
+        // name now hits in kernel.
+        let mut acl_maps = manager.take_acl();
+        let allow = policy(AclDefault::Allow, &["::/0"], &[], AclAction::Refuse);
+        acl_maps
+            .apply(&allow.compile().expect("allow policy compiles"))
+            .expect("apply the allow-only policy");
+        let hit = send_from(
+            "[::1]:0",
+            &format!("[::1]:{port}"),
+            &query("v6cidr.example.", 0x5560),
+        )
+        .expect("the allowed IPv6 client should hit the cache");
+        assert_eq!(
+            Message::from_vec(&hit)
+                .expect("parse hit")
+                .metadata
+                .response_code,
+            ResponseCode::NoError
+        );
+
+        drop(acl_maps);
+        drop(cache);
+        drop(manager);
+        cleanup(&pin);
+    }
+
+    #[test]
+    #[ignore]
     fn acl_refuses_ipv6() {
         let port: u16 = 5706;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-v6-{port}");
@@ -414,7 +553,11 @@ mod linux_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
-        let _manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut cache = manager.take_cache();
+        // The ACL runs before the cache: a v6 entry must not answer a denied
+        // client.
+        insert_cached(&mut cache, "v6acl.example.");
 
         let reply = send_from(
             "[::1]:0",
@@ -424,6 +567,8 @@ mod linux_tests {
         .expect("IPv6 refusal should be answered in kernel");
         assert_refused(&reply);
 
+        drop(cache);
+        drop(manager);
         cleanup(&pin);
     }
 }

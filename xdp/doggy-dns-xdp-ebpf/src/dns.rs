@@ -1,7 +1,8 @@
 //! DNS question parsing and cached-reply writing.
 //!
-//! Split out of the XDP entry point so the cache stage and the ACL stage can
-//! share the parser and replay code without sharing a verifier budget.
+//! The cache stages share the parser and replay code; the ACL stage shares the
+//! header length and flag constants. They stay here so no stage carries another
+//! stage's verifier budget.
 
 use crate::protocol::{COPY_CHUNK, copy_chunk, read_u16_be, write_u16_be};
 use aya_ebpf::programs::XdpContext;
@@ -13,6 +14,9 @@ use doggy_dns_xdp_abi::{
 // A QNAME is at most 255 bytes on the wire, including the root label.
 pub(crate) const MAX_QNAME_LEN: usize = 255;
 pub(crate) const DNS_HDR_LEN: usize = 12;
+// The only class this server owns data for; other classes are passed to
+// userspace, which answers REFUSED.
+pub(crate) const DNS_CLASS_IN: u16 = 1;
 // The shortest possible cached reply: header, a one-byte QNAME (the root) and
 // QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
 // resize; the tail copy guards its whole-chunk writes on its own.
@@ -38,6 +42,10 @@ fn zero_index(word: u64) -> usize {
     8
 }
 
+/// Inlined into each cache program: as a subprogram the compiler passes
+/// `data_end` across the call and then truncates it, which the verifier
+/// rejects as `pkt_end` arithmetic.
+#[inline(always)]
 pub(crate) fn parse_dns_question(
     ctx: &XdpContext,
     dns_offset: usize,
@@ -124,14 +132,9 @@ pub(crate) fn parse_dns_question(
     if q_ptr + 4 > end {
         return None;
     }
-    let qtype = unsafe {
-        let p = q_ptr as *const u8;
-        (u16::from(*p) << 8) | u16::from(*p.add(1))
-    };
-    let qclass = unsafe {
-        let p = q_ptr as *const u8;
-        (u16::from(*p.add(2)) << 8) | u16::from(*p.add(3))
-    };
+    let q_ptr = q_ptr as *const u8;
+    let qtype = read_u16_be(q_ptr, 0);
+    let qclass = read_u16_be(q_ptr, 2);
 
     // Length of the question section itself (QNAME + QTYPE + QCLASS), which
     // starts right after the DNS header. `name_len` counts the QNAME's wire

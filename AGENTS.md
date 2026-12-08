@@ -19,7 +19,7 @@ command reference; the subset here covers most tasks.
   (non-`QUERY` opcodes included, matching the userspace ACL-first order);
   EDNS/TSIG and malformed UDP are passed to userspace, where the same policy
   refuses them. While the kernel filter is being rebuilt (or after a failed
-  sync) `bypass_cache` routes allowed IPv4 to userspace, never to the cache.
+  sync) `bypass_cache` routes allowed traffic to userspace, never to the cache.
   Runtime `set_acl`/reset is not persisted; a failed kernel sync is logged and
   the kernel keeps its previous header (or stays disabled) until a later sync
   succeeds, while userspace keeps enforcing for traffic that reaches it.
@@ -33,14 +33,23 @@ command reference; the subset here covers most tasks.
 - Requests that never reach a handler (middleware short-circuit, `NOTIMP`,
   `BADVERS`, `FORMERR`, the empty-chain `REFUSED`) set `RA=1` only when the chain
   contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
-- XDP is two programs: `dns_xdp_acl` (attached) parses IPv4/IPv6 UDP, applies
-  the ACL LPM tries (deny first), and tail-calls `dns_xdp` (the IPv4 cache) for
-  allowed traffic; a failed tail call passes the packet. IPv6 UDP is filtered in
-  kernel but not cached yet: an allowed IPv6 query goes to userspace. `set_acl`
+- XDP is four programs (one attached, three tail-call targets):
+  `dns_xdp_acl` (attached) parses IPv4/IPv6 UDP, applies the ACL LPM tries
+  (deny first), and tail-calls `dns_xdp` (IPv4 cache) or `dns_xdp_v6` (IPv6
+  cache) for allowed traffic; a failed tail call passes the packet.
+  `dns_xdp_v6` replays the same cached bytes and tail-calls
+  `dns_xdp_v6_finish`, which computes the mandatory IPv6 UDP checksum and
+  transmits (a failed finish tail call drops the rewritten frame). `set_acl`
   and `reset` rebuild the maps (disable, rebuild, enable) inside the ACL writer
-  lock.
-- XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`). A
-  hit replays the stored reply, including a negative reply's AA/RA and SOA. The
+  lock. Once the disable header has taken effect, and after a later failed
+  write, `bypass_cache` sends both families to userspace instead of the cache;
+  if the disable write itself fails, the kernel keeps its previous header and
+  policy until a later sync succeeds. With no `[acl]` configured, the steady
+  state still serves both families from the cache.
+- XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`); IPv6
+  also requires a bare UDP next header (extension headers and fragments go to
+  userspace). A hit replays the stored reply, including a negative reply's
+  AA/RA and SOA. The
   live query's ID, question, RD and CD are kept. A NoError positive reply
   (answer or referral) is capped by `xdp.positive_ttl` when it exposes a TTL;
   otherwise it falls back to `xdp.negative_ttl`. NXDOMAIN and NODATA are cached

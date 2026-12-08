@@ -404,7 +404,9 @@ configuration file and does not survive a restart.
   leaves the current policy untouched. An IPv4-mapped IPv6 literal
   (`::ffff:10.0.0.0/104`) is rejected as an invalid CIDR: query sources are
   normalized to IPv4, so such a rule could never match.
-- XDP cache hits bypass the ACL by design.
+- With `[xdp]` enabled, the ACL also runs in the kernel before the cache: a
+  denied client is refused or dropped before a cached reply can be replayed.
+  `set_acl` rebuilds the kernel maps in the same call.
 
 Unknown fields are rejected, at the top level (`polciy`) and inside `policy`
 (`denny`), so a misspelling is an error rather than a call that quietly applies

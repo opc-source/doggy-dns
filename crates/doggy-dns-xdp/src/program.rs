@@ -22,7 +22,7 @@ use crate::stats::XdpStatsReader;
 use crate::types::{REFRESH_MODE_OFF, REFRESH_MODE_STALE, XdpRuntimeConfig};
 use doggy_dns_basic::acl::AclConfig;
 use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
-use doggy_dns_xdp_abi::PROG_INDEX_CACHE;
+use doggy_dns_xdp_abi::{PROG_INDEX_CACHE, PROG_INDEX_CACHE_V6, PROG_INDEX_CACHE_V6_FINISH};
 
 /// Manages the XDP eBPF program lifecycle: loading, map setup, and attach.
 ///
@@ -184,8 +184,8 @@ impl XdpManager {
         )
         .context("PROGS has an unexpected value type")?;
 
-        // The cache program is the tail-call target; load it first so PROGS can
-        // point at it before the ACL stage is attached.
+        // The cache and checksum programs are the tail-call targets; load them
+        // first so PROGS can point at them before the ACL stage is attached.
         let cache_program = load_program(&mut ebpf, "dns_xdp")?;
         cache_program
             .load()
@@ -196,7 +196,17 @@ impl XdpManager {
                 .context("dns_xdp has no program file descriptor")?;
             progs
                 .set(PROG_INDEX_CACHE, fd, 0)
-                .context("failed to fill PROGS with the cache program")?;
+                .context("failed to fill PROGS with the IPv4 cache program")?;
+        }
+
+        // IPv6 caching is an addition: a kernel or verifier that rejects it
+        // must not also take the IPv4 fast path down. Leaving both slots empty
+        // makes the ACL stage's failed tail call pass IPv6 to userspace.
+        if let Err(error) = load_v6_programs(&mut ebpf, &mut progs) {
+            tracing::warn!(
+                error = ?error,
+                "IPv6 XDP cache unavailable, serving IPv6 through userspace"
+            );
         }
 
         // Load the ACL stage; attach only in auto mode (manual mode leaves it
@@ -259,6 +269,42 @@ impl XdpManager {
     pub fn take_log(&mut self) -> Option<XdpKernelLogger> {
         self.logger.take()
     }
+}
+
+/// Load the IPv6 cache and checksum programs and point PROGS at them.
+///
+/// The checksum slot is filled first: if the cache slot cannot be set after
+/// that, the ACL stage's tail call finds no cache program and passes IPv6 to
+/// userspace. The reverse order would leave a cache program whose own tail
+/// call lands on an empty checksum slot and drops the reply.
+fn load_v6_programs(ebpf: &mut aya::Ebpf, progs: &mut ProgramArray<MapData>) -> Result<()> {
+    load_program(ebpf, "dns_xdp_v6")?
+        .load()
+        .context("failed to load dns_xdp_v6 cache program")?;
+    load_program(ebpf, "dns_xdp_v6_finish")?
+        .load()
+        .context("failed to load dns_xdp_v6_finish checksum program")?;
+
+    // Both fds are taken only after both loads succeed: `ProgramArray::set`
+    // needs a `&ProgramFd`, so the references come from immutable lookups.
+    let cache_fd = ebpf
+        .program("dns_xdp_v6")
+        .context("dns_xdp_v6 program missing after load")?
+        .fd()
+        .context("dns_xdp_v6 has no program file descriptor")?;
+    let finish_fd = ebpf
+        .program("dns_xdp_v6_finish")
+        .context("dns_xdp_v6_finish program missing after load")?
+        .fd()
+        .context("dns_xdp_v6_finish has no program file descriptor")?;
+
+    progs
+        .set(PROG_INDEX_CACHE_V6_FINISH, finish_fd, 0)
+        .context("failed to fill PROGS with the IPv6 checksum program")?;
+    progs
+        .set(PROG_INDEX_CACHE_V6, cache_fd, 0)
+        .context("failed to fill PROGS with the IPv6 cache program")?;
+    Ok(())
 }
 
 /// Fetch the named program from a loaded ELF object, verifying it is an XDP
