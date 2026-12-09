@@ -10,7 +10,9 @@ pub mod zone_handler;
 
 pub use authority::{AuthorityHandler, ZoneAuthority};
 pub use cache_purge::CachePurge;
-pub use plugin::{Middleware, MiddlewareAction, RequestOutcome};
+pub use plugin::{
+    Middleware, MiddlewareAction, RequestOutcome, RrlAction, RrlCategory, RrlLimited,
+};
 pub use response::AuthorityResponse;
 
 pub const APP_NAME: &str = "doggy-dns";

@@ -152,6 +152,23 @@ allow = ["10.0.0.0/8"]
 deny = []
 action = "refuse"         # refuse | drop
 
+# Optional: Response Rate Limiting for authoritative UDP answers. Off by
+# default; semantics and limits: "Response Rate Limiting (RRL)" below.
+[rrl]
+enabled = false
+positive_per_second = 5   # per client prefix; 0 = unlimited
+nodata_per_second = 5
+nxdomain_per_second = 5
+referral_per_second = 5
+window_secs = 15          # burst capacity is rate * window_secs
+slip = 2                  # 0 = drop every over-limit response; N = send
+                          # every Nth over-limit response as TC=1, drop the rest
+ipv4_prefix_len = 24
+ipv6_prefix_len = 56
+log_only = false          # count over-limit responses without suppressing them
+exempt_clients = []       # CIDRs never limited
+max_table_size = 200000   # hard cap on (prefix, category) buckets
+
 # Optional: XDP kernel fast path (Linux, requires `--features xdp` build).
 # Usage, semantics and limits: docs/xdp.md
 [xdp]
@@ -313,6 +330,41 @@ caller in `refreshed`, so a listener that refuses every client still reports wha
 its own refresh resolved. No other user-space path skips it: every client request,
 on every transport, is checked before the opcode and EDNS gates (an XDP cache hit
 is still replayed above the whole user-space pipeline).
+
+## Response Rate Limiting (RRL)
+
+`[rrl]` bounds the amplification an authoritative answer can produce when a
+spoofed source address points a flood at a victim. It is opt-in and enforced in
+userspace. It charges the authoritative UDP response shapes an attacker can
+use — positive, NODATA, `NXDOMAIN` and referral — by the masked client prefix
+and category, so every client in one `/24` (or `/56`) shares a bucket.
+
+Each bucket holds `rate * window_secs` responses and refills at `rate` per
+second. `0` per second means unlimited for that category. Over the limit, `slip = 0`
+drops every response; `slip = N` sends a truncated (`TC=1`) response with the
+original RCODE and AA/RA flags, empty sections and the request's echoed OPT
+for every Nth over-limit response, and drops the rest. A legitimate client
+retries over TCP; a spoofed victim gets nothing. The slip counter restarts
+when a response is served. `log_only = true` records every over-limit verdict
+(and exports `dns.rrl.limited`) without suppressing anything, so rates can be
+tuned against real traffic first.
+
+`exempt_clients` is a CIDR list (same syntax and IPv4-mapped rule as `[acl]`);
+a client inside one is never charged. `max_table_size` caps the number of
+`(prefix, category)` buckets: at the cap one arbitrary bucket is evicted, so a
+flood of new spoofed prefixes cannot grow memory without bound. Prefixes,
+`window_secs`, `max_table_size` and every exempt CIDR are validated at startup
+even when `enabled = false`, and unknown keys are a parse error.
+
+Not covered: TCP, DoT and DoH; recursive (`native`/`forward`) and overlay
+answers; early errors (`FORMERR`, `NOTIMP`, `BADVERS`, ACL `REFUSED`/drops);
+the in-process `flush_cache` refresh; and an XDP cache hit, which the kernel
+answers before userspace sees the query. A referral is charged by response
+shape, so a delegation served by an overlay zone (`authoritative = false`) is
+still charged; only an overlay's positive answer is exempt. A limited response
+is never written to the XDP cache, so it cannot be replayed later. When both RRL
+and XDP are enabled, startup logs a warning that kernel-served hits bypass the
+limiter.
 
 ## SQL zones
 
@@ -489,7 +541,9 @@ enums, so an unknown value fails at parse time rather than here;
 and contains only `mcp`, `healthz` and `readyz` (no duplicates) when the
 control plane is enabled; every `[acl]`
 `allow`/`deny` entry parses as an address or CIDR, compiled even when
-`enabled = false`.
+`enabled = false`; every `[rrl]` prefix length is in range, `window_secs` and
+`max_table_size` are above zero, and each `exempt_clients` entry parses as an
+address or CIDR, also compiled even when `enabled = false`.
 
 ## Control plane
 

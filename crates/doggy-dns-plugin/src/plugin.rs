@@ -12,6 +12,66 @@ pub enum MiddlewareAction {
     ShortCircuit,
 }
 
+/// The response shape a Response Rate Limiting bucket charges.
+///
+/// The categories are the amplification-relevant classes of an authoritative
+/// answer. A recursive answer, an overlay answer and an early error are not
+/// charged at all, so no variant exists for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RrlCategory {
+    /// `NOERROR` with at least one answer record.
+    Positive,
+    /// `NOERROR` with no answer records (a NODATA verdict).
+    Nodata,
+    /// `NXDOMAIN`.
+    NxDomain,
+    /// A delegation referral (`AA=0`, `RA=0`, NS in the authority section).
+    Referral,
+}
+
+impl RrlCategory {
+    /// The lowercase spelling metrics and logs carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Nodata => "nodata",
+            Self::NxDomain => "nxdomain",
+            Self::Referral => "referral",
+        }
+    }
+}
+
+/// What the limiter does with one over-limit response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrlAction {
+    /// Send nothing.
+    Drop,
+    /// Send a truncated (`TC=1`) response with empty sections.
+    Truncate,
+}
+
+impl RrlAction {
+    /// The lowercase spelling metrics and logs carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drop => "drop",
+            Self::Truncate => "truncate",
+        }
+    }
+}
+
+/// One over-limit verdict from the limiter.
+///
+/// `action` is the action that would be taken; `log_only` says whether it was
+/// actually applied. Metrics count every verdict, so a `log_only` deployment
+/// still shows the traffic it would have suppressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RrlLimited {
+    pub category: RrlCategory,
+    pub action: RrlAction,
+    pub log_only: bool,
+}
+
 /// Final outcome of a request, available to `after_request`.
 ///
 /// This carries the response code, the authority that produced the answer and
@@ -39,6 +99,10 @@ pub struct RequestOutcome {
     /// NODATA). A NODATA is structurally a `NoError` with no answers, so the
     /// XDP cache needs this bit to flag the entry as negative.
     pub negative: bool,
+    /// Set when the response was over a Response Rate Limiting bucket. `None`
+    /// when RRL did not charge it (disabled, exempt, TCP, recursive, early
+    /// error, or under the limit).
+    pub rrl: Option<RrlLimited>,
 }
 
 impl RequestOutcome {
@@ -51,6 +115,7 @@ impl RequestOutcome {
             response_bytes: None,
             min_answer_ttl: None,
             negative: false,
+            rrl: None,
         }
     }
 
@@ -63,6 +128,7 @@ impl RequestOutcome {
             response_bytes: None,
             min_answer_ttl: None,
             negative: false,
+            rrl: None,
         }
     }
 
@@ -80,6 +146,7 @@ impl RequestOutcome {
             response_bytes,
             min_answer_ttl,
             negative: false,
+            rrl: None,
         }
     }
 }

@@ -66,6 +66,10 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
         .acl
         .compile()
         .map_err(|error| anyhow::anyhow!("acl: {error}"))?;
+    config
+        .rrl
+        .compile()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     validate_plugins(&config.plugins)?;
     validate_observability(&config.observability)?;
     if config.xdp.enabled {

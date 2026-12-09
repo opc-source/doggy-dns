@@ -110,6 +110,18 @@ Part of [README](../README.md).
    `Break`s with the upstream code and no SOA (`AA=0`, `RA=1`) unless
    `authoritative = false` hands it to a later plugin; a non-authoritative
    `forward` does the same.
+
+   Before emission, an opt-in `[rrl]` may charge an authoritative UDP positive,
+   NODATA, `NXDOMAIN` or referral. The key is the masked client prefix and the
+   category; the bucket is a token bucket of `rate * window_secs` responses.
+   An over-limit response is dropped, or every Nth one is sent as a `TC=1`
+   response with the original RCODE/AA/RA, empty sections and the echoed OPT.
+   An enforcing (dropped or truncated) response carries no XDP payload, so it is
+   never cached; a `log_only` verdict sends and caches the normal response.
+   TCP/DoT/DoH, recursive answers, an overlay's positive answer, early errors,
+   the in-process refresh path and kernel-served XDP hits are not charged. A
+   referral is charged by response shape, including one served by an overlay
+   zone.
 6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,

@@ -78,6 +78,11 @@ doggy-dns/                    # Binary entrypoint
   the cache: `drop` becomes `XDP_DROP` and a plain query is answered `REFUSED`
   in the kernel; EDNS/TSIG and malformed UDP still reach userspace.
   → [docs/configuration.md](docs/configuration.md#acl)
+- **Response Rate Limiting**: opt-in `[rrl]` token buckets keyed by masked
+  client prefix and response category (positive/NODATA/NXDOMAIN/referral) for
+  authoritative UDP answers, with `slip` truncation and a `log_only` tuning
+  mode. XDP cache hits are answered in the kernel and bypass it.
+  → [docs/configuration.md](docs/configuration.md#response-rate-limiting-rrl)
 - **Service control plane**: one HTTP listener with selectable endpoints —
   MCP tools at `/mcp` (`get_status`, `list_plugins`, `get_config`,
   `get_runtime_status`, plus the `set_log_level`, `flush_cache` and `set_acl`

@@ -201,6 +201,7 @@ key_path = "/tmp/c.key"
         let config = doggy_dns_basic::DoggyDnsConfig {
             server: parsed.server,
             acl: Default::default(),
+            rrl: Default::default(),
             middleware: Default::default(),
             plugins: Vec::new(),
             remote_config: Default::default(),

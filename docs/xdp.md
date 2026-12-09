@@ -342,6 +342,11 @@ diagram leaves out:
   is cached only if its actual wire length is ≤512 bytes and the reply is not
   truncated; larger or truncated answers are served from userspace and never
   cached.
+- **RRL is userspace only** — a cache hit is answered in the kernel before the
+  limiter runs, so XDP hits bypass Response Rate Limiting. A response the
+  limiter truncates or drops is never cached; with `[rrl] log_only = true` the
+  normal response is still cached. See
+  [configuration.md](configuration.md#response-rate-limiting-rrl).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
   serve another name's answer. Acceptable for a private resolver cache, worth
   knowing before exposing it publicly.

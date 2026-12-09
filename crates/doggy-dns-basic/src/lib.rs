@@ -14,6 +14,7 @@ pub mod net;
 pub mod observability;
 pub mod plugin;
 pub mod remote;
+pub mod rrl;
 pub mod server;
 pub mod time;
 pub mod validate;
@@ -39,6 +40,7 @@ pub use plugin::{
     SQL_DEFAULT_QUERY_TIMEOUT_SECS, SqlTuning,
 };
 pub use remote::RemoteConfig;
+pub use rrl::{CompiledRrl, RrlConfig};
 pub use server::{HttpsConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
 pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
@@ -48,6 +50,8 @@ pub struct DoggyDnsConfig {
     pub server: ServerConfig,
     #[serde(default)]
     pub acl: AclConfig,
+    #[serde(default)]
+    pub rrl: RrlConfig,
     #[serde(default)]
     pub middleware: MiddlewareConfig,
     #[serde(default)]
