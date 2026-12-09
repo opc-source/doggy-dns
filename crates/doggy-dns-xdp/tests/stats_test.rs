@@ -12,6 +12,9 @@ fn delta_of_the_first_snapshot_is_the_snapshot() {
         drop: 5,
         acl_refused: 7,
         acl_dropped: 0,
+        rrl_dropped: 0,
+        rrl_truncated: 0,
+        rrl_logged: 0,
     };
 
     let delta = current.delta_from(&XdpStats::default());
@@ -38,6 +41,9 @@ fn delta_subtracts_previous_counts() {
         drop: 0,
         acl_refused: 2,
         acl_dropped: 5,
+        rrl_dropped: 0,
+        rrl_truncated: 0,
+        rrl_logged: 0,
     };
     let current = XdpStats {
         hit: 13,
@@ -48,6 +54,9 @@ fn delta_subtracts_previous_counts() {
         drop: 1,
         acl_refused: 5,
         acl_dropped: 12,
+        rrl_dropped: 0,
+        rrl_truncated: 0,
+        rrl_logged: 0,
     };
 
     let delta = current.delta_from(&previous);
@@ -134,6 +143,9 @@ fn entries_skip_zero_counters() {
         drop: 0,
         acl_refused: 2,
         acl_dropped: 4,
+        rrl_dropped: 0,
+        rrl_truncated: 0,
+        rrl_logged: 0,
         reset: false,
     };
 

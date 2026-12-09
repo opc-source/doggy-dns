@@ -172,7 +172,7 @@ fn fnv1a_word_folds_one_eight_byte_word() {
 
 #[test]
 fn cache_value_zeroes_the_tail_beyond_the_payload() {
-    let value = CacheValue::new_positive(&[0xAB; 64], 42);
+    let value = CacheValue::new_positive(&[0xAB; 64], 42, 0);
     assert_eq!(&value.resp_data[..64], &[0xAB; 64]);
     assert!(value.resp_data[64..].iter().all(|&b| b == 0));
     assert_eq!(value.resp_len, 64);
@@ -183,7 +183,7 @@ fn cache_value_zeroes_the_tail_beyond_the_payload() {
 
 #[test]
 fn cache_value_negative_stamps_the_flag() {
-    let value = CacheValue::new_negative(b"\x00\x01", 7);
+    let value = CacheValue::new_negative(b"\x00\x01", 7, 0);
     assert_eq!(value.resp_len, 2);
     assert_eq!(value.flags, FLAG_NEGATIVE);
     assert!(value.resp_data[2..].iter().all(|&b| b == 0));
@@ -192,7 +192,7 @@ fn cache_value_negative_stamps_the_flag() {
 #[test]
 fn cache_value_truncates_oversized_payloads() {
     let resp = vec![0xCD; MAX_RESPONSE_SIZE + 16];
-    let value = CacheValue::new_positive(&resp, 1);
+    let value = CacheValue::new_positive(&resp, 1, 0);
     assert_eq!(value.resp_len as usize, MAX_RESPONSE_SIZE);
     assert_eq!(&value.resp_data[..], &resp[..MAX_RESPONSE_SIZE]);
 }

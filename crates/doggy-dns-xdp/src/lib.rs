@@ -3,10 +3,14 @@ pub mod acl;
 pub mod cache;
 pub mod interface;
 pub mod kernel_log;
+#[cfg(target_os = "linux")]
+mod kernel_maps;
 pub mod middleware;
 pub mod pin;
 #[cfg(target_os = "linux")]
 pub mod program;
+#[cfg(target_os = "linux")]
+pub mod rrl;
 pub mod stats;
 pub mod types;
 
@@ -16,6 +20,8 @@ pub use acl::XdpAcl;
 pub use middleware::XdpCacheMiddleware;
 #[cfg(target_os = "linux")]
 pub use program::XdpManager;
+#[cfg(target_os = "linux")]
+pub use rrl::XdpRrl;
 
 // Component benchmarks in this crate are re-measured against main
 // on every PR by the xdp-component-bench job in .github/workflows/xdp-ci.yml.

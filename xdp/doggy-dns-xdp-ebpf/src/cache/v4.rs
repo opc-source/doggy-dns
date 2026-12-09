@@ -1,18 +1,20 @@
 //! IPv4 cache stage: parse, look up, replay, and rewrite the reply headers.
 
+use super::{RrlStage, apply_rrl};
 use crate::dns::{
     DNS_CLASS_IN, DNS_HDR_LEN, MIN_CACHED_LEN, parse_dns_question, write_cached_reply,
 };
 use crate::protocol::{
-    ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IpHdr, MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr,
-    read_u16_be, swap_mac, swap_u16, swap_u32, write_u16_be,
+    ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
+    UDP_HDR_LEN, UdpHdr, read_u16_be, swap_mac, swap_u16, swap_u32, write_u16_be,
 };
+
 use crate::{DNS_CACHE, Outcome, XDP_CONFIG};
 use aya_ebpf::{
     bindings::xdp_action, helpers::bpf_ktime_get_ns, helpers::bpf_xdp_adjust_tail,
     programs::XdpContext,
 };
-use aya_log_ebpf::{error, warn};
+use aya_log_ebpf::warn;
 use doggy_dns_xdp_abi::{CacheKey, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, REFRESH_MODE_STALE};
 
 pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
@@ -49,6 +51,13 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
+    // Source address for the kernel RRL bucket. Copied by value so the RRL
+    // helper never does unproven packet-pointer arithmetic.
+    if data + ip_offset + IPV4_SADDR_OFF + 4 > end {
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+    let src_ptr = (data + ip_offset + IPV4_SADDR_OFF) as *const u8;
+
     // 3. Parse UDP header
     let udp_offset = ip_offset + ip_hdr_len;
     if data + udp_offset + UDP_HDR_LEN > end {
@@ -60,7 +69,6 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // means the program was loaded without its runtime configuration, so the
     // fast path silently degrades to pass-through — warn on every such packet.
     let Some(config) = XDP_CONFIG.get(0) else {
-        warn!(ctx, "XDP_CONFIG entry 0 missing, passing packet");
         return Ok((xdp_action::XDP_PASS, None));
     };
     if u16::from_be(udp.dest) != config.dns_port {
@@ -162,7 +170,6 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     }
 
     let txid = read_u16_be(dns_ptr, 0);
-
     let negative = entry.flags & FLAG_NEGATIVE != 0;
     let resp_len = entry.resp_len as usize;
     // A negative reply is replayed like a positive one: its header carries
@@ -178,6 +185,9 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         || resp_len > MAX_RESPONSE_SIZE
         || resp_len < DNS_HDR_LEN + question_len
     {
+        // The one cache-path log the contract keeps: a poisoned entry is a
+        // durability signal worth surfacing. It runs before the rewrite path,
+        // where the stack still has room for the log closure.
         warn!(
             ctx,
             "cached response length out of range: {} for question length {} (txid {:x}, hash {:x})",
@@ -194,6 +204,40 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // query's bits rather than the bits the cached reply was built with.
     let query_flags = flags;
 
+    // 8a. Charge the hit against the kernel RRL bucket its category names.
+    // The shared stage handles drop/log_only/truncate; only the header rewrite
+    // below is IPv4-specific.
+    match apply_rrl(
+        ctx,
+        4,
+        src_ptr,
+        end,
+        entry,
+        dns_offset,
+        old_dns_len,
+        question_len,
+        query_flags,
+    )? {
+        RrlStage::Continue => {}
+        RrlStage::Drop => {
+            return Ok((xdp_action::XDP_DROP, Some(Outcome::RrlDropped)));
+        }
+        RrlStage::Truncated(truncated_len) => {
+            // Finalize first: its constant header checks keep the packet range
+            // provable before the variable-length containment check below.
+            finalize_headers_v4(ctx, ip_hdr_len, udp_offset, truncated_len)?;
+            let data = ctx.data();
+            let end = ctx.data_end();
+            let dns = data + dns_offset;
+            if dns + truncated_len > end {
+                // Rare poisoned-frame path: drop without a log closure, whose
+                // stack frame would push the cache program over 512 bytes.
+                return Err(());
+            }
+            return Ok((xdp_action::XDP_TX, Some(Outcome::RrlTruncated)));
+        }
+    }
+
     // 8. Resize the frame to the new DNS message length.
     //
     // The query's claimed length is deliberately not compared against
@@ -205,14 +249,6 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // response length instead.
     let delta = new_dns_len as i32 - old_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
-        warn!(
-            ctx,
-            "bpf_xdp_adjust_tail failed (old {}, new {}, txid {:x}, hash {:x}), passing packet",
-            old_dns_len as u64,
-            new_dns_len as u64,
-            txid as u64,
-            name_hash,
-        );
         return Ok((xdp_action::XDP_PASS, None));
     }
 
@@ -223,7 +259,7 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let end = ctx.data_end();
     let dns = data + dns_offset;
 
-    write_cached_reply(ctx, dns, end, entry, resp_len, question_len, query_flags)?;
+    write_cached_reply(dns, end, entry, resp_len, question_len, query_flags)?;
 
     // The inbound UDP length is untrusted and may overclaim the frame, in
     // which case adjust_tail shrinks it below resp_len. The tail guards cover
@@ -231,20 +267,11 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // whole resized frame must be proven before finalize_headers publishes its
     // lengths.
     if dns + new_dns_len > end {
-        error!(
-            ctx,
-            "frame too small after resize (need {} bytes at offset {}, txid {:x}, hash {:x}, qtype {})",
-            new_dns_len as u64,
-            dns_offset as u64,
-            txid as u64,
-            name_hash,
-            qtype as u64
-        );
         return Err(());
     }
 
     // 9. Swap headers for reply, fix lengths, and recompute checksums.
-    finalize_headers_v4(ctx, ip_hdr_len, udp_offset, new_dns_len, txid)?;
+    finalize_headers_v4(ctx, ip_hdr_len, udp_offset, new_dns_len)?;
 
     let outcome = match (negative, stale) {
         (true, true) => Outcome::StaleNegativeHit,
@@ -266,7 +293,6 @@ pub(crate) fn finalize_headers_v4(
     ip_hdr_len: usize,
     udp_offset: usize,
     new_dns_len: usize,
-    txid: u16,
 ) -> Result<(), ()> {
     let data = ctx.data();
     let end = ctx.data_end();
@@ -274,10 +300,6 @@ pub(crate) fn finalize_headers_v4(
     // Ethernet: swap source and destination MAC addresses. Every access below
     // has a constant offset, so this single check covers all of them.
     if data + ETH_HDR_LEN > end {
-        error!(
-            ctx,
-            "ethernet header missing after resize (txid {:x})", txid as u64
-        );
         return Err(());
     }
     let eth = data as *mut u8;
@@ -289,10 +311,6 @@ pub(crate) fn finalize_headers_v4(
     // and the verifier only accepts variable offsets that are re-checked
     // against data_end on every iteration.
     if data + ETH_HDR_LEN + core::mem::size_of::<IpHdr>() > end {
-        error!(
-            ctx,
-            "ipv4 header missing after resize (txid {:x})", txid as u64
-        );
         return Err(());
     }
     let ip = (data + ETH_HDR_LEN) as *mut u8;
@@ -322,10 +340,6 @@ pub(crate) fn finalize_headers_v4(
     // UDP: swap ports, fix the datagram length, zero the checksum (optional
     // for IPv4, see RFC 768).
     if data + udp_offset + UDP_HDR_LEN > end {
-        error!(
-            ctx,
-            "udp header missing after resize (txid {:x})", txid as u64
-        );
         return Err(());
     }
     let udp = (data + udp_offset) as *mut u8;

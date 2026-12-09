@@ -1,13 +1,15 @@
 //! Node-side service control plane: one HTTP listener whose endpoints are
 //! selected by configuration — the MCP introspection protocol at `/mcp`, with
-//! runtime controls (`set_log_level`, `flush_cache`, `set_acl`), plus
+//! runtime controls (`set_log_level`, `flush_cache`, `set_acl`, `set_rrl`), plus
 //! unauthenticated `healthz`/`readyz` probes backed by live runtime signals.
 
 pub mod acl_control;
+mod admin;
 pub mod cache_control;
 pub mod live;
 pub mod log_control;
 pub mod redact;
+pub mod rrl_control;
 pub mod server;
 pub mod state;
 pub mod transport;
@@ -18,6 +20,7 @@ pub use cache_control::{
     RefreshedName,
 };
 pub use log_control::{LogLevelAdmin, LogLevelState};
+pub use rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retrying};
 
 use serde::{Deserialize, Serialize};
@@ -234,6 +237,7 @@ pub fn build_state(
     log_control: Arc<dyn LogLevelAdmin>,
     cache_control: Arc<dyn CacheAdmin>,
     acl_control: Arc<dyn AclAdmin>,
+    rrl_control: Arc<dyn RrlAdmin>,
 ) -> state::McpState {
     state::McpState::from_parts(
         host,
@@ -247,5 +251,6 @@ pub fn build_state(
         log_control,
         cache_control,
         acl_control,
+        rrl_control,
     )
 }

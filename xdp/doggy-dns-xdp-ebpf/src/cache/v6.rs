@@ -1,5 +1,6 @@
 //! IPv6 cache stage and its checksum tail-call target.
 
+use super::{RrlStage, apply_rrl};
 use crate::dns::{
     DNS_CLASS_IN, DNS_HDR_LEN, MIN_CACHED_LEN, parse_dns_question, write_cached_reply,
 };
@@ -8,12 +9,13 @@ use crate::protocol::{
     IPV6_PAYLOAD_LEN_OFF, IPV6_SADDR_OFF, Ipv6Hdr, MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr,
     read_u16_be, swap_addr16, swap_mac, swap_u16, write_u16_be,
 };
+
 use crate::{DNS_CACHE, Outcome, PROGS, XDP_CONFIG};
 use aya_ebpf::{
     bindings::xdp_action, helpers::bpf_ktime_get_ns, helpers::bpf_xdp_adjust_tail,
     programs::XdpContext,
 };
-use aya_log_ebpf::{error, warn};
+use aya_log_ebpf::warn;
 use doggy_dns_xdp_abi::{
     CacheKey, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, PROG_INDEX_CACHE_V6_FINISH, REFRESH_MODE_STALE,
     fold16,
@@ -49,6 +51,12 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
+    // Source address for the kernel RRL bucket, copied by value.
+    if data + ip_offset + IPV6_SADDR_OFF + 16 > end {
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+    let src_ptr = (data + ip_offset + IPV6_SADDR_OFF) as *const u8;
+
     // 3. Parse UDP header
     let udp_offset = ip_offset + IPV6_HDR_LEN;
     if data + udp_offset + UDP_HDR_LEN > end {
@@ -56,7 +64,6 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     }
     let udp = unsafe { &*((data + udp_offset) as *const UdpHdr) };
     let Some(config) = XDP_CONFIG.get(0) else {
-        warn!(ctx, "XDP_CONFIG entry 0 missing, passing packet");
         return Ok((xdp_action::XDP_PASS, None));
     };
     if u16::from_be(udp.dest) != config.dns_port {
@@ -128,7 +135,6 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         }
         stale = true;
     }
-
     let txid = read_u16_be(dns_ptr, 0);
     let negative = entry.flags & FLAG_NEGATIVE != 0;
     let resp_len = entry.resp_len as usize;
@@ -136,6 +142,7 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         || resp_len > MAX_RESPONSE_SIZE
         || resp_len < DNS_HDR_LEN + question_len
     {
+        // The one cache-path log the contract keeps (see the IPv4 stage).
         warn!(
             ctx,
             "cached response length out of range: {} for question length {} (txid {:x}, hash {:x})",
@@ -149,17 +156,44 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let new_dns_len = resp_len;
     let query_flags = flags;
 
+    // 8a. Kernel RRL, like the IPv4 path. A truncated reply still needs the
+    // checksum tail call, so it hands the outcome over through `set_pending`.
+    match apply_rrl(
+        ctx,
+        6,
+        src_ptr,
+        end,
+        entry,
+        dns_offset,
+        old_dns_len,
+        question_len,
+        query_flags,
+    )? {
+        RrlStage::Continue => {}
+        RrlStage::Drop => {
+            return Ok((xdp_action::XDP_DROP, Some(Outcome::RrlDropped)));
+        }
+        RrlStage::Truncated(truncated_len) => {
+            // Finalize first: its constant header checks keep the packet range
+            // provable before the variable-length containment check below.
+            finalize_headers_v6(ctx, udp_offset, truncated_len)?;
+            let data = ctx.data();
+            let end = ctx.data_end();
+            let dns = data + dns_offset;
+            if dns + truncated_len > end {
+                // Rare poisoned-frame path: drop without a log closure, whose
+                // stack frame would push the cache program over 512 bytes.
+                return Err(());
+            }
+            crate::set_pending(Outcome::RrlTruncated);
+            unsafe { PROGS.tail_call(ctx, PROG_INDEX_CACHE_V6_FINISH) };
+            return Ok((xdp_action::XDP_DROP, Some(Outcome::Drop)));
+        }
+    }
+
     // 8. Resize the frame to the new DNS message length.
     let delta = new_dns_len as i32 - old_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
-        warn!(
-            ctx,
-            "bpf_xdp_adjust_tail failed (old {}, new {}, txid {:x}, hash {:x}), passing packet",
-            old_dns_len as u64,
-            new_dns_len as u64,
-            txid as u64,
-            name_hash,
-        );
         return Ok((xdp_action::XDP_PASS, None));
     }
 
@@ -169,22 +203,13 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let end = ctx.data_end();
     let dns = data + dns_offset;
 
-    write_cached_reply(ctx, dns, end, entry, resp_len, question_len, query_flags)?;
+    write_cached_reply(dns, end, entry, resp_len, question_len, query_flags)?;
 
     // Publish no lengths until the whole rewritten message is in the frame:
     // a query whose claimed length overclaimed the frame resizes shorter than
     // `new_dns_len`, and a no-tail reply would otherwise expose a length past
     // the data.
     if dns + new_dns_len > end {
-        error!(
-            ctx,
-            "frame too small after resize (need {} bytes at offset {}, txid {:x}, hash {:x}, qtype {})",
-            new_dns_len as u64,
-            dns_offset as u64,
-            txid as u64,
-            name_hash,
-            qtype as u64
-        );
         return Err(());
     }
 
@@ -192,7 +217,7 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // stage. Its payload loop needs its own verifier budget: the replay loop
     // and a checksum loop in one program exceed the 1M processed-instruction
     // limit even with a folded accumulator.
-    finalize_headers_v6(ctx, udp_offset, new_dns_len, txid)?;
+    finalize_headers_v6(ctx, udp_offset, new_dns_len)?;
 
     let outcome = match (negative, stale) {
         (true, true) => Outcome::StaleNegativeHit,
@@ -211,30 +236,17 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
 /// Swap the IPv6 addresses and fix the payload/UDP lengths. The UDP checksum
 /// is left to [`finish_v6`], which runs as a separate tail-call program.
 #[inline(always)]
-fn finalize_headers_v6(
-    ctx: &XdpContext,
-    udp_offset: usize,
-    new_dns_len: usize,
-    txid: u16,
-) -> Result<(), ()> {
+fn finalize_headers_v6(ctx: &XdpContext, udp_offset: usize, new_dns_len: usize) -> Result<(), ()> {
     let data = ctx.data();
     let end = ctx.data_end();
 
     if data + ETH_HDR_LEN > end {
-        error!(
-            ctx,
-            "ethernet header missing after resize (txid {:x})", txid as u64
-        );
         return Err(());
     }
     let eth = data as *mut u8;
     swap_mac(eth);
 
     if data + ETH_HDR_LEN + IPV6_HDR_LEN > end {
-        error!(
-            ctx,
-            "ipv6 header missing after resize (txid {:x})", txid as u64
-        );
         return Err(());
     }
     let ip = (data + ETH_HDR_LEN) as *mut u8;
@@ -244,10 +256,6 @@ fn finalize_headers_v6(
     write_u16_be(ip, IPV6_PAYLOAD_LEN_OFF, udp_len);
 
     if data + udp_offset + UDP_HDR_LEN > end {
-        error!(
-            ctx,
-            "udp header missing after resize (txid {:x})", txid as u64
-        );
         return Err(());
     }
     let udp = (data + udp_offset) as *mut u8;
@@ -271,30 +279,20 @@ pub(crate) fn finish_v6(ctx: &XdpContext) -> Result<u32, ()> {
 
     let udp_offset = ETH_HDR_LEN + IPV6_HDR_LEN;
     if data + udp_offset + UDP_HDR_LEN > end {
-        error!(
-            ctx,
-            "replayed frame too short for its headers before checksumming"
-        );
         return Err(());
     }
     let eth = unsafe { &*(data as *const EthHdr) };
     if u16::from_be(eth.h_proto) != ETH_P_IPV6 {
-        error!(ctx, "replayed frame is not IPv6 before checksumming");
         return Err(());
     }
     let ip = (data + ETH_HDR_LEN) as *const u8;
     let ip6 = unsafe { &*(ip as *const Ipv6Hdr) };
     if ip6.next_header != IPPROTO_UDP {
-        error!(
-            ctx,
-            "replayed frame's next header is not UDP before checksumming"
-        );
         return Err(());
     }
     let udp = (data + udp_offset) as *mut u8;
     let udp_len = read_u16_be(udp, 4) as usize;
     if !(UDP_HDR_LEN..=MAX_UDP_DNS_LEN).contains(&udp_len) {
-        error!(ctx, "replayed UDP length out of range before checksumming");
         return Err(());
     }
     let payload_len = udp_len - UDP_HDR_LEN;
@@ -304,7 +302,7 @@ pub(crate) fn finish_v6(ctx: &XdpContext) -> Result<u32, ()> {
     let mut sum = address_sum(ip, IPV6_SADDR_OFF) + address_sum(ip, IPV6_DADDR_OFF);
     sum += udp_len as u32 + IPPROTO_UDP as u32;
     sum += read_u16_be(udp, 0) as u32 + read_u16_be(udp, 2) as u32 + udp_len as u32;
-    sum += payload_sum(ctx, data + udp_offset + UDP_HDR_LEN, end, payload_len)?;
+    sum += payload_sum(data + udp_offset + UDP_HDR_LEN, end, payload_len)?;
     write_u16_be(udp, 6, fold16(sum));
 
     Ok(xdp_action::XDP_TX)
@@ -332,7 +330,7 @@ fn address_sum(ptr: *const u8, offset: usize) -> u32 {
 /// the verifier derives a packet range from a constant-sized check and none
 /// from a variable-length one.
 #[inline(always)]
-fn payload_sum(ctx: &XdpContext, dns: usize, end: usize, len: usize) -> Result<u32, ()> {
+fn payload_sum(dns: usize, end: usize, len: usize) -> Result<u32, ()> {
     // Verifier bound only: the caller already rejected a longer entry.
     if len > MAX_RESPONSE_SIZE {
         return Err(());
@@ -342,7 +340,6 @@ fn payload_sum(ctx: &XdpContext, dns: usize, end: usize, len: usize) -> Result<u
     let mut i = 0usize;
     while i + COPY_CHUNK <= len {
         if dns + i + COPY_CHUNK > end {
-            error!(ctx, "truncated frame while checksumming the cached reply");
             return Err(());
         }
         // Safety: the check above proves sixteen readable bytes, which is both
@@ -360,13 +357,11 @@ fn payload_sum(ctx: &XdpContext, dns: usize, end: usize, len: usize) -> Result<u
     // is the high half of a zero-padded word.
     while i < len {
         if dns + i + 1 > end {
-            error!(ctx, "truncated frame while checksumming the cached reply");
             return Err(());
         }
         let hi = (unsafe { *((dns + i) as *const u8) }) as u32;
         let lo = if i + 1 < len {
             if dns + i + 2 > end {
-                error!(ctx, "truncated frame while checksumming the cached reply");
                 return Err(());
             }
             (unsafe { *((dns + i + 1) as *const u8) }) as u32

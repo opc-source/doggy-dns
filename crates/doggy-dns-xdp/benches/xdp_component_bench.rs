@@ -36,13 +36,13 @@ fn bench_cache_value_construction(c: &mut Criterion) {
 
     c.bench_function("cache_value_positive", |b| {
         b.iter(|| {
-            CacheValue::new_positive(black_box(resp_data.as_slice()), black_box(1_000_000_000))
+            CacheValue::new_positive(black_box(resp_data.as_slice()), black_box(1_000_000_000), 0)
         })
     });
 
     c.bench_function("cache_value_negative", |b| {
         b.iter(|| {
-            CacheValue::new_negative(black_box(resp_data.as_slice()), black_box(1_000_000_000))
+            CacheValue::new_negative(black_box(resp_data.as_slice()), black_box(1_000_000_000), 0)
         })
     });
 }

@@ -163,9 +163,20 @@ mod args {
         #[serde(default)]
         pub reset: bool,
     }
+
+    /// Arguments of `set_rrl`; exactly one of `policy` and `reset` is required.
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetRrlArgs {
+        /// Full replacement policy; mutually exclusive with `reset`.
+        pub policy: Option<crate::rrl_control::RrlPolicy>,
+        /// Restore the policy the process started with.
+        #[serde(default)]
+        pub reset: bool,
+    }
 }
 
-pub use args::{FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs};
+pub use args::{FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs, SetRrlArgs};
 
 impl DoggyMcpServer {
     pub fn new(state: Arc<McpState>, live: Arc<LiveState>) -> Self {
@@ -266,7 +277,8 @@ impl DoggyMcpServer {
     pub async fn get_runtime_status(&self) -> Result<CallToolResult, ErrorData> {
         let logs = self.state.log_control.current();
         let acl = self.state.acl_control.current();
-        json_text(&self.live.snapshot_with_logs_and_acl(logs, acl))
+        let rrl = self.state.rrl_control.current();
+        json_text(&self.live.snapshot_with_controls(logs, acl, rrl))
     }
 
     #[tool(
@@ -346,8 +358,42 @@ impl DoggyMcpServer {
                     None,
                 ));
             }
-            (Some(policy), false) => self.state.acl_control.set(policy).map_err(acl_error)?,
-            (None, true) => self.state.acl_control.reset().map_err(acl_error)?,
+            (Some(policy), false) => self.state.acl_control.set(policy).map_err(admin_error)?,
+            (None, true) => self.state.acl_control.reset().map_err(admin_error)?,
+        };
+        json_text(&state)
+    }
+
+    #[tool(
+        name = "set_rrl",
+        description = "Replace or restore the Response Rate Limiting policy at runtime; a change applies until reset or the next call and does not modify the configuration file.",
+        annotations(
+            title = "Set response rate limiting",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn set_rrl(
+        &self,
+        Parameters(args): Parameters<SetRrlArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let state = match (args.policy, args.reset) {
+            (Some(_), true) => {
+                return Err(ErrorData::invalid_params(
+                    "pass either `policy` or `reset`, not both",
+                    None,
+                ));
+            }
+            (None, false) => {
+                return Err(ErrorData::invalid_params(
+                    "pass `policy` or `reset`; read the current policy with `get_runtime_status`",
+                    None,
+                ));
+            }
+            (Some(policy), false) => self.state.rrl_control.set(policy).map_err(admin_error)?,
+            (None, true) => self.state.rrl_control.reset().map_err(admin_error)?,
         };
         json_text(&state)
     }
@@ -428,12 +474,11 @@ fn json_text<T: Serialize>(body: &T) -> Result<CallToolResult, ErrorData> {
 }
 
 /// A caller-supplied policy is `invalid_params`; the server refusing for its
-/// own reasons is `internal_error`.
-fn acl_error(error: crate::acl_control::AclAdminError) -> ErrorData {
-    use crate::acl_control::AclAdminError;
+/// own reasons is `internal_error`. ACL and RRL share the error shape.
+fn admin_error(error: crate::admin::AdminError) -> ErrorData {
     match error {
-        AclAdminError::Invalid(message) => ErrorData::invalid_params(message, None),
-        AclAdminError::Internal(message) => ErrorData::internal_error(message, None),
+        crate::admin::AdminError::Invalid(message) => ErrorData::invalid_params(message, None),
+        crate::admin::AdminError::Internal(message) => ErrorData::internal_error(message, None),
     }
 }
 

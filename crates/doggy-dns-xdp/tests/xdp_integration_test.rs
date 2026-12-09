@@ -9,6 +9,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux_tests {
+    use doggy_dns_basic::rrl::RrlConfig;
     use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
     use doggy_dns_xdp::XdpManager;
     use doggy_dns_xdp::cache::make_cache_key;
@@ -16,7 +17,7 @@ mod linux_tests {
     use doggy_dns_xdp::middleware::compute_cache_entry as build_cache_entry;
     use doggy_dns_xdp::pin::versioned_pin_path;
     use doggy_dns_xdp::stats::XdpStatsReader;
-    use doggy_dns_xdp::types::{CacheKey, CacheValue, XdpStats};
+    use doggy_dns_xdp::types::{CacheKey, CacheValue, RRL_CATEGORY_POSITIVE, XdpStats};
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{
         DNSClass, Name, RData, Record, RecordType,
@@ -34,6 +35,7 @@ mod linux_tests {
     /// signature and leaves the positive cap open so their expiry assertions
     /// stay valid. The production verdict/TTL policy is covered by the core
     /// and middleware tests.
+    #[allow(clippy::too_many_arguments)]
     fn fixture_entry(
         qname: &Name,
         qtype: u16,
@@ -49,6 +51,7 @@ mod linux_tests {
             qtype,
             qclass,
             response_code == ResponseCode::NXDomain,
+            0,
             resp_bytes,
             min_answer_ttl,
             u64::MAX,
@@ -162,7 +165,7 @@ mod linux_tests {
     }
 
     /// The bpffs file `XdpManager` actually creates for the config path above:
-    /// the loader appends the cache layout version, so every cleanup here has
+    /// the loader appends the cache format version, so every cleanup here has
     /// to name that same file or the next run inherits this run's map.
     fn pinned_file(config_pin_path: &str) -> String {
         versioned_pin_path(config_pin_path)
@@ -239,7 +242,12 @@ mod linux_tests {
         let shared = LO_XDP_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match XdpManager::new(config, port, &doggy_dns_basic::acl::AclConfig::default()) {
+        match XdpManager::new(
+            config,
+            port,
+            &doggy_dns_basic::acl::AclConfig::default(),
+            &doggy_dns_basic::rrl::RrlConfig::default(),
+        ) {
             Ok(manager) => LoXdpGuard {
                 manager,
                 _shared: shared,
@@ -689,8 +697,10 @@ mod linux_tests {
             payload.push(0);
         }
         let mut sum: u32 = payload
-            .chunks_exact(2)
-            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]) as u32)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_be_bytes(*chunk) as u32)
             .sum();
         while sum >> 16 != 0 {
             sum = (sum & 0xFFFF) + (sum >> 16);
@@ -1291,6 +1301,7 @@ mod linux_tests {
             1,
             1,
             true,
+            0,
             &cached,
             None,
             u64::MAX,
@@ -1822,7 +1833,7 @@ mod linux_tests {
                 1,
                 1,
                 ResponseCode::NoError,
-                &reply,
+                reply,
                 Some(60),
                 30,
                 now_ktime_ns(),
@@ -2458,8 +2469,8 @@ mod linux_tests {
     /// One's-complement checksum over an IPv4 header whose check field is zero.
     fn ipv4_header_checksum(header: &[u8]) -> u16 {
         let mut sum = 0u32;
-        for pair in header.chunks_exact(2) {
-            sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+        for pair in header.as_chunks::<2>().0 {
+            sum += u16::from_be_bytes(*pair) as u32;
         }
         while sum >> 16 != 0 {
             sum = (sum & 0xFFFF) + (sum >> 16);
@@ -2519,7 +2530,7 @@ mod linux_tests {
                 "open AF_PACKET socket: {}",
                 std::io::Error::last_os_error()
             );
-            let ifindex = libc::if_nametoindex(b"lo\0".as_ptr() as *const libc::c_char);
+            let ifindex = libc::if_nametoindex(c"lo".as_ptr());
             assert!(
                 ifindex != 0,
                 "look up lo: {}",
@@ -2568,7 +2579,7 @@ mod linux_tests {
                 "open lo sniffer: {}",
                 std::io::Error::last_os_error()
             );
-            let ifindex = libc::if_nametoindex(b"lo\0".as_ptr() as *const libc::c_char);
+            let ifindex = libc::if_nametoindex(c"lo".as_ptr());
             assert!(
                 ifindex != 0,
                 "look up lo: {}",
@@ -2692,12 +2703,12 @@ mod linux_tests {
         send_frame_on_lo(&frame);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let reply = loop {
-            if let Some(tapped) = recv_tapped_frame(sniffer) {
-                if let Some(dns) = tapped_dns_payload(&tapped) {
-                    if dns.len() >= 12 && dns[2] & 0x80 != 0 {
-                        break Some(dns.to_vec());
-                    }
-                }
+            if let Some(tapped) = recv_tapped_frame(sniffer)
+                && let Some(dns) = tapped_dns_payload(&tapped)
+                && dns.len() >= 12
+                && dns[2] & 0x80 != 0
+            {
+                break Some(dns.to_vec());
             }
             if tokio::time::Instant::now() >= deadline {
                 break None;
@@ -2723,6 +2734,82 @@ mod linux_tests {
         );
 
         drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_rrl_limits_cache_hits() {
+        let port: u16 = 5548;
+        let pin = pin_path("rrl", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let stats = attach.manager.take_stats();
+        let mut rrl = attach.manager.take_rrl();
+        let compiled = RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            nodata_per_second: 1,
+            nxdomain_per_second: 1,
+            referral_per_second: 1,
+            window_secs: 15,
+            slip: 2,
+            ..RrlConfig::default()
+        }
+        .compile()
+        .expect("rrl config compiles");
+        rrl.apply(&compiled).expect("apply kernel rrl");
+
+        let mut cache = attach.manager.take_cache();
+        let name = "rrl.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = build_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &cached,
+            Some(60),
+            u64::MAX,
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let qname = Name::from_str(name).expect("name");
+        for id in 0..1024u16 {
+            socket
+                .send_to(&query_for(&qname, id), ("127.0.0.1", port))
+                .expect("send query");
+        }
+
+        let mut replies = 0usize;
+        while recv_datagram_with_timeout(&socket, Duration::from_millis(100)).is_some() {
+            replies += 1;
+        }
+        let snapshot = wait_for_stats(&stats, |snapshot| {
+            snapshot.rrl_dropped + snapshot.rrl_truncated > 0
+        });
+        assert!(
+            replies < 1024,
+            "kernel RRL must suppress some of the 1024 hits, got {replies} replies"
+        );
+        assert!(
+            snapshot.rrl_dropped > 0,
+            "kernel RRL must drop some hits: {snapshot:?}"
+        );
+        assert!(
+            snapshot.rrl_truncated > 0,
+            "kernel RRL must truncate some hits: {snapshot:?}"
+        );
+        assert_eq!(snapshot.rrl_logged, 0, "log_only is off: {snapshot:?}");
+
+        drop(cache);
+        drop(rrl);
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }

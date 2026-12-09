@@ -4,16 +4,16 @@ mod common;
 
 use chrono::Utc;
 use common::{
-    FakeAcl, FakeCaches, FakeLogs, forward_plugins, test_live, test_state, test_state_with_acl,
-    test_state_with_caches, test_state_with_logs,
+    FakeAcl, FakeCaches, FakeLogs, FakeRrl, forward_plugins, test_live, test_state,
+    test_state_with_acl, test_state_with_caches, test_state_with_logs, test_state_with_rrl,
 };
 use doggy_dns_control::server::{
-    DoggyMcpServer, FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs,
+    DoggyMcpServer, FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs, SetRrlArgs,
 };
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{
     AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState, CacheAdmin,
-    CacheAdminError, CacheFlushOutcome, LogLevelAdmin, LogLevelState,
+    CacheAdminError, CacheFlushOutcome, LogLevelAdmin, LogLevelState, RrlAdmin, RrlPolicy,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::ErrorCode;
@@ -90,6 +90,7 @@ password = "hunter2"
         FakeLogs::new("info"),
         FakeCaches::new(),
         FakeAcl::new(),
+        FakeRrl::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), test_live());
     let result = server.get_config().await.unwrap();
@@ -117,6 +118,7 @@ async fn get_config_returns_parse_error_for_malformed_content() {
         FakeLogs::new("info"),
         FakeCaches::new(),
         FakeAcl::new(),
+        FakeRrl::new(),
     );
     let server = DoggyMcpServer::new(Arc::new(state), test_live());
     let result = server.get_config().await.unwrap();
@@ -131,7 +133,7 @@ async fn tools_declare_annotations() {
         test_live(),
     );
     let tools = server.tool_declarations();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
 
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert!(names.contains(&"get_status"));
@@ -141,12 +143,13 @@ async fn tools_declare_annotations() {
     assert!(names.contains(&"set_log_level"));
     assert!(names.contains(&"flush_cache"));
     assert!(names.contains(&"set_acl"));
+    assert!(names.contains(&"set_rrl"));
 
     for tool in &tools {
         let annotations = tool.annotations.as_ref().unwrap();
         let mutating = matches!(
             tool.name.as_ref(),
-            "set_log_level" | "flush_cache" | "set_acl"
+            "set_log_level" | "flush_cache" | "set_acl" | "set_rrl"
         );
         assert_eq!(
             annotations.read_only_hint,
@@ -676,4 +679,112 @@ fn set_acl_args_rejects_an_unknown_field() {
         message.contains("unknown field `polciy`"),
         "error should name the unknown field, got: {message}"
     );
+}
+
+fn server_with_rrl(rrl: Arc<dyn RrlAdmin>) -> DoggyMcpServer {
+    let state = test_state_with_rrl(forward_plugins(), CONFIG_TEXT, rrl);
+    DoggyMcpServer::new(Arc::new(state), test_live())
+}
+
+fn rrl_policy() -> RrlPolicy {
+    RrlPolicy {
+        enabled: true,
+        positive_per_second: 9,
+        window_secs: 30,
+        slip: 3,
+        log_only: true,
+        exempt_clients: vec!["10.0.0.0/8".to_string()],
+        ..RrlPolicy::default()
+    }
+}
+
+fn rrl_args(policy: Option<RrlPolicy>, reset: bool) -> Parameters<SetRrlArgs> {
+    Parameters(SetRrlArgs { policy, reset })
+}
+
+#[tokio::test]
+async fn set_rrl_changes_the_policy() {
+    let server = server_with_rrl(FakeRrl::new());
+    let json = first_text_json(
+        &server
+            .set_rrl(rrl_args(Some(rrl_policy()), false))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["policy"]["enabled"], true);
+    assert_eq!(json["policy"]["positive_per_second"], 9);
+    assert_eq!(json["policy"]["window_secs"], 30);
+    assert_eq!(json["policy"]["slip"], 3);
+    assert_eq!(json["policy"]["log_only"], true);
+    assert_eq!(json["policy"]["exempt_clients"][0], "10.0.0.0/8");
+    assert_eq!(json["overLimit"], 0);
+    assert_eq!(json["dropped"], 0);
+}
+
+#[tokio::test]
+async fn set_rrl_resets_to_the_startup_policy() {
+    let server = server_with_rrl(FakeRrl::new());
+    server
+        .set_rrl(rrl_args(Some(rrl_policy()), false))
+        .await
+        .unwrap();
+
+    let json = first_text_json(&server.set_rrl(rrl_args(None, true)).await.unwrap());
+    assert_eq!(json["policy"]["enabled"], false);
+    assert!(
+        json["policy"]["exempt_clients"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn set_rrl_rejects_bad_and_ambiguous_input() {
+    let server = server_with_rrl(FakeRrl::new());
+
+    let error = server
+        .set_rrl(rrl_args(Some(rrl_policy()), true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+
+    let error = server.set_rrl(rrl_args(None, false)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+
+    let mut bad_prefix = rrl_policy();
+    bad_prefix.ipv4_prefix_len = 33;
+    let error = server
+        .set_rrl(rrl_args(Some(bad_prefix), false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+
+    let mut bad_window = rrl_policy();
+    bad_window.window_secs = 0;
+    let error = server
+        .set_rrl(rrl_args(Some(bad_window), false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+
+    let mut bad_cidr = rrl_policy();
+    bad_cidr.exempt_clients = vec!["bad-cidr".to_string()];
+    let error = server
+        .set_rrl(rrl_args(Some(bad_cidr), false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+}
+
+#[tokio::test]
+async fn get_runtime_status_reports_rrl() {
+    let server = server_with_rrl(FakeRrl::new());
+    let json = first_text_json(&server.get_runtime_status().await.unwrap());
+    assert_eq!(json["rrl"]["policy"]["enabled"], false);
+    assert_eq!(json["rrl"]["policy"]["positive_per_second"], 5);
+    assert_eq!(json["rrl"]["overLimit"], 0);
+    assert_eq!(json["rrl"]["dropped"], 0);
+    assert_eq!(json["rrl"]["truncated"], 0);
+    assert_eq!(json["rrl"]["logged"], 0);
 }

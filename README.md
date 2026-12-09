@@ -7,7 +7,7 @@ A Rust-based service discovery DNS server built on [hickory-dns](https://github.
 > **能力范围**：DaemonSet、中心化、节点本地部署都成立。作为权威服务器，本域应答
 > 语义正确（答案与负应答 `AA=1` 带 zone SOA、委派带 glue、域外 `REFUSED`，
 > UDP/TCP/DoT/DoH）。但它不是公网 primary：`AXFR`/`IXFR` 拒绝，`NOTIFY`/`UPDATE` 回
-> `NOTIMP`，含 DNSSEC RRset 的 zone 拒答（不签名），无 TSIG、无 RRL。
+> `NOTIMP`，含 DNSSEC RRset 的 zone 拒答（不签名），无 TSIG。
 > 开 XDP 后 zone 变更要等一个内核缓存条目生命周期才可见。
 
 ## Architecture
@@ -81,12 +81,15 @@ doggy-dns/                    # Binary entrypoint
 - **Response Rate Limiting**: opt-in `[rrl]` token buckets keyed by masked
   client prefix and response category (positive/NODATA/NXDOMAIN/referral) for
   authoritative UDP answers, with `slip` truncation and a `log_only` tuning
-  mode. XDP cache hits are answered in the kernel and bypass it.
+  mode, replaceable at runtime through `set_rrl`. With `[xdp]` on, cache hits
+  are charged by the kernel from the same policy (per-CPU approximation); the
+  kernel and userspace tables keep separate budgets.
   → [docs/configuration.md](docs/configuration.md#response-rate-limiting-rrl)
 - **Service control plane**: one HTTP listener with selectable endpoints —
   MCP tools at `/mcp` (`get_status`, `list_plugins`, `get_config`,
-  `get_runtime_status`, plus the `set_log_level`, `flush_cache` and `set_acl`
-  runtime controls), and unauthenticated `/healthz` and `/readyz` probes.
+  `get_runtime_status`, plus the `set_log_level`, `flush_cache`, `set_acl` and
+  `set_rrl` runtime controls), and unauthenticated `/healthz` and `/readyz`
+  probes.
   → [crates/doggy-dns-control/README.md](crates/doggy-dns-control/README.md)
 - **XDP fast path** (optional, Linux): answers cached DNS queries in the kernel
   via an aya eBPF program; an expired entry keeps serving while one query per

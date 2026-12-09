@@ -24,15 +24,19 @@ command reference; the subset here covers most tasks.
   Runtime `set_acl`/reset is not persisted; a failed kernel sync is logged and
   the kernel keeps its previous header (or stays disabled) until a later sync
   succeeds, while userspace keeps enforcing for traffic that reaches it.
-- RRL: opt-in `[rrl]`, userspace only. It charges authoritative UDP responses
-  by masked client prefix and category (positive, NODATA, NXDOMAIN, referral);
-  TCP/DoT/DoH, recursive answers, overlay positives, early errors and the
-  in-process refresh are never charged; a referral is charged by shape, even
-  from an overlay zone. Over the limit, `slip = 0` drops; `slip = N` sends
-  every Nth as `TC=1` with the original RCODE/AA/RA and echoed OPT, and
-  `log_only` records without suppressing; `exempt_clients` bypasses. A limited
-  response is never written to the XDP cache, and a kernel cache hit bypasses
-  RRL. Rates, window, prefixes and table cap:
+- RRL: opt-in `[rrl]`. It charges authoritative UDP responses by masked client
+  prefix and category (positive, NODATA, NXDOMAIN, referral); TCP/DoT/DoH,
+  recursive answers, overlay positives, early errors and the in-process refresh
+  are never charged; a referral is charged by shape, even from an overlay zone.
+  `slip = 0` drops over-limit responses; `slip = N` sends every Nth as `TC=1`
+  with the original RCODE/AA/RA and echoed OPT; `log_only` records without
+  suppressing; `exempt_clients` bypasses. A dropped or truncated response is
+  never cached; a `log_only` verdict still sends and caches the normal response.
+  With `[xdp]` on, cache hits are charged in the kernel from the same policy
+  under a separate per-CPU budget; `set_rrl`/reset swaps both sides. A failed
+  kernel sync leaves the kernel side disabled (or on its previous config if even
+  the disable write failed) until a later sync; userspace keeps enforcing.
+  Rates, window, prefixes and table cap:
   [configuration.md](docs/configuration.md#response-rate-limiting-rrl).
 - EDNS: version above 0 answers `BADVERS` before the opcode check. A supported
   request echoes OPT (version 0, the requestor's payload size and DO bit).

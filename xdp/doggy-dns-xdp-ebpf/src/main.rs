@@ -5,15 +5,17 @@ mod acl;
 mod cache;
 mod dns;
 mod protocol;
+mod rrl;
 
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{Array, LpmTrie, LruHashMap, PerCpuArray, ProgramArray},
+    maps::{Array, LpmTrie, LruHashMap, LruPerCpuHashMap, PerCpuArray, ProgramArray},
     programs::XdpContext,
 };
 use doggy_dns_xdp_abi::{
-    ACL_TRIE_MAX_ENTRIES, AclRuntimeConfig, CacheKey, CacheValue, XdpRuntimeConfig, XdpStats,
+    ACL_TRIE_MAX_ENTRIES, AclRuntimeConfig, CacheKey, CacheValue, RRL_BUCKET_MAX_ENTRIES,
+    RrlBucket, RrlKey, RrlRuntimeConfig, XdpRuntimeConfig, XdpStats,
 };
 
 #[map]
@@ -48,6 +50,29 @@ static ACL_ALLOW_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE
 #[map]
 static ACL_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
 
+/// Kernel RRL switch and policy. Rates are milli-tokens already divided by the
+/// CPU count; the bucket table is per-CPU so no lock is needed.
+#[map]
+static RRL_CONFIG: Array<RrlRuntimeConfig> = Array::with_max_entries(1, 0);
+
+#[map]
+static RRL_BUCKETS: LruPerCpuHashMap<RrlKey, RrlBucket> =
+    LruPerCpuHashMap::with_max_entries(RRL_BUCKET_MAX_ENTRIES, 0);
+
+/// Per-CPU scratch for the key and the new-bucket value. Building them here
+/// instead of on the BPF stack keeps `dns_xdp_v6` under the 512-byte limit.
+#[map]
+static RRL_KEY_SCRATCH: PerCpuArray<RrlKey> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static RRL_BUCKET_SCRATCH: PerCpuArray<RrlBucket> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static RRL_EXEMPT_V4: LpmTrie<[u8; 4], u8> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
+#[map]
+static RRL_EXEMPT_V6: LpmTrie<[u8; 16], u8> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
 /// Tail-call targets; indexes [`doggy_dns_xdp_abi::PROG_INDEX_CACHE`],
 /// [`doggy_dns_xdp_abi::PROG_INDEX_CACHE_V6`] and
 /// [`doggy_dns_xdp_abi::PROG_INDEX_CACHE_V6_FINISH`].
@@ -65,6 +90,9 @@ pub(crate) enum Outcome {
     Drop,
     AclRefused,
     AclDropped,
+    RrlDropped,
+    RrlTruncated,
+    RrlLogged,
 }
 
 #[xdp]
@@ -129,6 +157,7 @@ const PENDING_HIT: u32 = 1;
 const PENDING_NEGATIVE_HIT: u32 = 2;
 const PENDING_STALE_HIT: u32 = 3;
 const PENDING_STALE_NEGATIVE_HIT: u32 = 4;
+const PENDING_RRL_TRUNCATED: u32 = 5;
 
 /// Hand the replay's classification to the checksum stage. The cache stage
 /// runs before that stage can still fail, so counting the hit here would make
@@ -140,6 +169,7 @@ pub(crate) fn set_pending(outcome: Outcome) {
         Outcome::NegativeHit => PENDING_NEGATIVE_HIT,
         Outcome::StaleHit => PENDING_STALE_HIT,
         Outcome::StaleNegativeHit => PENDING_STALE_NEGATIVE_HIT,
+        Outcome::RrlTruncated => PENDING_RRL_TRUNCATED,
         _ => return,
     };
     if let Some(slot) = XDP_PENDING.get_ptr_mut(0) {
@@ -162,6 +192,7 @@ pub(crate) fn record_pending() {
         PENDING_NEGATIVE_HIT => Outcome::NegativeHit,
         PENDING_STALE_HIT => Outcome::StaleHit,
         PENDING_STALE_NEGATIVE_HIT => Outcome::StaleNegativeHit,
+        PENDING_RRL_TRUNCATED => Outcome::RrlTruncated,
         _ => return,
     };
     record(outcome);
@@ -193,6 +224,9 @@ pub(crate) fn record(outcome: Outcome) {
             Outcome::Drop => (*stats).drop += 1,
             Outcome::AclRefused => (*stats).acl_refused += 1,
             Outcome::AclDropped => (*stats).acl_dropped += 1,
+            Outcome::RrlDropped => (*stats).rrl_dropped += 1,
+            Outcome::RrlTruncated => (*stats).rrl_truncated += 1,
+            Outcome::RrlLogged => (*stats).rrl_logged += 1,
         }
     }
 }

@@ -6,11 +6,11 @@
 use crate::cache_admin::XdpCachePurge;
 use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_core::config::acl::CompiledAcl;
-use doggy_dns_core::security::AclKernelSink;
+use doggy_dns_core::security::{AclKernelSink, RrlKernelSink};
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
 use doggy_dns_xdp::cache::{DnsCacheMap, PurgeFilter, name_hash};
-use doggy_dns_xdp::{XdpAcl, XdpCacheMiddleware, XdpManager};
+use doggy_dns_xdp::{XdpAcl, XdpCacheMiddleware, XdpManager, XdpRrl};
 use hickory_server::proto::rr::{Name, RecordType};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +25,7 @@ pub struct Xdp {
     manager: Option<XdpManager>,
     purge: Option<Arc<dyn XdpCachePurge>>,
     acl: Option<XdpAcl>,
+    rrl: Option<XdpRrl>,
 }
 
 /// Serialises kernel-map writes behind the core ACL writer lock.
@@ -35,6 +36,18 @@ impl AclKernelSink for KernelAcl {
         self.0
             .lock()
             .map_err(|_| "XDP ACL handle poisoned".to_string())?
+            .apply(policy)
+    }
+}
+
+/// Serialises kernel RRL writes behind the core RRL writer lock.
+struct KernelRrl(Mutex<XdpRrl>);
+
+impl RrlKernelSink for KernelRrl {
+    fn apply(&self, policy: &doggy_dns_core::config::rrl::CompiledRrl) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|_| "XDP RRL handle poisoned".to_string())?
             .apply(policy)
     }
 }
@@ -55,6 +68,13 @@ impl Xdp {
         self.acl
             .take()
             .map(|maps| Arc::new(KernelAcl(Mutex::new(maps))) as Arc<dyn AclKernelSink>)
+    }
+
+    /// Hand `Rrl` its kernel sync sink, once.
+    pub fn take_rrl_sink(&mut self) -> Option<Arc<dyn RrlKernelSink>> {
+        self.rrl
+            .take()
+            .map(|maps| Arc::new(KernelRrl(Mutex::new(maps))) as Arc<dyn RrlKernelSink>)
     }
 }
 
@@ -94,11 +114,13 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
             manager: None,
             purge: None,
             acl: None,
+            rrl: None,
         };
     }
-    match XdpManager::new(&config.xdp, config.server.port, &config.acl) {
+    match XdpManager::new(&config.xdp, config.server.port, &config.acl, &config.rrl) {
         Ok(mut mgr) => {
             let acl_maps = mgr.take_acl();
+            let rrl_maps = mgr.take_rrl();
             let cache = mgr.take_cache();
             // A second descriptor on the same BPF map. The middleware keeps the
             // original, so the kill switch stays available if this fails.
@@ -134,6 +156,7 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
                 manager: Some(mgr),
                 purge,
                 acl: Some(acl_maps),
+                rrl: Some(rrl_maps),
             }
         }
         Err(e) => {
@@ -145,6 +168,7 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
                 manager: None,
                 purge: None,
                 acl: None,
+                rrl: None,
             }
         }
     }

@@ -53,7 +53,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `refresh_mode` | `"stale"` | `stale`: an expired entry keeps answering while one query per lease is passed to userspace to refresh it. `off`: every expired query is passed, restoring the pre-refresh behaviour. |
 | `refresh_lease_secs` | `2` | How long one refresh leader owns an entry, in seconds (`1..=3600`, stale mode only). The lease is written when a leader is elected (at or after expiry) and stored in whole seconds, so it bounds retries — one leader per lease, not one per query. 2 s means a stale Nacos entry (6 s TTL) attempts a refresh every 2 s. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
-| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache layout version, so the bpffs file is `<pin_path>_v1`: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
+| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache format version, so the bpffs file is `<pin_path>_v1` today: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change, or a change in what the flag bits mean, bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
 
 ## How it works
 
@@ -82,6 +82,9 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |     expired, stale mode: one leader per lease PASSes to userspace,   |
         |                           the rest replay the entry                  |
         |     expired, off mode:   XDP_PASS (counted)                          |
+        |  4b entry category != none? kernel RRL charge by masked source:      |
+        |       pass -> replay; log_only verdict -> replay (counted);          |
+        |       drop -> XDP_DROP; slip N -> empty TC=1 reply (then step 5)     |
         |  5  bpf_xdp_adjust_tail, then:                                       |
         |       hit : cached header words + tail after the live question       |
         |             (<= 512 B; a negative tail carries the SOA); TXID,       |
@@ -102,11 +105,19 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
                                               deny_action, bypass_cache}
                          ACL_ALLOW_V4 / ACL_DENY_V4  LpmTrie<[u8; 4], u32>
                          ACL_ALLOW_V6 / ACL_DENY_V6  LpmTrie<[u8; 16], u32>
+                         RRL_CONFIG Array[1] {per-CPU milli-rates, window,
+                                              slip, flags, prefix lengths}
+                         RRL_BUCKETS LruPerCpuHashMap<RrlKey, RrlBucket>
+                         RRL_KEY_SCRATCH / RRL_BUCKET_SCRATCH
+                                    PerCpuArray[1], build key/value off-stack
+                         RRL_EXEMPT_V4 / RRL_EXEMPT_V6  LpmTrie<[u8; 4|16], u8>
                          PROGS      ProgramArray[3] -> dns_xdp, dns_xdp_v6,
                                                       dns_xdp_v6_finish
                          XDP_STATS  PerCpuArray {hit, negative_hit, stale_hit,
                                                   miss, expired, drop,
-                                                  acl_refused, acl_dropped}
+                                                  acl_refused, acl_dropped,
+                                                  rrl_dropped, rrl_truncated,
+                                                  rrl_logged}
                          XDP_PENDING PerCpuArray<u32>, the hit class the IPv6
                                      cache stage hands to the checksum stage
                kernel reads ^   userspace writes (cache map pinned at pin_path)
@@ -288,7 +299,8 @@ diagram leaves out:
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
   clock. A cache write failure is logged and the request still succeeds.
 - **Stats**: the program counts `hit` / `negative_hit` / `stale_hit` / `miss` /
-  `expired` / `drop` / `acl_refused` / `acl_dropped` in a per-CPU array. In stale mode a replay of an expired
+  `expired` / `drop` / `acl_refused` / `acl_dropped` / `rrl_dropped` /
+  `rrl_truncated` / `rrl_logged` in a per-CPU array. In stale mode a replay of an expired
   entry increments `hit` / `negative_hit` **and** `stale_hit`, so `stale_hit` is
   a subset of the hits; `expired` counts only the refresh leader, so it measures
   elected refreshes rather than stale traffic. A poller snapshots the map every
@@ -342,11 +354,14 @@ diagram leaves out:
   is cached only if its actual wire length is ≤512 bytes and the reply is not
   truncated; larger or truncated answers are served from userspace and never
   cached.
-- **RRL is userspace only** — a cache hit is answered in the kernel before the
-  limiter runs, so XDP hits bypass Response Rate Limiting. A response the
-  limiter truncates or drops is never cached; with `[rrl] log_only = true` the
-  normal response is still cached. See
-  [configuration.md](configuration.md#response-rate-limiting-rrl).
+- **RRL charges cache hits in the kernel** — the entry carries the category
+  stamped at write time; a hit is charged against a per-CPU bucket keyed by the
+  masked prefix and category. Over the limit it is dropped or rewritten to an
+  empty `TC=1` reply; `log_only` only counts. Kernel and userspace tables are
+  separate (their budgets add), the kernel rate is a per-CPU approximation, and
+  the bucket map has a fixed cap independent of `rrl.max_table_size`; the
+  category is frozen until the entry expires or `flush_cache` clears it. Policy
+  rules: [configuration.md](configuration.md#response-rate-limiting-rrl).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
   serve another name's answer. Acceptable for a private resolver cache, worth
   knowing before exposing it publicly.
@@ -397,8 +412,8 @@ on it; `crates/doggy-dns-xdp` embeds the ELF that its `build.rs` builds under
 The BPF map layout (`CacheKey`, `CacheValue`, `XdpStats`, `XdpRuntimeConfig`)
 lives in `xdp/doggy-dns-xdp-abi`, which both the eBPF program and
 `crates/doggy-dns-xdp` depend on, so the two sides cannot drift apart; the
-compile-time size assertions live there too. Bump `CACHE_FORMAT_VERSION` in
-that crate with any layout change. The QNAME hash constants and word helpers
+compile-time size assertions live there too. Bump `CACHE_FORMAT_VERSION` for a
+layout or flag-semantics change in that crate. The QNAME hash constants and word helpers
 (`FNV_OFFSET_BASIS`, `fnv1a_word`, `lower_word`, the SWAR masks) live there as
 well. The parse loops stay separate — the userspace key builder assembles the
 wire name from a `Name`, the kernel parser hashes packet words in place — but

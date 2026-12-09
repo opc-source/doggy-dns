@@ -1,14 +1,14 @@
 # doggy-dns-control
 
 Node-side service control plane for doggy-dns: one HTTP listener exposing the
-MCP (Model Context Protocol) endpoint — introspection tools plus three runtime
+MCP (Model Context Protocol) endpoint — introspection tools plus four runtime
 controls — and plain health probes backed by live runtime signals.
 
 ## Overview
 
 This crate provides the control plane listener. The MCP protocol side serves
-tools over Streamable HTTP; all but `set_log_level`, `flush_cache` and `set_acl`
-are read-only. The health endpoints report live runtime signals sampled at
+tools over Streamable HTTP; all but `set_log_level`, `flush_cache`, `set_acl`
+and `set_rrl` are read-only. The health endpoints report live runtime signals sampled at
 request time. It is designed for integration with the doggy-dns-console project
 and other AI-powered management tools, and as a Kubernetes probe target.
 
@@ -17,14 +17,15 @@ and other AI-powered management tools, and as a Kubernetes probe target.
 - **Disabled by default** — set `[control].enabled = true` to activate.
 - **Endpoint selection** — `control.endpoints` decides which routes exist
   (`mcp`, `healthz`, `readyz`); everything else 404s.
-- **Three runtime controls** — `set_log_level` retargets the log filters
+- **Four runtime controls** — `set_log_level` retargets the log filters
   (`readOnlyHint = false`, non-destructive, idempotent), `flush_cache`
-  purges the DNS response caches (same annotations), and `set_acl` replaces or
+  purges the DNS response caches (same annotations), `set_acl` replaces or
   restores the listener-wide ACL and, when the XDP fast path is enabled, rebuilds
-the kernel ACL maps in the same call (same annotations; it writes
-  nothing to disk, so the change does not survive a restart). The other four
-  tools are read-only, and the current filters and ACL policy ride along in
-  `get_runtime_status`.
+  the kernel ACL maps in the same call, and `set_rrl` replaces or restores the
+  Response Rate Limiting policy in both the userspace limiter and the kernel
+  maps (same annotations; neither writes anything to disk, so the change does
+  not survive a restart). The other four tools are read-only, and the current
+  filters, ACL and RRL policies ride along in `get_runtime_status`.
 - **Non-fatal** — if the control plane port is already in use, the DNS server continues running and the bind is retried every 10s until the port frees (see `BIND_RETRY_INTERVAL`). The control port is deliberately *not* in the `SO_REUSEPORT` group the DNS sockets join: two processes answering `/readyz` for one node would look like two instances.
 - **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`, `database_url`) with `"***"`. A SQL plugin's `database_url` is a DSN that can carry a user and password, so the whole value is masked rather than its parts.
 - **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it. A listener that serves `mcp` with no token logs one startup `warn`: every mutating tool is then open to any client that can reach the port. `/mcp` also accepts only the `Host` values in `[control].allowed_hosts`, which default to the loopback names (`localhost`, `127.0.0.1`, `::1`); an explicit empty list accepts any `Host`.
@@ -437,6 +438,49 @@ disable the listener ACL, a single `{"policy":{"enabled":false}}` being enough
 to switch filtering off, so set a token whenever that port is reachable by
 anything beyond trusted operators.
 
+### `set_rrl`
+
+Replaces or restores the Response Rate Limiting policy. It touches no
+configuration file and does not survive a restart. Field names match `[rrl]`
+in the configuration file; a partial object falls back to the compiled-in
+defaults (including `enabled = false`), so send the whole policy you mean.
+
+**Input:** exactly one of `policy` and `reset`.
+
+```json
+{
+  "policy": {
+    "enabled": true,
+    "positive_per_second": 5,
+    "nodata_per_second": 5,
+    "nxdomain_per_second": 5,
+    "referral_per_second": 5,
+    "window_secs": 15,
+    "slip": 2,
+    "ipv4_prefix_len": 24,
+    "ipv6_prefix_len": 56,
+    "log_only": false,
+    "exempt_clients": ["10.0.0.0/8"],
+    "max_table_size": 200000
+  }
+}
+```
+
+- `policy` — full replacement. An invalid prefix length, zero `window_secs` or
+  `max_table_size`, an invalid exempt CIDR, or an unknown field is rejected and
+  leaves the current policy untouched.
+- `"reset": true` — restore the policy loaded at startup.
+- With `[xdp]` enabled, the same call also rewrites the kernel RRL config and
+  exempt LPM tries. The kernel bucket map has a fixed capacity, so
+  `max_table_size` bounds the userspace table only. A failed kernel write is
+  logged and usually leaves the kernel side disabled until a later call;
+  userspace keeps enforcing.
+
+**Output:** the effective policy and userspace counters (`overLimit`,
+`dropped`, `truncated`, `logged`). Kernel-side limits are exported as
+`dns.xdp.queries{result=rrl_dropped|rrl_truncated|rrl_logged}` instead of riding
+in this reply.
+
 ## Authentication
 
 When `[control].token` is set, requests to `/mcp` must include:
@@ -472,11 +516,13 @@ The following JSON field names are part of the stable contract and must not be r
 - `list_plugins` → `plugins[].order`, `kind`, `enabled`, `details`
 - `get_config` → `format`, `content`, `redactedKeys`
 - `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`, `acl.policy`,
-  `acl.denied`, `acl.dropped`
+  `acl.denied`, `acl.dropped`, `rrl.policy`, `rrl.overLimit`, `rrl.dropped`,
+  `rrl.truncated`, `rrl.logged`
 - `GET /readyz` → `signals`
 - `set_log_level` → `stdout`, `otlp`
 - `set_acl` → `policy.enabled`, `policy.default`, `policy.allow`, `policy.deny`,
   `policy.action`, `denied`, `dropped`
+- `set_rrl` → `policy.*`, `overLimit`, `dropped`, `truncated`, `logged`
 - `flush_cache` → `strategy`, `record_types`, `xdp.entries_removed`,
   `resolvers`, `refreshed[].name`, `refreshed[].record_type`,
   `refreshed[].status`, `refreshed[].answers`, `refreshed[].records[].name`,
@@ -509,13 +555,13 @@ curl -s http://127.0.0.1:19090/mcp \
 
 ## Mutating Surface
 
-`set_log_level`, `flush_cache` and `set_acl` change process state: the first
-replaces the in-memory log filters, the second drops or refills response-cache
-entries, the third swaps the in-memory ACL policy. All three declare
+`set_log_level`, `flush_cache`, `set_acl` and `set_rrl` change process state:
+the first replaces the in-memory log filters, the second drops or refills
+response-cache entries, and the last two swap the in-memory ACL and RRL
+policies (plus their kernel maps when `[xdp]` is on). All four declare
 `readOnlyHint = false`, `destructiveHint = false` and `idempotentHint = true`;
 the other four tools declare `readOnlyHint = true`. `flush_cache` does not touch
-the Nacos naming cache, and `set_acl` changes only user-space enforcement — XDP
-cache hits are replayed by the kernel and never consult it. None of the three
-modifies configuration on disk, restarts services or performs a destructive
-action — purged entries refill from the next query, and an ACL change is undone
-by `"reset": true` or a restart.
+the Nacos naming cache. None of the four modifies configuration on disk,
+restarts services or performs a destructive action — purged entries refill from
+the next query, and an ACL/RRL change is undone by `"reset": true` or a
+restart.

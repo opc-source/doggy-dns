@@ -52,7 +52,13 @@ mod linux_tests {
         acl: &AclConfig,
         _lock: &MutexGuard<'static, ()>,
     ) -> XdpManager {
-        XdpManager::new(config, port, acl).expect("load and attach XDP")
+        XdpManager::new(
+            config,
+            port,
+            acl,
+            &doggy_dns_basic::rrl::RrlConfig::default(),
+        )
+        .expect("load and attach XDP")
     }
 
     fn query(name: &str, id: u16) -> Vec<u8> {
@@ -73,7 +79,8 @@ mod linux_tests {
 
     fn insert_cached(cache: &mut DnsCacheMap, name: &str) {
         let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1);
-        let value = CacheValue::new_positive(&cached_reply(name), now_ktime_ns() + 30_000_000_000);
+        let value =
+            CacheValue::new_positive(&cached_reply(name), now_ktime_ns() + 30_000_000_000, 0);
         cache.insert(&key, &value).expect("insert entry");
     }
 

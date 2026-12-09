@@ -48,6 +48,9 @@ impl XdpStatsReader {
             total.drop += value.drop;
             total.acl_refused += value.acl_refused;
             total.acl_dropped += value.acl_dropped;
+            total.rrl_dropped += value.rrl_dropped;
+            total.rrl_truncated += value.rrl_truncated;
+            total.rrl_logged += value.rrl_logged;
         }
         Ok(total)
     }

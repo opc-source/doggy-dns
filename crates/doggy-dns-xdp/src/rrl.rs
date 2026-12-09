@@ -1,0 +1,119 @@
+//! Kernel RRL maps: the userspace policy compiled into a config entry and two
+//! exempt-prefix tries.
+
+use crate::kernel_maps::{clear_lpm, take};
+use anyhow::{Context as _, Result};
+use aya::maps::lpm_trie::{Key, LpmTrie};
+use aya::maps::{Array, MapData};
+use doggy_dns_basic::acl::Cidr;
+use doggy_dns_basic::rrl::CompiledRrl;
+use doggy_dns_xdp_abi::RrlRuntimeConfig;
+use std::net::IpAddr;
+
+/// Handles to the kernel RRL maps. [`Self::apply`] replaces the whole policy.
+pub struct XdpRrl {
+    config: Array<MapData, RrlRuntimeConfig>,
+    exempt_v4: LpmTrie<MapData, [u8; 4], u8>,
+    exempt_v6: LpmTrie<MapData, [u8; 16], u8>,
+    /// Per-CPU bucket tables split each configured rate. The aggregate rate is
+    /// approximate but bounded; see `RRL_BUCKET_MAX_ENTRIES`.
+    cpus: u64,
+}
+
+impl XdpRrl {
+    pub fn from_ebpf(ebpf: &mut aya::Ebpf) -> Result<Self> {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(1)
+            .max(1);
+        Ok(Self {
+            config: Array::try_from(take(ebpf, "RRL_CONFIG")?)
+                .context("RRL_CONFIG has an unexpected value type")?,
+            exempt_v4: LpmTrie::try_from(take(ebpf, "RRL_EXEMPT_V4")?)
+                .context("RRL_EXEMPT_V4 has an unexpected key or value type")?,
+            exempt_v6: LpmTrie::try_from(take(ebpf, "RRL_EXEMPT_V6")?)
+                .context("RRL_EXEMPT_V6 has an unexpected key or value type")?,
+            cpus,
+        })
+    }
+
+    /// Replace the kernel policy. Disable first so a hit that arrives while the
+    /// exempt tries are being rebuilt is answered normally instead of being
+    /// charged, then write the new rates and re-enable.
+    pub fn apply(&mut self, compiled: &CompiledRrl) -> Result<(), String> {
+        self.write_config(&Self::disabled())?;
+
+        clear_lpm(&mut self.exempt_v4, "RRL exempt v4")?;
+        clear_lpm(&mut self.exempt_v6, "RRL exempt v6")?;
+        for rule in compiled.exempt() {
+            self.insert_exempt(rule)?;
+        }
+
+        let config = compiled.config();
+        self.write_config(&RrlRuntimeConfig {
+            positive_milli_per_second: milli_per_second(config.positive_per_second, self.cpus),
+            nodata_milli_per_second: milli_per_second(config.nodata_per_second, self.cpus),
+            nxdomain_milli_per_second: milli_per_second(config.nxdomain_per_second, self.cpus),
+            referral_milli_per_second: milli_per_second(config.referral_per_second, self.cpus),
+            window_secs: config.window_secs,
+            slip: config.slip,
+            enabled: u8::from(config.enabled),
+            log_only: u8::from(config.log_only),
+            ipv4_prefix_len: config.ipv4_prefix_len,
+            ipv6_prefix_len: config.ipv6_prefix_len,
+        })
+    }
+
+    fn disabled() -> RrlRuntimeConfig {
+        RrlRuntimeConfig {
+            positive_milli_per_second: 0,
+            nodata_milli_per_second: 0,
+            nxdomain_milli_per_second: 0,
+            referral_milli_per_second: 0,
+            window_secs: 1,
+            slip: 0,
+            enabled: 0,
+            log_only: 0,
+            ipv4_prefix_len: 32,
+            ipv6_prefix_len: 128,
+        }
+    }
+
+    fn write_config(&mut self, config: &RrlRuntimeConfig) -> Result<(), String> {
+        self.config.set(0, config, 0).map_err(|error| {
+            format!(
+                "write RRL_CONFIG (enabled={}, log_only={}): {error}",
+                config.enabled, config.log_only
+            )
+        })
+    }
+
+    fn insert_exempt(&mut self, rule: &Cidr) -> Result<(), String> {
+        let prefix = u32::from(rule.prefix());
+        match rule.network() {
+            IpAddr::V4(address) => self
+                .exempt_v4
+                .insert(&Key::new(prefix, address.octets()), &1u8, 0)
+                .map_err(|error| format!("insert rrl exempt {address}/{prefix}: {error}")),
+            IpAddr::V6(address) => self
+                .exempt_v6
+                .insert(&Key::new(prefix, address.octets()), &1u8, 0)
+                .map_err(|error| format!("insert rrl exempt {address}/{prefix}: {error}")),
+        }
+    }
+}
+
+/// Kernel rates above this are clamped: the eBPF refill multiplies the rate by
+/// elapsed milliseconds, and this bound keeps every product inside `u64`.
+/// It is far above any realistic RRL rate per prefix.
+const MAX_MILLI_PER_SECOND: u64 = 1_000_000;
+
+/// A configured rate in milli-tokens per second, split across the per-CPU
+/// bucket tables. `rate * 1000 / cpus` rounds down, and a non-zero rate keeps
+/// at least one milli-token so the kernel does not silently stop limiting.
+fn milli_per_second(rate: u32, cpus: u64) -> u64 {
+    if rate == 0 {
+        return 0;
+    }
+    (u64::from(rate) * 1000 / cpus).clamp(1, MAX_MILLI_PER_SECOND)
+}

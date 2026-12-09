@@ -1,9 +1,9 @@
 //! Kernel ACL maps: the userspace policy compiled into four LPM tries.
 
+use crate::kernel_maps::{clear_lpm, take};
 use anyhow::{Context as _, Result};
-use aya::Pod;
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{Array, Map, MapData};
+use aya::maps::{Array, MapData};
 use doggy_dns_basic::acl::{AclAction, AclDefault, Cidr, CompiledAcl};
 use doggy_dns_xdp_abi::{ACL_DENY_ACTION_DROP, ACL_DENY_ACTION_REFUSE, AclRuntimeConfig};
 use std::net::IpAddr;
@@ -19,10 +19,6 @@ pub struct XdpAcl {
 
 impl XdpAcl {
     pub fn from_ebpf(ebpf: &mut aya::Ebpf) -> Result<Self> {
-        fn take(ebpf: &mut aya::Ebpf, name: &str) -> Result<Map> {
-            ebpf.take_map(name)
-                .with_context(|| format!("{name} map not found in ELF"))
-        }
         Ok(Self {
             config: Array::try_from(take(ebpf, "ACL_CONFIG")?)
                 .context("ACL_CONFIG has an unexpected value type")?,
@@ -53,10 +49,10 @@ impl XdpAcl {
         };
         self.write_switch(disabled)?;
 
-        clear(&mut self.allow_v4)?;
-        clear(&mut self.deny_v4)?;
-        clear(&mut self.allow_v6)?;
-        clear(&mut self.deny_v6)?;
+        clear_lpm(&mut self.allow_v4, "ACL allow v4")?;
+        clear_lpm(&mut self.deny_v4, "ACL deny v4")?;
+        clear_lpm(&mut self.allow_v6, "ACL allow v6")?;
+        clear_lpm(&mut self.deny_v6, "ACL deny v6")?;
         for rule in policy.allow() {
             self.insert(rule, true)?;
         }
@@ -113,18 +109,4 @@ impl XdpAcl {
             }
         }
     }
-}
-
-/// Clear one trie. A policy close to `ACL_TRIE_MAX_ENTRIES` costs one syscall
-/// per rule, but `set_acl`/`reset` are rare control-plane calls.
-fn clear<K: Pod>(trie: &mut LpmTrie<MapData, K, u32>) -> Result<(), String> {
-    let keys = trie
-        .keys()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("list ACL keys: {error}"))?;
-    for key in keys {
-        trie.remove(&key)
-            .map_err(|error| format!("remove ACL key: {error}"))?;
-    }
-    Ok(())
 }

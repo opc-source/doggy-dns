@@ -16,6 +16,7 @@ use doggy_dns_control::server::FlushStrategy;
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{
     AclAdmin, AclAdminError, AclPolicy, AclState, LogLevelAdmin, LogLevelState, PluginSnapshot,
+    RrlAdmin, RrlAdminError, RrlPolicy, RrlState,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,7 @@ pub fn test_state_with_logs(
         log_control,
         FakeCaches::new(),
         FakeAcl::new(),
+        FakeRrl::new(),
     )
 }
 
@@ -64,6 +66,7 @@ pub fn test_state_with_caches(
         FakeLogs::new("info"),
         cache_control,
         FakeAcl::new(),
+        FakeRrl::new(),
     )
 }
 
@@ -277,5 +280,90 @@ pub fn test_state_with_acl(
         FakeLogs::new("info"),
         FakeCaches::new(),
         acl_control,
+        FakeRrl::new(),
     )
+}
+
+/// Like [`test_state`], with the RRL admin the fixture reports.
+pub fn test_state_with_rrl(
+    plugins: Vec<PluginSnapshot>,
+    config_text: &str,
+    rrl_control: Arc<dyn RrlAdmin>,
+) -> McpState {
+    McpState::from_parts(
+        "dns-node-1".into(),
+        4242,
+        "0.1.0".into(),
+        Utc::now(),
+        "0.0.0.0:15353".into(),
+        vec!["udp".into(), "tcp".into()],
+        plugins,
+        config_text,
+        FakeLogs::new("info"),
+        FakeCaches::new(),
+        FakeAcl::new(),
+        rrl_control,
+    )
+}
+
+/// An RRL admin whose policy starts at the compiled-in default and whose `set`
+/// validates as much as the binary adapter does, so the tool's error mapping
+/// can be tested without a query path.
+pub struct FakeRrl {
+    baseline: RrlPolicy,
+    current: Mutex<RrlPolicy>,
+}
+
+impl FakeRrl {
+    pub fn new() -> Arc<Self> {
+        let policy = RrlPolicy::default();
+        Arc::new(Self {
+            baseline: policy.clone(),
+            current: Mutex::new(policy),
+        })
+    }
+
+    fn state(&self) -> RrlState {
+        RrlState {
+            policy: self.current.lock().unwrap().clone(),
+            over_limit: 0,
+            dropped: 0,
+            truncated: 0,
+            logged: 0,
+        }
+    }
+}
+
+impl RrlAdmin for FakeRrl {
+    fn current(&self) -> RrlState {
+        self.state()
+    }
+
+    fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
+        if policy.ipv4_prefix_len > 32 {
+            return Err(RrlAdminError::Invalid(
+                "rrl.ipv4_prefix_len must be at most 32".to_string(),
+            ));
+        }
+        if policy.ipv6_prefix_len > 128 {
+            return Err(RrlAdminError::Invalid(
+                "rrl.ipv6_prefix_len must be at most 128".to_string(),
+            ));
+        }
+        if policy.window_secs == 0 {
+            return Err(RrlAdminError::Invalid(
+                "rrl.window_secs must be greater than 0".to_string(),
+            ));
+        }
+        for value in &policy.exempt_clients {
+            doggy_dns_basic::acl::Cidr::parse(value).map_err(RrlAdminError::Invalid)?;
+        }
+        *self.current.lock().unwrap() = policy;
+        Ok(self.state())
+    }
+
+    fn reset(&self) -> Result<RrlState, RrlAdminError> {
+        *self.current.lock().unwrap() = self.baseline.clone();
+        Ok(self.state())
+    }
 }

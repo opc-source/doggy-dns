@@ -16,6 +16,31 @@ use core::mem::MaybeUninit;
 /// Cache-value flag: the entry holds a negative answer (NXDOMAIN or NODATA).
 pub const FLAG_NEGATIVE: u16 = 0x01;
 
+/// The RRL bucket `CacheValue::flags` records for a kernel-served hit.
+/// `RRL_CATEGORY_NONE` means the response shape is not charged (an overlay or
+/// recursive positive), so a hit is never limited.
+pub const RRL_CATEGORY_NONE: u8 = 0;
+pub const RRL_CATEGORY_POSITIVE: u8 = 1;
+pub const RRL_CATEGORY_NODATA: u8 = 2;
+pub const RRL_CATEGORY_NXDOMAIN: u8 = 3;
+pub const RRL_CATEGORY_REFERRAL: u8 = 4;
+
+/// Bits 1..=3 of `CacheValue::flags`; kept private so callers use the helpers.
+const RRL_CATEGORY_SHIFT: u16 = 1;
+const RRL_CATEGORY_MASK: u16 = 0x0E;
+
+/// Pack one RRL category into the `CacheValue::flags` bits.
+#[inline]
+pub const fn rrl_category_flag_bits(category: u8) -> u16 {
+    ((category & 0x07) as u16) << RRL_CATEGORY_SHIFT
+}
+
+/// Read the RRL category back out of `CacheValue::flags`.
+#[inline]
+pub const fn rrl_category_from_cache_flags(flags: u16) -> u8 {
+    ((flags & RRL_CATEGORY_MASK) >> RRL_CATEGORY_SHIFT) as u8
+}
+
 /// Largest DNS response that fits in the cache value.
 ///
 /// Responses exceeding this are not cached (served via userspace instead), and
@@ -25,11 +50,13 @@ pub const MAX_RESPONSE_SIZE: usize = 512;
 /// Layout version of the cache entries, written into the pin path.
 ///
 /// A restart reuses the pinned map, so entries survive it. That is the point,
-/// but it also means a build whose `CacheKey` or `CacheValue` layout changed
-/// would otherwise read entries its predecessor wrote. Bump this constant in
-/// the same commit as such a layout change: the next start then creates a
-/// fresh (cold) map under the new path rather than misreading the old one. The
-/// previous path is left in bpffs and is safe to remove by hand.
+/// but it also means a build whose `CacheKey` or `CacheValue` layout changed,
+/// or whose flag bits changed meaning, would otherwise read entries its
+/// predecessor wrote. Version 1 is the baseline layout for the first release,
+/// including the RRL category bits; bump this constant for any later layout or
+/// flag-semantics change, so the next start creates a fresh (cold) map under
+/// the new path rather than misreading the old one. The previous path is left
+/// in bpffs and is safe to remove by hand.
 pub const CACHE_FORMAT_VERSION: u32 = 1;
 
 #[repr(C)]
@@ -57,9 +84,10 @@ pub struct CacheValue {
 }
 
 impl CacheValue {
-    /// Pack a response into the map value, truncating to [`MAX_RESPONSE_SIZE`]
-    /// and stamping the negative flag when requested.
-    fn from_response(resp_data: &[u8], expires_at: u64, negative: bool) -> Self {
+    /// Pack a response into the map value, truncating to [`MAX_RESPONSE_SIZE`],
+    /// stamping the negative flag when requested and recording the RRL category
+    /// the kernel charges a hit against.
+    fn from_response(resp_data: &[u8], expires_at: u64, negative: bool, category: u8) -> Self {
         let len = resp_data.len().min(MAX_RESPONSE_SIZE);
         // Copy the payload first and zero only the tail: 512 bytes written in
         // total, instead of a full zero fill plus a second pass over the payload.
@@ -73,19 +101,20 @@ impl CacheValue {
             Self {
                 resp_data: data.assume_init(),
                 resp_len: len as u16,
-                flags: if negative { FLAG_NEGATIVE } else { 0 },
+                flags: (if negative { FLAG_NEGATIVE } else { 0 })
+                    | rrl_category_flag_bits(category),
                 refresh_until_secs: 0,
                 expires_at,
             }
         }
     }
 
-    pub fn new_positive(resp_data: &[u8], expires_at: u64) -> Self {
-        Self::from_response(resp_data, expires_at, false)
+    pub fn new_positive(resp_data: &[u8], expires_at: u64, category: u8) -> Self {
+        Self::from_response(resp_data, expires_at, false, category)
     }
 
-    pub fn new_negative(resp_data: &[u8], expires_at: u64) -> Self {
-        Self::from_response(resp_data, expires_at, true)
+    pub fn new_negative(resp_data: &[u8], expires_at: u64, category: u8) -> Self {
+        Self::from_response(resp_data, expires_at, true, category)
     }
 }
 
@@ -181,6 +210,61 @@ pub struct XdpRuntimeConfig {
     pub refresh_lease_secs: u32,
 }
 
+/// Token granularity of the kernel RRL buckets: one response is
+/// [`RRL_TOKEN_SCALE`] tokens. Userspace divides each configured rate by the
+/// CPU count and scales by this constant, so per-CPU buckets together enforce
+/// the configured aggregate rate even when the rate is below the CPU count.
+pub const RRL_TOKEN_SCALE: u64 = 1000;
+
+/// Per-CPU cap of the kernel RRL bucket table. This is a constant because a
+/// BPF map's capacity is fixed at load time; `rrl.max_table_size` keeps
+/// bounding the userspace table only.
+pub const RRL_BUCKET_MAX_ENTRIES: u32 = 16_384;
+
+/// Kernel RRL switch and policy, written into `RRL_CONFIG`.
+///
+/// The rates are milli-tokens per second already divided by the CPU count;
+/// the program only refills and compares, it never divides.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RrlRuntimeConfig {
+    pub positive_milli_per_second: u64,
+    pub nodata_milli_per_second: u64,
+    pub nxdomain_milli_per_second: u64,
+    pub referral_milli_per_second: u64,
+    pub window_secs: u32,
+    pub slip: u32,
+    pub enabled: u8,
+    pub log_only: u8,
+    pub ipv4_prefix_len: u8,
+    pub ipv6_prefix_len: u8,
+}
+
+/// One kernel RRL bucket key: the masked client address plus the family and
+/// response category. IPv4 uses `addr[0..4]`; the rest stays zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RrlKey {
+    pub addr: [u8; 16],
+    /// `family` in bits 0..8, `category` in bits 8..16. Packed into a scalar so
+    /// the key has no byte-array padding for LLVM to outline as a `memset` in
+    /// the packet path (a call there loses the verifier's packet ranges).
+    pub tag: u32,
+    pub _pad: u32,
+}
+
+/// One kernel RRL token bucket.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RrlBucket {
+    /// Tokens in milli-responses ([`RRL_TOKEN_SCALE`] per response).
+    pub tokens: u64,
+    /// Kernel monotonic nanoseconds at the last refill.
+    pub last_ns: u64,
+    /// Over-limit hits since the bucket last served one, for `slip`.
+    pub over_limit: u64,
+}
+
 /// Per-CPU fast-path counters written by the XDP program.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,6 +286,12 @@ pub struct XdpStats {
     pub acl_refused: u64,
     /// 内核 ACL 直接丢弃的查询数。
     pub acl_dropped: u64,
+    /// 内核 RRL 丢弃的缓存命中数。
+    pub rrl_dropped: u64,
+    /// 内核 RRL 以 `TC=1` 回放的缓存命中数。
+    pub rrl_truncated: u64,
+    /// `log_only` 下记录但正常回放的内核 RRL 超限数。
+    pub rrl_logged: u64,
 }
 
 // Safety: each layout is `#[repr(C)]` with no padding — the size and alignment
@@ -214,6 +304,12 @@ unsafe impl aya::Pod for CacheValue {}
 #[cfg(target_os = "linux")]
 unsafe impl aya::Pod for XdpRuntimeConfig {}
 #[cfg(target_os = "linux")]
+unsafe impl aya::Pod for RrlRuntimeConfig {}
+#[cfg(target_os = "linux")]
+unsafe impl aya::Pod for RrlKey {}
+#[cfg(target_os = "linux")]
+unsafe impl aya::Pod for RrlBucket {}
+#[cfg(target_os = "linux")]
 unsafe impl aya::Pod for XdpStats {}
 #[cfg(target_os = "linux")]
 unsafe impl aya::Pod for AclRuntimeConfig {}
@@ -225,13 +321,19 @@ const _: () = {
     assert!(core::mem::size_of::<CacheKey>() == 16);
     assert!(core::mem::size_of::<CacheValue>() == 528);
     assert!(core::mem::size_of::<XdpRuntimeConfig>() == 8);
-    assert!(core::mem::size_of::<XdpStats>() == 64);
+    assert!(core::mem::size_of::<XdpStats>() == 88);
     assert!(core::mem::size_of::<AclRuntimeConfig>() == 4);
+    assert!(core::mem::size_of::<RrlRuntimeConfig>() == 48);
+    assert!(core::mem::size_of::<RrlKey>() == 24);
+    assert!(core::mem::align_of::<RrlKey>() == 4);
+    assert!(core::mem::size_of::<RrlBucket>() == 24);
     assert!(core::mem::align_of::<CacheKey>() == 8);
     assert!(core::mem::align_of::<CacheValue>() == 8);
     assert!(core::mem::align_of::<XdpRuntimeConfig>() == 4);
     assert!(core::mem::align_of::<XdpStats>() == 8);
     assert!(core::mem::align_of::<AclRuntimeConfig>() == 1);
+    assert!(core::mem::align_of::<RrlRuntimeConfig>() == 8);
+    assert!(core::mem::align_of::<RrlBucket>() == 8);
 };
 
 /// Fold a 32-bit one's-complement sum to 16 bits and complement it.
@@ -262,7 +364,11 @@ extern crate std;
 
 #[cfg(test)]
 mod tests {
-    use super::{checksum_replace, fold16};
+    use super::{
+        FLAG_NEGATIVE, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
+        RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL, checksum_replace, fold16,
+        rrl_category_flag_bits, rrl_category_from_cache_flags,
+    };
 
     /// Reference: fold a word list and complement it.
     fn reference(words: &[u16]) -> u16 {
@@ -289,6 +395,21 @@ mod tests {
         words[4] = new[1];
         words[5] = new[2];
         assert_eq!(replaced, reference(&words));
+    }
+
+    #[test]
+    fn category_bits_round_trip_and_keep_the_negative_flag() {
+        for category in [
+            RRL_CATEGORY_NONE,
+            RRL_CATEGORY_POSITIVE,
+            RRL_CATEGORY_NODATA,
+            RRL_CATEGORY_NXDOMAIN,
+            RRL_CATEGORY_REFERRAL,
+        ] {
+            let flags = FLAG_NEGATIVE | rrl_category_flag_bits(category);
+            assert_eq!(rrl_category_from_cache_flags(flags), category);
+            assert_ne!(flags & FLAG_NEGATIVE, 0);
+        }
     }
 
     #[test]

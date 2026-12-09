@@ -75,24 +75,9 @@ pub struct AclState {
     pub dropped: u64,
 }
 
-/// Why an ACL control call failed. `Invalid` is the caller's policy (a CIDR
-/// that does not parse) and maps to `invalid_params`; `Internal` is the server
-/// refusing for its own reasons and maps to `internal_error`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AclAdminError {
-    Invalid(String),
-    Internal(String),
-}
-
-impl std::fmt::Display for AclAdminError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(message) | Self::Internal(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for AclAdminError {}
+/// Why an ACL control call failed: the caller's policy (a CIDR that does not
+/// parse) or the server refusing for its own reasons.
+pub use crate::admin::AdminError as AclAdminError;
 
 /// Control surface the MCP `set_acl` tool operates on; the binary adapts its
 /// `Acl` to it so the tool and the query path share one policy.
