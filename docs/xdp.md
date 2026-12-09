@@ -64,11 +64,11 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         | INGRESS on <iface>   (XDP_DEFAULT hook; UDP traffic only)            |
         |                                                                      |
         | ACL PROGRAM `dns_xdp_acl` (attached)                                 |
-        |  0  eth / IPv4 or IPv6 / UDP, no fragment?   no -> XDP_PASS          |
+        |  0  ACL enabled? 0 + bypass_cache -> XDP_PASS (userspace decides)    |
+        |                  0 + no bypass    -> tail call by EtherType only     |
+        |  1  (enabled) eth / IPv4 or IPv6 / UDP, no fragment? no -> XDP_PASS  |
         |     dport == XDP_CONFIG.dns_port?            no -> XDP_PASS          |
-        |     ACL enabled? 0 + bypass_cache -> XDP_PASS (userspace decides)    |
-        |                  0 + no bypass    -> tail call by family             |
-        |  1  deny trie hit? -> action; else allow trie; else default          |
+        |     deny trie hit? -> action; else allow trie; else default          |
         |     drop   -> XDP_DROP + acl_dropped                                 |
         |     refuse -> plain query: kernel REFUSED + acl_refused              |
         |     allow  -> IPv4: bpf_tail_call(PROGS, 0);                         |

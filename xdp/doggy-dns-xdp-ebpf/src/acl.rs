@@ -1,5 +1,7 @@
-//! ACL stage: parse L2-L4, enforce the listener policy, refuse or drop in
-//! kernel, and hand allowed queries to the cache program for their family.
+//! ACL stage: enforce the listener policy, refuse or drop in kernel, and hand
+//! allowed queries to the cache program for their family. With no ACL enabled
+//! it reads only the Ethernet type and dispatches; the cache stage validates
+//! the packet.
 //!
 //! Deny-wins is set membership, not longest-prefix priority, so allow and deny
 //! live in separate LPM tries and deny is looked up first. `set_acl` rebuilds
@@ -37,10 +39,35 @@ pub(crate) fn run(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
     let eth = unsafe { &*(data as *const EthHdr) };
+    let eth_proto = u16::from_be(eth.h_proto);
+
+    let Some(acl) = ACL_CONFIG.get(0) else {
+        warn!(ctx, "ACL_CONFIG entry 0 missing, passing to userspace");
+        return Ok((xdp_action::XDP_PASS, None));
+    };
+    if acl.enabled == 0 {
+        // Two different states share `enabled = 0`: the steady configuration
+        // with no ACL (cache stays on) and the rebuild/failed-sync window
+        // (`bypass_cache = 1`), where allowed traffic must reach userspace so
+        // its policy still gates the query.
+        if acl.bypass_cache != 0 {
+            return Ok((xdp_action::XDP_PASS, None));
+        }
+        // Nothing to enforce: dispatch on the Ethernet type alone. The cache
+        // stage repeats the L3/L4 gates (protocol, fragment, port, family), so
+        // parsing here would only do that work twice.
+        match eth_proto {
+            ETH_P_IP => tail_call_cache(ctx, false),
+            ETH_P_IPV6 => tail_call_cache(ctx, true),
+            _ => {}
+        }
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+
     // Everything is fully initialised on both arms: `Option` payloads that are
     // never written leave uninitialised stack bytes, and spilling them trips
     // the verifier with `!read_ok`.
-    let (ip_offset, ip_hdr_len, family, src4, src6) = match u16::from_be(eth.h_proto) {
+    let (ip_offset, ip_hdr_len, family, src4, src6) = match eth_proto {
         ETH_P_IP => {
             if data + ETH_HDR_LEN + core::mem::size_of::<IpHdr>() > end {
                 return Ok((xdp_action::XDP_PASS, None));
@@ -94,42 +121,27 @@ pub(crate) fn run(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
-    let Some(acl) = ACL_CONFIG.get(0) else {
-        warn!(ctx, "ACL_CONFIG entry 0 missing, passing to userspace");
-        return Ok((xdp_action::XDP_PASS, None));
-    };
-    if acl.enabled == 0 {
-        // Two different states share `enabled = 0`: the steady configuration
-        // with no ACL (cache stays on) and the rebuild/failed-sync window
-        // (`bypass_cache = 1`), where allowed traffic must reach userspace so
-        // its policy still gates the query.
-        if acl.bypass_cache != 0 {
-            return Ok((xdp_action::XDP_PASS, None));
-        }
-        let index = if ipv6 {
-            PROG_INDEX_CACHE_V6
-        } else {
-            PROG_INDEX_CACHE
-        };
-        unsafe { PROGS.tail_call(ctx, index) };
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-
     match decide(acl, family, src4, src6) {
         ACL_DENY_ACTION_REFUSE => refuse(ctx, data, end, ip_hdr_len, udp_offset, ipv6),
         ACL_DENY_ACTION_DROP => Ok((xdp_action::XDP_DROP, Some(Outcome::AclDropped))),
         _ => {
-            // Allowed: hand the query to the cache program for its family. A
-            // failed tail call returns XDP_PASS, so userspace still answers.
-            let index = if ipv6 {
-                PROG_INDEX_CACHE_V6
-            } else {
-                PROG_INDEX_CACHE
-            };
-            unsafe { PROGS.tail_call(ctx, index) };
+            // Allowed: hand the query to the cache program for its family.
+            tail_call_cache(ctx, ipv6);
             Ok((xdp_action::XDP_PASS, None))
         }
     }
+}
+
+/// Hand the frame to the cache stage for its address family. A failed tail
+/// call leaves the packet to userspace, which still answers it.
+#[inline(always)]
+fn tail_call_cache(ctx: &XdpContext, ipv6: bool) {
+    let index = if ipv6 {
+        PROG_INDEX_CACHE_V6
+    } else {
+        PROG_INDEX_CACHE
+    };
+    unsafe { PROGS.tail_call(ctx, index) };
 }
 
 fn decide(acl: &AclRuntimeConfig, family: u8, src4: [u8; 4], src6: [u8; 16]) -> u8 {
