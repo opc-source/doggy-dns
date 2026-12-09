@@ -67,6 +67,7 @@ pub(crate) struct Ipv6Hdr {
 
 // Derived from the struct so a field reorder cannot silently misplace them.
 pub(crate) const IPV6_PAYLOAD_LEN_OFF: usize = core::mem::offset_of!(Ipv6Hdr, payload_len);
+pub(crate) const IPV4_SADDR_OFF: usize = 12;
 pub(crate) const IPV6_SADDR_OFF: usize = core::mem::offset_of!(Ipv6Hdr, saddr);
 pub(crate) const IPV6_DADDR_OFF: usize = core::mem::offset_of!(Ipv6Hdr, daddr);
 

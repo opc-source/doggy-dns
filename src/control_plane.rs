@@ -9,13 +9,14 @@ use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
+use doggy_dns_control::rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 use doggy_dns_core::config::DoggyDnsConfig;
 // The binary does not depend on `doggy-dns-basic` directly; `doggy-dns-core`
 // re-exports the whole crate as `config`.
 use doggy_dns_core::config::acl::{
     AclAction as BasicAction, AclConfig, AclDefault as BasicDefault,
 };
-use doggy_dns_core::security::{Acl, AclStatus};
+use doggy_dns_core::security::{Acl, AclStatus, Rrl, RrlStatus};
 use doggy_dns_nacos::watcher::NacosServiceWatcher;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
 use doggy_dns_sql::{SqlSnapshot, ZoneStats};
@@ -159,6 +160,79 @@ fn to_acl_config(policy: AclPolicy) -> AclConfig {
     }
 }
 
+pub(crate) fn rrl_admin(rrl: Arc<Rrl>) -> Arc<dyn RrlAdmin> {
+    Arc::new(CoreRrl(rrl))
+}
+
+/// The control plane's view of the query path's limiter. Both hold the same
+/// `Arc<Rrl>`, so a `set_rrl` call takes effect on the next response.
+struct CoreRrl(Arc<Rrl>);
+
+impl RrlAdmin for CoreRrl {
+    fn current(&self) -> RrlState {
+        to_rrl_state(self.0.status())
+    }
+
+    fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
+        self.0
+            .set(to_rrl_config(policy))
+            .map_err(RrlAdminError::Invalid)?;
+        Ok(self.current())
+    }
+
+    fn reset(&self) -> Result<RrlState, RrlAdminError> {
+        self.0.reset();
+        Ok(self.current())
+    }
+}
+
+fn to_rrl_config(policy: RrlPolicy) -> doggy_dns_core::config::rrl::RrlConfig {
+    doggy_dns_core::config::rrl::RrlConfig {
+        enabled: policy.enabled,
+        positive_per_second: policy.positive_per_second,
+        nodata_per_second: policy.nodata_per_second,
+        nxdomain_per_second: policy.nxdomain_per_second,
+        referral_per_second: policy.referral_per_second,
+        window_secs: policy.window_secs,
+        slip: policy.slip,
+        ipv4_prefix_len: policy.ipv4_prefix_len,
+        ipv6_prefix_len: policy.ipv6_prefix_len,
+        log_only: policy.log_only,
+        exempt_clients: policy.exempt_clients,
+        max_table_size: policy.max_table_size,
+    }
+}
+
+fn to_rrl_state(status: RrlStatus) -> RrlState {
+    let RrlStatus {
+        config,
+        over_limit,
+        dropped,
+        truncated,
+        logged,
+    } = status;
+    RrlState {
+        policy: RrlPolicy {
+            enabled: config.enabled,
+            positive_per_second: config.positive_per_second,
+            nodata_per_second: config.nodata_per_second,
+            nxdomain_per_second: config.nxdomain_per_second,
+            referral_per_second: config.referral_per_second,
+            window_secs: config.window_secs,
+            slip: config.slip,
+            ipv4_prefix_len: config.ipv4_prefix_len,
+            ipv6_prefix_len: config.ipv6_prefix_len,
+            log_only: config.log_only,
+            exempt_clients: config.exempt_clients,
+            max_table_size: config.max_table_size,
+        },
+        over_limit,
+        dropped,
+        truncated,
+        logged,
+    }
+}
+
 fn to_acl_state(status: AclStatus) -> AclState {
     let AclStatus {
         config,
@@ -191,6 +265,7 @@ pub(crate) fn start_control_plane(
     log_level: LogLevelHandle,
     cache_admin: Arc<dyn CacheAdmin>,
     acl_admin: Arc<dyn AclAdmin>,
+    rrl_admin: Arc<dyn RrlAdmin>,
 ) -> Option<doggy_dns_control::ControlPlaneHandle> {
     if !config.control.enabled {
         return None;
@@ -212,8 +287,9 @@ pub(crate) fn start_control_plane(
             listen_addr = %config.control.listen_addr,
             port = config.control.port,
             "control plane serves /mcp without [control].token: any client that can reach \
-             this port can call set_acl, disable the listener ACL and read the ACL policy and \
-             configuration; set a token unless the port is reachable only by trusted operators"
+             this port can call set_acl or set_rrl, disable the listener ACL/RRL and read the \
+             policies and configuration; set a token unless the port is reachable only by \
+             trusted operators"
         );
     }
 
@@ -231,6 +307,7 @@ pub(crate) fn start_control_plane(
         Arc::new(ObservabilityLogs(log_level)),
         cache_admin,
         acl_admin,
+        rrl_admin,
     ));
 
     let control_config = config.control.clone();

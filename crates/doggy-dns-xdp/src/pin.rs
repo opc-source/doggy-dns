@@ -16,8 +16,8 @@ use crate::types::{CacheKey, CacheValue};
 pub use doggy_dns_xdp_abi::CACHE_FORMAT_VERSION;
 
 /// The bpffs path the loader pins and reuses: the configured path with the
-/// cache layout version appended, so `/sys/fs/bpf/doggy-dns/dns_cache` holds
-/// entries of exactly one layout.
+/// cache format version appended, so `/sys/fs/bpf/doggy-dns/dns_cache` holds
+/// entries of exactly one layout and flag semantics.
 ///
 /// The version joins with an underscore because bpffs will not pin an object
 /// whose name contains a dot — `BPF_OBJ_PIN` fails with `EPERM` — so a `.v1`

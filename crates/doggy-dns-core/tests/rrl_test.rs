@@ -6,9 +6,9 @@
 //! a spoofed-source amplification burst is bounded per /24 (IPv4) or /56 (IPv6)
 //! without touching recursive answers, TCP, or the in-process refresh path.
 
-use doggy_dns_basic::rrl::RrlConfig;
+use doggy_dns_basic::rrl::{CompiledRrl, RrlConfig};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, resolve_in_process};
-use doggy_dns_core::security::Rrl;
+use doggy_dns_core::security::{Rrl, RrlKernelSink};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -812,4 +812,95 @@ fn the_table_evicts_instead_of_growing_past_its_cap() {
         rrl.limit(a, RrlCategory::Positive).is_none(),
         "the evicted /24 starts a fresh bucket"
     );
+}
+
+#[tokio::test]
+async fn an_answered_response_carries_its_xdp_rrl_category() {
+    // The category is stamped even while RRL is disabled, so a later `set_rrl`
+    // can charge XDP entries written before it was switched on.
+    let rrl = Rrl::new(RrlConfig {
+        enabled: false,
+        ..RrlConfig::default()
+    })
+    .expect("disabled rrl config compiles");
+    let capture = Arc::new(OutcomeCapture::default());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone()],
+        positive_chain(),
+        false,
+        AnswerRotation::new(false),
+    )
+    .with_rrl(rrl);
+
+    handler
+        .handle_request::<_, TokioTime>(
+            &request_from(NAME, client([10, 0, 0, 1]), Protocol::Udp),
+            CapturingHandler::new(),
+        )
+        .await;
+
+    assert_eq!(
+        capture
+            .take()
+            .expect("the middleware saw the response")
+            .xdp_rrl_category,
+        Some(RrlCategory::Positive)
+    );
+}
+
+#[test]
+fn runtime_set_and_reset_replace_the_policy() {
+    let rrl = limiter(1, 0);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_none());
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_some());
+    let status = rrl.status();
+    assert_eq!(status.over_limit, 1);
+    assert_eq!(status.dropped, 1);
+
+    rrl.set(RrlConfig {
+        enabled: false,
+        ..RrlConfig::default()
+    })
+    .expect("disabled policy compiles");
+    assert!(
+        rrl.limit(ip, RrlCategory::Positive).is_none(),
+        "a disabled replacement stops charging immediately"
+    );
+    assert!(!rrl.status().config.enabled);
+
+    rrl.reset();
+    assert!(rrl.status().config.enabled);
+    assert_eq!(
+        rrl.status().over_limit,
+        1,
+        "reset keeps the cumulative counters"
+    );
+}
+
+#[test]
+fn set_and_reset_sync_the_kernel_sink() {
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<bool>>);
+
+    impl RrlKernelSink for RecordingSink {
+        fn apply(&self, policy: &CompiledRrl) -> Result<(), String> {
+            self.0.lock().unwrap().push(policy.config().enabled);
+            Ok(())
+        }
+    }
+
+    let rrl = Rrl::new(RrlConfig::default()).expect("default rrl config compiles");
+    let sink = Arc::new(RecordingSink::default());
+    rrl.attach_kernel(sink.clone());
+
+    rrl.set(RrlConfig {
+        enabled: true,
+        ..RrlConfig::default()
+    })
+    .expect("enabled policy compiles");
+    rrl.reset();
+
+    assert_eq!(*sink.0.lock().unwrap(), vec![true, false]);
 }

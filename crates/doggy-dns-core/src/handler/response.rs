@@ -111,12 +111,16 @@ impl DoggyDnsHandler {
         sections: &Sections<'_>,
         ctx: &QueryContext<'_>,
     ) -> (ResponseInfo, RequestOutcome) {
+        // The category is computed once and kept on the outcome even when no
+        // verdict is returned: the XDP cache stamps it so a later `set_rrl` can
+        // charge kernel hits written before it was enabled.
+        let category = rrl_category(sections);
         // RRL charges the authoritative UDP amplification surface only: an
         // admin refresh, a stream transport, a recursive answer and an early
         // error all skip it. A `log_only` verdict is recorded on the outcome
         // but the response below is sent normally.
         let limited = if ctx.client_traffic && request.protocol() == Protocol::Udp {
-            rrl_category(sections).and_then(|category| self.rrl.limit(request.src().ip(), category))
+            category.and_then(|category| self.rrl.limit(request.src().ip(), category))
         } else {
             None
         };
@@ -224,6 +228,7 @@ impl DoggyDnsHandler {
                 // enforcing verdict returned above. Keep it for metrics so the
                 // operator can tune the rates before switching to enforcement.
                 outcome.rrl = limited;
+                outcome.xdp_rrl_category = category;
                 (info, outcome)
             }
             Err(e) => {
@@ -277,15 +282,16 @@ impl DoggyDnsHandler {
         // `NetError` variant on the error channel; it is the same amplification
         // surface, so charge it here too. A SERVFAIL and every non-authoritative
         // error stay out of RRL.
-        let limited = if ctx.client_traffic
-            && request.protocol() == Protocol::Udp
-            && matches!(class, ResponseClass::Authoritative)
-        {
-            let category = match response_code {
+        let category = if matches!(class, ResponseClass::Authoritative) {
+            match response_code {
                 ResponseCode::NXDomain => Some(RrlCategory::NxDomain),
                 ResponseCode::NoError if negative_cacheable => Some(RrlCategory::Nodata),
                 _ => None,
-            };
+            }
+        } else {
+            None
+        };
+        let limited = if ctx.client_traffic && request.protocol() == Protocol::Udp {
             category.and_then(|category| self.rrl.limit(request.src().ip(), category))
         } else {
             None
@@ -334,6 +340,7 @@ impl DoggyDnsHandler {
         // A `log_only` verdict is the only one that reaches here: an enforcing
         // verdict returned above. Keep it for metrics.
         outcome.rrl = limited;
+        outcome.xdp_rrl_category = category;
         (
             send_error(request, response_handle, response_code, class, soa.as_ref()).await,
             outcome,

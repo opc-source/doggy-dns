@@ -5,8 +5,8 @@
 //! stage's verifier budget.
 
 use crate::protocol::{COPY_CHUNK, copy_chunk, read_u16_be, write_u16_be};
+use aya_ebpf::helpers::bpf_xdp_adjust_tail;
 use aya_ebpf::programs::XdpContext;
-use aya_log_ebpf::error;
 use doggy_dns_xdp_abi::{
     BYTE_HIGHS, BYTE_ONES, CacheValue, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, fnv1a_word, lower_word,
 };
@@ -25,6 +25,7 @@ pub(crate) const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
 // echoes the live query's values; neither bit is part of the cache key.
 pub(crate) const DNS_FLAG_RD: u16 = 0x0100;
 pub(crate) const DNS_FLAG_CD: u16 = 0x0010;
+pub(crate) const DNS_FLAG_TC: u16 = 0x0200;
 
 /// Index of the first zero byte in `word`, or 8 if there is none.
 ///
@@ -144,6 +145,65 @@ pub(crate) fn parse_dns_question(
     Some((hash, qtype, qclass, question_len))
 }
 
+/// Rewrite a cached reply as an empty `TC=1` answer for a `slip` verdict.
+///
+/// The frame has already been resized to header plus question, and the
+/// question bytes are the live query's own. Only the header words change:
+/// RD/CD come from the query, TC is set, and every section count except
+/// QDCOUNT is cleared. AA/RA/RCODE stay with the cached reply, matching the
+/// userspace `emit_truncated` shape.
+#[inline(always)]
+pub(crate) fn write_truncated_reply(
+    dns: usize,
+    end: usize,
+    entry: &CacheValue,
+    query_flags: u16,
+) -> Result<(), ()> {
+    if dns + DNS_HDR_LEN > end {
+        return Err(());
+    }
+    let src = entry.resp_data.as_ptr();
+    let client_bits = DNS_FLAG_RD | DNS_FLAG_CD;
+    let flags = (read_u16_be(src, 2) & !client_bits) | (query_flags & client_bits) | DNS_FLAG_TC;
+    let header = dns as *mut u8;
+    write_u16_be(header, 2, flags);
+    write_u16_be(header, 6, 0);
+    write_u16_be(header, 8, 0);
+    write_u16_be(header, 10, 0);
+    Ok(())
+}
+
+/// Shrink the frame to header plus question and write the `TC=1` header.
+///
+/// Shared by the IPv4 and IPv6 cache stages: only the header swap and, for
+/// IPv6, the checksum tail call after this differ. `Ok(None)` means the resize
+/// failed before the frame changed, so the caller drops and counts an RRL drop;
+/// `Err` means the header write failed after the resize, so the frame can no
+/// longer be passed on and the caller propagates the drop.
+///
+/// Inlined because passing `data_end` into a real subprogram truncates it and
+/// the verifier rejects the resulting `pkt_end` arithmetic.
+#[inline(always)]
+pub(crate) fn prepare_truncated_reply(
+    ctx: &XdpContext,
+    dns_offset: usize,
+    old_dns_len: usize,
+    question_len: usize,
+    entry: &CacheValue,
+    query_flags: u16,
+) -> Result<Option<usize>, ()> {
+    let truncated_len = DNS_HDR_LEN + question_len;
+    let delta = truncated_len as i32 - old_dns_len as i32;
+    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
+        return Ok(None);
+    }
+    let data = ctx.data();
+    let end = ctx.data_end();
+    let dns = data + dns_offset;
+    write_truncated_reply(dns, end, entry, query_flags)?;
+    Ok(Some(truncated_len))
+}
+
 /// Copy a cached reply into the packet, keeping the query's transaction id
 /// and question section intact.
 ///
@@ -162,7 +222,6 @@ pub(crate) fn parse_dns_question(
 /// folding the comparison into the rangeless `p >= end` form.
 #[inline(always)]
 pub(crate) fn write_cached_reply(
-    ctx: &XdpContext,
     dns: usize,
     end: usize,
     entry: &CacheValue,
@@ -183,7 +242,6 @@ pub(crate) fn write_cached_reply(
     // `dns + resp_len` check here would let LLVM delete those chunk guards
     // without giving the verifier a range it can use.
     if dns + DNS_HDR_LEN > end {
-        error!(ctx, "cached reply header does not fit after resize");
         return Err(());
     }
 
@@ -218,7 +276,6 @@ pub(crate) fn write_cached_reply(
         // write re-proving its own range against data_end.
         for k in 0..tail_len {
             if dns + s + k + 1 > end {
-                error!(ctx, "truncated frame while copying cached response tail");
                 return Err(());
             }
             // Safety: the comparison above proves one writable byte, and
@@ -234,7 +291,6 @@ pub(crate) fn write_cached_reply(
     let lead = tail_len & (COPY_CHUNK - 1);
     if lead != 0 {
         if dns + s + COPY_CHUNK > end {
-            error!(ctx, "truncated frame while copying cached response tail");
             return Err(());
         }
         copy_chunk(dns + s, src, s);
@@ -243,7 +299,6 @@ pub(crate) fn write_cached_reply(
     while i < resp_len {
         let p = dns + i;
         if p + COPY_CHUNK > end {
-            error!(ctx, "truncated frame while copying cached response tail");
             return Err(());
         }
         copy_chunk(p, src, i);

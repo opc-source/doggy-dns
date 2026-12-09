@@ -3,7 +3,7 @@
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
-use doggy_dns_control::{AclPolicy, AclState, LogLevelState};
+use doggy_dns_control::{AclPolicy, AclState, LogLevelState, RrlPolicy, RrlState};
 
 /// The zone signal reports one thing: how many names this process subscribed.
 /// Instance data lives in the Nacos client's cache, so there is no cache size
@@ -182,11 +182,11 @@ fn sql_signal_with_no_loaded_zone_renders_an_empty_list() {
     assert_eq!(signal["zones"], serde_json::json!([]));
 }
 
-/// The MCP runtime status carries the ACL block; the untagged snapshot behind
-/// `/readyz` does not, because that probe answers "is this instance serving?",
-/// not "what policy is it enforcing?".
+/// The MCP runtime status carries the ACL and RRL blocks; the untagged snapshot
+/// behind `/readyz` does not, because that probe answers "is this instance
+/// serving?", not "what policy is it enforcing?".
 #[test]
-fn mcp_snapshot_carries_acl_but_readyz_does_not() {
+fn mcp_snapshot_carries_controls_but_readyz_does_not() {
     let live = LiveState::new();
     let logs = LogLevelState {
         stdout: Some("info".to_string()),
@@ -198,13 +198,31 @@ fn mcp_snapshot_carries_acl_but_readyz_does_not() {
         dropped: 1,
     };
 
-    let snapshot = live.snapshot_with_logs_and_acl(logs, acl);
+    let rrl = RrlState {
+        policy: RrlPolicy::default(),
+        over_limit: 5,
+        dropped: 2,
+        truncated: 1,
+        logged: 2,
+    };
+
+    let snapshot = live.snapshot_with_controls(logs, acl, rrl);
     assert_eq!(snapshot["acl"]["policy"]["enabled"], false);
     assert_eq!(snapshot["acl"]["denied"], 3);
     assert_eq!(snapshot["acl"]["dropped"], 1);
+    assert_eq!(snapshot["rrl"]["policy"]["enabled"], false);
+    assert_eq!(snapshot["rrl"]["overLimit"], 5);
+    assert_eq!(snapshot["rrl"]["dropped"], 2);
+    assert_eq!(snapshot["rrl"]["truncated"], 1);
+    assert_eq!(snapshot["rrl"]["logged"], 2);
 
+    let readyz = live.snapshot();
     assert!(
-        live.snapshot().get("acl").is_none(),
+        readyz.get("acl").is_none(),
         "the snapshot behind /readyz carries no ACL state"
+    );
+    assert!(
+        readyz.get("rrl").is_none(),
+        "the snapshot behind /readyz carries no RRL state"
     );
 }

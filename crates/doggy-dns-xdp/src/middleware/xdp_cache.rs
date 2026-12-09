@@ -5,8 +5,12 @@
 
 use crate::cache::{DnsCacheMap, now_ktime_ns};
 use crate::middleware::compute_cache_entry;
+use crate::types::{
+    RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE,
+    RRL_CATEGORY_REFERRAL,
+};
 use doggy_dns_basic::XdpConfig;
-use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
+use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlCategory};
 use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
 use std::cell::RefCell;
@@ -63,6 +67,19 @@ impl XdpCacheMiddleware {
     }
 }
 
+/// The kernel's RRL category bits for one cached response. A response the
+/// userspace limiter would not charge (overlay/recursive positive) is stored
+/// as `RRL_CATEGORY_NONE`, so a hit is never limited by the kernel either.
+fn rrl_category_code(category: Option<RrlCategory>) -> u8 {
+    match category {
+        Some(RrlCategory::Positive) => RRL_CATEGORY_POSITIVE,
+        Some(RrlCategory::Nodata) => RRL_CATEGORY_NODATA,
+        Some(RrlCategory::NxDomain) => RRL_CATEGORY_NXDOMAIN,
+        Some(RrlCategory::Referral) => RRL_CATEGORY_REFERRAL,
+        None => RRL_CATEGORY_NONE,
+    }
+}
+
 impl Middleware for XdpCacheMiddleware {
     fn before_request(&self, _request: &Request) -> MiddlewareAction {
         MiddlewareAction::Continue
@@ -100,6 +117,7 @@ impl Middleware for XdpCacheMiddleware {
             qtype,
             qclass,
             outcome.negative,
+            rrl_category_code(outcome.xdp_rrl_category),
             resp_bytes,
             outcome.min_answer_ttl,
             self.positive_ttl,

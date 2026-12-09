@@ -18,6 +18,7 @@ pub fn compute_cache_entry(
     qtype: u16,
     qclass: u16,
     negative: bool,
+    category: u8,
     resp_bytes: &[u8],
     min_answer_ttl: Option<u32>,
     positive_ttl: u64,
@@ -35,9 +36,9 @@ pub fn compute_cache_entry(
     let expires_at = now_ns.saturating_add(ttl.saturating_mul(1_000_000_000));
 
     let value = if negative {
-        CacheValue::new_negative(resp_bytes, expires_at)
+        CacheValue::new_negative(resp_bytes, expires_at, category)
     } else {
-        CacheValue::new_positive(resp_bytes, expires_at)
+        CacheValue::new_positive(resp_bytes, expires_at, category)
     };
 
     (make_cache_key(qname, qtype, qclass), value)

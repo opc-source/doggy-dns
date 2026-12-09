@@ -335,7 +335,8 @@ is still replayed above the whole user-space pipeline).
 
 `[rrl]` bounds the amplification an authoritative answer can produce when a
 spoofed source address points a flood at a victim. It is opt-in and enforced in
-userspace. It charges the authoritative UDP response shapes an attacker can
+userspace, plus in the kernel for XDP cache hits. It charges the authoritative
+UDP response shapes an attacker can
 use — positive, NODATA, `NXDOMAIN` and referral — by the masked client prefix
 and category, so every client in one `/24` (or `/56`) shares a bucket.
 
@@ -358,13 +359,27 @@ even when `enabled = false`, and unknown keys are a parse error.
 
 Not covered: TCP, DoT and DoH; recursive (`native`/`forward`) and overlay
 answers; early errors (`FORMERR`, `NOTIMP`, `BADVERS`, ACL `REFUSED`/drops);
-the in-process `flush_cache` refresh; and an XDP cache hit, which the kernel
-answers before userspace sees the query. A referral is charged by response
+and the in-process `flush_cache` refresh. A referral is charged by response
 shape, so a delegation served by an overlay zone (`authoritative = false`) is
 still charged; only an overlay's positive answer is exempt. A limited response
-is never written to the XDP cache, so it cannot be replayed later. When both RRL
-and XDP are enabled, startup logs a warning that kernel-served hits bypass the
-limiter.
+is never written to the XDP cache, so it cannot be replayed later.
+
+With `[xdp]` enabled, kernel cache hits are charged too, from the policy above.
+The entry stores its category at write time (including while RRL is disabled, so
+a later `set_rrl` covers existing entries). The kernel keeps a per-CPU bucket
+keyed by masked prefix and category, and its bucket map has a fixed cap (a BPF
+map cannot be resized), so `max_table_size` bounds the userspace table only. The
+two tables are separate (budgets add) and the per-CPU split makes the kernel
+rate an approximation. The category is frozen until the entry expires or
+`flush_cache` clears it.
+
+`[rrl]` is replaceable at runtime through the MCP `set_rrl` tool (`reset`
+restores the startup policy). The change is process state, not the file; it
+swaps the userspace limiter and the kernel config/exempt tries in one call. A
+failed kernel sync is logged: once the disable write has succeeded the kernel
+side stays disabled (cache hits are not throttled) until a later sync succeeds;
+if even that write fails the kernel keeps its previous config. Userspace keeps
+enforcing every response that reaches it either way.
 
 ## SQL zones
 
@@ -552,12 +567,14 @@ disabled by default. `mcp` nests the JSON-RPC tools at `/mcp` over
 Streamable HTTP — `get_status` (instance identity/uptime), `list_plugins`
 (authority chain), `get_config` (TOML with secrets redacted) and
 `get_runtime_status` (live signals sampled at call time, plus the current log
-filter directives and the effective ACL policy) — plus three runtime controls.
-`set_log_level` replaces or
+filter directives and the effective ACL and RRL policies) — plus four runtime
+controls. `set_log_level` replaces or
 resets the log filter of every enabled output (see
 [observability.md](observability.md#runtime-log-level)). `set_acl` replaces or
 restores the `[acl]` policy for the user-space path (`policy`, or
-`"reset": true`) without touching the file. `flush_cache` purges
+`"reset": true`) without touching the file. `set_rrl` does the same for
+`[rrl]`, and with XDP on it rewrites the kernel config and exempt tries in the
+same call. `flush_cache` purges
 the DNS response caches: pass `names` (optionally `record_types`, default
 `A/AAAA`, case-sensitive) or `all = true`. `strategy = "clear"` (default)
 removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
@@ -586,8 +603,8 @@ because the listener binds loopback by default; add the node names or
 documented opt-out, not what an omitted field means. `control.token` is the only
 guard on the mutating tools: when `[control]` serves `mcp` without a token the
 server logs one startup `warn`, because any client that can reach the port can
-then call `set_acl` (a single `{"policy":{"enabled":false}}` switches filtering
-off) and read the ACL policy and the redacted configuration. Startup is not
+then call `set_acl` or `set_rrl` (a single `{"policy":{"enabled":false}}`
+switches either off) and read the policies and the redacted configuration. Startup is not
 refused — a loopback-only port with no token is a supported local setup — so set
 a token whenever anything beyond trusted operators can reach the port.
 

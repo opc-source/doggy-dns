@@ -197,10 +197,16 @@ async fn async_main(
         acl.attach_kernel(sink);
     }
 
-    // RRL is userspace state: the config is validated once here, and the
-    // handler reads the shared limiter on every authoritative UDP response.
+    // RRL is process state: the config is validated once here, the handler reads
+    // the shared limiter on every authoritative UDP response, and the kernel
+    // sync sink below covers XDP cache hits.
     let rrl = doggy_dns_core::security::Rrl::new(config.rrl.clone())
         .map_err(|error| anyhow::anyhow!("invalid rrl config: {error}"))?;
+    // Mirror the RRL policy into the kernel maps. Without a sink (no fast
+    // path) the userspace limiter alone covers every response.
+    if let Some(sink) = xdp.take_rrl_sink() {
+        rrl.attach_kernel(sink);
+    }
 
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.
@@ -212,7 +218,7 @@ async fn async_main(
             acl.clone(),
             AnswerRotation::new(config.server.rotate_answers),
         )
-        .with_rrl(rrl),
+        .with_rrl(rrl.clone()),
     );
 
     // The kernel answers a cache hit without asking userspace again, so the
@@ -226,9 +232,9 @@ async fn async_main(
         );
     }
     if xdp.enabled() && config.rrl.enabled {
-        tracing::warn!(
-            "RRL is enforced in userspace only: an XDP cache hit is answered in the kernel \
-             before the limiter sees it, so rate-limited coverage excludes those hits"
+        tracing::info!(
+            "RRL is enforced in userspace and, for XDP cache hits, in the kernel; the two \
+             tables keep separate budgets, and the kernel side is a per-CPU approximation"
         );
     }
     if xdp.enabled() && has_sql {
@@ -263,6 +269,7 @@ async fn async_main(
         telemetry.log_level(),
         cache_admin,
         control_plane::acl_admin(acl.clone()),
+        control_plane::rrl_admin(rrl.clone()),
     );
 
     // Run server until shutdown signal

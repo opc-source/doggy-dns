@@ -118,10 +118,13 @@ Part of [README](../README.md).
    response with the original RCODE/AA/RA, empty sections and the echoed OPT.
    An enforcing (dropped or truncated) response carries no XDP payload, so it is
    never cached; a `log_only` verdict sends and caches the normal response.
-   TCP/DoT/DoH, recursive answers, an overlay's positive answer, early errors,
-   the in-process refresh path and kernel-served XDP hits are not charged. A
-   referral is charged by response shape, including one served by an overlay
-   zone.
+   TCP/DoT/DoH, recursive answers, an overlay's positive answer, early errors
+   and the in-process refresh path are not charged. A referral is charged by
+   response shape, including one served by an overlay zone. With XDP enabled,
+   kernel cache hits are charged from the same policy using a per-CPU bucket
+   keyed by the masked prefix and the category frozen into the entry; the
+   kernel and userspace tables keep separate budgets. `set_rrl`/reset swaps both
+   at runtime (process state only).
 6. **Answer rotation** (`[server] rotate_answers`, default on) cycles a
    response's trailing address records — the last record and every `A`/`AAAA`
    record before it, both families in one tail — one step per rotated response,

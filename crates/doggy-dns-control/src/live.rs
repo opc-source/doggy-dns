@@ -1,5 +1,6 @@
 use crate::acl_control::AclState;
 use crate::log_control::LogLevelState;
+use crate::rrl_control::RrlState;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -121,6 +122,9 @@ struct RuntimeSnapshot {
     /// reports whether this instance serves, not what it refuses.
     #[serde(skip_serializing_if = "Option::is_none")]
     acl: Option<AclState>,
+    /// The runtime RRL policy and counters, likewise MCP-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rrl: Option<RrlState>,
 }
 
 /// Registry of live runtime signals behind the control plane's `/readyz`
@@ -192,24 +196,39 @@ impl LiveState {
 
     /// Evaluate every probe once. Shape: `{"signals": {name: value, ...}}`.
     pub fn snapshot(&self) -> Value {
-        self.snapshot_with(None, None)
+        self.snapshot_with(None, None, None)
     }
 
     /// Like [`snapshot`](Self::snapshot), with the log filter state under
-    /// `logs` and the runtime ACL policy under `acl`. Only the MCP
-    /// `get_runtime_status` payload carries either; `/readyz` calls
+    /// `logs` and the runtime ACL/RRL policies under `acl`/`rrl`. Only the MCP
+    /// `get_runtime_status` payload carries them; `/readyz` calls
     /// [`snapshot`](Self::snapshot).
-    pub fn snapshot_with_logs_and_acl(&self, logs: LogLevelState, acl: AclState) -> Value {
-        self.snapshot_with(Some(logs), Some(acl))
+    pub fn snapshot_with_controls(
+        &self,
+        logs: LogLevelState,
+        acl: AclState,
+        rrl: RrlState,
+    ) -> Value {
+        self.snapshot_with(Some(logs), Some(acl), Some(rrl))
     }
 
-    fn snapshot_with(&self, logs: Option<LogLevelState>, acl: Option<AclState>) -> Value {
+    fn snapshot_with(
+        &self,
+        logs: Option<LogLevelState>,
+        acl: Option<AclState>,
+        rrl: Option<RrlState>,
+    ) -> Value {
         let signals = self
             .probes
             .iter()
             .map(|(name, probe)| (name.clone(), probe()))
             .collect();
-        serde_json::to_value(RuntimeSnapshot { signals, logs, acl })
-            .expect("runtime snapshot is serializable")
+        serde_json::to_value(RuntimeSnapshot {
+            signals,
+            logs,
+            acl,
+            rrl,
+        })
+        .expect("runtime snapshot is serializable")
     }
 }

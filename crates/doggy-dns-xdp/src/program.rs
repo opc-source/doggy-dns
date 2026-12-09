@@ -18,9 +18,11 @@ use crate::cache::DnsCacheMap;
 use crate::interface::resolve_interface;
 use crate::kernel_log::{TracingLog, XdpKernelLogger, kernel_log_level};
 use crate::pin::{cache_shape_mismatch, declared_cache_shape, versioned_pin_path};
+use crate::rrl::XdpRrl;
 use crate::stats::XdpStatsReader;
 use crate::types::{REFRESH_MODE_OFF, REFRESH_MODE_STALE, XdpRuntimeConfig};
 use doggy_dns_basic::acl::AclConfig;
+use doggy_dns_basic::rrl::RrlConfig;
 use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
 use doggy_dns_xdp_abi::{PROG_INDEX_CACHE, PROG_INDEX_CACHE_V6, PROG_INDEX_CACHE_V6_FINISH};
 
@@ -35,6 +37,7 @@ pub struct XdpManager {
     cache: Option<DnsCacheMap>,
     stats: Option<XdpStatsReader>,
     acl: Option<XdpAcl>,
+    rrl: Option<XdpRrl>,
     /// Kept open on purpose: dropping the PROGS fd while the program runs makes
     /// the tail call fail in practice (verified: three cache-hit ACL tests).
     _progs: ProgramArray<MapData>,
@@ -48,7 +51,12 @@ impl XdpManager {
     ///
     /// `dns_port` must be the UDP port the userspace server listens on: the
     /// program only answers queries addressed to it.
-    pub fn new(config: &XdpConfig, dns_port: u16, acl: &AclConfig) -> Result<Self> {
+    pub fn new(
+        config: &XdpConfig,
+        dns_port: u16,
+        acl: &AclConfig,
+        rrl: &RrlConfig,
+    ) -> Result<Self> {
         let iface =
             resolve_interface(&config.interface).context("failed to resolve XDP interface")?;
 
@@ -178,6 +186,18 @@ impl XdpManager {
             .apply(&compiled)
             .map_err(|error| anyhow::anyhow!("failed to seed kernel ACL: {error}"))?;
 
+        // Seed the kernel RRL policy before attach. The separate core limiter
+        // is attached to the same maps later and replaces this copy on the
+        // first `set_rrl`; seeding here means the fast path is covered even
+        // before that hand-off.
+        let mut rrl_maps = XdpRrl::from_ebpf(&mut ebpf)?;
+        let compiled_rrl = rrl
+            .compile()
+            .map_err(|error| anyhow::anyhow!("invalid rrl config: {error}"))?;
+        rrl_maps
+            .apply(&compiled_rrl)
+            .map_err(|error| anyhow::anyhow!("failed to seed kernel RRL: {error}"))?;
+
         let mut progs: ProgramArray<MapData> = ProgramArray::try_from(
             ebpf.take_map("PROGS")
                 .context("PROGS map not found in ELF")?,
@@ -234,6 +254,7 @@ impl XdpManager {
             cache: Some(cache),
             stats: Some(stats),
             acl: Some(acl_maps),
+            rrl: Some(rrl_maps),
             _progs: progs,
             logger,
             interface: iface,
@@ -261,6 +282,14 @@ impl XdpManager {
         self.acl
             .take()
             .expect("XDP ACL maps already taken or were never initialized")
+    }
+
+    /// Take ownership of the kernel RRL maps so `set_rrl` can push policy.
+    /// Panics (via `expect`) if called more than once.
+    pub fn take_rrl(&mut self) -> XdpRrl {
+        self.rrl
+            .take()
+            .expect("XDP RRL maps already taken or were never initialized")
     }
 
     /// Take the kernel log consumer, if the loaded program exposes the

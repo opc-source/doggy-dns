@@ -13,9 +13,9 @@ use doggy_dns_xdp::pin::{
 };
 use doggy_dns_xdp::types::{CacheKey, CacheValue};
 
-/// The pin path carries the cache layout version, so a `CacheValue` change
-/// makes the next start create a fresh map instead of handing the new program
-/// entries laid out under the old format.
+/// The pin path carries the cache format version, so a `CacheValue` layout or
+/// flag-semantics change makes the next start create a fresh map instead of
+/// handing the new program entries written under the old format.
 ///
 /// The separator is an underscore, not a dot: bpffs refuses to pin an object
 /// whose name contains a dot, and the loader would fail with `EPERM` at
@@ -43,11 +43,13 @@ fn pin_path_stays_pinnable() {
     );
 }
 
-/// The first release that reuses pinned maps has no predecessor to stay
-/// compatible with, so version 1 is the baseline: bumping it is a deliberate
-/// act that also strands the previous path, which is the point.
+/// A pinned map is reused across restarts, so the version in the path is what
+/// keeps a build with a different entry layout or flag semantics from reading
+/// its predecessor's entries. Version 1 is the baseline layout (the RRL
+/// category bits are part of it); a later such change bumps it and strands the
+/// previous path, which is the point.
 #[test]
-fn cache_format_version_starts_at_one() {
+fn cache_format_version_matches_the_entry_layout() {
     assert_eq!(CACHE_FORMAT_VERSION, 1);
 }
 

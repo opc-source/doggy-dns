@@ -240,7 +240,6 @@ fn refuse(
         return Ok((xdp_action::XDP_PASS, None));
     }
 
-    let txid = read_u16_be(dns, 0);
     let query_checksum = read_u16_be((data + udp_offset) as *const u8, 6);
     let flags = DNS_FLAG_QR
         | (old_flags & (DNS_OPCODE_MASK | DNS_FLAG_RD | DNS_FLAG_CD))
@@ -262,7 +261,7 @@ fn refuse(
             flags,
         )?;
     } else {
-        finalize_headers_v4(ctx, ip_hdr_len, udp_offset, old_dns_len, txid)?;
+        finalize_headers_v4(ctx, ip_hdr_len, udp_offset, old_dns_len)?;
     }
     Ok((xdp_action::XDP_TX, Some(Outcome::AclRefused)))
 }

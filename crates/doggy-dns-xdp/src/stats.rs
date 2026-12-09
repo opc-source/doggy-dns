@@ -16,6 +16,9 @@ pub struct XdpStatsDelta {
     pub drop: u64,
     pub acl_refused: u64,
     pub acl_dropped: u64,
+    pub rrl_dropped: u64,
+    pub rrl_truncated: u64,
+    pub rrl_logged: u64,
     /// Set when at least one counter went backwards, which only happens when
     /// the BPF map is recreated by a program reload.
     pub reset: bool,
@@ -33,6 +36,9 @@ impl XdpStatsDelta {
             ("drop", self.drop),
             ("acl_refused", self.acl_refused),
             ("acl_dropped", self.acl_dropped),
+            ("rrl_dropped", self.rrl_dropped),
+            ("rrl_truncated", self.rrl_truncated),
+            ("rrl_logged", self.rrl_logged),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -70,6 +76,9 @@ impl XdpStatsExt for XdpStats {
         let (drop, drop_reset) = step(self.drop, previous.drop);
         let (acl_refused, acl_refused_reset) = step(self.acl_refused, previous.acl_refused);
         let (acl_dropped, acl_dropped_reset) = step(self.acl_dropped, previous.acl_dropped);
+        let (rrl_dropped, rrl_dropped_reset) = step(self.rrl_dropped, previous.rrl_dropped);
+        let (rrl_truncated, rrl_truncated_reset) = step(self.rrl_truncated, previous.rrl_truncated);
+        let (rrl_logged, rrl_logged_reset) = step(self.rrl_logged, previous.rrl_logged);
 
         XdpStatsDelta {
             hit,
@@ -80,6 +89,9 @@ impl XdpStatsExt for XdpStats {
             drop,
             acl_refused,
             acl_dropped,
+            rrl_dropped,
+            rrl_truncated,
+            rrl_logged,
             reset: hit_reset
                 || negative_reset
                 || stale_reset
@@ -87,7 +99,10 @@ impl XdpStatsExt for XdpStats {
                 || expired_reset
                 || drop_reset
                 || acl_refused_reset
-                || acl_dropped_reset,
+                || acl_dropped_reset
+                || rrl_dropped_reset
+                || rrl_truncated_reset
+                || rrl_logged_reset,
         }
     }
 }

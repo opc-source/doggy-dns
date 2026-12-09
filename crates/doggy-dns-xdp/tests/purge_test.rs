@@ -49,6 +49,7 @@ mod linux_tests {
             qtype,
             1,
             false,
+            0,
             &[0u8; 12],
             Some(30),
             30,

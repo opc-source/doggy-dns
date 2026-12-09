@@ -239,7 +239,7 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `dns.query.duration` | histogram | `ms` | same |
 | `dns.queries.in_flight` | up/down counter | `1` | — |
 | `dns.rrl.limited` | counter | `1` | `dns.rrl.category` (`positive`, `nodata`, `nxdomain`, `referral`), `dns.rrl.action` (`drop`, `truncate`), `dns.rrl.log_only` (`true`, `false`) |
-| `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `stale_hit`, `miss`, `expired`, `drop`, `acl_refused`, `acl_dropped`) |
+| `dns.xdp.queries` | counter | `1` | `dns.xdp.result` (`hit`, `negative_hit`, `stale_hit`, `miss`, `expired`, `drop`, `acl_refused`, `acl_dropped`, `rrl_dropped`, `rrl_truncated`, `rrl_logged`) |
 | `sql.zones` | gauge | `1` | `dns.authority`, `sql.state` (`loaded`, `unloaded`) |
 | `sql.lazy.entries`, `sql.lazy.bytes`, `sql.lazy.retired_entries`, `sql.lazy.retired_bytes` | gauge | `1`, `By`, `1`, `By` | `dns.authority`, `dns.zone` |
 | `sql.lazy.in_flight` | gauge | `1` | same |
@@ -292,11 +292,14 @@ runtime is instrumented; the management runtime's tasks are not represented.
 `acl_refused` counts kernel-generated `REFUSED` replies and `acl_dropped` counts
 kernel drops; refusals and drops that reach userspace are not included.
 
-`dns.rrl.limited` counts every over-limit verdict, including a `log_only`
-deployment where the response was still sent (`dns.rrl.log_only="true"`). It
-covers only userspace authoritative UDP responses: an XDP cache hit is answered
-in the kernel and never appears here, and neither do recursive/overlay answers,
-TCP/DoT/DoH, early errors or the in-process refresh path.
+`dns.rrl.limited` counts every userspace over-limit verdict, including a
+`log_only` deployment where the response was still sent
+(`dns.rrl.log_only="true"`). Kernel cache hits are counted separately by
+`dns.xdp.queries{result=rrl_dropped|rrl_truncated|rrl_logged}`. The
+`dns.rrl.limited` counter itself covers only userspace authoritative UDP
+responses: kernel-served cache hits are counted in the `dns.xdp.queries` labels
+above, and recursive/overlay answers, TCP/DoT/DoH, early errors and the
+in-process refresh path are not counted anywhere.
 
 The `dns.xdp.queries` instrument is created whenever metrics are enabled, but
 only emits data points when `xdp.enabled` is also true on Linux with the `xdp`

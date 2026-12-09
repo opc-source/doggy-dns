@@ -6,8 +6,10 @@
 //! cache map: a cached reply is DNS bytes, and the addresses and ports are
 //! rebuilt from the live query.
 
+mod rrl;
 mod v4;
 mod v6;
 
+pub(crate) use rrl::{RrlStage, apply_rrl};
 pub(crate) use v4::{finalize_headers_v4, run_v4};
 pub(crate) use v6::{finish_v6, run_v6};

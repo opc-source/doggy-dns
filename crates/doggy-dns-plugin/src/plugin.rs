@@ -103,6 +103,11 @@ pub struct RequestOutcome {
     /// when RRL did not charge it (disabled, exempt, TCP, recursive, early
     /// error, or under the limit).
     pub rrl: Option<RrlLimited>,
+    /// The bucket an XDP cache hit charges if the kernel RRL is enabled later.
+    /// Stamped even when userspace RRL is off, so a runtime `set_rrl` covers
+    /// entries written before it was switched on. `None` for shapes the
+    /// limiter never charges.
+    pub xdp_rrl_category: Option<RrlCategory>,
 }
 
 impl RequestOutcome {
@@ -116,6 +121,7 @@ impl RequestOutcome {
             min_answer_ttl: None,
             negative: false,
             rrl: None,
+            xdp_rrl_category: None,
         }
     }
 
@@ -129,6 +135,7 @@ impl RequestOutcome {
             min_answer_ttl: None,
             negative: false,
             rrl: None,
+            xdp_rrl_category: None,
         }
     }
 
@@ -147,6 +154,7 @@ impl RequestOutcome {
             min_answer_ttl,
             negative: false,
             rrl: None,
+            xdp_rrl_category: None,
         }
     }
 }

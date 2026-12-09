@@ -319,9 +319,10 @@ picks it up. `externalTrafficPolicy: Local` keeps the client source address for
 
 Its `README.md` carries the apply order (Secret, read-only role, ConfigMaps,
 init Job, Deployment), verification queries, and the public-exposure checklist:
-no `native`/`forward`, unsigned zones only, no RRL or cookies, edge rate
-limiting, control plane not published, `SELECT`-only database role over a
-cleartext connection, and a serial bump on every write. The shipped
+no `native`/`forward`, unsigned zones only, no DNS cookies, opt-in RRL (with
+`log_only` while tuning), edge rate limiting, control plane not published,
+`SELECT`-only database role over a cleartext connection, and a serial bump on
+every write. The shipped
 `demo-zone.sql` makes the example answer `www.example.com` end to end.
 
 ## Upgrading and rolling back
