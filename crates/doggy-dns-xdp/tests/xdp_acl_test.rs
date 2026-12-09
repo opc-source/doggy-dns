@@ -225,6 +225,60 @@ mod linux_tests {
 
     #[test]
     #[ignore]
+    fn acl_disabled_serves_cache() {
+        let port: u16 = 5711;
+        let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-disabled-{port}");
+        cleanup(&pin);
+        let lock = LO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let acl = AclConfig {
+            enabled: false,
+            default: AclDefault::Allow,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            action: AclAction::Refuse,
+        };
+        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut cache = manager.take_cache();
+        insert_cached(&mut cache, "disabled.example.");
+
+        // With no policy to enforce the ACL stage dispatches on the Ethernet
+        // type alone; both families must still reach the cache.
+        let v4 = send_from(
+            "127.0.0.1:0",
+            &format!("127.0.0.1:{port}"),
+            &query("disabled.example.", 0x5580),
+        )
+        .expect("ACL disabled must still hit the IPv4 cache");
+        let mut expected_v4 = cached_reply("disabled.example.");
+        expected_v4[..2].copy_from_slice(&0x5580u16.to_be_bytes());
+        assert_eq!(
+            v4, expected_v4,
+            "the idle ACL IPv4 hit must replay the cached reply"
+        );
+
+        let v6 = send_from(
+            "[::1]:0",
+            &format!("[::1]:{port}"),
+            &query("disabled.example.", 0x5581),
+        )
+        .expect("ACL disabled must still hit the IPv6 cache");
+        let mut expected_v6 = cached_reply("disabled.example.");
+        expected_v6[..2].copy_from_slice(&0x5581u16.to_be_bytes());
+        assert_eq!(
+            v6, expected_v6,
+            "the idle ACL IPv6 hit must replay the cached reply"
+        );
+
+        drop(cache);
+        drop(manager);
+        cleanup(&pin);
+    }
+
+    #[test]
+    #[ignore]
     fn acl_refuse_answers_a_cached_name() {
         let port: u16 = 5701;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-refuse-{port}");

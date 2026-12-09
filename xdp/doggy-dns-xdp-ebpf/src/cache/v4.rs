@@ -67,7 +67,7 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // The userspace server may listen on any port, so it is read from the
     // configuration map the loader fills in before attaching. A missing entry
     // means the program was loaded without its runtime configuration, so the
-    // fast path silently degrades to pass-through — warn on every such packet.
+    // fast path silently degrades to pass-through.
     let Some(config) = XDP_CONFIG.get(0) else {
         return Ok((xdp_action::XDP_PASS, None));
     };

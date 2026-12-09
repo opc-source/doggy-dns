@@ -49,9 +49,10 @@ command reference; the subset here covers most tasks.
   `BADVERS`, `FORMERR`, the empty-chain `REFUSED`) set `RA=1` only when the chain
   contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
 - XDP is four programs (one attached, three tail-call targets):
-  `dns_xdp_acl` (attached) parses IPv4/IPv6 UDP, applies the ACL LPM tries
-  (deny first), and tail-calls `dns_xdp` (IPv4 cache) or `dns_xdp_v6` (IPv6
-  cache) for allowed traffic; a failed tail call passes the packet.
+  `dns_xdp_acl` (attached) dispatches on the EtherType when no ACL is in
+  effect, applies the ACL LPM tries (deny first) to parsed IPv4/IPv6 UDP when
+  it is, and tail-calls `dns_xdp` (IPv4 cache) or `dns_xdp_v6` (IPv6 cache)
+  for allowed traffic; a failed tail call passes the packet.
   `dns_xdp_v6` replays the same cached bytes and tail-calls
   `dns_xdp_v6_finish`, which computes the mandatory IPv6 UDP checksum and
   transmits (a failed finish tail call drops the rewritten frame). `set_acl`
