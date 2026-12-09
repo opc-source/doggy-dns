@@ -1,6 +1,7 @@
 //! Wire payloads the XDP cache middleware stores in the kernel map.
 
-use super::{ResponseClass, response_metadata};
+use super::ResponseClass;
+use super::response::response_metadata;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
@@ -177,7 +178,7 @@ mod tests {
         let records: Vec<Record> = (0..40)
             .map(|i| Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, i)))))
             .collect();
-        let metadata = super::super::response_metadata(
+        let metadata = super::response_metadata(
             &request,
             ResponseCode::NoError,
             ResponseClass::Authoritative,

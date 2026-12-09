@@ -93,7 +93,7 @@ impl Cidr {
             return Err(format!("ACL prefix out of range: {value}"));
         }
         Ok(Self {
-            network: mask(ip, prefix),
+            network: mask_ip(ip, prefix),
             prefix,
         })
     }
@@ -109,7 +109,7 @@ impl Cidr {
     /// Whether `ip` falls inside the block. The source address is normalized
     /// first, so an IPv4-mapped IPv6 client matches an IPv4 rule.
     pub fn contains(&self, ip: IpAddr) -> bool {
-        self.matches(normalize(ip))
+        self.matches(normalize_ip(ip))
     }
 
     /// The same test on an already-normalized address, so a caller matching one
@@ -124,7 +124,12 @@ impl Cidr {
     }
 }
 
-fn normalize(ip: IpAddr) -> IpAddr {
+/// An IPv4-mapped IPv6 address as its plain IPv4 form; everything else as is.
+///
+/// Every query source is normalized before it is matched or keyed, so a client
+/// that arrives over an IPv4-mapped IPv6 socket is charged to the same prefix as
+/// the same client on an IPv4 socket. Logs print the original source address.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -134,8 +139,10 @@ fn normalize(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
-    match ip {
+/// `ip` with every bit below `prefix` cleared, after normalizing an IPv4-mapped
+/// IPv6 address. `prefix` must not exceed 32 for IPv4 or 128 for IPv6.
+pub fn mask_ip(ip: IpAddr, prefix: u8) -> IpAddr {
+    match normalize_ip(ip) {
         IpAddr::V4(v4) => {
             let mask = if prefix == 0 {
                 0
@@ -231,7 +238,7 @@ impl CompiledAcl {
         }
         // One normalization for the whole table: every rule below compares
         // against the same address, so doing it per rule only repeats work.
-        let ip = normalize(ip);
+        let ip = normalize_ip(ip);
         if self.deny.iter().any(|cidr| cidr.matches(ip)) {
             return self.deny_decision();
         }

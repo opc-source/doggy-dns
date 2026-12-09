@@ -11,7 +11,8 @@ command reference; the subset here covers most tasks.
 ### Admission and response flags
 
 - Pipeline order: ACL → EDNS version → opcode → `before_request` → request parse
-  → class/transfer gate → authority chain → `after_request`.
+  → class/transfer gate → authority chain → RRL (authoritative UDP) →
+  `after_request`.
 - ACL: listener-wide, `deny` wins, then `allow`, then `default`. `refuse`
   answers `REFUSED` with `AA=0`/`RA=0`; `drop` sends nothing. It runs before the
   opcode and EDNS checks. UDP is also enforced in XDP before the cache: `drop`
@@ -23,6 +24,16 @@ command reference; the subset here covers most tasks.
   Runtime `set_acl`/reset is not persisted; a failed kernel sync is logged and
   the kernel keeps its previous header (or stays disabled) until a later sync
   succeeds, while userspace keeps enforcing for traffic that reaches it.
+- RRL: opt-in `[rrl]`, userspace only. It charges authoritative UDP responses
+  by masked client prefix and category (positive, NODATA, NXDOMAIN, referral);
+  TCP/DoT/DoH, recursive answers, overlay positives, early errors and the
+  in-process refresh are never charged; a referral is charged by shape, even
+  from an overlay zone. Over the limit, `slip = 0` drops; `slip = N` sends
+  every Nth as `TC=1` with the original RCODE/AA/RA and echoed OPT, and
+  `log_only` records without suppressing; `exempt_clients` bypasses. A limited
+  response is never written to the XDP cache, and a kernel cache hit bypasses
+  RRL. Rates, window, prefixes and table cap:
+  [configuration.md](docs/configuration.md#response-rate-limiting-rrl).
 - EDNS: version above 0 answers `BADVERS` before the opcode check. A supported
   request echoes OPT (version 0, the requestor's payload size and DO bit).
   Queries with any additional section (EDNS, TSIG) bypass the XDP cache.
@@ -163,7 +174,7 @@ command reference; the subset here covers most tasks.
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
-- Metric/span names and labels (`dns.*`, `dns.xdp.*`, `sql.*`,
+- Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `sql.*`,
   `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
 
 ## Build & Test Commands

@@ -58,6 +58,14 @@ server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DOGGY_DNS"
 data_id = "doggy-dns.toml"
+
+[rrl]
+enabled = true
+positive_per_second = 3
+window_secs = 10
+slip = 1
+ipv4_prefix_len = 20
+exempt_clients = ["10.0.0.0/8"]
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
@@ -94,6 +102,17 @@ data_id = "doggy-dns.toml"
     let upstream = forward.upstream.as_ref().unwrap();
     assert_eq!(upstream.len(), 2);
     assert_eq!(upstream[0], "8.8.8.8:53");
+
+    assert!(config.rrl.enabled);
+    assert_eq!(config.rrl.positive_per_second, 3);
+    assert_eq!(config.rrl.window_secs, 10);
+    assert_eq!(config.rrl.slip, 1);
+    assert_eq!(config.rrl.ipv4_prefix_len, 20);
+    assert_eq!(config.rrl.exempt_clients, vec!["10.0.0.0/8"]);
+    assert_eq!(
+        config.rrl.nodata_per_second, 5,
+        "an omitted RRL field keeps its default"
+    );
 }
 
 #[test]
@@ -123,6 +142,7 @@ port = 5353
     assert!(config.server.tls.is_none());
     assert!(config.server.https.is_none());
     assert!(!config.remote_config.enabled);
+    assert!(!config.rrl.enabled);
 }
 
 #[test]
@@ -2117,4 +2137,114 @@ fn sql_kind_owns_its_zone() {
     assert!(sql.kind.owns_zone());
     assert!(!native.kind.owns_zone());
     assert!(!forward.kind.owns_zone());
+}
+
+#[test]
+fn rrl_defaults_match_the_documented_policy() {
+    let rrl = doggy_dns_basic::RrlConfig::default();
+    assert!(!rrl.enabled, "RRL is opt-in");
+    assert_eq!(rrl.positive_per_second, 5);
+    assert_eq!(rrl.nodata_per_second, 5);
+    assert_eq!(rrl.nxdomain_per_second, 5);
+    assert_eq!(rrl.referral_per_second, 5);
+    assert_eq!(rrl.window_secs, 15);
+    assert_eq!(rrl.slip, 2);
+    assert_eq!(rrl.ipv4_prefix_len, 24);
+    assert_eq!(rrl.ipv6_prefix_len, 56);
+    assert!(!rrl.log_only);
+    assert!(rrl.exempt_clients.is_empty());
+    assert_eq!(rrl.max_table_size, 200_000);
+}
+
+#[test]
+fn rrl_rejects_out_of_range_prefixes_and_an_empty_window() {
+    for (field, config) in [
+        (
+            "ipv4_prefix_len",
+            doggy_dns_basic::RrlConfig {
+                ipv4_prefix_len: 33,
+                ..Default::default()
+            },
+        ),
+        (
+            "ipv6_prefix_len",
+            doggy_dns_basic::RrlConfig {
+                ipv6_prefix_len: 129,
+                ..Default::default()
+            },
+        ),
+        (
+            "window_secs",
+            doggy_dns_basic::RrlConfig {
+                window_secs: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_table_size",
+            doggy_dns_basic::RrlConfig {
+                max_table_size: 0,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let error = config.compile().expect_err(field);
+        assert!(error.contains(field), "{field}: {error}");
+    }
+}
+
+#[test]
+fn rrl_rejects_an_invalid_exempt_cidr() {
+    let error = doggy_dns_basic::RrlConfig {
+        exempt_clients: vec!["10.0.0.0/33".to_string()],
+        ..Default::default()
+    }
+    .compile()
+    .expect_err("a bad CIDR must fail");
+    assert!(error.contains("exempt_clients"), "{error}");
+}
+
+/// A dormant `[rrl]` table is still validated, like `[acl]`: a typo must not
+/// surface only the day the operator turns the limiter on.
+#[test]
+fn rrl_is_validated_even_when_disabled() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[rrl]
+enabled = false
+ipv4_prefix_len = 33
+
+[[plugins]]
+kind = "native"
+enabled = true
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    let error = validate_config(&config).expect_err("a dormant bad prefix still fails");
+    assert!(error.to_string().contains("ipv4_prefix_len"), "{error}");
+}
+
+#[test]
+fn rrl_accepts_ipv6_exemptions_and_zero_rates() {
+    let config = doggy_dns_basic::RrlConfig {
+        enabled: true,
+        positive_per_second: 0,
+        exempt_clients: vec!["2001:db8::/32".to_string()],
+        ..Default::default()
+    };
+    config
+        .compile()
+        .expect("zero means unlimited; IPv6 CIDRs are valid");
+}
+
+#[test]
+fn rrl_rejects_an_unknown_key() {
+    let result: Result<doggy_dns_basic::RrlConfig, _> =
+        toml::from_str("enabled = true\nnxdomian_per_second = 1");
+    assert!(
+        result.is_err(),
+        "a misspelled key must not silently keep the default"
+    );
 }

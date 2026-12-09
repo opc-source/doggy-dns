@@ -199,3 +199,23 @@ endpoints = ["mcp", "healthz", "readyz"]
 #allow = ["10.0.0.0/8"]
 #deny = []
 #action = "refuse"           # refuse | drop (drop sends nothing at all)
+
+# Response Rate Limiting for authoritative UDP answers. Off by default. It
+# charges positive/NODATA/NXDOMAIN/referral responses per masked client prefix,
+# so a spoofed-source amplification flood is bounded per /24 (IPv4) or /56
+# (IPv6). TCP/DoT/DoH, recursive answers, early errors and XDP cache hits are
+# not charged. Full semantics: docs/configuration.md#response-rate-limiting-rrl.
+#[rrl]
+#enabled = false
+#positive_per_second = 5    # per client prefix; 0 = unlimited
+#nodata_per_second = 5
+#nxdomain_per_second = 5
+#referral_per_second = 5
+#window_secs = 15           # burst capacity is rate * window_secs
+#slip = 2                   # 0 = drop every over-limit response; N = send
+#                           # every Nth as TC=1 and drop the rest
+#ipv4_prefix_len = 24
+#ipv6_prefix_len = 56
+#log_only = false           # count over-limit responses without suppressing
+#exempt_clients = []        # CIDRs never limited
+#max_table_size = 200000    # hard cap on (prefix, category) buckets

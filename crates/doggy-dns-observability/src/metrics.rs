@@ -21,6 +21,7 @@ pub struct DnsMetrics {
     queries: Counter<u64>,
     duration: Histogram<f64>,
     in_flight: UpDownCounter<i64>,
+    rrl_limited: Counter<u64>,
 }
 
 impl DnsMetrics {
@@ -49,10 +50,17 @@ impl DnsMetrics {
             .with_unit("1")
             .build();
 
+        let rrl_limited = meter
+            .u64_counter("dns.rrl.limited")
+            .with_description("Authoritative responses over a Response Rate Limiting bucket")
+            .with_unit("1")
+            .build();
+
         Self {
             queries,
             duration,
             in_flight,
+            rrl_limited,
         }
     }
 
@@ -65,6 +73,19 @@ impl DnsMetrics {
         let attributes = outcome_attributes(request, outcome);
         self.queries.add(1, &attributes);
         self.duration.record(duration_ms as f64, &attributes);
+        if let Some(limited) = outcome.rrl {
+            self.rrl_limited.add(
+                1,
+                &[
+                    KeyValue::new("dns.rrl.category", limited.category.as_str()),
+                    KeyValue::new("dns.rrl.action", limited.action.as_str()),
+                    KeyValue::new(
+                        "dns.rrl.log_only",
+                        if limited.log_only { "true" } else { "false" },
+                    ),
+                ],
+            );
+        }
     }
 }
 

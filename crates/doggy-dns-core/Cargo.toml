@@ -20,6 +20,7 @@ tracing = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 libc = { workspace = true }
+dashmap = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
@@ -29,7 +30,6 @@ tracing-subscriber = { workspace = true }
 doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
-dashmap = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 tokio = { workspace = true }

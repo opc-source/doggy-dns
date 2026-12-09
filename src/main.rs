@@ -79,6 +79,7 @@ fn main() -> Result<()> {
         shutdown_timeout = config.server.shutdown_timeout,
         tls_enabled = config.server.tls.as_ref().is_some_and(|t| t.enabled),
         https_enabled = config.server.https.as_ref().is_some_and(|h| h.enabled),
+        rrl_enabled = config.rrl.enabled,
         logging = config.middleware.logging,
         plugin_count = config.plugins.len(),
         remote_config_enabled = config.remote_config.enabled,
@@ -196,15 +197,23 @@ async fn async_main(
         acl.attach_kernel(sink);
     }
 
+    // RRL is userspace state: the config is validated once here, and the
+    // handler reads the shared limiter on every authoritative UDP response.
+    let rrl = doggy_dns_core::security::Rrl::new(config.rrl.clone())
+        .map_err(|error| anyhow::anyhow!("invalid rrl config: {error}"))?;
+
     // Create handler. It is shared: the DNS runtime serves it, and refresh
     // resolves through the same instance later.
-    let handler = Arc::new(DoggyDnsHandler::with_acl(
-        middlewares,
-        Arc::new(chain),
-        xdp.enabled(),
-        acl.clone(),
-        AnswerRotation::new(config.server.rotate_answers),
-    ));
+    let handler = Arc::new(
+        DoggyDnsHandler::with_acl(
+            middlewares,
+            Arc::new(chain),
+            xdp.enabled(),
+            acl.clone(),
+            AnswerRotation::new(config.server.rotate_answers),
+        )
+        .with_rrl(rrl),
+    );
 
     // The kernel answers a cache hit without asking userspace again, so the
     // record order frozen into the cached reply is the one every hit replays
@@ -214,6 +223,12 @@ async fn async_main(
         tracing::warn!(
             "answer rotation applies to userspace answers only: an XDP cache hit replays the \
              order captured when the entry was written until its TTL expires"
+        );
+    }
+    if xdp.enabled() && config.rrl.enabled {
+        tracing::warn!(
+            "RRL is enforced in userspace only: an XDP cache hit is answered in the kernel \
+             before the limiter sees it, so rate-limited coverage excludes those hits"
         );
     }
     if xdp.enabled() && has_sql {
