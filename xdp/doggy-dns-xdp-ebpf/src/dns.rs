@@ -26,21 +26,21 @@ pub(crate) const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
 pub(crate) const DNS_FLAG_RD: u16 = 0x0100;
 pub(crate) const DNS_FLAG_CD: u16 = 0x0010;
 pub(crate) const DNS_FLAG_TC: u16 = 0x0200;
+// Query/response bit, and the opcode field's position and mask.
+pub(crate) const DNS_FLAG_QR: u16 = 0x8000;
+pub(crate) const DNS_OPCODE_SHIFT: u16 = 11;
+pub(crate) const DNS_OPCODE_MASK: u16 = 0x7800;
 
-/// Index of the first zero byte in `word`, or 8 if there is none.
+/// Index of the first zero byte in the word `zeros` was computed from, or 8 if
+/// there is none.
 ///
-/// Only called for the block that holds the root label, so the eight-way
-/// scan runs once per packet rather than once per word.
+/// Only called for the block that holds the root label, so the scan runs once
+/// per packet rather than once per word. `zeros` is the SWAR mask whose lowest
+/// set bit is that byte's high bit; borrows only propagate upwards, so the
+/// lowest flagged byte is always a true zero.
 #[inline(always)]
-fn zero_index(word: u64) -> usize {
-    let mut i = 0;
-    while i < 8 {
-        if ((word >> (i * 8)) & 0xFF) == 0 {
-            return i;
-        }
-        i += 1;
-    }
-    8
+fn zero_index(zeros: u64) -> usize {
+    (zeros.trailing_zeros() / 8) as usize
 }
 
 /// Inlined into each cache program: as a subprogram the compiler passes
@@ -84,7 +84,7 @@ pub(crate) fn parse_dns_question(
             // This block holds the root label: keep the bytes up to the
             // terminator and drop everything after it, which is the zero
             // padding the userspace side hashes.
-            let consumed = zero_index(word) + 1;
+            let consumed = zero_index(zeros) + 1;
             // The terminator can sit up to seven bytes past the top-of-loop
             // check, so the block path is the one place a name past the wire
             // limit would slip through: bound the post-block length here.

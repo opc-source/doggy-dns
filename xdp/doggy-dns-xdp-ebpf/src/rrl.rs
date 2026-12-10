@@ -61,49 +61,48 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
     };
 
     // Build the key in the per-CPU scratch, not on the BPF stack: the cache
-    // programs are already close to the 512-byte limit, and a 24-byte key plus
-    // a 24-byte new bucket pushed `dns_xdp_v6` over it.
+    // programs run with a tight stack budget, and a 24-byte key plus a 24-byte
+    // bucket on the stack left too little headroom for the parse and replay
+    // frames.
     let Some(key_ptr) = RRL_KEY_SCRATCH.get_ptr_mut(0) else {
         return Verdict::Pass;
     };
     let dst = key_ptr.cast::<u8>();
-    // Constant offsets only: this is the part the verifier can bound. IPv4
-    // leaves 4..16 for `mask_map` to zero without reading them.
-    // Safety: `src` has `needed` readable bytes (checked above) and `dst`
-    // addresses the 24-byte scratch key.
+    // Wide moves at constant offsets: `src` has `range` readable bytes (checked
+    // above) and `dst` addresses the 24-byte scratch key. Byte-wise copies here
+    // cost sixteen load/store pairs per address instead of two.
+    // Safety: as above. For IPv4 only the low four bytes are written here;
+    // `mask_map` zeroes the rest, so their prior contents never matter.
     unsafe {
-        *dst = *src;
-        *dst.add(1) = *src.add(1);
-        *dst.add(2) = *src.add(2);
-        *dst.add(3) = *src.add(3);
         if family == 6 {
-            *dst.add(4) = *src.add(4);
-            *dst.add(5) = *src.add(5);
-            *dst.add(6) = *src.add(6);
-            *dst.add(7) = *src.add(7);
-            *dst.add(8) = *src.add(8);
-            *dst.add(9) = *src.add(9);
-            *dst.add(10) = *src.add(10);
-            *dst.add(11) = *src.add(11);
-            *dst.add(12) = *src.add(12);
-            *dst.add(13) = *src.add(13);
-            *dst.add(14) = *src.add(14);
-            *dst.add(15) = *src.add(15);
+            let lo = *(src as *const u64);
+            let hi = *(src.add(8) as *const u64);
+            *(dst as *mut u64) = lo;
+            *(dst.add(8) as *mut u64) = hi;
+        } else {
+            let v4 = *(src as *const u32);
+            *(dst as *mut u32) = v4;
         }
     }
-    mask_map(dst, range, bits);
-    // Safety: `mask_map` wrote all 16 `addr` bytes (reading only the copied
-    // prefix), and this writes the two scalar fields.
+
+    // Exemption is tested against the client's own address, before the prefix
+    // mask, matching the userspace `cidr.contains(ip)` check. Masking first
+    // would silently drop every exempt CIDR narrower than the RRL prefix
+    // length: a /32 exemption under the default /24 masks to a /24 network
+    // address that no /32 trie entry contains.
+    if is_exempt(family, dst) {
+        return Verdict::Pass;
+    }
+
+    mask_map(dst, bits);
+    // Safety: `mask_map` wrote all 16 `addr` bytes, and this writes the two
+    // scalar fields.
     unsafe {
         core::ptr::addr_of_mut!((*key_ptr).tag)
             .write(u32::from(family) | (u32::from(category) << 8));
         core::ptr::addr_of_mut!((*key_ptr)._pad).write(0);
     }
     let key = unsafe { &*key_ptr };
-
-    if is_exempt(family, &key.addr) {
-        return Verdict::Pass;
-    }
 
     // At least one response of burst per CPU, even when the configured window
     // holds fewer than one response across the whole machine. Userspace clamps
@@ -172,48 +171,58 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
 }
 
 /// Mask the copied address in place, zeroing every byte outside the prefix.
-/// Bytes `0..len` of `addr` are initialised; every byte `0..16` is written.
-/// The mask runs on the scratch key, where a variable offset keeps a known
-/// map-value range (a variable offset into the packet does not).
+///
+/// Two 64-bit words rather than sixteen byte writes: the offsets are constant,
+/// which is what the verifier can bound, and the whole thing stays
+/// branch-free. Bytes past the copied prefix are masked away without their
+/// value mattering, so an IPv4 key needs no zero padding first.
 #[inline(always)]
-fn mask_map(addr: *mut u8, len: usize, bits: u32) {
-    let full = (bits / 8) as usize;
+fn mask_map(addr: *mut u8, bits: u32) {
+    let full = bits / 8;
     let partial = bits % 8;
-    let mut i = 0;
-    while i < 16 {
-        let value = if i < len && i < full {
-            // Safety: bytes `0..len` were copied into the scratch.
-            unsafe { *addr.add(i) }
-        } else if i < len && i == full && partial != 0 {
-            // Safety: as above.
-            unsafe { *addr.add(i) & partial_mask(partial) }
-        } else {
-            0
-        };
-        // Safety: `i < 16` and the key's address field is 16 bytes.
-        unsafe { *addr.add(i) = value };
-        i += 1;
+    // Byte `full` keeps its top `partial` bits. `partial_mask(0)` is zero, so
+    // a byte-aligned prefix needs no special case.
+    let edge = u64::from(partial_mask(partial)) << ((full % 8) * 8);
+    // Bytes `0..full` are kept whole. `full` is at most 16, so on either word
+    // the shift below stays below 64.
+    let keep_lo = if full >= 8 {
+        u64::MAX
+    } else {
+        ((1u64 << (full * 8)) - 1) | edge
+    };
+    let keep_hi = if full >= 16 {
+        u64::MAX
+    } else if full >= 8 {
+        ((1u64 << ((full - 8) * 8)) - 1) | edge
+    } else {
+        0
+    };
+    // Safety: `addr` addresses the 16-byte `addr` field of the scratch key,
+    // and the scratch is a map value, so both words are readable.
+    unsafe {
+        let lo = *(addr as *const u64);
+        let hi = *(addr.add(8) as *const u64);
+        *(addr as *mut u64) = lo & keep_lo;
+        *(addr.add(8) as *mut u64) = hi & keep_hi;
     }
 }
 
+/// The top `bits` bits of a byte, for `bits` in `1..=7`.
 #[inline(always)]
 fn partial_mask(bits: u32) -> u8 {
-    let mut mask = 0u8;
-    let mut i = 0u32;
-    while i < 8 {
-        if i < bits {
-            mask |= 1u8 << (7 - i);
-        }
-        i += 1;
-    }
-    mask
+    !(0xFFu8 >> bits)
 }
 
+/// Whether the client is exempt. `addr` holds the raw source address; only
+/// the family's own bytes are read, so an IPv4 key needs no zero padding.
 #[inline(always)]
-fn is_exempt(family: u8, addr: &[u8; 16]) -> bool {
+fn is_exempt(family: u8, addr: *const u8) -> bool {
     if family == 4 {
-        let key = [addr[0], addr[1], addr[2], addr[3]];
+        // Safety: the caller copied four bytes to `addr`.
+        let key = unsafe { *(addr as *const [u8; 4]) };
         return RRL_EXEMPT_V4.get(&Key::new(32, key)).is_some();
     }
-    RRL_EXEMPT_V6.get(&Key::new(128, *addr)).is_some()
+    // Safety: the caller copied sixteen bytes to `addr`.
+    let key = unsafe { *(addr as *const [u8; 16]) };
+    RRL_EXEMPT_V6.get(&Key::new(128, key)).is_some()
 }

@@ -1,21 +1,14 @@
 //! IPv4 cache stage: parse, look up, replay, and rewrite the reply headers.
 
-use super::{RrlStage, apply_rrl};
-use crate::dns::{
-    DNS_CLASS_IN, DNS_HDR_LEN, MIN_CACHED_LEN, parse_dns_question, write_cached_reply,
-};
+use super::lookup::{Decision, lookup};
+use crate::dns::write_cached_reply;
 use crate::protocol::{
     ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
     UDP_HDR_LEN, UdpHdr, read_u16_be, swap_mac, swap_u16, swap_u32, write_u16_be,
 };
 
-use crate::{DNS_CACHE, Outcome, XDP_CONFIG};
-use aya_ebpf::{
-    bindings::xdp_action, helpers::bpf_ktime_get_ns, helpers::bpf_xdp_adjust_tail,
-    programs::XdpContext,
-};
-use aya_log_ebpf::warn;
-use doggy_dns_xdp_abi::{CacheKey, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, REFRESH_MODE_STALE};
+use crate::{Outcome, XDP_CONFIG};
+use aya_ebpf::{bindings::xdp_action, helpers::bpf_xdp_adjust_tail, programs::XdpContext};
 
 pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let data = ctx.data();
@@ -51,13 +44,6 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
-    // Source address for the kernel RRL bucket. Copied by value so the RRL
-    // helper never does unproven packet-pointer arithmetic.
-    if data + ip_offset + IPV4_SADDR_OFF + 4 > end {
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-    let src_ptr = (data + ip_offset + IPV4_SADDR_OFF) as *const u8;
-
     // 3. Parse UDP header
     let udp_offset = ip_offset + ip_hdr_len;
     if data + udp_offset + UDP_HDR_LEN > end {
@@ -86,143 +72,21 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // length cannot be derived from `data_end - data`: the verifier rejects any
     // arithmetic involving a PTR_TO_PACKET_END register.
     let old_dns_len = udp_len - UDP_HDR_LEN;
-
-    // 4. Parse DNS header
     let dns_offset = udp_offset + UDP_HDR_LEN;
-    if data + dns_offset + DNS_HDR_LEN > end {
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-    let dns_ptr = (data + dns_offset) as *const u8;
 
-    // Query must have QR=0 and QDCOUNT=1
-    let flags = read_u16_be(dns_ptr, 2);
-    if flags & 0x8000 != 0 || read_u16_be(dns_ptr, 4) != 1 {
-        return Ok((xdp_action::XDP_PASS, None));
-    }
+    // Source address for the kernel RRL bucket. The IPv4 header bound above
+    // already proves these four bytes; `lookup` never does unproven
+    // packet-pointer arithmetic.
+    let src_ptr = (data + ip_offset + IPV4_SADDR_OFF) as *const u8;
 
-    // Only the standard QUERY opcode may be replayed: userspace answers NOTIFY,
-    // UPDATE, STATUS and reserved opcodes with NOTIMP, and a hit must not
-    // bypass that verdict.
-    if (flags >> 11) & 0x0F != 0 {
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-
-    // Queries with an additional section (EDNS, TSIG) bypass the cache: entries
-    // are keyed by name/type only, and their replies carry no OPT, so replaying
-    // one to such a client would drop a record it asked for. Userspace refuses
-    // to store these entries for the same reason.
-    if read_u16_be(dns_ptr, 10) != 0 {
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-
-    // 5. Extract QNAME and compute hash
-    let (name_hash, qtype, qclass, question_len) = match parse_dns_question(ctx, dns_offset) {
-        Some(v) => v,
-        None => return Ok((xdp_action::XDP_PASS, None)),
-    };
-
-    // Only IN data exists here: pass other classes to userspace so it can
-    // answer REFUSED. A pinned map may hold a non-IN entry from an older
-    // build, which this keeps out of the replay path.
-    if qclass != DNS_CLASS_IN {
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-
-    let key = CacheKey {
-        name_hash,
-        qtype_class: ((qtype as u32) << 16) | (qclass as u32),
-        _pad: 0,
-    };
-
-    // 6. Cache lookup
-    let entry = match unsafe { DNS_CACHE.get(&key) } {
-        Some(entry) => entry,
-        None => return Ok((xdp_action::XDP_PASS, Some(Outcome::Miss))),
-    };
-
-    // 7. TTL check
-    let now = unsafe { bpf_ktime_get_ns() };
-    let mut stale = false;
-    if entry.expires_at <= now {
-        if config.refresh_mode != REFRESH_MODE_STALE {
-            return Ok((xdp_action::XDP_PASS, Some(Outcome::Expired)));
-        }
-        // Serve-stale refresh election: the first expired query inside each
-        // lease goes to userspace to refresh, the rest keep replaying the
-        // stale entry. The lease write is deliberately not atomic: concurrent
-        // CPUs can each elect one leader, but the rate stays bounded by the
-        // lease instead of the query rate.
-        let now_secs = (now / 1_000_000_000) as u32;
-        if now_secs >= entry.refresh_until_secs {
-            if let Some(entry) = DNS_CACHE.get_ptr_mut(&key) {
-                // Safety: the pointer belongs to this CPU's map lookup result
-                // and stays valid for the duration of the program.
-                unsafe {
-                    (*entry).refresh_until_secs =
-                        now_secs.saturating_add(config.refresh_lease_secs);
-                }
-            }
-            return Ok((xdp_action::XDP_PASS, Some(Outcome::Expired)));
-        }
-        // A refresh is already in flight: replay the stale entry until
-        // userspace rewrites it (or the lease expires).
-        stale = true;
-    }
-
-    let txid = read_u16_be(dns_ptr, 0);
-    let negative = entry.flags & FLAG_NEGATIVE != 0;
-    let resp_len = entry.resp_len as usize;
-    // A negative reply is replayed like a positive one: its header carries
-    // AA/RA and its tail carries the SOA. The duplicate bound inside
-    // `write_cached_reply` exists for the verifier and stays silent; this is
-    // the diagnostic site for a poisoned entry.
-    //
-    // A cached reply shorter than this query's own question can only come
-    // from another name's entry under a hash collision: copying it would
-    // leave QDCOUNT=1 above a truncated question. Treat it like the other
-    // poisoned lengths and let userspace answer.
-    if resp_len < MIN_CACHED_LEN
-        || resp_len > MAX_RESPONSE_SIZE
-        || resp_len < DNS_HDR_LEN + question_len
-    {
-        // The one cache-path log the contract keeps: a poisoned entry is a
-        // durability signal worth surfacing. It runs before the rewrite path,
-        // where the stack still has room for the log closure.
-        warn!(
-            ctx,
-            "cached response length out of range: {} for question length {} (txid {:x}, hash {:x})",
-            resp_len as u64,
-            question_len as u64,
-            txid as u64,
-            name_hash
-        );
-        return Ok((xdp_action::XDP_PASS, None));
-    }
-    let new_dns_len = resp_len;
-
-    // RD and CD are not part of the cache key, so every hit echoes the live
-    // query's bits rather than the bits the cached reply was built with.
-    let query_flags = flags;
-
-    // 8a. Charge the hit against the kernel RRL bucket its category names.
-    // The shared stage handles drop/log_only/truncate; only the header rewrite
-    // below is IPv4-specific.
-    match apply_rrl(
-        ctx,
-        4,
-        src_ptr,
-        end,
-        entry,
-        dns_offset,
-        old_dns_len,
-        question_len,
-        query_flags,
-    )? {
-        RrlStage::Continue => {}
-        RrlStage::Drop => {
+    // 4-8a. DNS gates, cache lookup and RRL. `Err` means the frame was already
+    // rewritten and must be dropped rather than passed on.
+    let replay = match lookup(ctx, config, 4, src_ptr, end, dns_offset, old_dns_len)? {
+        Decision::Pass(outcome) => return Ok((xdp_action::XDP_PASS, outcome)),
+        Decision::RrlDropped => {
             return Ok((xdp_action::XDP_DROP, Some(Outcome::RrlDropped)));
         }
-        RrlStage::Truncated(truncated_len) => {
+        Decision::RrlTruncated(truncated_len) => {
             // Finalize first: its constant header checks keep the packet range
             // provable before the variable-length containment check below.
             finalize_headers_v4(ctx, ip_hdr_len, udp_offset, truncated_len)?;
@@ -230,13 +94,15 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
             let end = ctx.data_end();
             let dns = data + dns_offset;
             if dns + truncated_len > end {
-                // Rare poisoned-frame path: drop without a log closure, whose
-                // stack frame would push the cache program over 512 bytes.
+                // Rare poisoned-frame path: drop silently. A log closure is the
+                // largest thing this program can spill, and a path that must
+                // never fire does not get one.
                 return Err(());
             }
             return Ok((xdp_action::XDP_TX, Some(Outcome::RrlTruncated)));
         }
-    }
+        Decision::Replay(replay) => replay,
+    };
 
     // 8. Resize the frame to the new DNS message length.
     //
@@ -247,7 +113,7 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // `bpf_xdp_adjust_tail` refuses a resize that leaves the frame invalid,
     // and the check below proves the write range from the constant-bounded
     // response length instead.
-    let delta = new_dns_len as i32 - old_dns_len as i32;
+    let delta = replay.resp_len as i32 - old_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
         return Ok((xdp_action::XDP_PASS, None));
     }
@@ -259,21 +125,28 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let end = ctx.data_end();
     let dns = data + dns_offset;
 
-    write_cached_reply(dns, end, entry, resp_len, question_len, query_flags)?;
+    write_cached_reply(
+        dns,
+        end,
+        replay.entry,
+        replay.resp_len,
+        replay.question_len,
+        replay.query_flags,
+    )?;
 
     // The inbound UDP length is untrusted and may overclaim the frame, in
     // which case adjust_tail shrinks it below resp_len. The tail guards cover
     // a reply with a tail, but a no-tail reply writes only the header, so the
     // whole resized frame must be proven before finalize_headers publishes its
     // lengths.
-    if dns + new_dns_len > end {
+    if dns + replay.resp_len > end {
         return Err(());
     }
 
     // 9. Swap headers for reply, fix lengths, and recompute checksums.
-    finalize_headers_v4(ctx, ip_hdr_len, udp_offset, new_dns_len)?;
+    finalize_headers_v4(ctx, ip_hdr_len, udp_offset, replay.resp_len)?;
 
-    let outcome = match (negative, stale) {
+    let outcome = match (replay.negative, replay.stale) {
         (true, true) => Outcome::StaleNegativeHit,
         (true, false) => Outcome::NegativeHit,
         (false, true) => Outcome::StaleHit,

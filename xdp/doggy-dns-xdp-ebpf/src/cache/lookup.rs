@@ -1,0 +1,200 @@
+//! The DNS-level gates, cache lookup and RRL stage shared by both families.
+//!
+//! Everything from the DNS header onwards is family-independent: a cached reply
+//! is DNS bytes, and the addresses and ports are rebuilt from the live query.
+//! Only the L2/L3/L4 parse before this stage and the header rewrite after it
+//! differ, so both cache programs call in here for the middle.
+//!
+//! `#[inline(always)]` throughout: as a real subprogram the compiler passes
+//! `data_end` across the call and then truncates it, which the verifier rejects
+//! as `pkt_end` arithmetic.
+
+use super::rrl::{RrlStage, apply_rrl};
+use crate::dns::{
+    DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, MIN_CACHED_LEN, parse_dns_question,
+};
+use crate::protocol::read_u16_be;
+use crate::{DNS_CACHE, Outcome};
+use aya_ebpf::{helpers::bpf_ktime_get_ns, programs::XdpContext};
+use aya_log_ebpf::warn;
+use doggy_dns_xdp_abi::{
+    CacheKey, CacheValue, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, REFRESH_MODE_STALE, XdpRuntimeConfig,
+};
+
+/// A cache hit the caller must resize the frame for and replay.
+pub(crate) struct Replay {
+    pub entry: &'static CacheValue,
+    pub resp_len: usize,
+    pub question_len: usize,
+    pub query_flags: u16,
+    pub negative: bool,
+    pub stale: bool,
+}
+
+/// What the shared stage decided about one query.
+pub(crate) enum Decision {
+    /// Not something the fast path answers; pass it on, counting `outcome`.
+    Pass(Option<Outcome>),
+    /// RRL dropped the hit.
+    RrlDropped,
+    /// RRL already rewrote the frame into an empty `TC=1` reply of this length.
+    RrlTruncated(usize),
+    /// A hit the caller must replay.
+    Replay(Replay),
+}
+
+/// Run the DNS gates, look the question up and charge the hit against RRL.
+///
+/// `src` points at the query's source address and `end` is the frame end
+/// before any resize; `old_dns_len` is the message length the UDP header
+/// claims. `Err` means the frame was already rewritten and must be dropped.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lookup(
+    ctx: &XdpContext,
+    config: &XdpRuntimeConfig,
+    family: u8,
+    src: *const u8,
+    end: usize,
+    dns_offset: usize,
+    old_dns_len: usize,
+) -> Result<Decision, ()> {
+    let data = ctx.data();
+    let data_end = ctx.data_end();
+
+    // Query must have QR=0 and QDCOUNT=1.
+    if data + dns_offset + DNS_HDR_LEN > data_end {
+        return Ok(Decision::Pass(None));
+    }
+    let dns_ptr = (data + dns_offset) as *const u8;
+    let flags = read_u16_be(dns_ptr, 2);
+    if flags & DNS_FLAG_QR != 0 || read_u16_be(dns_ptr, 4) != 1 {
+        return Ok(Decision::Pass(None));
+    }
+
+    // Only the standard QUERY opcode may be replayed: userspace answers NOTIFY,
+    // UPDATE, STATUS and reserved opcodes with NOTIMP, and a hit must not
+    // bypass that verdict.
+    if (flags >> DNS_OPCODE_SHIFT) & 0x0F != 0 {
+        return Ok(Decision::Pass(None));
+    }
+
+    // Queries with an additional section (EDNS, TSIG) bypass the cache: entries
+    // are keyed by the question alone, and their replies carry no OPT, so
+    // replaying one to such a client would drop a record it asked for. Userspace
+    // refuses to store these entries for the same reason.
+    if read_u16_be(dns_ptr, 10) != 0 {
+        return Ok(Decision::Pass(None));
+    }
+
+    let Some((name_hash, qtype, qclass, question_len)) = parse_dns_question(ctx, dns_offset) else {
+        return Ok(Decision::Pass(None));
+    };
+
+    // Only IN data exists here: pass other classes to userspace so it can
+    // answer REFUSED. A pinned map may hold a non-IN entry from an older
+    // build, which this keeps out of the replay path.
+    if qclass != DNS_CLASS_IN {
+        return Ok(Decision::Pass(None));
+    }
+
+    // `question_len` is part of the key. The name hash is only 64 bits and is
+    // not collision-resistant, so an entry whose question length differs from
+    // this query's must never be replayed for it; keeping the length in the key
+    // makes that a miss instead of a wrong answer.
+    let key = CacheKey {
+        name_hash,
+        qtype_class: ((qtype as u32) << 16) | (qclass as u32),
+        question_len: question_len as u32,
+    };
+
+    let Some(entry) = (unsafe { DNS_CACHE.get(&key) }) else {
+        return Ok(Decision::Pass(Some(Outcome::Miss)));
+    };
+
+    let now = unsafe { bpf_ktime_get_ns() };
+    let mut stale = false;
+    if entry.expires_at <= now {
+        if config.refresh_mode != REFRESH_MODE_STALE {
+            return Ok(Decision::Pass(Some(Outcome::Expired)));
+        }
+        // Serve-stale refresh election: the first expired query inside each
+        // lease goes to userspace to refresh, the rest keep replaying the
+        // stale entry. The lease write is deliberately not atomic: concurrent
+        // CPUs can each elect one leader, but the rate stays bounded by the
+        // lease instead of the query rate.
+        let now_secs = (now / 1_000_000_000) as u32;
+        if now_secs >= entry.refresh_until_secs {
+            if let Some(slot) = DNS_CACHE.get_ptr_mut(&key) {
+                // Safety: the pointer belongs to this CPU's map lookup result
+                // and stays valid for the duration of the program.
+                unsafe {
+                    (*slot).refresh_until_secs = now_secs.saturating_add(config.refresh_lease_secs);
+                }
+            }
+            return Ok(Decision::Pass(Some(Outcome::Expired)));
+        }
+        // A refresh is already in flight: replay the stale entry until
+        // userspace rewrites it (or the lease expires).
+        stale = true;
+    }
+
+    let negative = entry.flags & FLAG_NEGATIVE != 0;
+    let resp_len = entry.resp_len as usize;
+    // A negative reply is replayed like a positive one: its header carries
+    // AA/RA and its tail carries the SOA. The duplicate bound inside
+    // `write_cached_reply` exists for the verifier and stays silent; this is
+    // the diagnostic site for a poisoned entry.
+    //
+    // A hit means the entry was written for a question of exactly this wire
+    // length, so a shorter reply can only come from a userspace bug. Copying it
+    // would leave QDCOUNT=1 above a truncated question.
+    if resp_len < MIN_CACHED_LEN
+        || resp_len > MAX_RESPONSE_SIZE
+        || resp_len < DNS_HDR_LEN + question_len
+    {
+        // The one cache-path log the contract keeps: a poisoned entry is a
+        // durability signal worth surfacing. It runs before the rewrite path,
+        // where the stack still has room for the log closure.
+        //
+        // Two arguments, not four: aya-log encodes each one as a bounds-checked
+        // byte run worth roughly 140 instructions, and the length plus the name
+        // hash are what identify the entry. The transaction id and the question
+        // length add nothing a user cannot read off the entry.
+        warn!(
+            ctx,
+            "poisoned cache entry len={} hash={:x}", resp_len as u64, name_hash
+        );
+        return Ok(Decision::Pass(None));
+    }
+
+    // Charge the hit against the kernel RRL bucket its category names. The
+    // shared stage handles drop/log_only/truncate; only the header rewrite
+    // after it is family-specific.
+    match apply_rrl(
+        ctx,
+        family,
+        src,
+        end,
+        entry,
+        dns_offset,
+        old_dns_len,
+        question_len,
+        flags,
+    )? {
+        RrlStage::Continue => {}
+        RrlStage::Drop => return Ok(Decision::RrlDropped),
+        RrlStage::Truncated(truncated_len) => {
+            return Ok(Decision::RrlTruncated(truncated_len));
+        }
+    }
+
+    Ok(Decision::Replay(Replay {
+        entry,
+        resp_len,
+        question_len,
+        query_flags: flags,
+        negative,
+        stale,
+    }))
+}

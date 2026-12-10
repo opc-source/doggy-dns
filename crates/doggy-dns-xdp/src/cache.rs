@@ -37,6 +37,15 @@ pub fn fnv1a_64(data: &[u8]) -> u64 {
 /// exactly the same way, eight at a time; the length prefixes keep the
 /// encoding injective, so `ab.c` and `a.bc` hash differently.
 pub fn name_hash(name: &Name) -> u64 {
+    hash_wire_name(name).0
+}
+
+/// Hash and encoded length of the lowercased wire form of `name`.
+///
+/// The key needs both, and they have to come from the same encoding pass:
+/// `Name::len()` counts one byte per label plus the label bytes but not the
+/// root label's terminator, so it is not the wire length.
+fn hash_wire_name(name: &Name) -> (u64, usize) {
     // hickory bounds the encoded length on both construction paths: appends go
     // through `extend_name`, which rejects anything past `Name::MAX_LENGTH`
     // (255, terminator included), and wire parsing rejects a name once its
@@ -64,26 +73,28 @@ pub fn name_hash(name: &Name) -> u64 {
     unsafe { *wire.add(pos) = 0 };
     pos += 1;
 
-    // `Name::len()` is the encoded wire length and includes that terminator,
-    // so any break of the bound would be a hickory invariant change, not a
-    // bad caller: fail loudly in tests instead of writing past `storage`.
+    // Any break of the bound would be a hickory invariant change, not a bad
+    // caller: fail loudly in tests instead of writing past `storage`.
     debug_assert!(pos <= Name::MAX_LENGTH, "wire name {pos} bytes");
 
     // Safety: bytes `0..pos` are all initialised above, `pos <= Name::MAX_LENGTH`
     // by the invariant just asserted, and `storage` outlives the borrow.
     let wire = unsafe { slice::from_raw_parts(wire, pos) };
-    fnv1a_64(wire)
+    (fnv1a_64(wire), pos)
 }
 
 /// Build a [`CacheKey`] from DNS question name, type, and class.
 ///
 /// The name goes through [`name_hash`], so keys hash the lowercased wire form
-/// exactly as the eBPF parser does.
+/// exactly as the eBPF parser does. `question_len` carries the question's wire
+/// length, which the eBPF side counts while parsing; see [`CacheKey`] for why.
 pub fn make_cache_key(name: &Name, qtype: u16, qclass: u16) -> CacheKey {
+    let (name_hash, qname_len) = hash_wire_name(name);
     CacheKey {
-        name_hash: name_hash(name),
+        name_hash,
         qtype_class: ((qtype as u32) << 16) | (qclass as u32),
-        _pad: 0,
+        // The question is the QNAME plus QTYPE and QCLASS.
+        question_len: (qname_len + 4) as u32,
     }
 }
 

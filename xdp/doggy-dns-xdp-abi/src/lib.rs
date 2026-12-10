@@ -53,21 +53,25 @@ pub const MAX_RESPONSE_SIZE: usize = 512;
 /// but it also means a build whose `CacheKey` or `CacheValue` layout changed,
 /// or whose flag bits changed meaning, would otherwise read entries its
 /// predecessor wrote. Version 1 is the baseline layout for the first release,
-/// including the RRL category bits; bump this constant for any later layout or
-/// flag-semantics change, so the next start creates a fresh (cold) map under
-/// the new path rather than misreading the old one. The previous path is left
-/// in bpffs and is safe to remove by hand.
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+/// including the RRL category bits; version 2 gives `CacheKey::question_len`
+/// the question's wire length. Bump this constant for any later layout or
+/// key/flag-semantics change, so the next start creates a fresh (cold) map
+/// under the new path rather than misreading the old one. The previous path is
+/// left in bpffs and is safe to remove by hand.
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CacheKey {
     pub name_hash: u64,
     pub qtype_class: u32,
-    /// Spelled out so the key struct is a stable 16 bytes on both sides. The
-    /// hash covers the QNAME stream only; this field is part of the key but
-    /// never of the hash.
-    pub _pad: u32,
+    /// The question's wire length (QNAME plus QTYPE and QCLASS), which the
+    /// eBPF parser already counts. Part of the key, not padding: the hash
+    /// covers the QNAME stream only and is not collision-resistant, so an entry
+    /// written for a question of a different length must never be replayed for
+    /// this query — keeping the length in the key turns that into a miss
+    /// instead of a wrong answer.
+    pub question_len: u32,
 }
 
 #[repr(C)]
@@ -345,20 +349,6 @@ pub fn fold16(mut sum: u32) -> u16 {
     if checksum == 0 { 0xFFFF } else { checksum }
 }
 
-/// RFC 1624 update for a checksum whose covered words changed in place:
-/// `HC' = ~(~HC + sum(~old + new))`. Address and port swaps cancel out
-/// (the sum is commutative) and a refusal keeps the datagram length.
-pub fn checksum_replace(checksum: u16, old: &[u16], new: &[u16]) -> u16 {
-    debug_assert_eq!(old.len(), new.len(), "checksum word lists must align");
-    let mut sum = (!checksum) as u32;
-    let mut i = 0usize;
-    while i < old.len() {
-        sum += (!old[i]) as u32 + new[i] as u32;
-        i += 1;
-    }
-    fold16(sum)
-}
-
 #[cfg(test)]
 extern crate std;
 
@@ -366,36 +356,9 @@ extern crate std;
 mod tests {
     use super::{
         FLAG_NEGATIVE, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
-        RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL, checksum_replace, fold16,
-        rrl_category_flag_bits, rrl_category_from_cache_flags,
+        RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL, fold16, rrl_category_flag_bits,
+        rrl_category_from_cache_flags,
     };
-
-    /// Reference: fold a word list and complement it.
-    fn reference(words: &[u16]) -> u16 {
-        let mut sum = 0u32;
-        for word in words {
-            sum += u32::from(*word);
-        }
-        fold16(sum)
-    }
-
-    #[test]
-    fn replace_matches_a_full_recomputation() {
-        // Arbitrary packet words; the RFC 1624 delta must equal recomputing
-        // the checksum after replacing the same words in place.
-        let mut words = [
-            0x1234u16, 0xabcd, 0x0001, 0x8000, 0x0100, 0x0005, 0x0000, 0x0000,
-        ];
-        let checksum = reference(&words);
-        let old = [0x8000u16, 0x0100, 0x0005];
-        let new = [0x8000u16, 0x0000, 0x0000];
-        let replaced = checksum_replace(checksum, &old, &new);
-
-        words[3] = new[0];
-        words[4] = new[1];
-        words[5] = new[2];
-        assert_eq!(replaced, reference(&words));
-    }
 
     #[test]
     fn category_bits_round_trip_and_keep_the_negative_flag() {
