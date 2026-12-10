@@ -219,7 +219,9 @@ pub(crate) fn prepare_truncated_reply(
 /// `p + COPY_CHUNK > end` comparison. The constant addend is what makes the
 /// guard useful to the verifier: it derives a packet range from the pointer's
 /// fixed offset, and a chunk larger than one byte keeps the compiler from
-/// folding the comparison into the rangeless `p >= end` form.
+/// folding the comparison into the rangeless `p >= end` form. The caller must
+/// therefore leave a `COPY_CHUNK` of headroom past the question, so a tail
+/// shorter than one piece is still written by that same constant-sized copy.
 #[inline(always)]
 pub(crate) fn write_cached_reply(
     dns: usize,
@@ -271,23 +273,14 @@ pub(crate) fn write_cached_reply(
     }
     let tail_len = resp_len - s;
 
-    if tail_len < COPY_CHUNK {
-        // Short tail: a byte loop bounded by the constant chunk size, each
-        // write re-proving its own range against data_end.
-        for k in 0..tail_len {
-            if dns + s + k + 1 > end {
-                return Err(());
-            }
-            // Safety: the comparison above proves one writable byte, and
-            // `s + k < resp_len <= MAX_RESPONSE_SIZE` stays inside resp_data.
-            unsafe { *((dns + s + k) as *mut u8) = *src.add(s + k) };
-        }
-        return Ok(());
-    }
-
     // Copy the leading chunk so that the loop below is aligned to it and ends
-    // exactly at resp_len. tail_len >= COPY_CHUNK, so a full chunk is always
-    // available even when tail_len is not a multiple of it.
+    // exactly at resp_len. `tail_len >= 1` here, so a full chunk is always
+    // available even when the tail is shorter than one: the caller resized the
+    // frame with a `COPY_CHUNK` of headroom, and the bytes past `resp_len` land
+    // in it as padding. One constant-sized write serves both the leading chunk
+    // and every loop iteration. A per-byte loop would instead compare a packet
+    // pointer against `data_end` with `>=`, which LLVM folds to the rangeless
+    // `p >= end` form and some verifiers reject.
     let lead = tail_len & (COPY_CHUNK - 1);
     if lead != 0 {
         if dns + s + COPY_CHUNK > end {

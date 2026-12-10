@@ -1816,8 +1816,8 @@ mod linux_tests {
             }),
         ];
         // 3. Tails of every copy shape after a real question: shorter than a
-        //    chunk (byte loop), exactly one chunk, and chunk-plus-lead with
-        //    and without alignment.
+        //    chunk (written whole by the leading-chunk copy), exactly one
+        //    chunk, and chunk-plus-lead with and without alignment.
         let tail_name = Name::from_str("tail.example.").expect("name");
         let question_only = response_for(&tail_name, ResponseCode::NoError);
         for tail_len in [1usize, 15, 16, 17, 31, 32] {
@@ -2641,10 +2641,15 @@ mod linux_tests {
             return None;
         }
         let ip_hdr_len = (ip[0] & 0x0f) as usize * 4;
-        if ip.len() < ip_hdr_len + 8 {
+        // The XDP reply can carry a few padding bytes past the datagram (the
+        // kernel copies in `COPY_CHUNK` pieces), so trim by the IPv4 total
+        // length rather than by the end of the tapped frame.
+        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        let limit = total_len.min(ip.len());
+        if limit < ip_hdr_len + 8 {
             return None;
         }
-        Some(&ip[ip_hdr_len + 8..])
+        Some(&ip[ip_hdr_len + 8..limit])
     }
 
     #[test]

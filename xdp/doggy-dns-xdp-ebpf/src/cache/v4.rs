@@ -1,9 +1,9 @@
 //! IPv4 cache stage: parse, look up, replay, and rewrite the reply headers.
 
 use super::lookup::{Decision, lookup};
-use crate::dns::write_cached_reply;
+use crate::dns::{DNS_HDR_LEN, write_cached_reply};
 use crate::protocol::{
-    ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
+    COPY_CHUNK, ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
     UDP_HDR_LEN, UdpHdr, read_u16_be, swap_mac, swap_u16, swap_u32, write_u16_be,
 };
 
@@ -112,8 +112,14 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // check, so a pointer addition with it is rejected as unbounded.
     // `bpf_xdp_adjust_tail` refuses a resize that leaves the frame invalid,
     // and the check below proves the write range from the constant-bounded
-    // response length instead.
-    let delta = replay.resp_len as i32 - old_dns_len as i32;
+    // response length instead. One `COPY_CHUNK` of headroom past the question
+    // lets the tail copy use a constant-sized guard even for a short tail; the
+    // extra bytes stay past the published DNS length, so they are only
+    // Ethernet padding.
+    let frame_dns_len = replay
+        .resp_len
+        .max(DNS_HDR_LEN + replay.question_len + COPY_CHUNK);
+    let delta = frame_dns_len as i32 - old_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
         return Ok((xdp_action::XDP_PASS, None));
     }

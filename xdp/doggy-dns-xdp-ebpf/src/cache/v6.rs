@@ -1,7 +1,7 @@
 //! IPv6 cache stage and its checksum tail-call target.
 
 use super::lookup::{Decision, lookup};
-use crate::dns::write_cached_reply;
+use crate::dns::{DNS_HDR_LEN, write_cached_reply};
 use crate::protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_DADDR_OFF, IPV6_HDR_LEN,
     IPV6_PAYLOAD_LEN_OFF, IPV6_SADDR_OFF, Ipv6Hdr, MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr,
@@ -92,8 +92,14 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         Decision::Replay(replay) => replay,
     };
 
-    // 8. Resize the frame to the new DNS message length.
-    let delta = replay.resp_len as i32 - old_dns_len as i32;
+    // 8. Resize the frame to the new DNS message length, with one `COPY_CHUNK`
+    // of headroom past the question so the tail copy keeps its constant-sized
+    // guard even for a short tail; the extra bytes stay past the published DNS
+    // length and are only Ethernet padding.
+    let frame_dns_len = replay
+        .resp_len
+        .max(DNS_HDR_LEN + replay.question_len + COPY_CHUNK);
+    let delta = frame_dns_len as i32 - old_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
         return Ok((xdp_action::XDP_PASS, None));
     }
