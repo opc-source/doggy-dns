@@ -59,8 +59,8 @@ static RRL_CONFIG: Array<RrlRuntimeConfig> = Array::with_max_entries(1, 0);
 static RRL_BUCKETS: LruPerCpuHashMap<RrlKey, RrlBucket> =
     LruPerCpuHashMap::with_max_entries(RRL_BUCKET_MAX_ENTRIES, 0);
 
-/// Per-CPU scratch for the key and the new-bucket value. Building them here
-/// instead of on the BPF stack keeps `dns_xdp_v6` under the 512-byte limit.
+/// Per-CPU scratch for the key and the new-bucket value, kept off the BPF
+/// stack so the cache programs' frames stay small.
 #[map]
 static RRL_KEY_SCRATCH: PerCpuArray<RrlKey> = PerCpuArray::with_max_entries(1, 0);
 
@@ -158,10 +158,11 @@ const PENDING_NEGATIVE_HIT: u32 = 2;
 const PENDING_STALE_HIT: u32 = 3;
 const PENDING_STALE_NEGATIVE_HIT: u32 = 4;
 const PENDING_RRL_TRUNCATED: u32 = 5;
+const PENDING_ACL_REFUSED: u32 = 6;
 
-/// Hand the replay's classification to the checksum stage. The cache stage
-/// runs before that stage can still fail, so counting the hit here would make
-/// a dropped frame look answered.
+/// Hand the replay's classification to the checksum stage. The stage that
+/// rewrote the frame runs before the checksum stage can still fail, so counting
+/// the outcome here would make a dropped frame look answered.
 #[inline(always)]
 pub(crate) fn set_pending(outcome: Outcome) {
     let code = match outcome {
@@ -170,6 +171,7 @@ pub(crate) fn set_pending(outcome: Outcome) {
         Outcome::StaleHit => PENDING_STALE_HIT,
         Outcome::StaleNegativeHit => PENDING_STALE_NEGATIVE_HIT,
         Outcome::RrlTruncated => PENDING_RRL_TRUNCATED,
+        Outcome::AclRefused => PENDING_ACL_REFUSED,
         _ => return,
     };
     if let Some(slot) = XDP_PENDING.get_ptr_mut(0) {
@@ -193,6 +195,7 @@ pub(crate) fn record_pending() {
         PENDING_STALE_HIT => Outcome::StaleHit,
         PENDING_STALE_NEGATIVE_HIT => Outcome::StaleNegativeHit,
         PENDING_RRL_TRUNCATED => Outcome::RrlTruncated,
+        PENDING_ACL_REFUSED => Outcome::AclRefused,
         _ => return,
     };
     record(outcome);

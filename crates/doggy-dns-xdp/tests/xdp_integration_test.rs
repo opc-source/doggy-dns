@@ -1816,8 +1816,8 @@ mod linux_tests {
             }),
         ];
         // 3. Tails of every copy shape after a real question: shorter than a
-        //    chunk (byte loop), exactly one chunk, and chunk-plus-lead with
-        //    and without alignment.
+        //    chunk (written whole by the leading-chunk copy), exactly one
+        //    chunk, and chunk-plus-lead with and without alignment.
         let tail_name = Name::from_str("tail.example.").expect("name");
         let question_only = response_for(&tail_name, ResponseCode::NoError);
         for tail_len in [1usize, 15, 16, 17, 31, 32] {
@@ -2085,7 +2085,7 @@ mod linux_tests {
 
         impl CountSubscriber {
             fn observe(&self, message: &str) {
-                if message.contains("cached response length out of range: 600") {
+                if message.contains("poisoned cache entry len=600") {
                     self.poison_warnings.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -2641,10 +2641,15 @@ mod linux_tests {
             return None;
         }
         let ip_hdr_len = (ip[0] & 0x0f) as usize * 4;
-        if ip.len() < ip_hdr_len + 8 {
+        // The XDP reply can carry a few padding bytes past the datagram (the
+        // kernel copies in `COPY_CHUNK` pieces), so trim by the IPv4 total
+        // length rather than by the end of the tapped frame.
+        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        let limit = total_len.min(ip.len());
+        if limit < ip_hdr_len + 8 {
             return None;
         }
-        Some(&ip[ip_hdr_len + 8..])
+        Some(&ip[ip_hdr_len + 8..limit])
     }
 
     #[test]
@@ -2807,6 +2812,204 @@ mod linux_tests {
             "kernel RRL must truncate some hits: {snapshot:?}"
         );
         assert_eq!(snapshot.rrl_logged, 0, "log_only is off: {snapshot:?}");
+
+        drop(cache);
+        drop(rrl);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// An exempt CIDR narrower than the RRL prefix length must still exempt.
+    ///
+    /// The kernel charges a hit against the prefix-masked client address, so
+    /// looking the exemption up after masking would miss every exempt entry
+    /// below the prefix length: a /32 host under the default /24 masks to a /24
+    /// network address that no /32 trie entry contains. Userspace tests the
+    /// exemption against the client's own address, and the kernel must agree.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_rrl_exempts_a_narrower_cidr_than_the_prefix() {
+        let port: u16 = 5555;
+        let pin = pin_path("rrl-exempt", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let stats = attach.manager.take_stats();
+        let mut rrl = attach.manager.take_rrl();
+        let compiled = RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            nodata_per_second: 1,
+            nxdomain_per_second: 1,
+            referral_per_second: 1,
+            window_secs: 15,
+            slip: 0,
+            // The default /24: the exemption below is narrower than this.
+            ipv4_prefix_len: 24,
+            // A bare address, which is the common way to exempt one host.
+            exempt_clients: vec!["127.0.0.1".to_string()],
+            ..RrlConfig::default()
+        }
+        .compile()
+        .expect("rrl config compiles");
+        rrl.apply(&compiled).expect("apply kernel rrl");
+
+        let mut cache = attach.manager.take_cache();
+        let name = "rrl-exempt.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = build_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &cached,
+            Some(60),
+            u64::MAX,
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let qname = Name::from_str(name).expect("name");
+        const QUERIES: u16 = 1024;
+        for id in 0..QUERIES {
+            socket
+                .send_to(&query_for(&qname, id), ("127.0.0.1", port))
+                .expect("send query");
+        }
+
+        let mut replies = 0usize;
+        while recv_datagram_with_timeout(&socket, Duration::from_millis(100)).is_some() {
+            replies += 1;
+        }
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= u64::from(QUERIES));
+        // The kernel counters are the authority. A burst of 1024 replies
+        // overflows the sending socket's receive buffer (each datagram costs a
+        // full skb of accounting), so the socket sees fewer than were sent.
+        assert_eq!(
+            snapshot.rrl_dropped + snapshot.rrl_truncated + snapshot.rrl_logged,
+            0,
+            "an exempt client must not be charged: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.hit,
+            u64::from(QUERIES),
+            "every exempt query must be answered from the cache: {snapshot:?}"
+        );
+        assert!(
+            replies > 0,
+            "the exempt client must still receive replies: {snapshot:?}"
+        );
+
+        drop(cache);
+        drop(rrl);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// A prefix length that is not a whole number of bytes must mask the
+    /// partial byte, or two clients in one block get separate budgets.
+    ///
+    /// `ipv4_prefix_len = 20` keeps two whole bytes and the top four bits of
+    /// the third, so 127.0.0.1 and 127.0.15.254 both mask to 127.0.0.0 while
+    /// 127.0.16.1 masks to 127.0.16.0. A byte-granular mask (a /24) would give
+    /// all three their own bucket and let the second one through.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_rrl_masks_a_partial_prefix_byte() {
+        let port: u16 = 5556;
+        let pin = pin_path("rrl-partial", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let stats = attach.manager.take_stats();
+        let mut rrl = attach.manager.take_rrl();
+        let compiled = RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            nodata_per_second: 1,
+            nxdomain_per_second: 1,
+            referral_per_second: 1,
+            window_secs: 15,
+            slip: 0,
+            ipv4_prefix_len: 20,
+            ..RrlConfig::default()
+        }
+        .compile()
+        .expect("rrl config compiles");
+        rrl.apply(&compiled).expect("apply kernel rrl");
+
+        let mut cache = attach.manager.take_cache();
+        let name = "rrl-partial.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = build_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &cached,
+            Some(60),
+            u64::MAX,
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+        let qname = Name::from_str(name).expect("name");
+
+        // Exhaust the 127.0.0.0/20 bucket from one address inside it, then let
+        // the burst settle so the counters below only move for the next client.
+        let first = UdpSocket::bind("127.0.0.1:0").expect("bind first sender");
+        for id in 0..256u16 {
+            first
+                .send_to(&query_for(&qname, id), ("127.0.0.1", port))
+                .expect("send query");
+        }
+        while recv_datagram_with_timeout(&first, Duration::from_millis(200)).is_some() {}
+        let drained = wait_for_stats(&stats, |snapshot| snapshot.rrl_dropped > 0);
+        assert!(
+            drained.rrl_dropped > 0,
+            "the first client must exhaust its bucket: {drained:?}"
+        );
+
+        // Same /20, different /24: it shares the exhausted bucket and is dropped.
+        let before = stats.snapshot().expect("read stats");
+        let second = UdpSocket::bind("127.0.15.254:0").expect("bind second sender");
+        second
+            .send_to(&query_for(&qname, 0x9001), ("127.0.0.1", port))
+            .expect("send query");
+        let reply = recv_datagram_with_timeout(&second, Duration::from_millis(500));
+        let shared = wait_for_stats(&stats, |snapshot| snapshot.rrl_dropped > before.rrl_dropped);
+        assert!(
+            shared.rrl_dropped > before.rrl_dropped,
+            "127.0.15.254 is inside 127.0.0.0/20 and must share the exhausted bucket: {shared:?}"
+        );
+        assert!(
+            reply.is_none(),
+            "a dropped hit must not be answered: {reply:?}"
+        );
+
+        // A different /20 gets its own bucket, so it is still answered.
+        let before = stats.snapshot().expect("read stats");
+        let third = UdpSocket::bind("127.0.16.1:0").expect("bind third sender");
+        third
+            .send_to(&query_for(&qname, 0x9002), ("127.0.0.1", port))
+            .expect("send query");
+        let separate = wait_for_stats(&stats, |snapshot| snapshot.hit > before.hit);
+        assert!(
+            separate.hit > before.hit,
+            "127.0.16.1 is outside 127.0.0.0/20 and must get its own bucket: {separate:?}"
+        );
+        assert_eq!(
+            separate.rrl_dropped, before.rrl_dropped,
+            "and must not be charged: {separate:?}"
+        );
+        assert!(
+            recv_datagram_with_timeout(&third, Duration::from_millis(500)).is_some(),
+            "the third client must receive its reply"
+        );
 
         drop(cache);
         drop(rrl);

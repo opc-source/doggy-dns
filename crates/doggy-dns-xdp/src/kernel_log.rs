@@ -22,9 +22,11 @@ pub use bridge::{TracingLog, XdpKernelLogger, spawn_log_flush};
 pub enum KernelLevel {
     /// Disable every log site.
     Off,
-    /// Only records from failure paths that drop the packet.
+    /// Only records from failure paths that drop the packet. No `error!` call
+    /// site survives in the program, so this currently disables kernel logging
+    /// the same way [`Self::Off`] does; it stays parseable for compatibility.
     Error,
-    /// The default: drops plus abnormal packets that are passed on.
+    /// The default: every surviving kernel record.
     Warn,
 }
 

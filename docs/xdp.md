@@ -53,7 +53,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `refresh_mode` | `"stale"` | `stale`: an expired entry keeps answering while one query per lease is passed to userspace to refresh it. `off`: every expired query is passed, restoring the pre-refresh behaviour. |
 | `refresh_lease_secs` | `2` | How long one refresh leader owns an entry, in seconds (`1..=3600`, stale mode only). The lease is written when a leader is elected (at or after expiry) and stored in whole seconds, so it bounds retries — one leader per lease, not one per query. 2 s means a stale Nacos entry (6 s TTL) attempts a refresh every 2 s. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
-| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache format version, so the bpffs file is `<pin_path>_v1` today: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change, or a change in what the flag bits mean, bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
+| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache format version, so the bpffs file is `<pin_path>_v2` today: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change, or a change in what the key or flag bits mean, bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
 
 ## How it works
 
@@ -173,12 +173,11 @@ diagram leaves out:
   frame is rewritten into `REFUSED`
   (`QDCOUNT` and the question kept, `AN/NS/AR=0`, `AA=RA=0`, opcode/RD/CD
   preserved). Non-`QUERY` opcodes with that shape are refused too, matching the
-  userspace order (its ACL runs before the opcode check). The IPv6 UDP checksum
-  of that refusal is updated incrementally (RFC 1624) over the three changed
-  header words (`flags`, `ANCOUNT`, `NSCOUNT`; `ARCOUNT` is already zero).
-  Replayed cache replies compute their checksum from scratch in the finish
-  stage, not incrementally. EDNS/TSIG and malformed headers are passed to
-  userspace.
+  userspace order (its ACL runs before the opcode check). The IPv6 refusal is
+  tail-called into the same finish stage that checksums a replayed cache reply,
+  so its UDP checksum is recomputed from scratch rather than patched from the
+  query's — a query that arrived with a wrong checksum still gets a valid
+  reply. EDNS/TSIG and malformed headers are passed to userspace.
 - **Tail calls.** Allowed traffic is tail-called into the cache program for its
   family; a failed tail call returns `XDP_PASS`, so userspace still answers. The
   IPv6 cache program then tail-calls `dns_xdp_v6_finish`: a successful call
@@ -195,14 +194,15 @@ diagram leaves out:
   fragments) go to userspace.
 
 - The cache key is FNV-1a over the QNAME's raw wire bytes (length prefixes
-  included, lowercased) plus `qtype`/`qclass`; the userspace key builder
-  produces the identical hash. It carries no address family, so both families
-  share every entry. The hash runs one **little-endian word per eight
-  bytes** — `hash = (hash ^ word) * prime` — with the final partial word
-  zero-padded, so the program multiplies once per block instead of once per
-  byte. The QNAME is scanned in the same 8-byte blocks: a word with no zero
-  byte is lowercased with SWAR shifts and hashed whole, and the word that
-  contains the root label's terminator is masked down to the bytes before it.
+  included, lowercased) plus `qtype`/`qclass` and the question's wire length;
+  the userspace key builder produces the identical hash and length. It carries
+  no address family, so both families share every entry. The hash runs one
+  **little-endian word per eight bytes** — `hash = (hash ^ word) * prime` —
+  with the final partial word zero-padded, so the program multiplies once per
+  block instead of once per byte. The QNAME is scanned in the same 8-byte
+  blocks: a word with no zero byte is lowercased with SWAR shifts and hashed
+  whole, and the word that contains the root label's terminator is masked down
+  to the bytes before it.
   Frames with fewer than eight bytes left fall back to a byte-at-a-time path
   that assembles the same word.
 - A fragmented IPv4 datagram is passed untouched: non-first fragments carry no
@@ -256,13 +256,15 @@ diagram leaves out:
   length, and updates the IPv4 checksum incrementally (RFC 1624).
 - After `bpf_xdp_adjust_tail` the original query no longer exists, so any later
   failure drops the packet rather than passing a truncated frame upward.
-- Failure paths log through `aya-log-ebpf` into the `AYA_LOGS` ring buffer:
-  `error` for post-resize failures that drop the packet, `warn` for abnormal
-  passes (missing `XDP_CONFIG`, failed `bpf_xdp_adjust_tail`, a poisoned cached
-  response length, a truncated query that still hit the cache). Records from the
-  response path carry the transaction ID, plus the QNAME hash and query type
-  once the question has been parsed, so a kernel record can be matched against
-  the userspace request log. The hot path — hits, misses, TTL expiry and
+- Failure paths log through `aya-log-ebpf` into the `AYA_LOGS` ring buffer.
+  One call site survives: a `warn` for a poisoned cached response length, which
+  carries the length and the QNAME hash. Everything else that used to log — the
+  ACL stage's missing-config and missing-header branches — was unreachable or
+  already handled by `XDP_PASS`, and was removed; aya-log encodes each argument
+  as a bounds-checked byte run worth roughly 140 instructions, so a log site
+  costs far more than the branch it guards. Post-resize failures drop the packet
+  and are counted in `drop` rather than logged, which is why `AYA_LOG_LEVEL=error`
+  currently has no call sites. The hot path — hits, misses, TTL expiry and
   non-DNS traffic — stays log-free; per-packet outcomes are counters, not logs.
 
 ### Userspace side (`crates/doggy-dns-xdp` + `src/xdp/`)
@@ -339,9 +341,10 @@ diagram leaves out:
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
 - **EDNS and non-IN queries bypass the cache** — entries are keyed by
-  name/type/class and carry no OPT, so any query with an additional section
-  (EDNS, TSIG) or a class other than `IN` is answered in userspace and its
-  reply is never admitted. The kernel applies the same ARCOUNT and class rules
+  name/type/class plus the question's wire length and carry no OPT, so any
+  query with an additional section (EDNS, TSIG) or a class other than `IN` is
+  answered in userspace and its reply is never admitted. The kernel applies the
+  same ARCOUNT and class rules
   before the lookup.
 - **Stale mode can serve past `expires_at` indefinitely** — with
   `refresh_mode = "stale"` the entry keeps answering until a refresh succeeds.
@@ -356,15 +359,20 @@ diagram leaves out:
   cached.
 - **RRL charges cache hits in the kernel** — the entry carries the category
   stamped at write time; a hit is charged against a per-CPU bucket keyed by the
-  masked prefix and category. Over the limit it is dropped or rewritten to an
-  empty `TC=1` reply; `log_only` only counts. Kernel and userspace tables are
-  separate (their budgets add), the kernel rate is a per-CPU approximation, and
-  the bucket map has a fixed cap independent of `rrl.max_table_size`; the
+  masked prefix and category. `exempt_clients` is matched against the client's
+  own address before the prefix mask, like the userspace `cidr.contains`, so an
+  exemption narrower than the prefix length still applies. Over the limit it is
+  dropped or rewritten to an empty `TC=1` reply; `log_only` only counts. Kernel
+  and userspace tables are separate (their budgets add), the kernel rate is a
+  per-CPU approximation, and the bucket map has a fixed cap independent of
+  `rrl.max_table_size`; the
   category is frozen until the entry expires or `flush_cache` clears it. Policy
   rules: [configuration.md](configuration.md#response-rate-limiting-rrl).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
-  serve another name's answer. Acceptable for a private resolver cache, worth
-  knowing before exposing it publicly.
+  serve another name's answer. The key also carries the question's wire length,
+  so a collision additionally needs two names of the same encoded length; that
+  narrows the target but does not close it. Acceptable for a private resolver
+  cache, worth knowing before exposing it publicly.
 - **Cache purge via the control plane** — the `flush_cache` MCP tool empties
   entries without a restart (see
   [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md#flush_cache)).
@@ -413,7 +421,7 @@ The BPF map layout (`CacheKey`, `CacheValue`, `XdpStats`, `XdpRuntimeConfig`)
 lives in `xdp/doggy-dns-xdp-abi`, which both the eBPF program and
 `crates/doggy-dns-xdp` depend on, so the two sides cannot drift apart; the
 compile-time size assertions live there too. Bump `CACHE_FORMAT_VERSION` for a
-layout or flag-semantics change in that crate. The QNAME hash constants and word helpers
+layout or key/flag-semantics change in that crate. The QNAME hash constants and word helpers
 (`FNV_OFFSET_BASIS`, `fnv1a_word`, `lower_word`, the SWAR masks) live there as
 well. The parse loops stay separate — the userspace key builder assembles the
 wire name from a `Name`, the kernel parser hashes packet words in place — but

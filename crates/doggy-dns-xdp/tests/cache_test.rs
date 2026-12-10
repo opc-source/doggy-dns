@@ -91,6 +91,30 @@ fn make_cache_key_hashes_wire_form() {
     assert_eq!(key.qtype_class, (1 << 16) | 1);
 }
 
+/// `question_len` is the question's wire length, which the eBPF parser counts
+/// while scanning the QNAME. It must include the root label's terminator and
+/// the four QTYPE/QCLASS bytes; `Name::len()` counts neither the terminator nor
+/// QTYPE/QCLASS, so deriving it from `Name::len()` would miss every key.
+#[test]
+fn make_cache_key_carries_the_question_wire_length() {
+    for (text, labels) in [
+        (
+            "AbC.Example.COM.",
+            vec![b"AbC".as_slice(), b"Example", b"COM"],
+        ),
+        ("example.com.", vec![b"example".as_slice(), b"com"]),
+        (".", vec![]),
+    ] {
+        let wire = wire_qname(&labels);
+        let key = make_cache_key(&name(text), 1, 1);
+        assert_eq!(
+            key.question_len as usize,
+            wire.len() + 4,
+            "question length for {text:?}"
+        );
+    }
+}
+
 #[test]
 fn make_cache_key_is_case_insensitive() {
     assert_eq!(
@@ -105,6 +129,16 @@ fn make_cache_key_keeps_label_boundaries() {
         make_cache_key(&name("ab.c.example.com."), 1, 1).name_hash,
         make_cache_key(&name("a.bc.example.com."), 1, 1).name_hash,
     );
+}
+
+#[test]
+fn make_cache_key_separates_names_of_different_wire_length() {
+    // `question_len` is what keeps a 64-bit FNV-1a collision from replaying one
+    // name's cached reply for another: two names of different wire length can
+    // share a hash, and must not share a key.
+    let short = make_cache_key(&name("a.b."), 1, 1);
+    let long = make_cache_key(&name("a.bb."), 1, 1);
+    assert_ne!(short.question_len, long.question_len);
 }
 
 #[test]
