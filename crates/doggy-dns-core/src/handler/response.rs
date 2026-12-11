@@ -159,8 +159,12 @@ impl DoggyDnsHandler {
                     None
                 }
             } else {
-                serialize_for_xdp(request, |probe| {
-                    MessageResponseBuilder::from_message_request(request)
+                serialize_for_xdp(request, |probe, edns| {
+                    let mut builder = MessageResponseBuilder::from_message_request(request);
+                    if let Some(edns) = edns {
+                        builder.edns(edns);
+                    }
+                    builder
                         .build(
                             metadata,
                             rotated(sections.answers, tail_start, offset),

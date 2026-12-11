@@ -1,6 +1,26 @@
 use crate::cache::make_cache_key;
 use crate::types::{CacheKey, CacheValue};
+use doggy_dns_xdp_abi::{OPT_RR_LEN, OPT_TYPE};
 use hickory_proto::rr::Name;
+
+/// Whether a stored reply ends with the clean 11-byte OPT an EDNS entry
+/// advertises.
+///
+/// The kernel patches the trailer by offset, so an entry flagged
+/// `FLAG_HAS_OPT` whose bytes do not actually end in a clean OPT would corrupt
+/// the replay. The userspace builder produces one; this is the cheap admission
+/// guard against a future serialization change.
+pub fn payload_ends_with_clean_opt(bytes: &[u8]) -> bool {
+    let Some(start) = bytes.len().checked_sub(OPT_RR_LEN) else {
+        return false;
+    };
+    let opt = &bytes[start..];
+    opt[0] == 0
+        && u16::from_be_bytes([opt[1], opt[2]]) == OPT_TYPE
+        && u16::from_be_bytes([opt[5], opt[6]]) == 0
+        && u16::from_be_bytes([opt[7], opt[8]]) == 0
+        && u16::from_be_bytes([opt[9], opt[10]]) == 0
+}
 
 /// Compute cache key and value for a DNS response.
 ///
@@ -17,6 +37,7 @@ pub fn compute_cache_entry(
     qname: &Name,
     qtype: u16,
     qclass: u16,
+    shape: u32,
     negative: bool,
     category: u8,
     resp_bytes: &[u8],
@@ -35,13 +56,14 @@ pub fn compute_cache_entry(
 
     let expires_at = now_ns.saturating_add(ttl.saturating_mul(1_000_000_000));
 
+    let has_opt = shape & doggy_dns_xdp_abi::CACHE_SHAPE_EDNS != 0;
     let value = if negative {
-        CacheValue::new_negative(resp_bytes, expires_at, category)
+        CacheValue::new_negative(resp_bytes, expires_at, category, has_opt)
     } else {
-        CacheValue::new_positive(resp_bytes, expires_at, category)
+        CacheValue::new_positive(resp_bytes, expires_at, category, has_opt)
     };
 
-    (make_cache_key(qname, qtype, qclass), value)
+    (make_cache_key(qname, qtype, qclass, shape), value)
 }
 
 // ---------------------------------------------------------------------------

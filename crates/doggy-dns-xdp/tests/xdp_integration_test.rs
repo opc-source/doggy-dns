@@ -17,11 +17,13 @@ mod linux_tests {
     use doggy_dns_xdp::middleware::compute_cache_entry as build_cache_entry;
     use doggy_dns_xdp::pin::versioned_pin_path;
     use doggy_dns_xdp::stats::XdpStatsReader;
-    use doggy_dns_xdp::types::{CacheKey, CacheValue, RRL_CATEGORY_POSITIVE, XdpStats};
+    use doggy_dns_xdp::types::{
+        CACHE_SHAPE_EDNS, CacheKey, CacheValue, RRL_CATEGORY_POSITIVE, XdpStats,
+    };
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{
         DNSClass, Name, RData, Record, RecordType,
-        rdata::{A, SOA},
+        rdata::{A, SOA, opt::EdnsOption},
     };
     use std::net::{Ipv4Addr, UdpSocket};
     use std::str::FromStr;
@@ -46,10 +48,38 @@ mod linux_tests {
         negative_ttl: u64,
         now_ns: u64,
     ) -> (CacheKey, CacheValue) {
+        fixture_entry_shaped(
+            qname,
+            qtype,
+            qclass,
+            0,
+            response_code,
+            resp_bytes,
+            min_answer_ttl,
+            negative_ttl,
+            now_ns,
+        )
+    }
+
+    /// The same fixture with an explicit cache shape. An EDNS entry must store
+    /// a reply that ends with the echoed 11-byte OPT.
+    #[allow(clippy::too_many_arguments)]
+    fn fixture_entry_shaped(
+        qname: &Name,
+        qtype: u16,
+        qclass: u16,
+        shape: u32,
+        response_code: ResponseCode,
+        resp_bytes: &[u8],
+        min_answer_ttl: Option<u32>,
+        negative_ttl: u64,
+        now_ns: u64,
+    ) -> (CacheKey, CacheValue) {
         build_cache_entry(
             qname,
             qtype,
             qclass,
+            shape,
             response_code == ResponseCode::NXDomain,
             0,
             resp_bytes,
@@ -93,15 +123,33 @@ mod linux_tests {
     /// The same question with an OPT record, so the additional section is not
     /// empty and the cache must not answer it.
     fn query_bytes_with_edns(name: &str, id: u16) -> Vec<u8> {
+        query_bytes_with_edns_payload(name, id, 1232)
+    }
+
+    fn query_bytes_with_edns_payload(name: &str, id: u16, payload: u16) -> Vec<u8> {
         let mut message = Message::new(id, MessageType::Query, OpCode::Query);
         let mut query = Query::new();
         query.set_name(Name::from_str(name).expect("valid name"));
         query.set_query_type(RecordType::A);
         message.add_query(query);
         let mut edns = Edns::new();
-        edns.set_max_payload(1232);
+        edns.set_max_payload(payload);
         message.set_edns(edns);
         message.to_vec().expect("serialize EDNS query")
+    }
+
+    /// A cached reply shaped like userspace stores one for a clean EDNS request:
+    /// the answer carries the echoed OPT (11 bytes, no options) last.
+    fn response_bytes_with_opt(name: &str, payload: u16) -> Vec<u8> {
+        let mut message = Message::error_msg(CACHED_ID, OpCode::Query, ResponseCode::NoError);
+        let mut query = Query::new();
+        query.set_name(Name::from_str(name).expect("valid name"));
+        query.set_query_type(RecordType::A);
+        message.add_query(query);
+        let mut edns = Edns::new();
+        edns.set_max_payload(payload);
+        message.set_edns(edns);
+        message.to_vec().expect("serialize EDNS reply")
     }
 
     fn response_for(name: &Name, code: ResponseCode) -> Vec<u8> {
@@ -641,8 +689,10 @@ mod linux_tests {
         let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
         assert_eq!(snapshot.hit, 1, "plain IPv6 hit counter: {snapshot:?}");
 
+        // The clean OPT is cache-eligible but its shape has no entry here, so it
+        // misses and is passed; the other two are rejected before the lookup.
         let bypassed = [
-            ("EDNS", query_bytes_with_edns(name, 0x9999)),
+            ("clean EDNS (miss)", query_bytes_with_edns(name, 0x9999)),
             (
                 "non-QUERY opcode",
                 query_with_opcode(name, 0x9998, OpCode::Notify),
@@ -665,12 +715,16 @@ mod linux_tests {
         let snapshot = stats.snapshot().expect("read stats map");
         assert_eq!(
             snapshot.hit, 1,
-            "bypassing IPv6 queries must not hit the cache: {snapshot:?}"
+            "only the plain IPv6 query may hit the cache: {snapshot:?}"
         );
         assert_eq!(
-            snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
+            snapshot.miss, 1,
+            "the clean EDNS query is a shape-specific miss: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.negative_hit + snapshot.expired + snapshot.drop,
             0,
-            "bypassing IPv6 queries must not touch the cache counters: {snapshot:?}"
+            "only the EDNS miss counter may move: {snapshot:?}"
         );
 
         drop(cache);
@@ -1029,7 +1083,7 @@ mod linux_tests {
 
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
-    fn edns_query_bypasses_the_cache() {
+    fn clean_edns_queries_hit_the_cache_and_echo_the_live_payload() {
         let port: u16 = 5545;
         let pin = pin_path("edns", port);
         let _ = std::fs::remove_file(pinned_file(&pin));
@@ -1039,56 +1093,232 @@ mod linux_tests {
         let stats = attach.manager.take_stats();
 
         let name = "edns.example.";
-        let cached = response_bytes(name, ResponseCode::NoError);
-        let (key, value) = fixture_entry(
+        let plain_reply = response_bytes(name, ResponseCode::NoError);
+        let edns_reply = response_bytes_with_opt(name, 1232);
+        // The two shapes are separate keys for the same question.
+        let (plain_key, plain_value) = fixture_entry(
             &Name::from_str(name).expect("name"),
             1,
             1,
             ResponseCode::NoError,
-            &cached,
+            &plain_reply,
             Some(60),
             30,
             now_ktime_ns(),
         );
-        cache.insert(&key, &value).expect("insert positive entry");
+        let (edns_key, edns_value) = fixture_entry_shaped(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            CACHE_SHAPE_EDNS,
+            ResponseCode::NoError,
+            &edns_reply,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache
+            .insert(&plain_key, &plain_value)
+            .expect("insert plain entry");
+        cache
+            .insert(&edns_key, &edns_value)
+            .expect("insert EDNS entry");
 
-        // Userspace would answer a passed EDNS query; this listener is what
-        // proves the kernel passed it instead of replaying the cached reply.
-        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
 
-        // Control: the same question without EDNS is a cache hit.
+        // Control: the plain shape still replays its own entry unchanged.
         socket
             .send_to(&query_bytes(name), ("127.0.0.1", port))
             .expect("send plain query");
         assert_eq!(
             recv_datagram(&socket).expect("plain query must hit the cache"),
-            cached,
-            "plain query must be served from the cache"
+            plain_reply,
+            "plain query must be served from the plain entry"
         );
-        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
-        assert_eq!(snapshot.hit, 1, "plain hit counter: {snapshot:?}");
 
-        // EDNS adds an OPT RR (ARCOUNT=1): the program must pass the datagram
-        // untouched and leave every cache counter alone.
+        // A clean OPT is cacheable. The reply keeps the live transaction id,
+        // replays the stored payload and echoes the client's payload size.
         let edns_query = query_bytes_with_edns(name, 0x9999);
         socket
             .send_to(&edns_query, ("127.0.0.1", port))
             .expect("send EDNS query");
+        let reply = recv_datagram(&socket).expect("clean EDNS query must hit the cache");
+        assert_eq!(&reply[..2], &0x9999u16.to_be_bytes(), "live id is kept");
+        assert_eq!(&reply[2..], &edns_reply[2..], "stored reply is replayed");
+        assert_eq!(&reply[10..12], &1u16.to_be_bytes(), "ARCOUNT is 1");
         assert_eq!(
-            recv_datagram(&listener).expect("EDNS query was not passed to userspace"),
-            edns_query,
-            "the passed query must be untouched"
+            &reply[reply.len() - 8..reply.len() - 6],
+            &1232u16.to_be_bytes(),
+            "the OPT CLASS echoes the client payload"
         );
+
+        // A different advertised size is patched per hit, not taken from the
+        // entry the first client wrote.
+        let widened = query_bytes_with_edns_payload(name, 0x9998, 1400);
+        socket
+            .send_to(&widened, ("127.0.0.1", port))
+            .expect("send EDNS query with a larger payload");
+        let reply = recv_datagram(&socket).expect("clean EDNS query must hit the cache");
+        assert_eq!(
+            &reply[reply.len() - 8..reply.len() - 6],
+            &1400u16.to_be_bytes(),
+            "the live payload is patched into the stored OPT"
+        );
+
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 3);
+        assert_eq!(snapshot.hit, 3, "plain plus two EDNS hits: {snapshot:?}");
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// The IPv6 stage runs the same replay and OPT patch before its checksum
+    /// tail call. The checksum itself is proven against a tapped frame by
+    /// `xdp_cache_hit_ipv6_checksum`; loopback does not reliably drop a bad
+    /// UDP checksum, so this asserts the replay bytes.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn clean_edns_ipv6_hit_echoes_the_live_payload() {
+        let port: u16 = 5566;
+        let pin = pin_path("edns6", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "edns6.example.";
+        let edns_reply = response_bytes_with_opt(name, 1232);
+        let (key, value) = fixture_entry_shaped(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            CACHE_SHAPE_EDNS,
+            ResponseCode::NoError,
+            &edns_reply,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert EDNS entry");
+
+        let socket = UdpSocket::bind("[::1]:0").expect("bind sender");
+        socket
+            .send_to(&query_bytes_with_edns(name, 0x9994), ("::1", port))
+            .expect("send IPv6 EDNS query");
+        let reply = recv_datagram(&socket).expect("IPv6 EDNS query must hit the cache");
+        assert_eq!(&reply[..2], &0x9994u16.to_be_bytes(), "live id is kept");
+        assert_eq!(&reply[2..], &edns_reply[2..], "stored reply is replayed");
+        assert_eq!(&reply[10..12], &1u16.to_be_bytes(), "ARCOUNT is 1");
+        assert_eq!(
+            &reply[reply.len() - 8..reply.len() - 6],
+            &1232u16.to_be_bytes(),
+            "the OPT CLASS echoes the client payload"
+        );
+
+        socket
+            .send_to(
+                &query_bytes_with_edns_payload(name, 0x9993, 1400),
+                ("::1", port),
+            )
+            .expect("send IPv6 EDNS query with a larger payload");
+        let reply = recv_datagram(&socket).expect("IPv6 EDNS query must hit the cache");
+        assert_eq!(
+            &reply[reply.len() - 8..reply.len() - 6],
+            &1400u16.to_be_bytes(),
+            "the live payload is patched into the stored OPT"
+        );
+
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 2);
+        assert_eq!(snapshot.hit, 2, "two IPv6 EDNS hits: {snapshot:?}");
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// DO=1, an EDNS option and a non-zero version all stay on the userspace
+    /// path: each of those replies is client- or version-specific.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn unclean_edns_queries_bypass_the_cache() {
+        let port: u16 = 5565;
+        let pin = pin_path("edns-unclean", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "edns.example.";
+        let edns_reply = response_bytes_with_opt(name, 1232);
+        let (key, value) = fixture_entry_shaped(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            CACHE_SHAPE_EDNS,
+            ResponseCode::NoError,
+            &edns_reply,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert EDNS entry");
+
+        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+
+        let mut queries = Vec::new();
+        let mut do_query = Message::new(0x9997, MessageType::Query, OpCode::Query);
+        let mut query = Query::new();
+        query.set_name(Name::from_str(name).expect("name"));
+        query.set_query_type(RecordType::A);
+        do_query.add_query(query);
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns.set_dnssec_ok(true);
+        do_query.set_edns(edns);
+        queries.push(do_query.to_vec().expect("DO query"));
+
+        let mut option_query = Message::new(0x9996, MessageType::Query, OpCode::Query);
+        let mut query = Query::new();
+        query.set_name(Name::from_str(name).expect("name"));
+        query.set_query_type(RecordType::A);
+        option_query.add_query(query);
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(65001, vec![1, 2, 3]));
+        option_query.set_edns(edns);
+        queries.push(option_query.to_vec().expect("option query"));
+
+        let mut version_query = Message::new(0x9995, MessageType::Query, OpCode::Query);
+        let mut query = Query::new();
+        query.set_name(Name::from_str(name).expect("name"));
+        query.set_query_type(RecordType::A);
+        version_query.add_query(query);
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns.set_version(1);
+        version_query.set_edns(edns);
+        queries.push(version_query.to_vec().expect("version query"));
+
+        for query in queries {
+            socket
+                .send_to(&query, ("127.0.0.1", port))
+                .expect("send unclean EDNS query");
+            assert_eq!(
+                recv_datagram(&listener).expect("unclean EDNS query must reach userspace"),
+                query,
+                "the passed query must be untouched"
+            );
+        }
         let snapshot = stats.snapshot().expect("read stats map");
         assert_eq!(
-            snapshot.hit, 1,
-            "an EDNS query must not be answered from the cache: {snapshot:?}"
-        );
-        assert_eq!(
-            snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
+            snapshot.hit + snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
             0,
-            "an EDNS query must not touch the cache counters: {snapshot:?}"
+            "unclean EDNS queries must not touch the cache: {snapshot:?}"
         );
 
         drop(cache);
@@ -1309,6 +1539,7 @@ mod linux_tests {
             &name,
             1,
             1,
+            0,
             true,
             0,
             &cached,
@@ -2022,7 +2253,7 @@ mod linux_tests {
 
         /// Assert that `name` is present when read through `cache`.
         fn assert_held(cache: &mut DnsCacheMap, name: &str) {
-            let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1);
+            let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0);
             assert!(
                 cache.get(&key).expect("lookup entry").is_some(),
                 "{name} missing when read back through this handle"
@@ -2244,7 +2475,7 @@ mod linux_tests {
             "the second start must reuse the pinned map, whose capacity comes \
              from the first config, not the 2048 the second one asks for"
         );
-        let survivor_key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1);
+        let survivor_key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0);
         assert!(
             cache
                 .get(&survivor_key)
@@ -2783,6 +3014,7 @@ mod linux_tests {
             &Name::from_str(name).expect("name"),
             1,
             1,
+            0,
             false,
             RRL_CATEGORY_POSITIVE,
             &cached,
@@ -2870,6 +3102,7 @@ mod linux_tests {
             &Name::from_str(name).expect("name"),
             1,
             1,
+            0,
             false,
             RRL_CATEGORY_POSITIVE,
             &cached,
@@ -2957,6 +3190,7 @@ mod linux_tests {
             &Name::from_str(name).expect("name"),
             1,
             1,
+            0,
             false,
             RRL_CATEGORY_POSITIVE,
             &cached,
@@ -3095,6 +3329,7 @@ mod linux_tests {
             &qname,
             1,
             1,
+            0,
             false,
             RRL_CATEGORY_POSITIVE,
             &cached,

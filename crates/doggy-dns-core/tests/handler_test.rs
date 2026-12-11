@@ -345,7 +345,7 @@ fn many_ips() -> Vec<String> {
 }
 
 #[tokio::test]
-async fn handler_edns_query_echoes_opt_and_bypasses_the_cache() {
+async fn handler_dnssec_ok_query_echoes_opt_and_bypasses_the_cache() {
     let authority = make_nacos_authority_with_hit();
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let capture = Arc::new(OutcomeCaptureMiddleware::new());
@@ -383,8 +383,50 @@ async fn handler_edns_query_echoes_opt_and_bypasses_the_cache() {
     let outcome = capture.outcome().expect("outcome not captured");
     assert!(
         outcome.response_bytes.is_none(),
-        "EDNS replies are client-specific and must not enter the XDP cache"
+        "a DO=1 reply may carry DNSSEC records and must not enter the XDP cache"
     );
+}
+
+/// One clean OPT is cacheable: the stored reply ends with the 11-byte echo the
+/// kernel patches per hit.
+#[tokio::test]
+async fn handler_clean_edns_query_is_cached_with_the_opt() {
+    let authority = make_nacos_authority_with_hit();
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    );
+
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    let request = dns_request(
+        1234,
+        "my-svc.DEFAULT_GROUP.public.nacos.local.",
+        RecordType::A,
+        Some(edns),
+    );
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    let outcome = capture.outcome().expect("outcome not captured");
+    let bytes = outcome
+        .response_bytes
+        .expect("a clean EDNS reply is cacheable");
+
+    assert_eq!(&bytes[10..12], &1u16.to_be_bytes(), "ARCOUNT is 1");
+    let opt = &bytes[bytes.len() - 11..];
+    assert_eq!(opt[0], 0, "OPT owner name is the root");
+    assert_eq!(&opt[1..3], &41u16.to_be_bytes(), "OPT type");
+    assert_eq!(&opt[3..5], &1232u16.to_be_bytes(), "payload size echoed");
+    assert_eq!(&opt[5..9], &[0, 0, 0, 0], "version, DO and Z are zero");
+    assert_eq!(&opt[9..11], &[0, 0], "no options");
 }
 
 #[tokio::test]

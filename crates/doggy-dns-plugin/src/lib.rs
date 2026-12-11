@@ -6,6 +6,7 @@ pub mod naming;
 pub mod plugin;
 pub mod registry;
 pub mod response;
+pub mod xdp;
 pub mod zone_handler;
 
 pub use authority::{AuthorityHandler, ZoneAuthority};
@@ -14,5 +15,6 @@ pub use plugin::{
     Middleware, MiddlewareAction, RequestOutcome, RrlAction, RrlCategory, RrlLimited,
 };
 pub use response::AuthorityResponse;
+pub use xdp::{XdpCacheShape, xdp_cache_shape};
 
 pub const APP_NAME: &str = "doggy-dns";

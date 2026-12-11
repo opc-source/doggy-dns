@@ -16,6 +16,22 @@ use core::mem::MaybeUninit;
 /// Cache-value flag: the entry holds a negative answer (NXDOMAIN or NODATA).
 pub const FLAG_NEGATIVE: u16 = 0x01;
 
+/// Cache-value flag: the stored reply ends with a clean OPT RR (11 bytes, no
+/// options). The kernel patches its CLASS and flags from the live query before
+/// replaying, because the requestor's payload size is client-specific.
+pub const FLAG_HAS_OPT: u16 = 0x10;
+
+/// Cache-key `shape` bit: the question came with one clean EDNS OPT RR
+/// (version 0, no options, DO=0). Plain and EDNS requests never share an entry:
+/// their replies differ in ARCOUNT and OPT presence.
+pub const CACHE_SHAPE_EDNS: u32 = 0x01;
+
+/// The OPT pseudo-RR's wire length with no options.
+pub const OPT_RR_LEN: usize = 11;
+
+/// The OPT pseudo-RR's TYPE (RFC 6891).
+pub const OPT_TYPE: u16 = 41;
+
 /// The RRL bucket `CacheValue::flags` records for a kernel-served hit.
 /// `RRL_CATEGORY_NONE` means the response shape is not charged (an overlay or
 /// recursive positive), so a hit is never limited.
@@ -41,6 +57,12 @@ pub const fn rrl_category_from_cache_flags(flags: u16) -> u8 {
     ((flags & RRL_CATEGORY_MASK) >> RRL_CATEGORY_SHIFT) as u8
 }
 
+/// Whether a cache value's stored reply ends with a clean OPT RR.
+#[inline]
+pub const fn cache_flags_have_opt(flags: u16) -> bool {
+    flags & FLAG_HAS_OPT != 0
+}
+
 /// Largest DNS response that fits in the cache value.
 ///
 /// Responses exceeding this are not cached (served via userspace instead), and
@@ -54,11 +76,12 @@ pub const MAX_RESPONSE_SIZE: usize = 512;
 /// or whose flag bits changed meaning, would otherwise read entries its
 /// predecessor wrote. Version 1 is the baseline layout for the first release,
 /// including the RRL category bits; version 2 gives `CacheKey::question_len`
-/// the question's wire length. Bump this constant for any later layout or
+/// the question's wire length; version 3 adds `CacheKey::shape` and replies
+/// flagged `FLAG_HAS_OPT`. Bump this constant for any later layout or
 /// key/flag-semantics change, so the next start creates a fresh (cold) map
 /// under the new path rather than misreading the old one. The previous path is
 /// left in bpffs and is safe to remove by hand.
-pub const CACHE_FORMAT_VERSION: u32 = 2;
+pub const CACHE_FORMAT_VERSION: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +95,13 @@ pub struct CacheKey {
     /// this query — keeping the length in the key turns that into a miss
     /// instead of a wrong answer.
     pub question_len: u32,
+    /// [`CACHE_SHAPE_EDNS`] when the question carried one clean OPT RR. A plain
+    /// and an EDNS request for the same name must not share an entry: their
+    /// replies differ in ARCOUNT and OPT presence.
+    pub shape: u32,
+    /// Explicit tail padding so the key has no implicit padding bytes; aya's
+    /// `Pod` contract wants every byte defined.
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -91,7 +121,13 @@ impl CacheValue {
     /// Pack a response into the map value, truncating to [`MAX_RESPONSE_SIZE`],
     /// stamping the negative flag when requested and recording the RRL category
     /// the kernel charges a hit against.
-    fn from_response(resp_data: &[u8], expires_at: u64, negative: bool, category: u8) -> Self {
+    fn from_response(
+        resp_data: &[u8],
+        expires_at: u64,
+        negative: bool,
+        category: u8,
+        has_opt: bool,
+    ) -> Self {
         let len = resp_data.len().min(MAX_RESPONSE_SIZE);
         // Copy the payload first and zero only the tail: 512 bytes written in
         // total, instead of a full zero fill plus a second pass over the payload.
@@ -106,6 +142,7 @@ impl CacheValue {
                 resp_data: data.assume_init(),
                 resp_len: len as u16,
                 flags: (if negative { FLAG_NEGATIVE } else { 0 })
+                    | (if has_opt { FLAG_HAS_OPT } else { 0 })
                     | rrl_category_flag_bits(category),
                 refresh_until_secs: 0,
                 expires_at,
@@ -113,12 +150,12 @@ impl CacheValue {
         }
     }
 
-    pub fn new_positive(resp_data: &[u8], expires_at: u64, category: u8) -> Self {
-        Self::from_response(resp_data, expires_at, false, category)
+    pub fn new_positive(resp_data: &[u8], expires_at: u64, category: u8, has_opt: bool) -> Self {
+        Self::from_response(resp_data, expires_at, false, category, has_opt)
     }
 
-    pub fn new_negative(resp_data: &[u8], expires_at: u64, category: u8) -> Self {
-        Self::from_response(resp_data, expires_at, true, category)
+    pub fn new_negative(resp_data: &[u8], expires_at: u64, category: u8, has_opt: bool) -> Self {
+        Self::from_response(resp_data, expires_at, true, category, has_opt)
     }
 }
 
@@ -322,7 +359,7 @@ const _: () = {
     // Literal sizes, not expressions over the constants: a pinned map keeps
     // its `value_size`, so changing `MAX_RESPONSE_SIZE` must trip a compile
     // error here and force a `CACHE_FORMAT_VERSION` bump too.
-    assert!(core::mem::size_of::<CacheKey>() == 16);
+    assert!(core::mem::size_of::<CacheKey>() == 24);
     assert!(core::mem::size_of::<CacheValue>() == 528);
     assert!(core::mem::size_of::<XdpRuntimeConfig>() == 8);
     assert!(core::mem::size_of::<XdpStats>() == 88);

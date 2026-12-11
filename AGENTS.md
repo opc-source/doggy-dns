@@ -43,7 +43,10 @@ command reference; the subset here covers most tasks.
   [configuration.md](docs/configuration.md#response-rate-limiting-rrl).
 - EDNS: version above 0 answers `BADVERS` before the opcode check. A supported
   request echoes OPT (version 0, the requestor's payload size and DO bit).
-  Queries with any additional section (EDNS, TSIG) bypass the XDP cache.
+  The XDP cache admits a plain query or one clean OPT (version 0, no options,
+  DO=0); TSIG, extra additionals, EDNS options, DO=1 and version above 0 bypass
+  it. A cached EDNS reply carries the OPT and its CLASS is patched to the live
+  client's advertised payload on every hit.
 - Opcode: only `QUERY` is served. `NOTIFY`, `UPDATE`, `STATUS` and reserved
   opcodes answer `NOTIMP` and the response echoes the request's opcode.
 - Class/transfers: only `IN` reaches the chain. Other classes and `AXFR`/`IXFR`
@@ -65,14 +68,15 @@ command reference; the subset here covers most tasks.
   if the disable write itself fails, the kernel keeps its previous header and
   policy until a later sync succeeds. With no `[acl]` configured, the steady
   state still serves both families from the cache.
-- XDP applies the same gates (QR=0, QDCOUNT=1, ARCOUNT=0, `QUERY`, `IN`); IPv6
-  also requires a bare UDP next header (extension headers and fragments go to
-  userspace). A hit replays the stored reply, including a negative reply's
-  AA/RA and SOA. The
-  live query's ID, question, RD and CD are kept. A NoError positive reply
-  (answer or referral) is capped by `xdp.positive_ttl` when it exposes a TTL;
-  otherwise it falls back to `xdp.negative_ttl`. NXDOMAIN and NODATA are cached
-  as negative entries and live `xdp.negative_ttl`; a NODATA hit counts as
+- XDP applies the same gates (QR=0, QDCOUNT=1, `QUERY`, `IN`, and ARCOUNT=0 or
+  one clean OPT); IPv6 also requires a bare UDP next header (extension headers
+  and fragments go to userspace). A hit replays the stored reply, including a
+  negative reply's AA/RA and SOA. The live query's ID, question, RD and CD are
+  kept; an EDNS entry's trailing OPT CLASS is rewritten from the live query. A
+  NoError positive reply (answer or referral) is capped by `xdp.positive_ttl`
+  when it exposes a TTL; otherwise it falls back to `xdp.negative_ttl`.
+  NXDOMAIN and NODATA are cached as negative entries and live
+  `xdp.negative_ttl`; a NODATA hit counts as
   `negative_hit`. The replayed record TTLs are not rewritten. With
   `xdp.refresh_mode = "stale"` an expired entry keeps being replayed: one
   expired query per `refresh_lease_secs` lease goes to userspace to refresh it,
@@ -176,9 +180,10 @@ command reference; the subset here covers most tasks.
 - `/mcp` is the only token-guarded endpoint. `/healthz` and `/readyz` need no
   auth and always answer 200; `readyz` is a report, not a verdict.
 - `flush_cache` `clear` purges plugin caches then XDP; `refresh` re-resolves and
-  overwrites. It covers SQL lazy caches and native/forward resolver caches;
-  snapshot zones and the Nacos naming cache are untouched. Refresh bypasses the
-  ACL.
+  overwrites the plain-shaped XDP entry (the synthetic query has no OPT, so an
+  EDNS entry lives out its own deadline). It covers SQL lazy caches and
+  native/forward resolver caches; snapshot zones and the Nacos naming cache are
+  untouched. Refresh bypasses the ACL.
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.

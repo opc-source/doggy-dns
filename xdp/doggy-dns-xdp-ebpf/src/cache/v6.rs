@@ -1,7 +1,7 @@
 //! IPv6 cache stage and its checksum tail-call target.
 
 use super::lookup::{Decision, lookup};
-use crate::dns::{DNS_HDR_LEN, write_cached_reply};
+use crate::dns::{DNS_HDR_LEN, patch_replayed_opt, write_cached_reply};
 use crate::protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_DADDR_OFF, IPV6_HDR_LEN,
     IPV6_PAYLOAD_LEN_OFF, IPV6_SADDR_OFF, Ipv6Hdr, MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr,
@@ -126,6 +126,9 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // the data.
     if dns + replay.resp_len > end {
         return Err(());
+    }
+    if let Some(opt_offset) = replay.opt_offset {
+        patch_replayed_opt(dns, end, opt_offset, replay.client_payload)?;
     }
 
     // 9. Swap headers and fix lengths, then hand the frame to the checksum
