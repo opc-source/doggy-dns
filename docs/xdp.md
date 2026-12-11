@@ -168,16 +168,16 @@ diagram leaves out:
   tries (allow/deny × IPv4/IPv6). Deny is looked up before allow, matching the
   userspace `deny` → `allow` → `default` order; `::ffff:a.b.c.d` sources use the
   IPv4 tries. The maps are not pinned: a restart reseeds them from `[acl]`.
-- **Kernel refusal.** A query with `QR=0`, `QDCOUNT=1`, `ARCOUNT=0`, at least
-  a minimum-length message (`17` bytes) whose whole claimed length is in the
-  frame is rewritten into `REFUSED`
-  (`QDCOUNT` and the question kept, `AN/NS/AR=0`, `AA=RA=0`, opcode/RD/CD
-  preserved). Non-`QUERY` opcodes with that shape are refused too, matching the
-  userspace order (its ACL runs before the opcode check). The IPv6 refusal is
-  tail-called into the same finish stage that checksums a replayed cache reply,
-  so its UDP checksum is recomputed from scratch rather than patched from the
-  query's — a query that arrived with a wrong checksum still gets a valid
-  reply. EDNS/TSIG and malformed headers are passed to userspace.
+- **Kernel refusal.** A query with `QR=0`, `QDCOUNT=1`, `ARCOUNT=0`, a claimed
+  length of `17`–`271` bytes (a plain query's maximum) that fits in the frame
+  is rewritten into `REFUSED` (`QDCOUNT` and the question kept, `AN/NS/AR=0`,
+  `AA=RA=0`, opcode/RD/CD preserved). A longer claim, EDNS, TSIG or a malformed
+  header goes to userspace, which refuses it under the same policy. Non-`QUERY`
+  opcodes with that shape are refused too, matching the userspace order (its ACL
+  runs before the opcode check). The IPv6 refusal is tail-called into the same
+  finish stage that checksums a replayed cache reply, so its UDP checksum is
+  recomputed from scratch rather than patched from the query's — a query that
+  arrived with a wrong checksum still gets a valid reply.
 - **Tail calls.** Allowed traffic is tail-called into the cache program for its
   family; a failed tail call returns `XDP_PASS`, so userspace still answers. The
   IPv6 cache program then tail-calls `dns_xdp_v6_finish`: a successful call
@@ -337,7 +337,9 @@ diagram leaves out:
   IPv4 cache keeps working, and IPv6 is answered by userspace. A startup `warn`
   is the only signal; no counter is exported for this state.
 - **Kernel ACL counters are metrics, not MCP state** — `get_runtime_status`
-  still reports the userspace `denied`/`dropped` counters only.
+  still reports the userspace `denied`/`dropped` counters only; a denial
+  answered in userspace (over-long claim, EDNS, TSIG) counts there, not in
+  `acl_refused`.
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
 - **EDNS and non-IN queries bypass the cache** — entries are keyed by

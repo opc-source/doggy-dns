@@ -21,6 +21,10 @@ pub(crate) const DNS_CLASS_IN: u16 = 1;
 // QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
 // resize; the tail copy guards its whole-chunk writes on its own.
 pub(crate) const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
+// The longest a plain query can be: header, a maximum QNAME and QTYPE/QCLASS.
+// A longer claimed payload carries sections a `TC=1` or `REFUSED` reply clears
+// without accounting for their bytes.
+pub(crate) const MAX_PLAIN_QUERY_LEN: usize = DNS_HDR_LEN + MAX_QNAME_LEN + 4;
 // Client-owned header bits: recursion desired and checking disabled. Every hit
 // echoes the live query's values; neither bit is part of the cache key.
 pub(crate) const DNS_FLAG_RD: u16 = 0x0100;

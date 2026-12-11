@@ -15,6 +15,8 @@ use doggy_dns_xdp_abi::{
     RRL_TOKEN_SCALE,
 };
 
+use crate::protocol::mapped_v4;
+
 /// What the kernel should do with one cache hit.
 pub(crate) enum Verdict {
     Pass,
@@ -51,14 +53,6 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
     if (src as usize).saturating_add(range) > end {
         return Verdict::Pass;
     }
-    // Clamp before deriving the byte offset: the verifier sees the raw u8 range
-    // (0..255) and would otherwise reject `addr + prefix_len / 8` past the
-    // 24-byte key.
-    let bits = if family == 6 {
-        u32::from(config.ipv6_prefix_len).min(128)
-    } else {
-        u32::from(config.ipv4_prefix_len).min(32)
-    };
 
     // Build the key in the per-CPU scratch, not on the BPF stack: the cache
     // programs run with a tight stack budget, and a 24-byte key plus a 24-byte
@@ -84,6 +78,34 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
             *(dst as *mut u32) = v4;
         }
     }
+
+    // An IPv4-mapped IPv6 source is charged as IPv4, like the userspace
+    // `normalize_ip` and the ACL stage's `mapped_v4`. Without this it lands in
+    // a v6 prefix bucket the userspace limiter never uses, and the IPv4
+    // exemption list — the only form `Cidr::parse` accepts — cannot exempt it.
+    let family = if family == 6 {
+        // Safety: the copy above wrote all sixteen `addr` bytes.
+        match mapped_v4(unsafe { &*(dst as *const [u8; 16]) }) {
+            // Safety: as above; only the low four bytes matter once the family
+            // is 4, and `mask_map` zeroes the rest.
+            Some(v4) => {
+                unsafe { *(dst as *mut [u8; 4]) = v4 };
+                4
+            }
+            None => 6,
+        }
+    } else {
+        family
+    };
+
+    // Clamp before deriving the byte offset: the verifier sees the raw u8 range
+    // (0..255) and would otherwise reject `addr + prefix_len / 8` past the
+    // 24-byte key.
+    let bits = if family == 6 {
+        u32::from(config.ipv6_prefix_len).min(128)
+    } else {
+        u32::from(config.ipv4_prefix_len).min(32)
+    };
 
     // Exemption is tested against the client's own address, before the prefix
     // mask, matching the userspace `cidr.contains(ip)` check. Masking first
