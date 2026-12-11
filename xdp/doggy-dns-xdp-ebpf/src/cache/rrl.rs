@@ -8,7 +8,7 @@ use crate::dns::prepare_truncated_reply;
 use crate::rrl::{self, Verdict};
 use crate::{Outcome, record};
 use aya_ebpf::programs::XdpContext;
-use doggy_dns_xdp_abi::{CacheValue, rrl_category_from_cache_flags};
+use doggy_dns_xdp_abi::{CacheValue, cache_flags_have_opt, rrl_category_from_cache_flags};
 
 /// What the caller should do after the RRL stage.
 pub(crate) enum RrlStage {
@@ -55,6 +55,7 @@ pub(crate) fn apply_rrl(
                 question_len,
                 entry,
                 query_flags,
+                cache_flags_have_opt(entry.flags),
             )?
             else {
                 return Ok(RrlStage::Drop);

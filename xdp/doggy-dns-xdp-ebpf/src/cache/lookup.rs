@@ -11,14 +11,16 @@
 
 use super::rrl::{RrlStage, apply_rrl};
 use crate::dns::{
-    DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, MIN_CACHED_LEN, parse_dns_question,
+    DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, MIN_CACHED_LEN, parse_clean_opt,
+    parse_dns_question,
 };
 use crate::protocol::read_u16_be;
 use crate::{DNS_CACHE, Outcome};
 use aya_ebpf::{helpers::bpf_ktime_get_ns, programs::XdpContext};
 use aya_log_ebpf::warn;
 use doggy_dns_xdp_abi::{
-    CacheKey, CacheValue, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, REFRESH_MODE_STALE, XdpRuntimeConfig,
+    CACHE_SHAPE_EDNS, CacheKey, CacheValue, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, OPT_RR_LEN,
+    REFRESH_MODE_STALE, XdpRuntimeConfig, cache_flags_have_opt,
 };
 
 /// A cache hit the caller must resize the frame for and replay.
@@ -29,6 +31,11 @@ pub(crate) struct Replay {
     pub query_flags: u16,
     pub negative: bool,
     pub stale: bool,
+    /// Offset of the stored reply's trailing OPT from the DNS header, when the
+    /// entry is EDNS-shaped. The replay patches its CLASS at this offset.
+    pub opt_offset: Option<usize>,
+    /// The live query's advertised UDP payload size, copied into that OPT.
+    pub client_payload: u16,
 }
 
 /// What the shared stage decided about one query.
@@ -79,11 +86,13 @@ pub(crate) fn lookup(
         return Ok(Decision::Pass(None));
     }
 
-    // Queries with an additional section (EDNS, TSIG) bypass the cache: entries
-    // are keyed by the question alone, and their replies carry no OPT, so
-    // replaying one to such a client would drop a record it asked for. Userspace
-    // refuses to store these entries for the same reason.
-    if read_u16_be(dns_ptr, 10) != 0 {
+    // A plain query has no additional section; one clean OPT RR (version 0, no
+    // options, DO=0) is cacheable too. TSIG, extra additionals, EDNS options,
+    // DO=1 and non-zero versions stay on the userspace path, because their
+    // replies are client- or version-specific. Userspace admits exactly the
+    // same set.
+    let arcount = read_u16_be(dns_ptr, 10);
+    if arcount > 1 {
         return Ok(Decision::Pass(None));
     }
 
@@ -98,6 +107,20 @@ pub(crate) fn lookup(
         return Ok(Decision::Pass(None));
     }
 
+    // The shape is part of the key: a plain reply has no OPT, so serving it to
+    // an EDNS client would drop the OPT it asked for, and serving an EDNS reply
+    // to a plain client would add an unrequested one. `client_payload` is the
+    // live OPT's CLASS, patched into the replay's trailing OPT.
+    let (shape, client_payload) = if arcount == 0 {
+        (0u32, 0u16)
+    } else {
+        let opt_offset = dns_offset + DNS_HDR_LEN + question_len;
+        let Some(payload) = parse_clean_opt(ctx, opt_offset) else {
+            return Ok(Decision::Pass(None));
+        };
+        (CACHE_SHAPE_EDNS, payload)
+    };
+
     // `question_len` is part of the key. The name hash is only 64 bits and is
     // not collision-resistant, so an entry whose question length differs from
     // this query's must never be replayed for it; keeping the length in the key
@@ -106,6 +129,8 @@ pub(crate) fn lookup(
         name_hash,
         qtype_class: ((qtype as u32) << 16) | (qclass as u32),
         question_len: question_len as u32,
+        shape,
+        _pad: 0,
     };
 
     let Some(entry) = (unsafe { DNS_CACHE.get(&key) }) else {
@@ -168,6 +193,29 @@ pub(crate) fn lookup(
         return Ok(Decision::Pass(None));
     }
 
+    // The key already separates the shapes; this also keeps a collision from
+    // serving an entry whose stored reply shape is the other one.
+    let has_opt = cache_flags_have_opt(entry.flags);
+    if has_opt != (shape != 0) {
+        return Ok(Decision::Pass(None));
+    }
+    if has_opt
+        && (resp_len < DNS_HDR_LEN + question_len + OPT_RR_LEN
+            || resp_len > usize::from(client_payload))
+    {
+        // The client's advertised payload cannot hold the reply. Let userspace
+        // answer (and truncate) instead of writing past its buffer.
+        return Ok(Decision::Pass(None));
+    }
+    // The guard above proves the trailing OPT fits, so this subtraction cannot
+    // underflow. Computing it here keeps the offset and its validity together
+    // and leaves both family stages with a plain `Option` to act on.
+    let opt_offset = if has_opt {
+        Some(resp_len - OPT_RR_LEN)
+    } else {
+        None
+    };
+
     // Charge the hit against the kernel RRL bucket its category names. The
     // shared stage handles drop/log_only/truncate; only the header rewrite
     // after it is family-specific.
@@ -196,5 +244,7 @@ pub(crate) fn lookup(
         query_flags: flags,
         negative,
         stale,
+        opt_offset,
+        client_payload,
     }))
 }

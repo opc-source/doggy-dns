@@ -8,7 +8,8 @@ use crate::protocol::{COPY_CHUNK, copy_chunk, read_u16_be, write_u16_be};
 use aya_ebpf::helpers::bpf_xdp_adjust_tail;
 use aya_ebpf::programs::XdpContext;
 use doggy_dns_xdp_abi::{
-    BYTE_HIGHS, BYTE_ONES, CacheValue, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, fnv1a_word, lower_word,
+    BYTE_HIGHS, BYTE_ONES, CacheValue, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, OPT_RR_LEN, OPT_TYPE,
+    fnv1a_word, lower_word,
 };
 
 // A QNAME is at most 255 bytes on the wire, including the root label.
@@ -149,6 +150,70 @@ pub(crate) fn parse_dns_question(
     Some((hash, qtype, qclass, question_len))
 }
 
+/// Parse the single OPT RR that follows the question and return its CLASS (the
+/// requestor's UDP payload size).
+///
+/// Only a clean OPT is cacheable: root owner name, version 0, extended RCODE 0,
+/// no flags (DO and every Z bit clear) and no options. Its echoed reply is then
+/// the same 11 bytes for every client apart from the payload size, which the
+/// replay patches from the live query. Anything else stays on the userspace
+/// path.
+#[inline(always)]
+pub(crate) fn parse_clean_opt(ctx: &XdpContext, opt_offset: usize) -> Option<u16> {
+    let data = ctx.data();
+    let end = ctx.data_end();
+    let p = data + opt_offset;
+    if p + OPT_RR_LEN > end {
+        return None;
+    }
+    let opt = p as *const u8;
+    // Safety: the bound above proves eleven readable bytes.
+    if unsafe { *(opt) } != 0 {
+        return None;
+    }
+    if read_u16_be(opt, 1) != OPT_TYPE {
+        return None;
+    }
+    let payload = read_u16_be(opt, 3);
+    // TTL: extended RCODE (1 byte) and version (1 byte), then the flags.
+    if read_u16_be(opt, 5) != 0 || read_u16_be(opt, 7) != 0 {
+        return None;
+    }
+    // RDLEN: no options.
+    if read_u16_be(opt, 9) != 0 {
+        return None;
+    }
+    Some(payload)
+}
+
+/// Patch the replayed reply's trailing OPT for the live client.
+///
+/// The stored OPT is the last [`OPT_RR_LEN`] bytes of the reply, and the cache
+/// write admitted it only when it is clean (root owner, version 0, every TTL
+/// and RDLEN byte zero), so its CLASS is the only client-specific field. Only
+/// those two bytes are written here.
+///
+/// `opt_offset` is the OPT's offset from `dns`, passed in as its own scalar and
+/// this function is deliberately not inlined: `opt_offset` is `resp_len - 11`, and
+/// letting LLVM fold the caller's `dns + resp_len` expression into the writes
+/// turns them into negative offsets from an upper-bounded packet pointer,
+/// which the verifier rejects.
+#[inline(never)]
+pub(crate) fn patch_replayed_opt(
+    dns: usize,
+    end: usize,
+    opt_offset: usize,
+    payload: u16,
+) -> Result<(), ()> {
+    let opt = dns + opt_offset;
+    if opt + OPT_RR_LEN > end {
+        return Err(());
+    }
+    let opt = opt as *mut u8;
+    write_u16_be(opt, 3, payload);
+    Ok(())
+}
+
 /// Rewrite a cached reply as an empty `TC=1` answer for a `slip` verdict.
 ///
 /// The frame has already been resized to header plus question, and the
@@ -162,6 +227,7 @@ pub(crate) fn write_truncated_reply(
     end: usize,
     entry: &CacheValue,
     query_flags: u16,
+    has_opt: bool,
 ) -> Result<(), ()> {
     if dns + DNS_HDR_LEN > end {
         return Err(());
@@ -173,7 +239,9 @@ pub(crate) fn write_truncated_reply(
     write_u16_be(header, 2, flags);
     write_u16_be(header, 6, 0);
     write_u16_be(header, 8, 0);
-    write_u16_be(header, 10, 0);
+    // The live query's clean OPT bytes stay after the question; only the count
+    // has to publish them.
+    write_u16_be(header, 10, if has_opt { 1 } else { 0 });
     Ok(())
 }
 
@@ -195,8 +263,10 @@ pub(crate) fn prepare_truncated_reply(
     question_len: usize,
     entry: &CacheValue,
     query_flags: u16,
+    has_opt: bool,
 ) -> Result<Option<usize>, ()> {
-    let truncated_len = DNS_HDR_LEN + question_len;
+    let opt_len = if has_opt { OPT_RR_LEN } else { 0 };
+    let truncated_len = DNS_HDR_LEN + question_len + opt_len;
     let delta = truncated_len as i32 - old_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
         return Ok(None);
@@ -204,7 +274,7 @@ pub(crate) fn prepare_truncated_reply(
     let data = ctx.data();
     let end = ctx.data_end();
     let dns = data + dns_offset;
-    write_truncated_reply(dns, end, entry, query_flags)?;
+    write_truncated_reply(dns, end, entry, query_flags, has_opt)?;
     Ok(Some(truncated_len))
 }
 

@@ -27,7 +27,7 @@ fn bench_make_cache_key(c: &mut Criterion) {
     let name = Name::from_ascii("svc-1.nacos.default.doggy.test.").expect("valid benchmark name");
 
     c.bench_function("make_cache_key", |b| {
-        b.iter(|| make_cache_key(black_box(&name), black_box(1), black_box(1)))
+        b.iter(|| make_cache_key(black_box(&name), black_box(1), black_box(1), black_box(0)))
     });
 }
 
@@ -36,13 +36,23 @@ fn bench_cache_value_construction(c: &mut Criterion) {
 
     c.bench_function("cache_value_positive", |b| {
         b.iter(|| {
-            CacheValue::new_positive(black_box(resp_data.as_slice()), black_box(1_000_000_000), 0)
+            CacheValue::new_positive(
+                black_box(resp_data.as_slice()),
+                black_box(1_000_000_000),
+                0,
+                false,
+            )
         })
     });
 
     c.bench_function("cache_value_negative", |b| {
         b.iter(|| {
-            CacheValue::new_negative(black_box(resp_data.as_slice()), black_box(1_000_000_000), 0)
+            CacheValue::new_negative(
+                black_box(resp_data.as_slice()),
+                black_box(1_000_000_000),
+                0,
+                false,
+            )
         })
     });
 }

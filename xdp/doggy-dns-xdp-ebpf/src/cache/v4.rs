@@ -1,7 +1,7 @@
 //! IPv4 cache stage: parse, look up, replay, and rewrite the reply headers.
 
 use super::lookup::{Decision, lookup};
-use crate::dns::{DNS_HDR_LEN, write_cached_reply};
+use crate::dns::{DNS_HDR_LEN, patch_replayed_opt, write_cached_reply};
 use crate::protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
     UDP_HDR_LEN, UdpHdr, read_u16_be, swap_mac, swap_u16, swap_u32, write_u16_be,
@@ -147,6 +147,9 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // lengths.
     if dns + replay.resp_len > end {
         return Err(());
+    }
+    if let Some(opt_offset) = replay.opt_offset {
+        patch_replayed_opt(dns, end, opt_offset, replay.client_payload)?;
     }
 
     // 9. Swap headers for reply, fix lengths, and recompute checksums.

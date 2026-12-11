@@ -102,6 +102,7 @@ mod linux_tests {
             &name,
             1,
             1,
+            0,
             false,
             0,
             &[0u8; 12],
@@ -189,7 +190,7 @@ mod linux_tests {
         let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
         assert_eq!(resolution.rcode, ResponseCode::NoError);
 
-        let key = make_cache_key(&name, 1, 1);
+        let key = make_cache_key(&name, 1, 1, 0);
         let entry = reader.get(&key).expect("get").expect("entry");
         let remaining = entry.expires_at.saturating_sub(now_ktime_ns());
         assert!(
@@ -241,7 +242,7 @@ mod linux_tests {
         assert_eq!(resolution.rcode, ResponseCode::NoError);
         assert!(resolution.answers.is_empty());
 
-        let key = make_cache_key(&name, 28, 1); // AAAA, IN
+        let key = make_cache_key(&name, 28, 1, 0); // AAAA, IN
         let entry = reader.get(&key).expect("get").expect("NODATA entry");
         assert_eq!(
             entry.flags & FLAG_NEGATIVE,
@@ -284,7 +285,7 @@ mod linux_tests {
         assert_eq!(resolution.rcode, ResponseCode::NoError);
         assert!(resolution.answers.is_empty());
 
-        let key = make_cache_key(&name, 28, 1); // AAAA, IN
+        let key = make_cache_key(&name, 28, 1, 0); // AAAA, IN
         let entry = reader.get(&key).expect("get").expect("NODATA entry");
         assert_eq!(
             entry.flags & FLAG_NEGATIVE,

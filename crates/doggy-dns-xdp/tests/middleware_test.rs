@@ -1,10 +1,11 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_xdp::middleware::compute_cache_entry;
+use doggy_dns_xdp::middleware::{compute_cache_entry, payload_ends_with_clean_opt};
 use doggy_dns_xdp::types::{
-    FLAG_NEGATIVE, MAX_RESPONSE_SIZE, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE,
-    rrl_category_flag_bits,
+    CACHE_SHAPE_EDNS, FLAG_HAS_OPT, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, RRL_CATEGORY_NXDOMAIN,
+    RRL_CATEGORY_POSITIVE, rrl_category_flag_bits,
 };
+use doggy_dns_xdp_abi::{OPT_RR_LEN, OPT_TYPE};
 use hickory_proto::rr::Name;
 
 fn name(s: &str) -> Name {
@@ -18,6 +19,7 @@ fn compute_cache_entry_caps_a_positive_ttl() {
         &name("example.com."),
         1, // A
         1, // IN
+        0, // plain
         false,
         RRL_CATEGORY_POSITIVE,
         &resp_bytes,
@@ -40,6 +42,7 @@ fn compute_cache_entry_keeps_a_shorter_answer_ttl() {
         &name("example.com."),
         1,
         1,
+        0,
         false,
         RRL_CATEGORY_POSITIVE,
         &[],
@@ -61,6 +64,7 @@ fn compute_cache_entry_negative_uses_negative_ttl() {
         &name("nonexistent.example.com."),
         1,
         1,
+        0,
         true,
         RRL_CATEGORY_NXDOMAIN,
         &resp_bytes,
@@ -83,6 +87,7 @@ fn compute_cache_entry_positive_without_ttl_falls_back_to_negative_ttl() {
         &name("empty.example.com."),
         28,
         1,
+        0,
         false,
         RRL_CATEGORY_POSITIVE,
         &[],
@@ -102,6 +107,7 @@ fn compute_cache_entry_saturates_an_overflowing_negative_ttl() {
         &name("huge.example.com."),
         1,
         1,
+        0,
         true,
         RRL_CATEGORY_NXDOMAIN,
         &[],
@@ -113,6 +119,49 @@ fn compute_cache_entry_saturates_an_overflowing_negative_ttl() {
     assert_eq!(value.expires_at, u64::MAX);
 }
 
+/// An EDNS shape separates the key and flags the stored reply as ending with
+/// an OPT the kernel must patch.
+#[test]
+fn compute_cache_entry_stamps_the_edns_shape() {
+    let (key, value) = compute_cache_entry(
+        &name("edns.example.com."),
+        1,
+        1,
+        CACHE_SHAPE_EDNS,
+        false,
+        RRL_CATEGORY_POSITIVE,
+        &[],
+        Some(60),
+        30,
+        60,
+        0,
+    );
+    assert_eq!(key.shape, CACHE_SHAPE_EDNS);
+    assert_eq!(value.flags & FLAG_HAS_OPT, FLAG_HAS_OPT);
+}
+
+#[test]
+fn payload_must_end_with_a_clean_opt_to_claim_the_flag() {
+    let mut bytes = vec![0xAAu8; 32];
+    let start = bytes.len() - OPT_RR_LEN;
+    bytes[start] = 0;
+    bytes[start + 1..start + 3].copy_from_slice(&OPT_TYPE.to_be_bytes());
+    bytes[start + 5..start + 11].fill(0);
+    assert!(payload_ends_with_clean_opt(&bytes));
+
+    bytes[start + 9] = 1; // RDLEN: options present
+    assert!(!payload_ends_with_clean_opt(&bytes));
+    bytes[start + 9] = 0;
+
+    bytes[start + 5] = 1; // version 1
+    assert!(!payload_ends_with_clean_opt(&bytes));
+    bytes[start + 5] = 0;
+
+    bytes[start + 2] = 0; // not OPT
+    assert!(!payload_ends_with_clean_opt(&bytes));
+    assert!(!payload_ends_with_clean_opt(&bytes[..OPT_RR_LEN - 1]));
+}
+
 #[test]
 fn compute_cache_entry_truncates_large_response() {
     let resp_bytes = vec![0xAB; 1024]; // larger than MAX_RESPONSE_SIZE
@@ -120,6 +169,7 @@ fn compute_cache_entry_truncates_large_response() {
         &name("large.example.com."),
         1,
         1,
+        0,
         false,
         RRL_CATEGORY_POSITIVE,
         &resp_bytes,

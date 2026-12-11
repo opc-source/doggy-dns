@@ -78,9 +78,13 @@ mod linux_tests {
     }
 
     fn insert_cached(cache: &mut DnsCacheMap, name: &str) {
-        let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1);
-        let value =
-            CacheValue::new_positive(&cached_reply(name), now_ktime_ns() + 30_000_000_000, 0);
+        let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0);
+        let value = CacheValue::new_positive(
+            &cached_reply(name),
+            now_ktime_ns() + 30_000_000_000,
+            0,
+            false,
+        );
         cache.insert(&key, &value).expect("insert entry");
     }
 

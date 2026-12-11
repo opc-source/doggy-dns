@@ -76,7 +76,8 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         +----------------------------------------------------------------------+
         | CACHE PROGRAMS `dns_xdp` (IPv4) / `dns_xdp_v6` (IPv6)                |
         |  2  QR=0 and QDCOUNT=1?                      no -> XDP_PASS          |
-        |     opcode QUERY / ARCOUNT=0?                no -> XDP_PASS          |
+        |     opcode QUERY / no additionals, or one    no -> XDP_PASS          |
+        |     clean OPT (version 0, no options, DO=0)?                         |
         |  3  hash the QNAME (word-wise FNV-1a), pack qtype|qclass             |
         |  4  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)               |
         |     expired, stale mode: one leader per lease PASSes to userspace,   |
@@ -84,7 +85,8 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |     expired, off mode:   XDP_PASS (counted)                          |
         |  4b entry category != none? kernel RRL charge by masked source:      |
         |       pass -> replay; log_only verdict -> replay (counted);          |
-        |       drop -> XDP_DROP; slip N -> empty TC=1 reply (then step 5)     |
+        |       drop -> XDP_DROP; slip N -> empty TC=1 reply, keeping a clean  |
+        |       OPT for an EDNS entry (then step 5)                            |
         |  5  bpf_xdp_adjust_tail, then:                                       |
         |       hit : cached header words + tail after the live question       |
         |             (<= 512 B; a negative tail carries the SOA); TXID,       |
@@ -194,8 +196,10 @@ diagram leaves out:
   fragments) go to userspace.
 
 - The cache key is FNV-1a over the QNAME's raw wire bytes (length prefixes
-  included, lowercased) plus `qtype`/`qclass` and the question's wire length;
-  the userspace key builder produces the identical hash and length. It carries
+  included, lowercased) plus `qtype`/`qclass`, the question's wire length and a
+  shape bit (`0` plain, `EDNS` for one clean OPT); the userspace key builder
+  produces the identical hash and length. The shape keeps a plain reply, which
+  carries no OPT, out of an EDNS client's replay and vice versa. The key carries
   no address family, so both families share every entry. The hash runs one
   **little-endian word per eight bytes** — `hash = (hash ^ word) * prime` —
   with the final partial word zero-padded, so the program multiplies once per
@@ -228,10 +232,12 @@ diagram leaves out:
   "stale"` adds one `refresh_lease_secs` lease, and keeps replaying the old entry
   for as long as a refresh keeps failing. `flush_cache` with `clear` purges the
   map at once. See [sql-zones.md](sql-zones.md#xdp-and-sql-zones).
-- Queries with a non-zero ARCOUNT (EDNS, TSIG) are passed to userspace before
-  the cache lookup: entries carry no OPT, so replaying one would drop a record
-  the client asked for. Userspace refuses to store those replies for the same
-  reason.
+- A plain query (ARCOUNT=0) or one clean OPT (version 0, no options, DO=0) is
+  cacheable. The reply stores the echoed 11-byte OPT and its `FLAG_HAS_OPT`;
+  a hit patches the OPT's CLASS to the live client's payload. TSIG, extra
+  additionals, EDNS options (ECS, COOKIE, PADDING, ...), DO=1 and version above
+  0 are passed to userspace, because their replies are client- or
+  version-specific; userspace refuses to store them for the same reason.
 - Queries whose class is not `IN` are also passed to userspace, which answers
   `REFUSED`. This keeps a non-IN entry written by an older build out of the
   replay path even when the pinned map survives the upgrade.
@@ -244,7 +250,12 @@ diagram leaves out:
   `12 + question_len` through `resp_len` in 16-byte chunks (two `u64` moves)
   with a length and bounds check per chunk, capped at 512 bytes. RD and CD always
   come from the live query: neither is part of the cache key, so the cached
-  reply's bits may belong to a different client. A NoError negative without an
+  reply's bits may belong to a different client. For an EDNS entry the trailing
+  OPT's CLASS is rewritten from the live query before the checksum stage; the
+  cache write admitted the entry only when the stored OPT is clean (version 0,
+  extended RCODE and flags zero, no options), so every other OPT byte already
+  matches. A client whose advertised payload cannot hold the reply is passed to
+  userspace instead. A NoError negative without an
   SOA (native's `NameExists`) ends exactly at the question, so it has no tail;
   a NODATA or an NXDOMAIN that carries the zone SOA is stored and replayed with
   it, so the cached AA/RA survive as well. A cached reply shorter than the live
@@ -342,12 +353,12 @@ diagram leaves out:
   `acl_refused`.
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
-- **EDNS and non-IN queries bypass the cache** — entries are keyed by
-  name/type/class plus the question's wire length and carry no OPT, so any
-  query with an additional section (EDNS, TSIG) or a class other than `IN` is
-  answered in userspace and its reply is never admitted. The kernel applies the
-  same ARCOUNT and class rules
-  before the lookup.
+- **Only a clean OPT is cacheable** — a plain query or one OPT with version 0,
+  no options and DO=0 shares the cache; TSIG, extra additionals, EDNS options
+  (including ECS and COOKIE), DO=1 and version above 0, and queries whose class
+  is not `IN`, are passed to userspace before the lookup. Entries are keyed by
+  name/type/class, the question's wire length and a plain/EDNS shape bit, so the
+  two reply shapes never share a slot.
 - **Stale mode can serve past `expires_at` indefinitely** — with
   `refresh_mode = "stale"` the entry keeps answering until a refresh succeeds.
   If userspace is down or the upstream keeps failing, that can last far beyond
@@ -355,10 +366,10 @@ diagram leaves out:
   not rewritten, so a stale answer advertises its original full TTL and a
   downstream resolver can re-cache it for that long; negative answers are
   replayed the same way. XDP hits obey the ACL: the ACL stage refuses or drops them before the cache.
-- **Cache admission is limited to 512-byte replies** — a plain query's response
-  is cached only if its actual wire length is ≤512 bytes and the reply is not
-  truncated; larger or truncated answers are served from userspace and never
-  cached.
+- **Cache admission is limited to 512-byte replies** — a response is cached only
+  if its actual wire length is ≤512 bytes, including an EDNS reply's 11-byte
+  OPT, and the reply is not truncated; larger or truncated answers are served
+  from userspace and never cached.
 - **RRL charges cache hits in the kernel** — the entry carries the category
   stamped at write time; a hit is charged against a per-CPU bucket keyed by the
   masked prefix and category. `exempt_clients` is matched against the client's
@@ -386,13 +397,15 @@ diagram leaves out:
   the delete is only the tolerated `NotFound` case, not a straggler. `clear`
   always runs the resolver layer first so a window miss cannot refill XDP from
   a stale resolver cache; `refresh` re-resolves through the request pipeline,
-  and a successful answer overwrites the entry — unless it exceeds the 512-byte
-  cache limit, which leaves it uncached and the old entry in place until its
-  TTL expires.
+  and a successful answer overwrites the plain-shaped entry — unless it exceeds
+  the 512-byte cache limit, which leaves it uncached and the old entry in place
+  until its TTL expires. The synthetic refresh query carries no OPT, so an
+  EDNS-shaped entry is not overwritten; it lives out its own deadline (or a
+  `stale`-mode lease).
 - **`cache_size` is fixed when the map is created** — it is applied at load
   time, not resized in place, and a restart reuses the pinned map instead of
   creating a new one. Editing `cache_size` therefore changes nothing until the
-  pin file is removed (`rm <pin_path>_v1`); startup warns when the configured
+  pin file is removed (`rm <pin_path>_v3`); startup warns when the configured
   capacity and the pinned map's capacity disagree.
 - **Answer rotation is frozen by a cache hit** — with `rotate_answers = true`
   (the default), the order that happens to be captured when an entry is written

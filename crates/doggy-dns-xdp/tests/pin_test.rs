@@ -51,7 +51,7 @@ fn pin_path_stays_pinnable() {
 /// previous path, which is the point.
 #[test]
 fn cache_format_version_matches_the_entry_layout() {
-    assert_eq!(CACHE_FORMAT_VERSION, 2);
+    assert_eq!(CACHE_FORMAT_VERSION, 3);
 }
 
 /// The shape a pinned map must have to be reusable is the shape this build's

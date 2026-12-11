@@ -3,7 +3,8 @@
 use doggy_dns_xdp::cache::{PurgeFilter, fnv1a_64, make_cache_key, matches_filter, name_hash};
 use doggy_dns_xdp::types::{CacheKey, CacheValue};
 use doggy_dns_xdp_abi::{
-    FLAG_NEGATIVE, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, fnv1a_word, lower_word,
+    CACHE_SHAPE_EDNS, FLAG_HAS_OPT, FLAG_NEGATIVE, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE,
+    cache_flags_have_opt, fnv1a_word, lower_word,
 };
 use hickory_proto::rr::Name;
 use std::collections::HashSet;
@@ -85,7 +86,7 @@ fn fnv1a_pads_every_partial_word() {
 
 #[test]
 fn make_cache_key_hashes_wire_form() {
-    let key = make_cache_key(&name("AbC.Example.COM."), 1, 1);
+    let key = make_cache_key(&name("AbC.Example.COM."), 1, 1, 0);
     let wire = wire_qname(&[b"AbC", b"Example", b"COM"]);
     assert_eq!(key.name_hash, fnv1a_64(&wire));
     assert_eq!(key.qtype_class, (1 << 16) | 1);
@@ -106,7 +107,7 @@ fn make_cache_key_carries_the_question_wire_length() {
         (".", vec![]),
     ] {
         let wire = wire_qname(&labels);
-        let key = make_cache_key(&name(text), 1, 1);
+        let key = make_cache_key(&name(text), 1, 1, 0);
         assert_eq!(
             key.question_len as usize,
             wire.len() + 4,
@@ -118,17 +119,38 @@ fn make_cache_key_carries_the_question_wire_length() {
 #[test]
 fn make_cache_key_is_case_insensitive() {
     assert_eq!(
-        make_cache_key(&name("Example.COM."), 1, 1).name_hash,
-        make_cache_key(&name("example.com."), 1, 1).name_hash,
+        make_cache_key(&name("Example.COM."), 1, 1, 0).name_hash,
+        make_cache_key(&name("example.com."), 1, 1, 0).name_hash,
     );
 }
 
 #[test]
 fn make_cache_key_keeps_label_boundaries() {
     assert_ne!(
-        make_cache_key(&name("ab.c.example.com."), 1, 1).name_hash,
-        make_cache_key(&name("a.bc.example.com."), 1, 1).name_hash,
+        make_cache_key(&name("ab.c.example.com."), 1, 1, 0).name_hash,
+        make_cache_key(&name("a.bc.example.com."), 1, 1, 0).name_hash,
     );
+}
+
+/// A plain and an EDNS request for the same question must not share a slot:
+/// their stored replies differ in ARCOUNT and OPT presence.
+#[test]
+fn make_cache_key_separates_the_edns_shape() {
+    let name = name("example.com.");
+    let plain = make_cache_key(&name, 1, 1, 0);
+    let edns = make_cache_key(&name, 1, 1, CACHE_SHAPE_EDNS);
+    assert_eq!(plain.name_hash, edns.name_hash);
+    assert_eq!(plain.question_len, edns.question_len);
+    assert_ne!(plain.shape, edns.shape);
+}
+
+#[test]
+fn cache_value_stamps_the_opt_flag() {
+    let value = CacheValue::new_positive(&[0; 32], 1, 0, true);
+    assert_eq!(value.flags, FLAG_HAS_OPT);
+    assert!(cache_flags_have_opt(value.flags));
+    let plain = CacheValue::new_positive(&[0; 32], 1, 0, false);
+    assert!(!cache_flags_have_opt(plain.flags));
 }
 
 #[test]
@@ -136,8 +158,8 @@ fn make_cache_key_separates_names_of_different_wire_length() {
     // `question_len` is what keeps a 64-bit FNV-1a collision from replaying one
     // name's cached reply for another: two names of different wire length can
     // share a hash, and must not share a key.
-    let short = make_cache_key(&name("a.b."), 1, 1);
-    let long = make_cache_key(&name("a.bb."), 1, 1);
+    let short = make_cache_key(&name("a.b."), 1, 1, 0);
+    let long = make_cache_key(&name("a.bb."), 1, 1, 0);
     assert_ne!(short.question_len, long.question_len);
 }
 
@@ -157,7 +179,7 @@ fn make_cache_key_hashes_wire_form_at_max_length() {
     ];
     let wire = wire_qname(&labels);
     assert_eq!(wire.len(), 255);
-    assert_eq!(make_cache_key(&name, 1, 1).name_hash, fnv1a_64(&wire));
+    assert_eq!(make_cache_key(&name, 1, 1, 0).name_hash, fnv1a_64(&wire));
 }
 
 #[test]
@@ -206,7 +228,7 @@ fn fnv1a_word_folds_one_eight_byte_word() {
 
 #[test]
 fn cache_value_zeroes_the_tail_beyond_the_payload() {
-    let value = CacheValue::new_positive(&[0xAB; 64], 42, 0);
+    let value = CacheValue::new_positive(&[0xAB; 64], 42, 0, false);
     assert_eq!(&value.resp_data[..64], &[0xAB; 64]);
     assert!(value.resp_data[64..].iter().all(|&b| b == 0));
     assert_eq!(value.resp_len, 64);
@@ -217,7 +239,7 @@ fn cache_value_zeroes_the_tail_beyond_the_payload() {
 
 #[test]
 fn cache_value_negative_stamps_the_flag() {
-    let value = CacheValue::new_negative(b"\x00\x01", 7, 0);
+    let value = CacheValue::new_negative(b"\x00\x01", 7, 0, false);
     assert_eq!(value.resp_len, 2);
     assert_eq!(value.flags, FLAG_NEGATIVE);
     assert!(value.resp_data[2..].iter().all(|&b| b == 0));
@@ -226,7 +248,7 @@ fn cache_value_negative_stamps_the_flag() {
 #[test]
 fn cache_value_truncates_oversized_payloads() {
     let resp = vec![0xCD; MAX_RESPONSE_SIZE + 16];
-    let value = CacheValue::new_positive(&resp, 1, 0);
+    let value = CacheValue::new_positive(&resp, 1, 0, false);
     assert_eq!(value.resp_len as usize, MAX_RESPONSE_SIZE);
     assert_eq!(&value.resp_data[..], &resp[..MAX_RESPONSE_SIZE]);
 }
@@ -241,7 +263,7 @@ fn name_hash_matches_make_cache_key() {
         "web-app.DEFAULT_GROUP.public.nacos.local.",
     ] {
         let name = Name::from_str(text).expect("valid name");
-        let key = make_cache_key(&name, 1, 1);
+        let key = make_cache_key(&name, 1, 1, 0);
         assert_eq!(name_hash(&name), key.name_hash, "wire hash for {text}");
     }
 }
@@ -275,19 +297,19 @@ fn matches_filter_requires_name_and_type() {
     let f = filter(&["a.example.com."], &[1, 28]);
 
     assert!(
-        matches_filter(&make_cache_key(&target, 1, 1), &f),
+        matches_filter(&make_cache_key(&target, 1, 1, 0), &f),
         "A IN matches"
     );
     assert!(
-        matches_filter(&make_cache_key(&target, 28, 1), &f),
+        matches_filter(&make_cache_key(&target, 28, 1, 0), &f),
         "AAAA IN matches"
     );
     assert!(
-        !matches_filter(&make_cache_key(&target, 15, 1), &f),
+        !matches_filter(&make_cache_key(&target, 15, 1, 0), &f),
         "MX not requested"
     );
     assert!(
-        !matches_filter(&make_cache_key(&other, 1, 1), &f),
+        !matches_filter(&make_cache_key(&other, 1, 1, 0), &f),
         "other name excluded"
     );
 }
@@ -296,14 +318,14 @@ fn matches_filter_requires_name_and_type() {
 fn matches_filter_ignores_query_class() {
     let name = Name::from_str("a.example.com.").expect("valid name");
     let f = filter(&["a.example.com."], &[1]);
-    let key: CacheKey = make_cache_key(&name, 1, 3); // CH class
+    let key: CacheKey = make_cache_key(&name, 1, 3, 0); // CH class
     assert!(matches_filter(&key, &f));
 }
 
 #[test]
 fn matches_filter_with_an_empty_side_matches_nothing() {
     let name = Name::from_str("a.example.com.").expect("valid name");
-    let key = make_cache_key(&name, 1, 1);
+    let key = make_cache_key(&name, 1, 1, 0);
 
     // A purge was asked for no names, so no entry qualifies — not even one
     // whose type is listed.

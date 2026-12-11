@@ -4,13 +4,15 @@
 //! without per-item `cfg` attributes.
 
 use crate::cache::{DnsCacheMap, now_ktime_ns};
-use crate::middleware::compute_cache_entry;
+use crate::middleware::{compute_cache_entry, payload_ends_with_clean_opt};
 use crate::types::{
-    RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE,
-    RRL_CATEGORY_REFERRAL,
+    CACHE_SHAPE_EDNS, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
+    RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL,
 };
 use doggy_dns_basic::XdpConfig;
-use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlCategory};
+use doggy_dns_plugin::{
+    Middleware, MiddlewareAction, RequestOutcome, RrlCategory, XdpCacheShape, xdp_cache_shape,
+};
 use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
 use std::cell::RefCell;
@@ -109,6 +111,21 @@ impl Middleware for XdpCacheMiddleware {
         let qtype = u16::from(request_info.query.query_type());
         let qclass = u16::from(request_info.query.query_class());
 
+        // The payload writer admitted this reply, so the shape must classify;
+        // return rather than guess if the two sides ever disagree.
+        let shape = match xdp_cache_shape(request) {
+            Some(XdpCacheShape::Plain) => 0,
+            Some(XdpCacheShape::Edns) => CACHE_SHAPE_EDNS,
+            None => return,
+        };
+        if shape == CACHE_SHAPE_EDNS && !payload_ends_with_clean_opt(resp_bytes) {
+            tracing::warn!(
+                qname = %qname,
+                "EDNS cache payload does not end with a clean OPT; entry not written"
+            );
+            return;
+        }
+
         // Use kernel-compatible monotonic clock for TTL expiry
         let now_ns = now_ktime_ns();
 
@@ -116,6 +133,7 @@ impl Middleware for XdpCacheMiddleware {
             qname,
             qtype,
             qclass,
+            shape,
             outcome.negative,
             rrl_category_code(outcome.xdp_rrl_category),
             resp_bytes,

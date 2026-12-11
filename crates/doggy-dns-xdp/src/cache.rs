@@ -83,18 +83,23 @@ fn hash_wire_name(name: &Name) -> (u64, usize) {
     (fnv1a_64(wire), pos)
 }
 
-/// Build a [`CacheKey`] from DNS question name, type, and class.
+/// Build a [`CacheKey`] from DNS question name, type, class and shape.
 ///
 /// The name goes through [`name_hash`], so keys hash the lowercased wire form
 /// exactly as the eBPF parser does. `question_len` carries the question's wire
 /// length, which the eBPF side counts while parsing; see [`CacheKey`] for why.
-pub fn make_cache_key(name: &Name, qtype: u16, qclass: u16) -> CacheKey {
+/// `shape` is `0` for a plain request or
+/// [`CACHE_SHAPE_EDNS`](doggy_dns_xdp_abi::CACHE_SHAPE_EDNS) when the question
+/// carried one clean OPT RR, so the two reply shapes never share an entry.
+pub fn make_cache_key(name: &Name, qtype: u16, qclass: u16, shape: u32) -> CacheKey {
     let (name_hash, qname_len) = hash_wire_name(name);
     CacheKey {
         name_hash,
         qtype_class: ((qtype as u32) << 16) | (qclass as u32),
         // The question is the QNAME plus QTYPE and QCLASS.
         question_len: (qname_len + 4) as u32,
+        shape,
+        _pad: 0,
     }
 }
 

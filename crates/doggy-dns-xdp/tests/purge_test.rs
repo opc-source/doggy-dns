@@ -48,6 +48,7 @@ mod linux_tests {
             &name,
             qtype,
             1,
+            0,
             false,
             0,
             &[0u8; 12],
@@ -82,9 +83,9 @@ mod linux_tests {
             "A + AAAA of a"
         );
 
-        let a_a = make_cache_key(&Name::from_str("a.example.com.").expect("n"), 1, 1);
-        let a_mx = make_cache_key(&Name::from_str("a.example.com.").expect("n"), 15, 1);
-        let b_a = make_cache_key(&Name::from_str("b.example.com.").expect("n"), 1, 1);
+        let a_a = make_cache_key(&Name::from_str("a.example.com.").expect("n"), 1, 1, 0);
+        let a_mx = make_cache_key(&Name::from_str("a.example.com.").expect("n"), 15, 1, 0);
+        let b_a = make_cache_key(&Name::from_str("b.example.com.").expect("n"), 1, 1, 0);
         assert!(f.cache.get(&a_a).expect("get").is_none());
         assert!(
             f.cache.get(&a_mx).expect("get").is_some(),
