@@ -10,11 +10,12 @@
 
 use crate::cache::{finalize_headers_v4, finalize_headers_v6};
 use crate::dns::{
-    DNS_FLAG_CD, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HDR_LEN, DNS_OPCODE_MASK, MIN_CACHED_LEN,
+    DNS_FLAG_CD, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HDR_LEN, DNS_OPCODE_MASK, MAX_PLAIN_QUERY_LEN,
+    MIN_CACHED_LEN,
 };
 use crate::protocol::{
     ETH_HDR_LEN, ETH_P_IP, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_HDR_LEN, IpHdr, Ipv6Hdr,
-    MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr, read_u16_be, write_u16_be,
+    MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr, mapped_v4, read_u16_be, write_u16_be,
 };
 use crate::{
     ACL_ALLOW_V4, ACL_ALLOW_V6, ACL_CONFIG, ACL_DENY_V4, ACL_DENY_V6, Outcome, PROGS, XDP_CONFIG,
@@ -189,22 +190,6 @@ fn hit6(trie: &aya_ebpf::maps::LpmTrie<[u8; 16], u32>, addr: [u8; 16]) -> bool {
     trie.get(&Key::new(128, addr)).is_some()
 }
 
-/// `::ffff:a.b.c.d` is matched against the IPv4 tries, like the userspace
-/// `normalize` does.
-fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
-    let mut i = 0usize;
-    while i < 10 {
-        if addr[i] != 0 {
-            return None;
-        }
-        i += 1;
-    }
-    if addr[10] != 0xFF || addr[11] != 0xFF {
-        return None;
-    }
-    Some([addr[12], addr[13], addr[14], addr[15]])
-}
-
 /// Answer `REFUSED` in kernel, keeping the query's question.
 ///
 /// A plain-query-shaped packet is refused here, including non-`QUERY` opcodes
@@ -234,7 +219,20 @@ fn refuse(
         return Ok((xdp_action::XDP_PASS, None));
     }
     let old_dns_len = udp_len - UDP_HDR_LEN;
-    if dns_offset + old_dns_len > end {
+    // The refusal keeps the query's whole payload and publishes its length, so
+    // that length has to be both plausible and inside the frame. A plain query
+    // (QDCOUNT=1, ARCOUNT=0) cannot be longer than a maximum QNAME, so a longer
+    // claim carries sections this reply clears without accounting for their
+    // bytes; it goes to userspace, which refuses it under the same policy. A
+    // frame that under-delivers on its claim goes there too, where the IP stack
+    // drops it.
+    if old_dns_len > MAX_PLAIN_QUERY_LEN {
+        return Ok((xdp_action::XDP_PASS, None));
+    }
+    // `data` is a packet address and `dns_offset` an offset, so the sum is the
+    // absolute end of the claimed payload. The bound above is what lets the
+    // verifier accept a variable addend in this comparison.
+    if data + dns_offset + old_dns_len > end {
         return Ok((xdp_action::XDP_PASS, None));
     }
     // The refusal keeps the question; a header with no room for one would echo

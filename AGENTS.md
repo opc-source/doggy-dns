@@ -18,9 +18,10 @@ command reference; the subset here covers most tasks.
   opcode and EDNS checks. UDP is also enforced in XDP before the cache: `drop`
   is a kernel `XDP_DROP` and a plain-query-shaped packet is answered in kernel
   (non-`QUERY` opcodes included, matching the userspace ACL-first order);
-  EDNS/TSIG and malformed UDP are passed to userspace, where the same policy
-  refuses them. While the kernel filter is being rebuilt (or after a failed
-  sync) `bypass_cache` routes allowed traffic to userspace, never to the cache.
+  EDNS/TSIG, a claimed length above a plain query's maximum (`271` bytes) and
+  malformed UDP are passed to userspace, where the same policy refuses them.
+  While the kernel filter is being rebuilt (or after a failed sync)
+  `bypass_cache` routes allowed traffic to userspace, never to the cache.
   Runtime `set_acl`/reset is not persisted; a failed kernel sync is logged and
   the kernel keeps its previous header (or stays disabled) until a later sync
   succeeds, while userspace keeps enforcing for traffic that reaches it.
@@ -30,8 +31,10 @@ command reference; the subset here covers most tasks.
   are never charged; a referral is charged by shape, even from an overlay zone.
   `slip = 0` drops over-limit responses; `slip = N` sends every Nth as `TC=1`
   with the original RCODE/AA/RA and echoed OPT; `log_only` records without
-  suppressing; `exempt_clients` bypasses. A dropped or truncated response is
-  never cached; a `log_only` verdict still sends and caches the normal response.
+  suppressing; `exempt_clients` bypasses. An IPv4-mapped IPv6 source
+  (`::ffff:a.b.c.d`) is charged and exempted as its IPv4 form in both limiters.
+  A dropped or truncated response is never cached; a `log_only` verdict still
+  sends and caches the normal response.
   With `[xdp]` on, cache hits are charged in the kernel from the same policy
   under a separate per-CPU budget; `set_rrl`/reset swaps both sides. A failed
   kernel sync leaves the kernel side disabled (or on its previous config if even

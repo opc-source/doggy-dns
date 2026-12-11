@@ -150,6 +150,26 @@ pub(crate) fn swap_mac(eth: *mut u8) {
     swap_u16(eth, 4, 10);
 }
 
+/// `::ffff:a.b.c.d` as its plain IPv4 form, `None` for any other address.
+///
+/// The userspace `normalize_ip` folds a mapped source to IPv4 before it is
+/// matched or keyed, so a client that arrives over an IPv4-mapped IPv6 socket
+/// shares the rule and the bucket of the same client on an IPv4 socket.
+#[inline(always)]
+pub(crate) fn mapped_v4(addr: &[u8; 16]) -> Option<[u8; 4]> {
+    let mut i = 0usize;
+    while i < 10 {
+        if addr[i] != 0 {
+            return None;
+        }
+        i += 1;
+    }
+    if addr[10] != 0xFF || addr[11] != 0xFF {
+        return None;
+    }
+    Some([addr[12], addr[13], addr[14], addr[15]])
+}
+
 #[inline]
 pub(crate) fn read_u16_be(ptr: *const u8, offset: usize) -> u16 {
     unsafe {

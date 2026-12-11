@@ -223,6 +223,173 @@ mod linux_tests {
         let _ = std::fs::remove_file(versioned_pin_path(pin));
     }
 
+    // ------------------------------------------------------------------------
+    // Raw-frame helpers: a normal socket cannot lie about the UDP length.
+    // ------------------------------------------------------------------------
+
+    const ETH_P_IP: u16 = 0x0800;
+    const ETH_P_ALL: u16 = 0x0003;
+
+    fn loopback_index() -> i32 {
+        let name = std::ffi::CString::new("lo").expect("interface name");
+        // Safety: `name` is a valid NUL-terminated string for the duration.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        assert!(index != 0, "lo must exist");
+        index as i32
+    }
+
+    fn raw_socket() -> i32 {
+        // Safety: a plain socket/bind pair with a fully initialised address.
+        unsafe {
+            let fd = libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_RAW,
+                i32::from(ETH_P_ALL.to_be()),
+            );
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+            addr.sll_family = libc::AF_PACKET as u16;
+            addr.sll_protocol = ETH_P_ALL.to_be();
+            addr.sll_ifindex = loopback_index();
+            let rc = libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_ll).cast(),
+                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            );
+            assert!(rc == 0, "bind: {}", std::io::Error::last_os_error());
+            fd
+        }
+    }
+
+    fn send_frame(fd: i32, bytes: &[u8]) {
+        // Safety: `bytes` outlives the call and the address is fully initialised.
+        let rc = unsafe {
+            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
+            addr.sll_family = libc::AF_PACKET as u16;
+            addr.sll_protocol = ETH_P_IP.to_be();
+            addr.sll_ifindex = loopback_index();
+            addr.sll_halen = 6;
+            addr.sll_addr[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
+            libc::sendto(
+                fd,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                0,
+                (&addr as *const libc::sockaddr_ll).cast(),
+                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
+        };
+        assert!(rc >= 0, "sendto: {}", std::io::Error::last_os_error());
+    }
+
+    /// Every frame seen in `millis` whose DNS header has the response bit set,
+    /// with the lengths the IP and UDP headers publish.
+    struct Reply {
+        frame_len: usize,
+        ip_total_len: usize,
+        udp_len: usize,
+        dns_offset: usize,
+    }
+
+    fn collect_replies(fd: i32, millis: u64) -> Vec<Reply> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(millis);
+        let mut replies = Vec::new();
+        let mut buf = [0u8; 4096];
+        while tokio::time::Instant::now() < deadline {
+            let tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 50_000,
+            };
+            // Safety: `tv` outlives the call and `buf` is sized by `buf.len()`.
+            let n = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&tv as *const libc::timeval).cast(),
+                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                );
+                libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0)
+            };
+            if n < 0 {
+                continue;
+            }
+            let frame = &buf[..n as usize];
+            if frame.len() < 14 + 20 + 8 + 12
+                || u16::from_be_bytes([frame[12], frame[13]]) != ETH_P_IP
+                // IPv4 header protocol: only UDP frames carry a DNS reply. An
+                // ICMP port-unreachable quoting the refused query is IPv4 too,
+                // and its quoted bytes would otherwise be read as DNS.
+                || frame[14 + 9] != 17
+            {
+                continue;
+            }
+            let ihl = usize::from(frame[14] & 0x0F) * 4;
+            let dns_offset = 14 + ihl + 8;
+            if frame.len() < dns_offset + 12 {
+                continue;
+            }
+            if u16::from_be_bytes([frame[dns_offset + 2], frame[dns_offset + 3]]) & 0x8000 == 0 {
+                continue;
+            }
+            let udp_offset = 14 + ihl;
+            replies.push(Reply {
+                frame_len: frame.len(),
+                ip_total_len: usize::from(u16::from_be_bytes([frame[16], frame[17]])),
+                udp_len: usize::from(u16::from_be_bytes([
+                    frame[udp_offset + 4],
+                    frame[udp_offset + 5],
+                ])),
+                dns_offset,
+            });
+        }
+        replies
+    }
+
+    /// An IPv4/UDP frame carrying `dns`, with `claimed_udp_len` written into the
+    /// UDP header whatever the frame actually holds.
+    fn frame_with_udp_len(port: u16, claimed_udp_len: u16, dns: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x02, 0, 0, 0, 0, 0x02, 0x02, 0, 0, 0, 0, 0x01];
+        out.extend_from_slice(&ETH_P_IP.to_be_bytes());
+
+        let ip_total_len = (20 + 8 + dns.len()) as u16;
+        let mut ip = vec![0x45, 0];
+        ip.extend_from_slice(&ip_total_len.to_be_bytes());
+        ip.extend_from_slice(&0u16.to_be_bytes()); // id
+        ip.extend_from_slice(&0u16.to_be_bytes()); // frag
+        ip.extend_from_slice(&[64, 17]); // ttl, protocol
+        ip.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
+        ip.extend_from_slice(&[127, 0, 0, 1]); // saddr
+        ip.extend_from_slice(&[127, 0, 0, 1]); // daddr
+        let mut sum = 0u32;
+        for pair in ip.as_chunks::<2>().0 {
+            sum += u32::from(u16::from_be_bytes(*pair));
+        }
+        sum = (sum & 0xFFFF) + (sum >> 16);
+        sum = (sum & 0xFFFF) + (sum >> 16);
+        ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        out.extend_from_slice(&ip);
+
+        out.extend_from_slice(&12345u16.to_be_bytes()); // source port
+        out.extend_from_slice(&port.to_be_bytes()); // destination port
+        out.extend_from_slice(&claimed_udp_len.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum
+        out.extend_from_slice(dns);
+        out
+    }
+
+    /// A header-only query: QR=0, QDCOUNT=1, AN=NS=AR=0, RD=1.
+    fn bare_query_header() -> Vec<u8> {
+        let mut dns = Vec::new();
+        dns.extend_from_slice(&0x1234u16.to_be_bytes());
+        dns.extend_from_slice(&0x0100u16.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+        dns.extend_from_slice(&0u16.to_be_bytes());
+        dns.extend_from_slice(&0u16.to_be_bytes());
+        dns.extend_from_slice(&0u16.to_be_bytes());
+        dns
+    }
+
     #[test]
     #[ignore]
     fn acl_disabled_serves_cache() {
@@ -631,5 +798,98 @@ mod linux_tests {
         drop(cache);
         drop(manager);
         cleanup(&pin);
+    }
+
+    /// A frame whose UDP length claims more payload than it carries must not
+    /// draw a kernel `REFUSED`: the reply keeps the query's payload and
+    /// publishes its length, so it would claim bytes past the end of the frame.
+    /// The packet goes to userspace instead — an over-long message it refuses
+    /// under the same policy, and a frame that under-delivers on its own claim
+    /// the IP stack drops before userspace sees it.
+    #[test]
+    #[ignore]
+    fn acl_refuse_needs_the_claimed_length_inside_the_frame() {
+        let port: u16 = 5731;
+        let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-overclaim-{port}");
+        cleanup(&pin);
+        let lock = LO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
+        let manager = attach(&config_for(&pin), port, &acl, &lock);
+
+        // The control proves the kernel refusal path is live, so "no reply"
+        // below cannot be a program that failed to load.
+        let control = send_from(
+            "127.0.0.1:0",
+            &format!("127.0.0.1:{port}"),
+            &query("overclaim.example.", 0x5570),
+        )
+        .expect("a well-formed query from a denied client is refused in kernel");
+        assert_refused(&control);
+
+        let fd = raw_socket();
+        // A truthful length is refused, which pins the shape the overclaimed
+        // frames must not produce.
+        let truthful = overclaim_query();
+        send_frame(
+            fd,
+            &frame_with_udp_len(port, (8 + truthful.len()) as u16, &truthful),
+        );
+        let honest = collect_replies(fd, 500);
+        assert!(
+            !honest.is_empty(),
+            "the truthful frame is refused in kernel"
+        );
+        assert_lengths_fit(&honest);
+
+        // Below the plain-query cap but above what the frame carries: the cap
+        // lets this through, so only the containment check stands between it
+        // and a reply publishing 192 payload bytes over a 12-byte message.
+        send_frame(fd, &frame_with_udp_len(port, 8 + 192, &bare_query_header()));
+        assert_lengths_fit(&collect_replies(fd, 500));
+
+        // Above the plain-query cap entirely.
+        send_frame(fd, &frame_with_udp_len(port, 1500, &bare_query_header()));
+        assert_lengths_fit(&collect_replies(fd, 500));
+
+        // Safety: `fd` came from `raw_socket` and is not used again.
+        unsafe { libc::close(fd) };
+        drop(manager);
+        cleanup(&pin);
+    }
+
+    /// No captured frame may publish a length past its own end.
+    fn assert_lengths_fit(replies: &[Reply]) {
+        for reply in replies {
+            assert!(
+                14 + reply.ip_total_len <= reply.frame_len,
+                "a refusal published an IP length past the end of a {} byte frame: \
+                 ip_total_len={} udp_len={}",
+                reply.frame_len,
+                reply.ip_total_len,
+                reply.udp_len,
+            );
+            // `dns_offset` already counts the UDP header and `udp_len` counts it
+            // too, so the payload ends at `dns_offset + udp_len - UDP_HDR_LEN`.
+            assert!(
+                reply.dns_offset + reply.udp_len.saturating_sub(8) <= reply.frame_len,
+                "a refusal published a UDP length past the end of a {} byte frame: \
+                 ip_total_len={} udp_len={}",
+                reply.frame_len,
+                reply.ip_total_len,
+                reply.udp_len,
+            );
+        }
+    }
+
+    /// A header plus a one-label question: 12 + 1 + 3 + 1 + 4 = 21 bytes.
+    fn overclaim_query() -> Vec<u8> {
+        let mut dns = bare_query_header();
+        dns.extend_from_slice(&[3, b'a', b'b', b'c', 0]);
+        dns.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+        dns.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+        dns
     }
 }

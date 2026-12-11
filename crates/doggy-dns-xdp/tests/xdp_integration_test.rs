@@ -236,6 +236,15 @@ mod linux_tests {
 
     /// Block until this thread may attach to `lo`, then load and attach.
     fn attach_lo(config: &XdpConfig, port: u16) -> LoXdpGuard {
+        attach_lo_with_acl(config, port, &doggy_dns_basic::acl::AclConfig::default())
+    }
+
+    /// [`attach_lo`] with a kernel ACL policy.
+    fn attach_lo_with_acl(
+        config: &XdpConfig,
+        port: u16,
+        acl: &doggy_dns_basic::acl::AclConfig,
+    ) -> LoXdpGuard {
         // A panicking test poisons the lock but still releases it, and this
         // thread re-attaches from scratch, so recover the guard rather than
         // failing on the poison.
@@ -245,7 +254,7 @@ mod linux_tests {
         match XdpManager::new(
             config,
             port,
-            &doggy_dns_basic::acl::AclConfig::default(),
+            acl,
             &doggy_dns_basic::rrl::RrlConfig::default(),
         ) {
             Ok(manager) => LoXdpGuard {
@@ -3013,6 +3022,189 @@ mod linux_tests {
 
         drop(cache);
         drop(rrl);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    // An Ethernet frame with an IPv4-mapped IPv6 source; a normal socket
+    // cannot present one. Injection itself reuses `send_frame_on_lo`.
+
+    const ETH_P_IPV6: u16 = 0x86DD;
+
+    /// An Ethernet/IPv6/UDP frame carrying `dns`. The inbound UDP checksum is
+    /// left zero: the fast path never validates it, and the reply is the only
+    /// frame whose checksum this test would care about.
+    fn ipv6_frame(port: u16, src: [u8; 16], dst: [u8; 16], dns: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x02, 0, 0, 0, 0, 0x02, 0x02, 0, 0, 0, 0, 0x01];
+        out.extend_from_slice(&ETH_P_IPV6.to_be_bytes());
+
+        out.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // version, class, flow
+        out.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes()); // payload len
+        out.push(17); // next header: UDP
+        out.push(64); // hop limit
+        out.extend_from_slice(&src);
+        out.extend_from_slice(&dst);
+
+        out.extend_from_slice(&12345u16.to_be_bytes()); // source port
+        out.extend_from_slice(&port.to_be_bytes()); // destination port
+        out.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum
+        out.extend_from_slice(dns);
+        out
+    }
+
+    /// An IPv4-mapped IPv6 source must be charged as IPv4, so an IPv4
+    /// exemption still reaches it.
+    ///
+    /// `Cidr::parse` rejects IPv4-mapped blocks, so the plain IPv4 form is the
+    /// only way an operator can exempt such a client. Charged as IPv6 it would
+    /// land in a `/56` bucket the userspace limiter never uses, and the IPv4
+    /// exemption trie could never match it.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_rrl_exempts_an_ipv4_mapped_ipv6_source() {
+        let port: u16 = 5557;
+        let pin = pin_path("rrl-mapped", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let stats = attach.manager.take_stats();
+        let mut rrl = attach.manager.take_rrl();
+        let compiled = RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            nodata_per_second: 1,
+            nxdomain_per_second: 1,
+            referral_per_second: 1,
+            window_secs: 15,
+            slip: 0,
+            ipv4_prefix_len: 24,
+            ipv6_prefix_len: 56,
+            exempt_clients: vec!["127.0.0.1".to_string()],
+            ..RrlConfig::default()
+        }
+        .compile()
+        .expect("rrl config compiles");
+        rrl.apply(&compiled).expect("apply kernel rrl");
+
+        let mut cache = attach.manager.take_cache();
+        let name = "rrl-mapped.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let qname = Name::from_str(name).expect("name");
+        let (key, value) = build_cache_entry(
+            &qname,
+            1,
+            1,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &cached,
+            Some(60),
+            u64::MAX,
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        // `::ffff:127.0.0.1` — the mapped form of the exempted IPv4 address.
+        let src: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1];
+        let dst: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+        const QUERIES: u16 = 256;
+        for id in 0..QUERIES {
+            send_frame_on_lo(&ipv6_frame(port, src, dst, &query_for(&qname, id)));
+        }
+
+        let snapshot = wait_for_stats(&stats, |snapshot| {
+            snapshot.hit + snapshot.rrl_dropped >= u64::from(QUERIES)
+        });
+        assert_eq!(
+            snapshot.rrl_dropped + snapshot.rrl_truncated + snapshot.rrl_logged,
+            0,
+            "an IPv4-mapped source exempted as IPv4 must not be charged: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.hit,
+            u64::from(QUERIES),
+            "every exempt query must be answered from the cache: {snapshot:?}"
+        );
+
+        drop(cache);
+        drop(rrl);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// The IPv6 refusal's UDP checksum must cover the final frame.
+    ///
+    /// `lo` sets `CHECKSUM_UNNECESSARY` on transmit, so a socket never
+    /// validates a reply's UDP checksum — the existing `acl_refuses_ipv6` case
+    /// would pass with any value in the field. Only a frame-level check pins
+    /// this, and it is what a change from recomputing the checksum to patching
+    /// the query's own would have to keep passing: a frame that arrives with a
+    /// partial (offload) checksum cannot be patched incrementally.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_acl_refusal_ipv6_checksum() {
+        let port: u16 = 5559;
+        let pin = pin_path("csum6-refusal", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let acl = doggy_dns_basic::acl::AclConfig {
+            enabled: true,
+            default: doggy_dns_basic::acl::AclDefault::Deny,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            action: doggy_dns_basic::acl::AclAction::Refuse,
+        };
+        let mut attach = attach_lo_with_acl(&config_for(&pin), port, &acl);
+        let stats = attach.manager.take_stats();
+
+        let name = Name::from_str("refusal6.example.").expect("name");
+        let socket = UdpSocket::bind("[::1]:0").expect("bind sender");
+        let client_port = socket.local_addr().expect("sender addr").port();
+        let sniffer = open_lo_sniffer();
+        socket
+            .send_to(&query_for(&name, 0x5F5F), ("::1", port))
+            .expect("send query");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut tapped = None;
+        while tokio::time::Instant::now() < deadline {
+            let Some(frame) = recv_tapped_frame(sniffer) else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            if frame.len() < 62 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86DD {
+                continue;
+            }
+            let sport = u16::from_be_bytes([frame[54], frame[55]]);
+            let dport = u16::from_be_bytes([frame[56], frame[57]]);
+            if sport == port && dport == client_port {
+                tapped = Some(frame);
+                break;
+            }
+        }
+        // Safety: `sniffer` is a valid open fd returned by `open_lo_sniffer`.
+        unsafe { libc::close(sniffer) };
+        let frame = tapped.expect("the IPv6 refusal was not seen on the wire");
+
+        let (wire, computed) = ipv6_checksum_status(&frame).expect("checksum a reply frame");
+        assert_eq!(
+            wire, computed,
+            "the IPv6 refusal's UDP checksum must cover the final frame"
+        );
+        assert_eq!(
+            frame[62 + 3] & 0x0F,
+            5,
+            "the reply must be REFUSED, which is what the patch was built for"
+        );
+
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.acl_refused >= 1);
+        assert_eq!(
+            snapshot.acl_refused, 1,
+            "the refusal is counted once: {snapshot:?}"
+        );
+
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
