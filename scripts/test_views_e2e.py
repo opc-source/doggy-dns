@@ -92,6 +92,12 @@ class WireTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             e2e.parse_response(b"\x5a\x5a\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x03ww")
 
+    def test_parse_response_rejects_a_truncated_answer_header(self):
+        message = response_for("www.example.com.", e2e.TYPE_A,
+                               [(e2e.TYPE_A, "192.0.2.1")])
+        with self.assertRaises(ValueError):
+            e2e.parse_response(message[:-8])
+
 
 class CheckResponseTest(unittest.TestCase):
     def positive(self, values=("192.0.2.2",), **kwargs):
@@ -149,6 +155,24 @@ class CheckResponseTest(unittest.TestCase):
         other = self.positive(values=("192.0.2.9",))[1]
         self.assertNotEqual(e2e.answer_signature(reply), e2e.answer_signature(other))
         self.assertEqual(e2e.check_response(expected, reply), [])
+
+
+class VerdictTest(unittest.TestCase):
+    @staticmethod
+    def round_(ok):
+        return {"mode": "lazy", "ok": ok}
+
+    def test_every_round_must_pass(self):
+        self.assertTrue(e2e.overall_ok([self.round_(True), self.round_(True)], 2, False))
+        self.assertFalse(
+            e2e.overall_ok([self.round_(True), self.round_(False)], 2, False))
+
+    def test_a_missing_round_is_a_failure(self):
+        self.assertFalse(e2e.overall_ok([self.round_(True)], 2, False))
+        self.assertFalse(e2e.overall_ok([], 2, False))
+
+    def test_an_aborted_run_is_a_failure(self):
+        self.assertFalse(e2e.overall_ok([self.round_(True)], 1, True))
 
 
 class FixtureTest(unittest.TestCase):

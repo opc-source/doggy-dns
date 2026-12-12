@@ -310,9 +310,11 @@ every view, an IPv4-mapped v4 source selects its v4 view, and a view CNAME is
 followed inside that view. Every case runs twice, so the cached reply must
 equal the first. `--xdp` also requires `/readyz` to report the program attached
 and the second pass to leave the SQL plugin's counters untouched: a
-kernel-served hit never reaches userspace, and twelve first-pass lookups with
+kernel-served hit never reaches userspace, so twelve first-pass queries with
 no counter movement between the passes is the e2e proof that the kernel really
-answered. Its unit suite (`scripts/test_views_e2e.py`) runs in CI.
+answered. A name the cache cannot hold is queried afterwards and must move the
+counter, so a frozen `/readyz` snapshot cannot fake that comparison. Its unit
+suite (`scripts/test_views_e2e.py`) runs in CI.
 
 The view's source address must be local: Linux routes all of `127.0.0.0/8` to
 `lo`, other systems need aliases (macOS: `sudo ifconfig lo0 alias 127.0.1.2 up`,

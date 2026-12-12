@@ -38,9 +38,10 @@ match_clients = ["10.3.0.0/16"]
   `[acl]`. An `::ffff:a.b.c.d` block is rejected because a source is normalized
   to IPv4 and the rule could never match, and the same block may not be claimed
   by two views. The rules across every view are capped at 4096: each request
-  scans the list once and the kernel tables hold one entry per rule, so an
-  unbounded list would either cost every query or silently drop the XDP fast
-  path.
+  scans the list once, so an unbounded list would cost every query. The cap
+  bounds rules, not the kernel tries' node count: a legal IPv6 catalogue can
+  still exhaust the kernel view tables, which leaves the fast path off
+  (userspace serves every query, as on any other attach failure).
 - A view's id is the FNV-1a 32-bit hash of its name. `0` is reserved for
   `default`, and a name hashing to `0` or to another view's id is rejected. Ids
   stay stable when views are added or reordered, so an entry pinned in an XDP
@@ -63,7 +64,10 @@ explicit view instead of a source address; omitted means `default`.
 ## SQL storage
 
 `names` and `rrsets` carry a `view` column (`TEXT NOT NULL DEFAULT 'default'`;
-`VARCHAR(255) COLLATE utf8mb4_0900_as_cs` on MySQL) that is part of their keys:
+`VARCHAR(255) COLLATE utf8mb4_0900_as_cs` on MySQL) that is part of their keys.
+`view` must be canonical lowercase (`CHECK (view = lower(view))`): it is
+compared byte-for-byte with the configured view name, and a spelling the
+catalog cannot declare would otherwise vanish from every read.
 
 | Table | Keys |
 |-------|------|

@@ -24,9 +24,9 @@ pub const DEFAULT_VIEW_ID: u32 = 0;
 const MAX_VIEWS: usize = 4096;
 
 /// A cap on the total `match_clients` rules, across every view. Each request
-/// scans this list once and the kernel tables hold one entry per rule, so an
-/// unbounded list is both a per-request cost and a silent way to lose the XDP
-/// fast path; a config-time error is the cheaper failure.
+/// scans this list once, and the kernel view tries are seeded from it at
+/// startup, so an unbounded list is both a per-request cost and an easy way to
+/// lose the XDP fast path; a config-time error is the cheaper failure.
 const MAX_VIEW_RULES: usize = 4096;
 
 /// One `[[views]]` entry.
@@ -156,10 +156,6 @@ impl ViewCatalog {
 
     pub fn id(&self, name: &str) -> Option<u32> {
         self.by_name.get(name).copied()
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
     }
 
     pub fn rules(&self) -> impl Iterator<Item = (&Cidr, u32)> {

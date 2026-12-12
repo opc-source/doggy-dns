@@ -16,7 +16,9 @@ CNAME is followed inside that view.
 Every case is sent twice. `--xdp` adds two checks: `/readyz` must report the
 program attached, and the second pass must leave the SQL plugin's counters
 untouched — a kernel-served hit never reaches userspace, so a counter that
-moved means the fast path did not answer the query.
+moved means the fast path did not answer the query. A name the cache cannot
+hold is queried afterwards; its counter must move, so a frozen `/readyz`
+snapshot cannot fake the comparison.
 """
 
 import argparse
@@ -204,12 +206,16 @@ def parse_response(message):
     questions = []
     for _ in range(qdcount):
         name, offset = read_name(message, offset)
+        if offset + 4 > len(message):
+            raise ValueError("truncated question")
         qtype, qclass = struct.unpack("!HH", message[offset:offset + 4])
         offset += 4
         questions.append({"name": name, "type": qtype, "class": qclass})
     answers = []
     for _ in range(ancount):
         name, offset = read_name(message, offset)
+        if offset + 10 > len(message):
+            raise ValueError("truncated answer header")
         rtype, _, _, rdlen = struct.unpack("!HHIH", message[offset:offset + 10])
         offset += 10
         rdata_offset = offset
@@ -246,10 +252,13 @@ def ask(source, destination, port, name, qtype, timeout=2.0, attempts=3):
             target = (destination, port, 0, 0) if family == socket.AF_INET6 else (destination, port)
             sock.sendto(payload, target)
             try:
-                data, _ = sock.recvfrom(4096)
+                data, peer = sock.recvfrom(4096)
             except socket.timeout as error:
                 last = error
                 continue
+        if peer[0] != destination:
+            last = ValueError(f"reply from unexpected address {peer[0]}")
+            continue
         response = parse_response(data)
         if response["id"] != 0x5A5A:
             last = ValueError(f"unexpected DNS id {response['id']:#06x}")
@@ -526,6 +535,7 @@ def run_round(args, load_mode, fixture, workdir):
         "mode": load_mode,
         "xdp_attached": False,
         "kernel_only_second_pass": None,
+        "liveness_probe": None,
         "cases": len(round_cases),
         "config": str(config_path),
         "log": str(log_path),
@@ -574,6 +584,25 @@ def run_round(args, load_mode, fixture, workdir):
                         f"the second pass reached userspace {moved} times; "
                         "the kernel cache did not answer it"
                     )
+                # A stalled `/readyz` collector would make `after == before`
+                # trivially. A name no entry covers must miss the cache and
+                # reach userspace, so a counter that does not advance here
+                # leaves the proof above inconclusive.
+                probe = f"liveness-probe.{ZONE}"
+                try:
+                    ask("127.0.0.1", "127.0.0.1", dns_port, probe, TYPE_A)
+                except (OSError, RuntimeError, ValueError) as error:
+                    failures.append(f"liveness probe: {error}")
+                else:
+                    probed = settled_counters(control_port)
+                    result["liveness_probe"] = (
+                        userspace_lookups(probed) - userspace_lookups(after)
+                    )
+                    if result["liveness_probe"] <= 0:
+                        failures.append(
+                            "the /readyz counters did not advance for a name the "
+                            "kernel cache cannot hold; the proof is inconclusive"
+                        )
         finally:
             process.send_signal(signal.SIGTERM)
             try:
@@ -622,6 +651,19 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def overall_ok(rounds, expected_rounds, aborted):
+    """A run passes only when every planned round ran and passed on its own.
+
+    An aborted round never appends its result, so `all([])` would otherwise
+    report an empty or partial run as a success.
+    """
+    return (
+        not aborted
+        and len(rounds) == expected_rounds
+        and all(round_["ok"] for round_ in rounds)
+    )
+
+
 def main(argv=None):
     args = parse_args(argv)
     args.binary = Path(args.binary).resolve()
@@ -650,6 +692,7 @@ def main(argv=None):
 
     summary = {"binary": str(args.binary), "xdp_requested": args.xdp,
                "views": VIEWS, "rounds": [], "ok": False}
+    aborted = False
     try:
         for load_mode in modes:
             result = run_round(args, load_mode, fixture, workdir)
@@ -658,8 +701,11 @@ def main(argv=None):
                   f"({result['cases']} cases"
                   + (", kernel-only second pass" if result["kernel_only_second_pass"]
                      else "") + ")")
+    except BaseException:
+        aborted = True
+        raise
     finally:
-        summary["ok"] = all(round_["ok"] for round_ in summary["rounds"])
+        summary["ok"] = overall_ok(summary["rounds"], len(modes), aborted)
         report = Path(args.report).resolve()
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(summary, indent=2) + "\n")

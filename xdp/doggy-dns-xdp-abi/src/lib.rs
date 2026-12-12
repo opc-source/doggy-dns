@@ -225,10 +225,10 @@ pub const PROG_INDEX_CACHE_V6_FINISH: u32 = 2;
 pub const ACL_TRIE_MAX_ENTRIES: u32 = 65536;
 
 /// Per-trie entry cap of the view tables. Like the ACL tries, the nodes are
-/// allocated as rules are inserted. `validate_config` bounds the number of
-/// *views* (4096), not the total rules — every view may carry several
-/// `match_clients` entries — so a large catalogue can exceed this cap. Seeding
-/// then fails closed: the fast path is not attached and userspace serves.
+/// allocated as rules are inserted, and the configured rule cap (4096) does not
+/// bound the node count: one IPv6 `/128` rule already needs more than a single
+/// node, so an accepted catalogue can exhaust this cap. Seeding then fails
+/// closed: the fast path is not attached and userspace serves.
 pub const VIEW_TRIE_MAX_ENTRIES: u32 = 65536;
 
 /// Kernel ACL switch and default action, written into `ACL_CONFIG`.
