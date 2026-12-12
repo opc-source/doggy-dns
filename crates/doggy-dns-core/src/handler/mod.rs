@@ -28,6 +28,12 @@ use std::sync::Arc;
 use tokio::time::Instant;
 use tracing::Instrument;
 
+// `doggy-dns-basic` and `doggy-dns-plugin` each define the reserved view id
+// because neither depends on the other; this crate depends on both, so the
+// invariant is a compile error instead of a comment.
+const _: () =
+    assert!(doggy_dns_basic::DEFAULT_VIEW_ID == doggy_dns_plugin::authority::DEFAULT_VIEW_ID);
+
 /// The per-query facts every response path logs and reports, fixed once the
 /// authority has answered.
 struct QueryContext<'a> {
@@ -43,8 +49,9 @@ struct QueryContext<'a> {
     /// must not be charged by RRL: it is the server's own resolution, not
     /// client traffic.
     client_traffic: bool,
-    /// The view the client selected, stamped onto the outcome so the XDP cache
-    /// writer keys the entry per view (`0` for `default`).
+    /// The view the client selected (`0` for `default`). It is logged with the
+    /// outcome and stamped onto the outcome once in `dispatch`, so the XDP
+    /// cache writer keys the entry per view.
     view: u32,
     start: Instant,
 }
@@ -431,7 +438,7 @@ impl DoggyDnsHandler {
                 start,
             };
 
-            let (response_info, outcome) = match resolve_result.outcome {
+            let (response_info, mut outcome) = match resolve_result.outcome {
                 LookupControlFlow::Continue(Ok(response))
                 | LookupControlFlow::Break(Ok(response)) => {
                     self.send_response(request, &mut response_handle, response, &ctx)
@@ -446,6 +453,11 @@ impl DoggyDnsHandler {
                         .await
                 }
             };
+            // Every chain outcome carries the client's view once, here, instead
+            // of at each send path. Early refusals before the chain (ACL,
+            // BADVERS, NOTIMP, FORMERR, short-circuit, parse error) return
+            // above and keep `0`.
+            outcome.xdp_view_id = view;
 
             resolve_span.record(
                 "dns.answers.count",

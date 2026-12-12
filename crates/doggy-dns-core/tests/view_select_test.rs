@@ -125,7 +125,7 @@ async fn in_process_override_reaches_the_chain_instead_of_the_source() {
         .with_views(Arc::clone(&views));
 
     let name = Name::from_str("svc.example.").unwrap();
-    resolve_in_process(&handler, &name, RecordType::A, Some("city")).await;
+    resolve_in_process(&handler, &name, RecordType::A, Some(city)).await;
 
     assert_eq!(*seen.lock().unwrap(), vec![city]);
 }
@@ -163,7 +163,7 @@ async fn in_process_explicit_default_overrides_the_loopback_source() {
         .with_views(Arc::clone(&views));
 
     let name = Name::from_str("svc.example.").unwrap();
-    resolve_in_process(&handler, &name, RecordType::A, Some("default")).await;
+    resolve_in_process(&handler, &name, RecordType::A, Some(DEFAULT_VIEW_ID)).await;
 
     assert_eq!(*seen.lock().unwrap(), vec![DEFAULT_VIEW_ID]);
 }
@@ -293,7 +293,7 @@ async fn in_process_override_stamps_the_xdp_view_id() {
     let handler = handler_with(&views, answering_authority(), &capture);
 
     let name = Name::from_str("svc.example.").unwrap();
-    let resolution = resolve_in_process(&handler, &name, RecordType::A, Some("city")).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, Some(city)).await;
 
     assert_eq!(resolution.rcode, ResponseCode::NoError);
     let outcome = capture.take();
@@ -352,7 +352,7 @@ async fn in_process_error_stamps_the_xdp_view_id() {
     );
 
     let name = Name::from_str("svc.example.").unwrap();
-    let resolution = resolve_in_process(&handler, &name, RecordType::A, Some("city")).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, Some(city)).await;
 
     assert_eq!(resolution.rcode, ResponseCode::ServFail);
     let outcome = capture.take();
@@ -382,7 +382,7 @@ async fn all_skip_refused_carries_the_selected_view() {
     );
 
     let name = Name::from_str("svc.example.").unwrap();
-    let resolution = resolve_in_process(&handler, &name, RecordType::A, Some("city")).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, Some(city)).await;
 
     assert_eq!(resolution.rcode, ResponseCode::Refused);
     let outcome = capture.take();

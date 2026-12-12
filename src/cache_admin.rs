@@ -7,7 +7,7 @@ use doggy_dns_control::cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
 };
 use doggy_dns_control::server::FlushStrategy;
-use doggy_dns_core::config::DEFAULT_VIEW_NAME;
+use doggy_dns_core::config::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME};
 use doggy_dns_core::handler::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_plugin::CachePurge;
 use hickory_server::proto::rr::{Name, RecordType};
@@ -146,14 +146,15 @@ impl Caches {
     /// outcomes in the caller's order. A task that panicked has nothing to
     /// report, so its slot stays empty and its failure joins the errors.
     ///
-    /// `view` is the view the entry belongs to: the synthetic request's source
-    /// is loopback, so without it the resolution would select whatever view that
-    /// address falls into rather than the one the entry was written for.
+    /// `view` is the already-resolved view the entry belongs to: the synthetic
+    /// request's source is loopback, so without it the resolution would select
+    /// whatever view that address falls into rather than the one the entry was
+    /// written for.
     async fn refresh(
         &self,
         names: &[Name],
         record_types: &[RecordType],
-        view: Option<&str>,
+        view: u32,
         errors: &mut Vec<String>,
     ) -> Vec<RefreshedName> {
         let mut jobs = JoinSet::new();
@@ -161,11 +162,10 @@ impl Caches {
             for (j, &rtype) in record_types.iter().enumerate() {
                 let handler = Arc::clone(&self.handler);
                 let name = name.clone();
-                let view = view.map(str::to_string);
                 jobs.spawn(async move {
                     (
                         (i, j),
-                        resolve_in_process(&handler, &name, rtype, view.as_deref()).await,
+                        resolve_in_process(&handler, &name, rtype, Some(view)).await,
                     )
                 });
             }
@@ -262,6 +262,13 @@ impl CacheAdmin for Caches {
         // entry the call meant for `default`. The outcome echoes this same
         // value, so the report cannot disagree with where the entries went.
         let refresh_view = view.unwrap_or(DEFAULT_VIEW_NAME);
+        let refresh_view_id = if refresh_view == DEFAULT_VIEW_NAME {
+            DEFAULT_VIEW_ID
+        } else {
+            self.handler
+                .view_id(refresh_view)
+                .expect("the view name was validated above")
+        };
         if strategy == FlushStrategy::Refresh {
             let pairs = names.len().saturating_mul(record_types.len());
             if pairs > REFRESH_TASK_LIMIT {
@@ -294,7 +301,7 @@ impl CacheAdmin for Caches {
             // caches it needs; the XDP entries are left to expire.
             FlushStrategy::Refresh => {
                 let refreshed = self
-                    .refresh(&names, &record_types, Some(refresh_view), &mut errors)
+                    .refresh(&names, &record_types, refresh_view_id, &mut errors)
                     .await;
                 (None, refreshed)
             }
