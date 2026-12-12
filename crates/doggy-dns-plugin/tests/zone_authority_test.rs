@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID, ZoneAuthority};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_testutil::{MockZoneHandler, test_soa};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
@@ -39,7 +39,13 @@ fn ns_record(owner: &str, target: &str) -> Record {
 
 async fn lookup(handler: &dyn AuthorityHandler) -> LookupControlFlow<AuthorityResponse> {
     handler
-        .lookup(&name(), RecordType::A, None, LookupOptions::default())
+        .lookup(
+            &name(),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
         .await
 }
 

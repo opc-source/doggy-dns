@@ -16,6 +16,7 @@ pub use rotation::AnswerRotation;
 use crate::security::{Acl, Rrl};
 use async_trait::async_trait;
 use doggy_dns_basic::acl::AclConfig;
+use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::naming::{protocol_name, response_code_name};
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
@@ -42,6 +43,9 @@ struct QueryContext<'a> {
     /// must not be charged by RRL: it is the server's own resolution, not
     /// client traffic.
     client_traffic: bool,
+    /// The view the client selected, stamped onto the outcome so the XDP cache
+    /// writer keys the entry per view (`0` for `default`).
+    view: u32,
     start: Instant,
 }
 
@@ -86,6 +90,9 @@ pub struct DoggyDnsHandler {
     rrl: Arc<Rrl>,
     rotation: AnswerRotation,
     recursion_available: bool,
+    /// The client-region policy. An empty catalog selects `default` for every
+    /// source, so a server without `[[views]]` keeps serving one dataset.
+    views: Arc<ViewCatalog>,
 }
 
 impl DoggyDnsHandler {
@@ -118,7 +125,22 @@ impl DoggyDnsHandler {
             rrl: Rrl::disabled(),
             rotation,
             recursion_available,
+            views: Arc::new(ViewCatalog::empty()),
         }
+    }
+
+    /// Install the process-wide view policy. The default constructors keep an
+    /// empty catalog, so only a caller that read `[[views]]` opts in.
+    pub fn with_views(mut self, views: Arc<ViewCatalog>) -> Self {
+        self.views = views;
+        self
+    }
+
+    /// The id of the view named `name`, or `None` when no such view exists.
+    /// The admin refresh path resolves a name to an id once here, so an unknown
+    /// name is visible to the caller instead of silently serving `default`.
+    pub fn view_id(&self, name: &str) -> Option<u32> {
+        self.views.id(name)
     }
 
     /// Install the process-wide RRL policy. The default constructors keep RRL
@@ -193,7 +215,7 @@ impl RequestHandler for DoggyDnsHandler {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
-        self.dispatch(request, response_handle, true).await
+        self.dispatch(request, response_handle, true, None).await
     }
 }
 
@@ -205,12 +227,18 @@ impl DoggyDnsHandler {
     /// dropped) by a deny-by-default listener, and would count as a client
     /// denial. Middleware, the authority chain, emit and the XDP payload all
     /// still run, so a refresh is a real resolution — only the ACL is skipped.
+    ///
+    /// `view_override` replaces the source's view when the caller names one:
+    /// the synthetic request comes from loopback, so the real client's region
+    /// cannot be recovered from its source address.
     pub(crate) async fn handle_request_internal<R: ResponseHandler>(
         &self,
         request: &Request,
         response_handle: R,
+        view_override: Option<u32>,
     ) -> ResponseInfo {
-        self.dispatch(request, response_handle, false).await
+        self.dispatch(request, response_handle, false, view_override)
+            .await
     }
 
     /// The request pipeline. `enforce_acl` is false only for the in-process
@@ -220,6 +248,7 @@ impl DoggyDnsHandler {
         request: &Request,
         mut response_handle: R,
         enforce_acl: bool,
+        view_override: Option<u32>,
     ) -> ResponseInfo {
         let start = Instant::now();
         let request_id = request.metadata.id;
@@ -234,6 +263,7 @@ impl DoggyDnsHandler {
             "client.address" = tracing::field::Empty,
             "client.port" = tracing::field::Empty,
             "dns.acl.action" = tracing::field::Empty,
+            "dns.view" = tracing::field::Empty,
             "dns.response.code" = tracing::field::Empty,
             "dns.authority" = tracing::field::Empty,
             "dns.answers.count" = tracing::field::Empty,
@@ -243,6 +273,12 @@ impl DoggyDnsHandler {
         let span_for_body = span.clone();
 
         async move {
+            // The view is fixed once, here: the source address (or the admin
+            // override) picks it before any gate looks at the request, so the
+            // chain and every log line report the same view.
+            let view = view_override.unwrap_or_else(|| self.views.select(request.src().ip()));
+            span_for_body.record("dns.view", tracing::field::display(self.views.name(view)));
+
             // The client policy is the outermost gate: a denied request is
             // answered (or dropped) before anything else looks at it, so an
             // unsupported opcode cannot get a NOTIMP that tells the denied
@@ -367,12 +403,13 @@ impl DoggyDnsHandler {
                 "dns.resolve",
                 "dns.question.name" = %query_name,
                 "dns.question.type" = tracing::field::display(query_type),
+                "dns.view" = tracing::field::display(self.views.name(view)),
                 "dns.authority" = tracing::field::Empty,
                 "dns.answers.count" = tracing::field::Empty,
             );
             let resolve_result = self
                 .authority_chain
-                .resolve(query_name, query_type, Some(&request_info))
+                .resolve(query_name, query_type, Some(&request_info), view)
                 .instrument(resolve_span.clone())
                 .await;
 
@@ -390,6 +427,7 @@ impl DoggyDnsHandler {
                 authority: resolve_result.handler_name.as_ref(),
                 authoritative: resolve_result.authoritative,
                 client_traffic: enforce_acl,
+                view,
                 start,
             };
 

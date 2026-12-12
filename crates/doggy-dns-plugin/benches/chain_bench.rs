@@ -4,6 +4,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
+use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use std::hint::black_box;
@@ -22,8 +23,13 @@ fn bench_authority_chain_empty(c: &mut Criterion) {
             .build()
             .unwrap();
         group.bench_with_input(BenchmarkId::new("threads", threads), &threads, |b, _| {
-            b.to_async(&rt)
-                .iter(|| async { black_box(chain.resolve(&name, RecordType::A, None).await) });
+            b.to_async(&rt).iter(|| async {
+                black_box(
+                    chain
+                        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+                        .await,
+                )
+            });
         });
     }
     group.finish();
@@ -51,8 +57,13 @@ fn bench_authority_chain_nacos_hit(c: &mut Criterion) {
             .build()
             .unwrap();
         group.bench_with_input(BenchmarkId::new("threads", threads), &threads, |b, _| {
-            b.to_async(&rt)
-                .iter(|| async { black_box(chain.resolve(&name, RecordType::A, None).await) });
+            b.to_async(&rt).iter(|| async {
+                black_box(
+                    chain
+                        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+                        .await,
+                )
+            });
         });
     }
     group.finish();

@@ -3,7 +3,8 @@
 //! `SqlAuthority` over a real SQLite file: suffix dispatch, cache purge,
 //! metadata refresh and the `data_version` task's lifetime.
 
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
@@ -99,7 +100,15 @@ async fn single_a_zone(db: &TempDb) -> (SqliteConnection, i64) {
 }
 
 fn source(url: &str) -> Arc<SqlZoneSource> {
-    Arc::new(SqlZoneSource::connect(url, 2, SqlSourceConfig::default()).expect("connect source"))
+    Arc::new(
+        SqlZoneSource::connect(
+            url,
+            2,
+            SqlSourceConfig::default(),
+            Arc::new(ViewCatalog::empty()),
+        )
+        .expect("connect source"),
+    )
 }
 
 async fn try_build(
@@ -127,7 +136,15 @@ async fn try_build_with_health(
 ) -> anyhow::Result<Arc<SqlAuthority>> {
     let origins = zones.iter().map(|zone| lower(zone)).collect();
     Ok(Arc::new(
-        SqlAuthority::build(source(url), origins, config, health, default_authoritative).await?,
+        SqlAuthority::build(
+            source(url),
+            origins,
+            config,
+            Arc::new(ViewCatalog::empty()),
+            health,
+            default_authoritative,
+        )
+        .await?,
     ))
 }
 
@@ -186,7 +203,13 @@ async fn query(
     record_type: RecordType,
 ) -> LookupControlFlow<AuthorityResponse, LookupError> {
     authority
-        .lookup(&lower(name), record_type, None, LookupOptions::default())
+        .lookup(
+            &lower(name),
+            record_type,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
         .await
 }
 

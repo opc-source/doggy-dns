@@ -44,19 +44,25 @@ pub(crate) trait ZoneStore: Send {
     async fn has_dnssec(&mut self) -> Result<bool>;
 }
 
-/// The closest delegation cut at or above `name`. The apex is never a
-/// delegation of itself, so the walk stops before it.
+/// The closest delegation cut at or above `name`, in the selected view or in
+/// `default`: a default cut applies to every view, and a view can only add its
+/// own, never cancel default's. The apex is never a delegation of itself, so
+/// the walk stops before it.
 pub(crate) fn nearest_cut(
-    cuts: &HashSet<LowerName>,
+    view_cuts: Option<&HashSet<LowerName>>,
+    default_cuts: &HashSet<LowerName>,
     origin: &LowerName,
     name: &LowerName,
 ) -> Option<LowerName> {
-    if cuts.is_empty() || !origin.zone_of(name) {
+    if !origin.zone_of(name) {
+        return None;
+    }
+    if view_cuts.is_none_or(HashSet::is_empty) && default_cuts.is_empty() {
         return None;
     }
     let mut probe = name.clone();
     while probe != *origin {
-        if cuts.contains(&probe) {
+        if view_cuts.is_some_and(|cuts| cuts.contains(&probe)) || default_cuts.contains(&probe) {
             return Some(probe);
         }
         probe = probe.base_name();

@@ -58,6 +58,9 @@ struct ConfigResponse<'a> {
 struct FlushCacheResponse<'a> {
     strategy: FlushStrategy,
     record_types: &'a [String],
+    /// The view a refresh resolved through; absent for `clear` and `all`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<&'a str>,
     xdp: Option<XdpPurge>,
     resolvers: &'a [String],
     refreshed: &'a [RefreshedName],
@@ -74,6 +77,7 @@ impl<'a> FlushCacheResponse<'a> {
         Self {
             strategy: outcome.strategy,
             record_types: &outcome.record_types,
+            view: outcome.view.as_deref(),
             xdp: outcome
                 .xdp_entries_removed
                 .map(|entries_removed| XdpPurge { entries_removed }),
@@ -128,6 +132,10 @@ mod args {
         /// `clear` (default) drops entries; `refresh` re-resolves them.
         #[serde(default)]
         pub strategy: FlushStrategy,
+        /// Only valid with `strategy = refresh`: which view to resolve.
+        /// `default` (the reserved view) is accepted; an unknown name is
+        /// rejected.
+        pub view: Option<String>,
     }
 
     /// Which layers `flush_cache` touches: `clear` only drops entries;
@@ -400,7 +408,7 @@ impl DoggyMcpServer {
 
     #[tool(
         name = "flush_cache",
-        description = "Purge the DNS response caches: XDP entries and forward/native resolver caches for the given names (optionally restricted to record_types), or everything. `strategy = refresh` re-resolves the given names through the server so the XDP entries are overwritten with fresh answers; it requires `names`.",
+        description = "Purge the DNS response caches: XDP entries and forward/native resolver caches for the given names (optionally restricted to record_types), or everything. `strategy = refresh` re-resolves the given names through the server so the XDP entries are overwritten with fresh answers; it requires `names`, and its optional `view` names the view to resolve through (default when omitted).",
         annotations(
             title = "Flush DNS caches",
             read_only_hint = false,
@@ -413,6 +421,20 @@ impl DoggyMcpServer {
         &self,
         Parameters(args): Parameters<FlushCacheArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        // `view` only means something to a refresh of explicit names: with
+        // `all` there is nothing to resolve, and `clear` touches no view.
+        if args.view.is_some() && args.all {
+            return Err(ErrorData::invalid_params(
+                "`view` cannot be combined with `all`",
+                None,
+            ));
+        }
+        if args.view.is_some() && args.strategy != FlushStrategy::Refresh {
+            return Err(ErrorData::invalid_params(
+                "`view` requires `strategy = refresh`",
+                None,
+            ));
+        }
         let outcome = match (args.names, args.all) {
             (Some(_), true) => {
                 return Err(ErrorData::invalid_params(
@@ -456,7 +478,7 @@ impl DoggyMcpServer {
                 }
                 self.state
                     .cache_control
-                    .flush_names(&names, &record_types, args.strategy)
+                    .flush_names(&names, &record_types, args.strategy, args.view.as_deref())
                     .await
             }
         };

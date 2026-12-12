@@ -2,6 +2,7 @@
 
 use super::DoggyDnsHandler;
 use async_trait::async_trait;
+use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::naming::response_code_name;
 use hickory_proto::op::{Header, HeaderCounts, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, Record, RecordType};
@@ -149,10 +150,17 @@ impl ResponseHandler for CapturingSink {
 /// public `RequestHandler` path: the synthetic request comes from loopback but
 /// is not client traffic, so a deny-by-default listener must not refuse its own
 /// cache refresh and count it in the ACL counters.
+///
+/// `view` names the view the entry belongs to. The synthetic request's source
+/// is loopback, so without it the refresh would select whatever view that
+/// address falls into instead of the one the cached entry was written for. An
+/// unknown name falls back to `default`; the admin tooling validates the name
+/// before it gets here.
 pub async fn resolve_in_process(
     handler: &DoggyDnsHandler,
     name: &Name,
     rtype: RecordType,
+    view: Option<&str>,
 ) -> Resolution {
     static NEXT_ID: AtomicU16 = AtomicU16::new(1);
     let mut message = Message::new(
@@ -175,8 +183,9 @@ pub async fn resolve_in_process(
     };
 
     let sink = CapturingSink::default();
+    let override_id = view.map(|name| handler.view_id(name).unwrap_or(DEFAULT_VIEW_ID));
     handler
-        .handle_request_internal(&request, sink.clone())
+        .handle_request_internal(&request, sink.clone(), override_id)
         .await;
     sink.0
         .lock()

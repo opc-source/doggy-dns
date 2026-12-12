@@ -8,10 +8,10 @@ use super::{BackendDb, TestKind};
 use doggy_dns_sql::authority::SqlAuthority;
 use hickory_proto::rr::RData;
 use hickory_proto::rr::RecordType;
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, AAAA};
 use sqlx::mysql::MySqlConnection;
 use sqlx::postgres::PgConnection;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub enum Writer {
     Postgres(PgConnection),
@@ -112,18 +112,66 @@ impl BackendDb {
     }
 
     pub async fn insert_a(&self, conn: &mut Writer, zone_id: i64, name: &str, ip: Ipv4Addr) {
+        self.insert_a_in(conn, zone_id, "default", name, ip).await;
+    }
+
+    /// The same `A` RRset written under one view. The schema's `UNIQUE` includes
+    /// `view`, so a view's row beside `default`'s is a second RRset.
+    pub async fn insert_a_in(
+        &self,
+        conn: &mut Writer,
+        zone_id: i64,
+        view: &str,
+        name: &str,
+        ip: Ipv4Addr,
+    ) {
         let rrset_id = insert_id!(
             conn,
-            "INSERT INTO rrsets (zone_id, name, record_type, ttl) \
-             VALUES ($1, $2, $3, 60) RETURNING id",
-            "INSERT INTO rrsets (zone_id, name, record_type, ttl) VALUES (?, ?, ?, 60)",
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+             VALUES ($1, $2, $3, $4, 60) RETURNING id",
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) VALUES (?, ?, ?, ?, 60)",
             zone_id,
+            view,
             name,
             i64::from(u16::from(RecordType::A))
         )
         .await
         .expect("insert rrset");
         let rdata = doggy_dns_sql::rdata::encode(&RData::A(A(ip))).expect("encode a");
+        exec_on!(
+            conn,
+            "INSERT INTO records (rrset_id, ordinal, rdata) VALUES ($1, 0, $2)",
+            "INSERT INTO records (rrset_id, ordinal, rdata) VALUES (?, 0, ?)",
+            rrset_id,
+            rdata
+        )
+        .await
+        .expect("insert record");
+    }
+
+    /// An `AAAA` RRset written under one view, so a case can prove that a view
+    /// falling back on a type it never wrote still reads `default`'s row.
+    pub async fn insert_aaaa_in(
+        &self,
+        conn: &mut Writer,
+        zone_id: i64,
+        view: &str,
+        name: &str,
+        ip: Ipv6Addr,
+    ) {
+        let rrset_id = insert_id!(
+            conn,
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+             VALUES ($1, $2, $3, $4, 60) RETURNING id",
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) VALUES (?, ?, ?, ?, 60)",
+            zone_id,
+            view,
+            name,
+            i64::from(u16::from(RecordType::AAAA))
+        )
+        .await
+        .expect("insert rrset");
+        let rdata = doggy_dns_sql::rdata::encode(&RData::AAAA(AAAA(ip))).expect("encode aaaa");
         exec_on!(
             conn,
             "INSERT INTO records (rrset_id, ordinal, rdata) VALUES ($1, 0, $2)",

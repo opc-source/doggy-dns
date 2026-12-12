@@ -118,6 +118,7 @@ pub struct CacheCall {
     pub names: Vec<String>,
     pub record_types: Vec<String>,
     pub strategy: FlushStrategy,
+    pub view: Option<String>,
 }
 
 /// A cache admin that records calls and reports a fixed per-layer outcome, so
@@ -143,6 +144,7 @@ impl CacheAdmin for FakeCaches {
         Ok(CacheFlushOutcome {
             strategy: FlushStrategy::Clear,
             record_types: Vec::new(),
+            view: None,
             xdp_entries_removed: Some(0),
             resolvers_flushed: vec!["fake".to_string()],
             refreshed: Vec::new(),
@@ -154,11 +156,13 @@ impl CacheAdmin for FakeCaches {
         names: &[String],
         record_types: &[String],
         strategy: FlushStrategy,
+        view: Option<&str>,
     ) -> Result<CacheFlushOutcome, CacheAdminError> {
         self.calls.lock().unwrap().push(CacheCall {
             names: names.to_vec(),
             record_types: record_types.to_vec(),
             strategy,
+            view: view.map(str::to_string),
         });
         let refreshed = if strategy == FlushStrategy::Refresh {
             names
@@ -184,6 +188,12 @@ impl CacheAdmin for FakeCaches {
         Ok(CacheFlushOutcome {
             strategy,
             record_types: record_types.to_vec(),
+            // Mirrors the real admin: a refresh reports the view it resolved
+            // through (`default` when the call named none), clear reports none.
+            view: (strategy == FlushStrategy::Refresh).then(|| {
+                view.unwrap_or(doggy_dns_basic::DEFAULT_VIEW_NAME)
+                    .to_string()
+            }),
             // A refresh resolves through the handler instead of deleting
             // entries, so the contract reports no XDP count for it.
             xdp_entries_removed: (strategy == FlushStrategy::Clear).then_some(0),

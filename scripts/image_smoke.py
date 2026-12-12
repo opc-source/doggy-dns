@@ -591,7 +591,7 @@ def check_xdp_compiled(args, name):
 
 def check_pinned_map(args, name):
     """The pinned map file must exist inside the container at its pin path."""
-    pinned = f"{DEFAULT_XDP_PIN_PATH}_v1"
+    pinned = f"{DEFAULT_XDP_PIN_PATH}_v3"
     result = runtime_command(args, "exec", name, "test", "-e", pinned, check=False)
     if result.returncode != 0:
         listing = runtime_command(args, "exec", name, "ls", "-laR", "/sys/fs/bpf", check=False)

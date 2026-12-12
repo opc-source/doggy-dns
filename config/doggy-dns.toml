@@ -164,7 +164,7 @@ data_id = "doggy-dns.toml"
 # refresh_lease_secs = 2      # One refresh leader per entry per lease, seconds
 # attach_mode = "auto"        # "auto" or "manual"
 # pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
-#                             # bpffs file is <pin_path>_v1; a restart reuses
+#                             # bpffs file is <pin_path>_v3; a restart reuses
 #                             # that map, so no '.' in the path
 
 # Node-side service control plane. Disabled by default.

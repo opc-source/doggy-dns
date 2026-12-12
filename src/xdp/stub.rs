@@ -5,6 +5,7 @@
 //! the module choice itself.
 
 use doggy_dns_core::config::DoggyDnsConfig;
+use doggy_dns_core::config::ViewCatalog;
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
 use std::sync::Arc;
@@ -36,7 +37,11 @@ impl Xdp {
     }
 }
 
-pub fn init(_config: &DoggyDnsConfig, _middlewares: &mut Vec<Arc<dyn Middleware>>) -> Xdp {
+pub fn init(
+    _config: &DoggyDnsConfig,
+    _middlewares: &mut Vec<Arc<dyn Middleware>>,
+    _views: &ViewCatalog,
+) -> Xdp {
     Xdp
 }
 

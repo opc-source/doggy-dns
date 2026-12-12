@@ -1,7 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use async_trait::async_trait;
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::lazy::{LazyZoneConfig, LazyZoneHandler};
 use doggy_dns_sql::{LoadMode, LookupResult, SourceHealth, ZoneMetadata, ZoneSource};
@@ -80,6 +81,7 @@ impl ZoneSource for FakeSource {
     async fn lookup(
         &self,
         _origin: &LowerName,
+        _view: u32,
         name: &LowerName,
         record_type: RecordType,
     ) -> anyhow::Result<LookupResult> {
@@ -110,6 +112,7 @@ impl ZoneSource for FailingSource {
     async fn lookup(
         &self,
         _origin: &LowerName,
+        _view: u32,
         _name: &LowerName,
         _record_type: RecordType,
     ) -> anyhow::Result<LookupResult> {
@@ -158,7 +161,14 @@ fn metadata_with(zone: &str, serial: u32, cuts: &[&str], authoritative: bool) ->
         Name::from_str(zone).expect("valid zone"),
         60,
         soa,
-        Arc::new(cuts.iter().map(|cut| name(cut)).collect::<HashSet<_>>()),
+        Arc::new(
+            [(
+                "default".to_string(),
+                cuts.iter().map(|cut| name(cut)).collect::<HashSet<_>>(),
+            )]
+            .into_iter()
+            .collect(),
+        ),
         authoritative,
         LoadMode::Lazy,
     )
@@ -197,7 +207,13 @@ async fn lookup(
     record_type: RecordType,
 ) -> LookupControlFlow<AuthorityResponse> {
     handler
-        .lookup(&name(qname), record_type, None, LookupOptions::default())
+        .lookup(
+            &name(qname),
+            record_type,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
         .await
 }
 
@@ -210,6 +226,7 @@ async fn skips_names_outside_the_zone() {
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     assert!(matches!(
         lookup(&handler, "www.other.com.", RecordType::A).await,
@@ -226,6 +243,7 @@ async fn answers_from_the_source() {
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     match lookup(&handler, "www.example.com.", RecordType::A).await {
         LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
@@ -245,6 +263,7 @@ async fn answers_nodata_from_the_source() {
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     match lookup(&handler, "www.example.com.", RecordType::AAAA).await {
         LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
@@ -263,6 +282,7 @@ async fn names_below_a_cut_get_a_referral() {
         metadata("example.com.", 1, &["sub.example.com."]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     assert!(matches!(
         lookup(&handler, "www.sub.example.com.", RecordType::A).await,
@@ -283,6 +303,7 @@ async fn ds_at_a_cut_is_authoritative_nodata_without_the_source() {
         metadata("example.com.", 1, &["sub.example.com."]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     match lookup(&handler, "sub.example.com.", RecordType::DS).await {
         LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
@@ -302,6 +323,7 @@ async fn a_stale_serial_is_not_served() {
         metadata("example.com.", 7, &[]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     assert!(matches!(
         lookup(&handler, "www.example.com.", RecordType::A).await,
@@ -318,6 +340,7 @@ async fn a_failing_source_answers_servfail() {
         metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
     assert!(matches!(
         lookup(&handler, "www.example.com.", RecordType::A).await,
@@ -352,7 +375,14 @@ fn handler_with_health(
     config: LazyZoneConfig,
     health: Arc<SourceHealth>,
 ) -> LazyZoneHandler {
-    LazyZoneHandler::new(name("example.com."), source, zone_metadata, config, health)
+    LazyZoneHandler::new(
+        name("example.com."),
+        source,
+        zone_metadata,
+        config,
+        health,
+        Arc::new(ViewCatalog::empty()),
+    )
 }
 
 /// The common fixture: serial 1, no cuts, the canned `answer`.
@@ -504,7 +534,14 @@ async fn ds_nodata_at_a_cut_clamps_the_soa_ttl() {
         apex,
         60,
         soa,
-        Arc::new([name("sub.example.com.")].into_iter().collect()),
+        Arc::new(
+            [(
+                "default".to_string(),
+                [name("sub.example.com.")].into_iter().collect(),
+            )]
+            .into_iter()
+            .collect(),
+        ),
         true,
         LoadMode::Lazy,
     );
@@ -1381,6 +1418,7 @@ async fn overlay_source_failure_is_provisional() {
         overlay_metadata("example.com.", 1, &[]),
         LazyZoneConfig::default(),
         Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
     );
 
     assert!(matches!(

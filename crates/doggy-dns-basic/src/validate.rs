@@ -71,6 +71,16 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
         .compile()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     validate_plugins(&config.plugins)?;
+    let views = crate::view::ViewCatalog::compile(&config.views)
+        .map_err(|error| anyhow::anyhow!("views: {error}"))?;
+    if !views.is_empty()
+        && !config
+            .plugins
+            .iter()
+            .any(|plugin| plugin.enabled && plugin.kind == PluginKind::Sql)
+    {
+        anyhow::bail!("views require at least one enabled `sql` plugin");
+    }
     validate_observability(&config.observability)?;
     if config.xdp.enabled {
         anyhow::ensure!(

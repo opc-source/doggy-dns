@@ -206,6 +206,7 @@ key_path = "/tmp/c.key"
             rrl: Default::default(),
             middleware: Default::default(),
             plugins: Vec::new(),
+            views: Vec::new(),
             remote_config: Default::default(),
             observability: Default::default(),
             xdp: Default::default(),

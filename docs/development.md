@@ -233,9 +233,9 @@ checks alongside the per-zone counts.
 
 The PostgreSQL/MySQL contract suite is `#[ignore]`d too, so a workspace-wide
 `cargo test --workspace` never needs a database server. The cases are split over
-two files — `sql_multi_backend_test.rs` (6 per backend) and
+two files — `sql_multi_backend_test.rs` (7 per backend) and
 `sql_backend_lifecycle_test.rs` (4 per backend) — sharing `tests/common/suite.rs`,
-so each backend runs 10 cases and the pair runs 20 in total; a case without its
+so each backend runs 11 cases and the pair runs 22 in total; a case without its
 URL set reports a skip locally, while the suite fails under CI where a silently
 skipped case would look like a pass.
 `.github/workflows/sql-backends-ci.yml` starts PostgreSQL 15 and MySQL 8.4

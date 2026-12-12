@@ -128,8 +128,21 @@ pub async fn set_load_mode(conn: &mut SqliteConnection, zone_id: i64, mode: &str
 }
 
 pub async fn insert_name(conn: &mut SqliteConnection, zone_id: i64, name: &str, cut: bool) {
-    sqlx::query("INSERT INTO names (zone_id, name, is_cut) VALUES (?1, ?2, ?3)")
+    insert_name_in(conn, zone_id, "default", name, cut).await;
+}
+
+/// The same row in one view: a view's `names` row is what makes the name exist
+/// for that view, and `default`'s is what every view falls back to.
+pub async fn insert_name_in(
+    conn: &mut SqliteConnection,
+    zone_id: i64,
+    view: &str,
+    name: &str,
+    cut: bool,
+) {
+    sqlx::query("INSERT INTO names (zone_id, view, name, is_cut) VALUES (?1, ?2, ?3, ?4)")
         .bind(zone_id)
+        .bind(view)
         .bind(name)
         .bind(i64::from(cut))
         .execute(&mut *conn)
@@ -152,16 +165,33 @@ pub async fn insert_rrset(
     ttl: i64,
     rdatas: &[RData],
 ) {
-    let rrset_id =
-        sqlx::query("INSERT INTO rrsets (zone_id, name, record_type, ttl) VALUES (?1, ?2, ?3, ?4)")
-            .bind(zone_id)
-            .bind(name)
-            .bind(i64::from(u16::from(record_type)))
-            .bind(ttl)
-            .execute(&mut *conn)
-            .await
-            .expect("insert rrset")
-            .last_insert_rowid();
+    insert_rrset_in(conn, zone_id, "default", name, record_type, ttl, rdatas).await;
+}
+
+/// The same RRset in one view. The schema's `UNIQUE` includes `view`, so a view
+/// row beside `default`'s is a second RRset, not a conflict.
+pub async fn insert_rrset_in(
+    conn: &mut SqliteConnection,
+    zone_id: i64,
+    view: &str,
+    name: &str,
+    record_type: RecordType,
+    ttl: i64,
+    rdatas: &[RData],
+) {
+    let rrset_id = sqlx::query(
+        "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(zone_id)
+    .bind(view)
+    .bind(name)
+    .bind(i64::from(u16::from(record_type)))
+    .bind(ttl)
+    .execute(&mut *conn)
+    .await
+    .expect("insert rrset")
+    .last_insert_rowid();
     for (ordinal, rdata) in rdatas.iter().enumerate() {
         sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata) VALUES (?1, ?2, ?3)")
             .bind(rrset_id)

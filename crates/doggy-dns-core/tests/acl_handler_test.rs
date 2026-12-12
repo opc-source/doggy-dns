@@ -281,7 +281,7 @@ async fn resolve_in_process_bypasses_the_client_acl() {
     let handler = handler_with_acl(Arc::clone(&acl));
     let name = Name::from_str("svc.example.").expect("valid name");
 
-    let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, None).await;
     assert_eq!(resolution.rcode, ResponseCode::NoError);
     assert_eq!(resolution.answers.len(), 1);
     assert_eq!(

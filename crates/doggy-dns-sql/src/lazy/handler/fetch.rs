@@ -24,6 +24,7 @@ impl LazyZoneHandler {
         replace: Option<CacheKey>,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
         let mut flight = self.inner.flights.join(flight_key);
@@ -34,7 +35,7 @@ impl LazyZoneHandler {
             };
             if state == FlightState::Succeeded
                 && let Some(response) =
-                    self.cached_after_success(replace.as_ref(), name, record_type)
+                    self.cached_after_success(replace.as_ref(), name, record_type, view)
             {
                 return Ok(response);
             }
@@ -53,7 +54,7 @@ impl LazyZoneHandler {
                 return Err(ResponseCode::ServFail);
             }
         };
-        let result = self.fetch_checked(name, record_type, deadline).await;
+        let result = self.fetch_checked(name, record_type, view, deadline).await;
         drop(permit);
         match result {
             Ok((response, epoch)) => {
@@ -64,7 +65,7 @@ impl LazyZoneHandler {
                         .expect("cache lock poisoned")
                         .remove(old);
                 }
-                self.store_response(name, record_type, &response, epoch);
+                self.store_response(name, record_type, view, &response, epoch);
                 flight.finish(FlightState::Succeeded);
                 Ok(response)
             }
@@ -94,6 +95,7 @@ impl LazyZoneHandler {
         fallback: Option<&CacheKey>,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
     ) -> Option<AuthorityResponse> {
         let epoch = self.epoch();
         let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
@@ -103,16 +105,24 @@ impl LazyZoneHandler {
             return Some(entry.value.to_response());
         }
         for key in [
-            CacheKey::NxDomain { name: name.clone() },
+            CacheKey::NxDomain {
+                view,
+                name: name.clone(),
+            },
             CacheKey::NoData {
+                view,
                 name: name.clone(),
                 qtype: record_type,
             },
             CacheKey::Positive {
+                view,
                 name: name.clone(),
                 qtype: record_type,
             },
-            CacheKey::Referral { cut: name.clone() },
+            CacheKey::Referral {
+                view,
+                cut: name.clone(),
+            },
         ] {
             if let Some(entry) = cache.get(&key)
                 && entry.epoch == epoch
@@ -125,8 +135,15 @@ impl LazyZoneHandler {
 
     /// Start a background refresh unless one is already running for this key.
     /// The entry keeps being served until the refresh replaces it.
-    pub(super) fn spawn_refresh(&self, key: CacheKey, name: LowerName, record_type: RecordType) {
+    pub(super) fn spawn_refresh(
+        &self,
+        key: CacheKey,
+        name: LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) {
         let flight_key = FlightKey::Query {
+            view,
             name: name.clone(),
             qtype: record_type,
         };
@@ -138,7 +155,7 @@ impl LazyZoneHandler {
             let handler = LazyZoneHandler { inner };
             let deadline = Instant::now() + handler.inner.config.query_timeout;
             handler
-                .background_refresh(flight_key, key, name, record_type, deadline)
+                .background_refresh(flight_key, key, name, record_type, view, deadline)
                 .await;
         });
     }
@@ -149,6 +166,7 @@ impl LazyZoneHandler {
         old_key: CacheKey,
         name: LowerName,
         record_type: RecordType,
+        view: u32,
         deadline: Instant,
     ) {
         let mut flight = self.inner.flights.join(flight_key);
@@ -168,7 +186,7 @@ impl LazyZoneHandler {
                 return;
             }
         };
-        let result = self.fetch_checked(&name, record_type, deadline).await;
+        let result = self.fetch_checked(&name, record_type, view, deadline).await;
         drop(permit);
         match result {
             Ok((response, epoch)) => {
@@ -177,7 +195,7 @@ impl LazyZoneHandler {
                     .lock()
                     .expect("cache lock poisoned")
                     .remove(&old_key);
-                self.store_response(&name, record_type, &response, epoch);
+                self.store_response(&name, record_type, view, &response, epoch);
                 self.inner.stats.refreshes.fetch_add(1, Ordering::Relaxed);
                 flight.finish(FlightState::Succeeded);
             }
@@ -199,10 +217,11 @@ impl LazyZoneHandler {
         &self,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
         response: &AuthorityResponse,
         epoch: u64,
     ) {
-        let Some((key, value, ttl)) = cached_form(name, record_type, response) else {
+        let Some((key, value, ttl)) = cached_form(name, record_type, view, response) else {
             return;
         };
         // An overlay caches its negatives too: they are correct data, and the
@@ -250,11 +269,12 @@ impl LazyZoneHandler {
         &self,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
         deadline: Instant,
     ) -> Result<(AuthorityResponse, u64), ResponseCode> {
         let epoch = self.epoch();
         for _ in 0..2 {
-            let result = self.fetch(name, record_type, deadline).await?;
+            let result = self.fetch(name, record_type, view, deadline).await?;
             // Validate against the serial *after* the fetch: metadata may have
             // moved while the source was reading.
             let state = self.inner.state.read().expect("state lock poisoned");
@@ -277,6 +297,7 @@ impl LazyZoneHandler {
         &self,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
         deadline: Instant,
     ) -> Result<LookupResult, ResponseCode> {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -286,7 +307,7 @@ impl LazyZoneHandler {
         let lookup = self
             .inner
             .source
-            .lookup(&self.inner.origin, name, record_type);
+            .lookup(&self.inner.origin, view, name, record_type);
         match tokio::time::timeout(remaining, lookup).await {
             Err(_) => {
                 self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);

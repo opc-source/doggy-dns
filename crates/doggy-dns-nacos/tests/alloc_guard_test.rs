@@ -24,7 +24,7 @@
 use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::zone_handler::{LookupControlFlow, LookupOptions, ZoneHandler};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -105,7 +105,13 @@ fn measure_adapter(
 ) -> usize {
     let lower = LowerName::from(Name::from_str(query).unwrap());
     ALLOCS.store(0, Ordering::Relaxed);
-    let result = runtime.block_on(authority.lookup(&lower, rtype, None, LookupOptions::default()));
+    let result = runtime.block_on(authority.lookup(
+        &lower,
+        rtype,
+        None,
+        LookupOptions::default(),
+        DEFAULT_VIEW_ID,
+    ));
     let count = ALLOCS.load(Ordering::Relaxed);
     assert!(
         matches!(result, LookupControlFlow::Break(Ok(_))),

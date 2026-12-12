@@ -35,6 +35,7 @@ pub fn full_config(observability: ObservabilityConfig) -> DoggyDnsConfig {
         rrl: RrlConfig::default(),
         middleware: MiddlewareConfig::default(),
         plugins: Vec::new(),
+        views: Vec::new(),
         remote_config: RemoteConfig::default(),
         observability,
         xdp: XdpConfig::default(),

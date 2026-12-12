@@ -27,17 +27,22 @@ CREATE TABLE zones (
 
 CREATE TABLE names (
     zone_id     INTEGER NOT NULL REFERENCES zones(id),
+    -- A client-region view. `default` is the implicit baseline every lookup
+    -- falls back to; a view row only ever overlays it, so `default` cannot be
+    -- deleted by writing a view.
+    view        TEXT NOT NULL DEFAULT 'default' CHECK (view <> ''),
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND substr(name, -1) = '.'),
     is_cut      INTEGER NOT NULL DEFAULT 0,
-    -- The primary key is the per-zone name lookup index; `names_cuts` below
-    -- serves the cut-list read.
-    PRIMARY KEY (zone_id, name)
+    -- The primary key is the per-(zone, view) name lookup index; `names_cuts`
+    -- below serves the cut-list read.
+    PRIMARY KEY (zone_id, view, name)
 );
 
--- The cut list is read with the metadata; a partial index keeps that cheap.
+-- The cut list is read with the metadata, for every view at once; a partial
+-- index keeps that cheap.
 CREATE INDEX names_cuts
-    ON names(zone_id) WHERE is_cut = 1;
+    ON names(zone_id, view) WHERE is_cut = 1;
 
 -- The primary key leads with `zone_id`, so it cannot serve `name = ?` alone.
 -- This index is for operator/management queries that filter by name alone (no
@@ -49,17 +54,19 @@ CREATE INDEX names_name
 CREATE TABLE rrsets (
     id          INTEGER PRIMARY KEY,
     zone_id     INTEGER NOT NULL REFERENCES zones(id),
+    view        TEXT NOT NULL DEFAULT 'default' CHECK (view <> ''),
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND substr(name, -1) = '.'),
     record_type INTEGER NOT NULL,
     ttl         INTEGER NOT NULL,
-    UNIQUE (zone_id, name, record_type)
+    UNIQUE (zone_id, view, name, record_type)
 );
 
--- UNIQUE already indexes (zone_id, name, record_type); this one serves the
--- startup DNSSEC-RRset existence check and per-zone type scans.
+-- UNIQUE already indexes (zone_id, view, name, record_type). The DNSSEC-RRset
+-- existence check filters `zone_id` and `record_type` only, so this index leads
+-- with `record_type`; `view` trails it for any per-view type scan.
 CREATE INDEX rrsets_type_check
-    ON rrsets(zone_id, record_type);
+    ON rrsets(zone_id, record_type, view);
 
 -- The UNIQUE index leads with `zone_id`, so it cannot serve `name = ?` alone.
 -- Same purpose as `names_name`: operator/management queries that filter by name

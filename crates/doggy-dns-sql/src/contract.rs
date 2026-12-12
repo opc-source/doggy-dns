@@ -5,20 +5,23 @@ use async_trait::async_trait;
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::rr::rdata::SOA;
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// The zone's current SOA, its delegation cuts (empty when none) and whether
-/// the row makes this zone an authoritative owner or an overlay. The mode is
-/// part of the metadata, so it changes with the zone's serial like any other
-/// metadata.
+/// The zone's current SOA, its delegation cuts grouped by view (empty when
+/// none) and whether the row makes this zone an authoritative owner or an
+/// overlay. The mode is part of the metadata, so it changes with the zone's
+/// serial like any other metadata.
+///
+/// Cuts are grouped by the view name they were written under: `default`'s cuts
+/// apply to every view, and a view's own cuts are added on top of them.
 #[derive(Clone)]
 pub struct ZoneMetadata {
     pub(crate) soa: Record,
     /// The SOA's serial, kept beside the record so a serial read never has to
     /// match on the record's data.
     serial: u32,
-    pub cuts: Arc<HashSet<LowerName>>,
+    pub cuts: Arc<HashMap<String, HashSet<LowerName>>>,
     /// Whether the zone owns its names. An authoritative zone breaks on every
     /// answer, negative or error; an overlay only breaks on a positive or a
     /// referral and leaves the rest to a later resolver (`AA=0`, `RA=1`).
@@ -35,7 +38,7 @@ impl ZoneMetadata {
         origin: Name,
         soa_ttl: u32,
         soa: SOA,
-        cuts: Arc<HashSet<LowerName>>,
+        cuts: Arc<HashMap<String, HashSet<LowerName>>>,
         authoritative: bool,
         load_mode: LoadMode,
     ) -> Self {
@@ -67,9 +70,13 @@ pub struct LookupResult {
 /// the whole zone in one transaction.
 #[async_trait]
 pub trait ZoneSource: Send + Sync {
+    /// `view` is the client view the answer is derived for. A source whose zone
+    /// holds per-view rows merges them with `default`; a source that does not
+    /// can ignore it.
     async fn lookup(
         &self,
         origin: &LowerName,
+        view: u32,
         name: &LowerName,
         record_type: RecordType,
     ) -> anyhow::Result<LookupResult>;

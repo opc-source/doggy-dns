@@ -11,6 +11,7 @@ use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
 use async_trait::async_trait;
+use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -34,6 +35,9 @@ pub struct LazyZoneHandler {
 struct Inner {
     origin: LowerName,
     source: Arc<dyn ZoneSource>,
+    /// The process-wide view policy: a lookup's view id is mapped to the view
+    /// name its cut set was read under, and an unknown id is `default`.
+    views: Arc<ViewCatalog>,
     config: LazyZoneConfig,
     /// Shared by every zone of one SQL plugin; the refresh task moves it.
     health: Arc<SourceHealth>,
@@ -58,11 +62,19 @@ struct Stats {
     rejected_inflight: AtomicU64,
 }
 
-/// What one singleflight deduplicates: a query, or the NS lookup at a cut.
+/// What one singleflight deduplicates: a query, or the NS lookup at a cut. The
+/// view is part of the key, so two views never share one leader's answer.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum FlightKey {
-    Query { name: LowerName, qtype: RecordType },
-    Referral { cut: LowerName },
+    Query {
+        view: u32,
+        name: LowerName,
+        qtype: RecordType,
+    },
+    Referral {
+        view: u32,
+        cut: LowerName,
+    },
 }
 
 struct State {
@@ -82,6 +94,7 @@ impl LazyZoneHandler {
         metadata: ZoneMetadata,
         config: LazyZoneConfig,
         health: Arc<SourceHealth>,
+        views: Arc<ViewCatalog>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -91,6 +104,7 @@ impl LazyZoneHandler {
                 stats: Stats::default(),
                 origin,
                 source,
+                views,
                 config,
                 health,
                 state: RwLock::new(State {
@@ -244,9 +258,28 @@ impl LazyZoneHandler {
         }
     }
 
-    fn nearest_cut(&self, name: &LowerName) -> Option<LowerName> {
+    /// The closest cut at or above `name`: the selected view's own cut, or
+    /// `default`'s (which applies to every view).
+    fn nearest_cut(&self, name: &LowerName, view: u32) -> Option<LowerName> {
+        let view_name = self.inner.views.name(view);
         let state = self.inner.state.read().expect("state lock poisoned");
-        crate::query::nearest_cut(&state.metadata.cuts, &self.inner.origin, name)
+        let view_cuts = state.metadata.cuts.get(view_name);
+        let default_cuts = state.metadata.cuts.get("default");
+        match (view_cuts, default_cuts) {
+            (Some(view), Some(default)) => {
+                crate::query::nearest_cut(Some(view), default, &self.inner.origin, name)
+            }
+            // No `default` cut in this zone: only a view wrote one, so the
+            // selected view's own set is the only one to consult (passed twice,
+            // as a view cut applies to that view and never to another).
+            (Some(view), None) => {
+                crate::query::nearest_cut(Some(view), view, &self.inner.origin, name)
+            }
+            (None, Some(default)) => {
+                crate::query::nearest_cut(None, default, &self.inner.origin, name)
+            }
+            (None, None) => None,
+        }
     }
 
     /// Snapshot the metadata and the epoch in one state read, so an entry
@@ -281,6 +314,7 @@ impl LazyZoneHandler {
 fn cached_form(
     name: &LowerName,
     record_type: RecordType,
+    view: u32,
     response: &AuthorityResponse,
 ) -> Option<(CacheKey, CachedValue, Option<u32>)> {
     match response {
@@ -289,6 +323,7 @@ fn cached_form(
             additionals,
         } => Some((
             CacheKey::Positive {
+                view,
                 name: name.clone(),
                 qtype: record_type,
             },
@@ -307,9 +342,13 @@ fn cached_form(
             negative_ttl,
         } => {
             let key = if *response_code == ResponseCode::NXDomain {
-                CacheKey::NxDomain { name: name.clone() }
+                CacheKey::NxDomain {
+                    view,
+                    name: name.clone(),
+                }
             } else {
                 CacheKey::NoData {
+                    view,
                     name: name.clone(),
                     qtype: record_type,
                 }
@@ -328,7 +367,10 @@ fn cached_form(
             authorities,
             additionals,
         } => Some((
-            CacheKey::Referral { cut: name.clone() },
+            CacheKey::Referral {
+                view,
+                cut: name.clone(),
+            },
             CachedValue::Referral {
                 authorities: Arc::clone(authorities),
                 additionals: Arc::clone(additionals),
@@ -365,12 +407,13 @@ impl AuthorityHandler for LazyZoneHandler {
         record_type: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
         _options: LookupOptions,
+        view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         if !self.inner.origin.zone_of(name) {
             return LookupControlFlow::Skip;
         }
         let deadline = Instant::now() + self.inner.config.query_timeout;
-        let outcome = self.resolve(name, record_type, deadline).await;
+        let outcome = self.resolve(name, record_type, view, deadline).await;
         // Read the mode after the resolve: a serial bump that flips
         // `zones.authoritative` while the source was reading must classify this
         // answer under the new mode, not the one the lookup started with.

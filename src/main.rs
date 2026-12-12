@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use doggy_dns_core::config::{DoggyDnsConfig, load_config};
+use doggy_dns_core::config::{DoggyDnsConfig, ViewCatalog, load_config};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::middleware::logging::LoggingMiddleware;
 use doggy_dns_observability::Observability;
@@ -150,10 +150,15 @@ async fn async_main(
         middlewares.push(metrics);
     }
 
+    // Compile the client-region policy once. The catalog is immutable for the
+    // process lifetime: it is built from config before any listener exists, so
+    // every request selects from the same rules.
+    let views = Arc::new(ViewCatalog::compile(&config.views)?);
+
     // Initialize the XDP fast path (Linux + `xdp` feature; a stub elsewhere).
     // The handle owns the manager, which must stay alive for the server
     // lifetime — dropping it detaches the XDP program from the interface.
-    let mut xdp = xdp::init(&config, &mut middlewares);
+    let mut xdp = xdp::init(&config, &mut middlewares, &views);
 
     let xdp_task = xdp::start_stats(
         &mut xdp,
@@ -169,7 +174,7 @@ async fn async_main(
         sql,
         chain,
         caches,
-    } = plugins::build_authority_chain(&config).await?;
+    } = plugins::build_authority_chain(&config, &views).await?;
     let has_sql = !sql.is_empty();
 
     // One snapshot per interval, shared by `/readyz` and the OTLP recorder.
@@ -218,7 +223,8 @@ async fn async_main(
             acl.clone(),
             AnswerRotation::new(config.server.rotate_answers),
         )
-        .with_rrl(rrl.clone()),
+        .with_rrl(rrl.clone())
+        .with_views(Arc::clone(&views)),
     );
 
     // The kernel answers a cache hit without asking userspace again, so the

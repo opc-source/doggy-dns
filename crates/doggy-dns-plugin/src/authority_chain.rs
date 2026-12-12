@@ -54,12 +54,14 @@ impl AuthorityChain {
     ///
     /// Returns the first `Break` with the handler name. If no handler breaks,
     /// returns the first `Continue` as a fallback; if every handler skips,
-    /// returns `Skip`.
+    /// returns `Skip`. `view` is the client view the caller selected once for
+    /// this request and is handed to every entry unchanged.
     pub async fn resolve(
         &self,
         name: &LowerName,
         record_type: RecordType,
         request_info: Option<&RequestInfo<'_>>,
+        view: u32,
     ) -> ResolveResult {
         // DO is not forwarded in this phase: no authority serves signed data, and
         // the spec scopes DNSSEC out.
@@ -72,7 +74,7 @@ impl AuthorityChain {
         for entry in &self.handlers {
             let result = entry
                 .handler
-                .lookup(name, record_type, request_info, lookup_options)
+                .lookup(name, record_type, request_info, lookup_options, view)
                 .await;
 
             match result {

@@ -10,15 +10,24 @@ use hickory_server::zone_handler::{
 };
 use std::sync::Arc;
 
+/// The id of the implicit `default` view, selected when no client rule matches.
+///
+/// `doggy-dns-basic` defines its own copy because the two crates have no
+/// dependency edge; the two must stay in sync.
+pub const DEFAULT_VIEW_ID: u32 = 0;
+
 /// One entry of the authority chain: a whole plugin, possibly owning several zones.
 #[async_trait]
 pub trait AuthorityHandler: Send + Sync {
+    /// `view` is the client view selected once per request; a plugin that does
+    /// not serve per-view data ignores it.
     async fn lookup(
         &self,
         name: &LowerName,
         record_type: RecordType,
         request_info: Option<&RequestInfo<'_>>,
         options: LookupOptions,
+        view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError>;
 
     /// Only the error path needs this: successful responses carry their own
@@ -327,7 +336,10 @@ impl AuthorityHandler for ZoneAuthority {
         record_type: RecordType,
         request_info: Option<&RequestInfo<'_>>,
         options: LookupOptions,
+        _view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        // `self.handler` is hickory's `ZoneHandler`, whose `lookup` has no view
+        // argument: nothing behind this adapter is view-aware yet.
         let result = self
             .handler
             .lookup(name, record_type, request_info, options)

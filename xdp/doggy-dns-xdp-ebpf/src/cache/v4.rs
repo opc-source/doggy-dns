@@ -1,6 +1,6 @@
 //! IPv4 cache stage: parse, look up, replay, and rewrite the reply headers.
 
-use super::lookup::{Decision, lookup};
+use super::lookup::{Decision, lookup, view_id_v4};
 use crate::dns::{DNS_HDR_LEN, patch_replayed_opt, write_cached_reply};
 use crate::protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
@@ -79,9 +79,26 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     // packet-pointer arithmetic.
     let src_ptr = (data + ip_offset + IPV4_SADDR_OFF) as *const u8;
 
+    // An empty view catalog keys the default view without touching the LPM
+    // tries, so a deployment without `[[views]]` pays nothing here.
+    let view_id = if config.views_enabled == 0 {
+        0
+    } else {
+        view_id_v4(src_ptr)
+    };
+
     // 4-8a. DNS gates, cache lookup and RRL. `Err` means the frame was already
     // rewritten and must be dropped rather than passed on.
-    let replay = match lookup(ctx, config, 4, src_ptr, end, dns_offset, old_dns_len)? {
+    let replay = match lookup(
+        ctx,
+        config,
+        4,
+        src_ptr,
+        end,
+        dns_offset,
+        old_dns_len,
+        view_id,
+    )? {
         Decision::Pass(outcome) => return Ok((xdp_action::XDP_PASS, outcome)),
         Decision::RrlDropped => {
             return Ok((xdp_action::XDP_DROP, Some(Outcome::RrlDropped)));

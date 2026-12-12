@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use async_trait::async_trait;
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_testutil::{
@@ -122,7 +122,9 @@ fn mock_has_metrics_label() {
 async fn empty_chain_returns_skip() {
     let chain = AuthorityChain::new(vec![]);
     let name = LowerName::from(Name::from_str("example.com.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
     assert!(matches!(result.outcome, LookupControlFlow::Skip));
     assert!(result.handler_name.is_none());
 }
@@ -147,7 +149,9 @@ async fn single_handler_hit_returns_break() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority())]);
 
     let name = LowerName::from(Name::from_str("my-svc.DEFAULT_GROUP.public.nacos.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
     assert!(matches!(
         result.outcome,
         LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
@@ -166,7 +170,9 @@ async fn single_handler_miss_is_authoritative_nxdomain() {
 
     let name =
         LowerName::from(Name::from_str("unknown.DEFAULT_GROUP.public.nacos.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
     assert!(matches!(
         result.outcome,
         LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
@@ -212,7 +218,9 @@ async fn first_skips_second_resolves() {
 
     // Query matches zone-b, not zone-a → first skips, second resolves
     let name = LowerName::from(Name::from_str("web.DEFAULT_GROUP.public.zone-b.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
     assert!(matches!(
         result.outcome,
         LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
@@ -236,7 +244,9 @@ async fn all_handlers_skip_returns_skip() {
     ]);
 
     let name = LowerName::from(Name::from_str("svc.group.ns.zone-c.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
     assert!(matches!(result.outcome, LookupControlFlow::Skip));
     assert!(result.handler_name.is_none());
 }
@@ -261,7 +271,9 @@ async fn break_result_stops_chain_and_returns_handler_name() {
     ]);
 
     let name = LowerName::from(Name::from_str("anything.example.com.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     // An empty answer set is the authoritative adapter's NODATA.
     assert!(matches!(
@@ -279,7 +291,9 @@ async fn break_error_propagated_with_handler_name() {
     let chain = AuthorityChain::new(vec![("error-handler".to_string(), error_handler())]);
 
     let name = LowerName::from(Name::from_str("anything.example.com.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(result.outcome, LookupControlFlow::Break(Err(_))));
     assert!(
@@ -304,7 +318,9 @@ async fn authoritative_negative_carries_apex_soa() {
 
     let name =
         LowerName::from(Name::from_str("missing.default_group.public.nacos.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) = result.outcome
     else {
@@ -322,7 +338,9 @@ async fn external_servfail_falls_through_to_a_later_answer() {
     ]);
     let name = LowerName::from(Name::from_str("example.com.").unwrap());
 
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(
         result.outcome,
@@ -339,7 +357,9 @@ async fn external_servfail_is_returned_when_nothing_else_answers() {
     ]);
     let name = LowerName::from(Name::from_str("example.com.").unwrap());
 
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(
         result.outcome,
@@ -361,7 +381,9 @@ async fn first_continue_is_kept_when_later_handlers_continue_too() {
     ]);
     let name = LowerName::from(Name::from_str("example.com.").unwrap());
 
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(
         result.outcome,
@@ -378,7 +400,9 @@ async fn continue_ok_is_returned_as_a_fallback() {
     ]);
     let name = LowerName::from(Name::from_str("example.com.").unwrap());
 
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     match result.outcome {
         LookupControlFlow::Continue(Ok(AuthorityResponse::External(lookup))) => {
@@ -397,7 +421,9 @@ async fn external_nxdomain_does_not_fall_through() {
     ]);
     let name = LowerName::from(Name::from_str("missing.example.com.").unwrap());
 
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(
         result.outcome,
@@ -418,7 +444,9 @@ async fn external_negative_is_not_authoritative_and_has_no_soa() {
     )]);
 
     let name = LowerName::from(Name::from_str("missing.example.com.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(!result.authoritative);
     assert!(matches!(
@@ -449,6 +477,7 @@ async fn adapter_negative_costs_one_lookup() {
                 &LowerName::from(Name::from_str(name).unwrap()),
                 RecordType::A,
                 None,
+                DEFAULT_VIEW_ID,
             )
             .await;
         assert!(
@@ -474,7 +503,9 @@ async fn non_authoritative_negative_surfaces_its_soa() {
         external_authority(external_negative_soa(ResponseCode::NXDomain)),
     )]);
     let name = LowerName::from(Name::from_str("missing.test.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     let LookupControlFlow::Break(Err(LookupError::NetError(NetError::Dns(
         DnsError::NoRecordsFound(no_records),
@@ -497,7 +528,9 @@ async fn non_authoritative_negative_surfaces_its_soa() {
 async fn bare_nxdomain_error_still_carries_no_soa() {
     let chain = AuthorityChain::new(vec![("forward".to_string(), external_nxdomain())]);
     let name = LowerName::from(Name::from_str("missing.test.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(
         result.outcome,
@@ -518,6 +551,7 @@ impl AuthorityHandler for MixedModeHandler {
         _record_type: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
         _options: LookupOptions,
+        _view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     }
@@ -542,6 +576,7 @@ async fn an_error_reports_the_mode_of_the_zone_that_failed() {
                 &LowerName::from(Name::from_str(name).unwrap()),
                 RecordType::A,
                 None,
+                DEFAULT_VIEW_ID,
             )
             .await;
         assert!(matches!(result.outcome, LookupControlFlow::Break(Err(_))));

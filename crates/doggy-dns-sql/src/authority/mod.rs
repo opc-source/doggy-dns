@@ -23,6 +23,7 @@ use crate::source::{
     GenericSource, LoadedZone, SqlSourceConfig, ZoneSnapshot, is_permanent_zone_error,
 };
 use crate::{SourceHealth, ZoneMetadata, ZoneStats};
+use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -67,6 +68,9 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// lazily at startup; a zone whose mode startup could not read counts as
     /// lazy, and a later flip to lazy reuses this per-zone share.
     zone_config: LazyZoneConfig,
+    /// The process-wide view policy, shared with every lazy handler so a
+    /// lookup's view id names the rows its answer merges.
+    views: Arc<ViewCatalog>,
     /// Live availability flag shared with every zone handler. `mark_source_down`
     /// and `mark_source_up` are its only writers; `SqlSnapshot::source_down` is
     /// a point-in-time read of this flag, not a second mutable field.
@@ -132,6 +136,7 @@ where
         source: Arc<GenericSource<DB>>,
         origins: Vec<LowerName>,
         config: LazyZoneConfig,
+        views: Arc<ViewCatalog>,
         source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
@@ -178,6 +183,7 @@ where
             configured_names,
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
             zone_config: config.split(lazy_zones),
+            views,
             source_health,
             default_authoritative,
             refresh_failures: AtomicU64::new(0),
@@ -217,6 +223,7 @@ where
             metadata,
             self.zone_config.clone(),
             Arc::clone(&self.source_health),
+            Arc::clone(&self.views),
         );
         self.zones
             .write()
@@ -317,6 +324,7 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
         record_type: RecordType,
         request_info: Option<&RequestInfo<'_>>,
         options: LookupOptions,
+        view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         let Some(origin) = self.owner(name) else {
             return LookupControlFlow::Skip;
@@ -324,7 +332,7 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
         match self.handler(&origin) {
             Some(handler) => {
                 handler
-                    .lookup(name, record_type, request_info, options)
+                    .lookup(name, record_type, request_info, options, view)
                     .await
             }
             // Configured but not loaded: the database has not answered yet, so

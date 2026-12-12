@@ -5,6 +5,7 @@ use crate::SourceHealth;
 use crate::backend::Backend;
 use crate::lazy::LazyZoneConfig;
 use crate::source::{SourceInner, SqlZoneSource};
+use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -49,7 +50,7 @@ macro_rules! on_inner {
 /// serve. A source of another backend is reported as an error rather than
 /// panicking; the two enums are built together, so it cannot happen.
 macro_rules! build_inner {
-    ($source:expr, $backend:ident, $driver:ty, $origins:expr, $config:expr, $health:expr, $default:expr) => {{
+    ($source:expr, $backend:ident, $driver:ty, $origins:expr, $config:expr, $views:expr, $health:expr, $default:expr) => {{
         let backend_source = match &$source.inner {
             SourceInner::$backend(generic) => Arc::clone(generic),
             _ => anyhow::bail!(concat!(
@@ -59,7 +60,8 @@ macro_rules! build_inner {
             )),
         };
         let inner =
-            Inner::<$driver>::build(backend_source, $origins, $config, $health, $default).await?;
+            Inner::<$driver>::build(backend_source, $origins, $config, $views, $health, $default)
+                .await?;
         Ok(Self {
             inner: AuthorityInner::$backend(Arc::new(inner)),
         })
@@ -74,6 +76,7 @@ impl SqlAuthority {
         source: Arc<SqlZoneSource>,
         origins: Vec<LowerName>,
         config: LazyZoneConfig,
+        views: Arc<ViewCatalog>,
         source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
@@ -84,6 +87,7 @@ impl SqlAuthority {
                 sqlx::Sqlite,
                 origins,
                 config,
+                Arc::clone(&views),
                 source_health,
                 default_authoritative
             ),
@@ -93,6 +97,7 @@ impl SqlAuthority {
                 sqlx::Postgres,
                 origins,
                 config,
+                Arc::clone(&views),
                 source_health,
                 default_authoritative
             ),
@@ -102,6 +107,7 @@ impl SqlAuthority {
                 sqlx::MySql,
                 origins,
                 config,
+                Arc::clone(&views),
                 source_health,
                 default_authoritative
             ),
@@ -160,9 +166,10 @@ impl AuthorityHandler for SqlAuthority {
         record_type: RecordType,
         request_info: Option<&RequestInfo<'_>>,
         options: LookupOptions,
+        view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         on_inner!(self, inner => inner
-            .lookup(name, record_type, request_info, options)
+            .lookup(name, record_type, request_info, options, view)
             .await)
     }
 

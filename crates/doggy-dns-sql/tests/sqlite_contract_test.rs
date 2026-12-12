@@ -9,7 +9,8 @@
 //!
 //! These read the database directly rather than through `SqlZoneSource`.
 
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
@@ -27,7 +28,13 @@ use common::*;
 #[tokio::test]
 async fn the_service_connection_is_read_only() {
     let db = TempDb::new().await;
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     // The source's own answer first: `PRAGMA query_only` is the guard every
     // pooled and dedicated connection carries, and this is where a dropped
     // pragma or setup shows up.
@@ -112,11 +119,18 @@ async fn a_snapshot_zone_reads_rrsets_at_startup() {
     .expect("insert record");
     conn.close().await.expect("close writer");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = SqlAuthority::build(
         Arc::new(source),
         vec![lower("example.com.")],
         LazyZoneConfig::default(),
+        Arc::new(ViewCatalog::empty()),
         Arc::new(SourceHealth::default()),
         true,
     )
@@ -197,11 +211,18 @@ async fn startup_never_reads_rrsets() {
     .expect("insert record");
     conn.close().await.expect("close writer");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let authority = SqlAuthority::build(
         Arc::new(source),
         vec![lower("example.com.")],
         LazyZoneConfig::default(),
+        Arc::new(ViewCatalog::empty()),
         Arc::new(SourceHealth::default()),
         true,
     )
@@ -216,6 +237,7 @@ async fn startup_never_reads_rrsets() {
             RecordType::A,
             None,
             LookupOptions::default(),
+            DEFAULT_VIEW_ID,
         )
         .await
     {
@@ -234,6 +256,7 @@ async fn startup_never_reads_rrsets() {
             RecordType::A,
             None,
             LookupOptions::default(),
+            DEFAULT_VIEW_ID,
         )
         .await;
     assert!(
@@ -258,7 +281,13 @@ async fn data_version_moves_under_wal() {
         .expect("enable WAL");
     assert_eq!(mode.to_ascii_lowercase(), "wal");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let mut reader =
         SqliteConnection::connect_with(source.sqlite_options().expect("sqlite source"))
             .await
@@ -349,11 +378,18 @@ async fn startup_refuses_invalid_metadata() {
         .expect("corrupt the mname");
     conn.close().await.expect("close writer");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = SqlAuthority::build(
         Arc::new(source),
         vec![lower("example.com.")],
         LazyZoneConfig::default(),
+        Arc::new(ViewCatalog::empty()),
         Arc::new(SourceHealth::default()),
         true,
     )

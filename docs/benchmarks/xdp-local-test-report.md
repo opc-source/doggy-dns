@@ -134,7 +134,7 @@ The upstream appends one line per answered query, so "count" below means
 | 7 | Expiry | at ~14 s the entry missed and count went 4→5 | pass |
 | 8 | TCP bypass | `dig +tcp` answered, count 5→6 | pass |
 | 9 | Pinned reuse across restart | stop: pin file kept, `0` `xdpgeneric` entries on `lo`; restart: `a.warn…` answered from the pinned map with count unchanged 6→6 | pass |
-| 10 | Map contents | `bpftool map dump pinned …/dns_cache_v1` → 5 entries, first value starts `81 83 …` (the cached NXDOMAIN) | pass |
+| 10 | Map contents | `bpftool map dump pinned …/dns_cache_v1` (today the suffix is `_v3`) → 5 entries, first value starts `81 83 …` (the cached NXDOMAIN) | pass |
 
 Things that only come out of a warn-level run:
 

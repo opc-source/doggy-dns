@@ -11,10 +11,24 @@ use tokio::time::Instant;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CacheKey {
-    Positive { name: LowerName, qtype: RecordType },
-    NxDomain { name: LowerName },
-    NoData { name: LowerName, qtype: RecordType },
-    Referral { cut: LowerName },
+    Positive {
+        view: u32,
+        name: LowerName,
+        qtype: RecordType,
+    },
+    NxDomain {
+        view: u32,
+        name: LowerName,
+    },
+    NoData {
+        view: u32,
+        name: LowerName,
+        qtype: RecordType,
+    },
+    Referral {
+        view: u32,
+        cut: LowerName,
+    },
 }
 
 #[derive(Clone)]
@@ -200,15 +214,20 @@ impl BoundedCache {
 
 /// Whether a purge of `name` for `types` covers `key`. A name under a cut
 /// shares the cut's referral entry, so clearing the name must drop it too;
-/// an empty `types` means every type at that name.
+/// an empty `types` means every type at that name. The view is deliberately
+/// ignored: a purge has no view dimension, so it clears the name in every
+/// view at once (spec §8.4).
 fn key_matches(key: &CacheKey, name: &LowerName, types: &[RecordType]) -> bool {
     match key {
         // A name under a cut shares the cut's referral entry.
-        CacheKey::Referral { cut } => cut.zone_of(name),
-        CacheKey::NxDomain { name: qname } => qname == name,
-        CacheKey::Positive { name: qname, qtype } | CacheKey::NoData { name: qname, qtype } => {
-            qname == name && (types.is_empty() || types.contains(qtype))
+        CacheKey::Referral { cut, .. } => cut.zone_of(name),
+        CacheKey::NxDomain { name: qname, .. } => qname == name,
+        CacheKey::Positive {
+            name: qname, qtype, ..
         }
+        | CacheKey::NoData {
+            name: qname, qtype, ..
+        } => qname == name && (types.is_empty() || types.contains(qtype)),
     }
 }
 

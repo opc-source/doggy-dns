@@ -3,7 +3,8 @@
 //! Snapshot loading and its answer parity with the lazy source. Both modes run
 //! the same answer algorithm; these pin the data they hand it.
 
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::snapshot::SnapshotZoneHandler;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone, is_signed_zone};
@@ -20,7 +21,13 @@ mod common;
 use common::*;
 
 fn source(url: &str) -> SqlZoneSource {
-    SqlZoneSource::connect(url, 4, SqlSourceConfig::default()).expect("connect")
+    SqlZoneSource::connect(
+        url,
+        4,
+        SqlSourceConfig::default(),
+        std::sync::Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect")
 }
 
 async fn rich_zone(db: &TempDb, serial: i64) -> i64 {
@@ -152,12 +159,17 @@ async fn snapshot_and_lazy_answer_identically() {
     ];
     for (qname, record_type) in queries {
         let lazy = source
-            .lookup(&origin, &lower(qname), record_type)
+            .lookup(&origin, DEFAULT_VIEW_ID, &lower(qname), record_type)
             .await
             .expect("lazy lookup")
             .response;
         let fast = snapshot
-            .answer(&SqlSourceConfig::default(), &lower(qname), record_type)
+            .answer(
+                &SqlSourceConfig::default(),
+                DEFAULT_VIEW_ID,
+                &lower(qname),
+                record_type,
+            )
             .await
             .expect("snapshot answer");
         assert_eq!(
@@ -203,12 +215,17 @@ async fn an_empty_rrset_is_absent_in_both_modes() {
     // rrset; `A` is the query that must stay NODATA.
     for (qname, qtype) in [("empty.example.com.", RecordType::A)] {
         let lazy = source
-            .lookup(&origin, &lower(qname), qtype)
+            .lookup(&origin, DEFAULT_VIEW_ID, &lower(qname), qtype)
             .await
             .expect("lazy lookup")
             .response;
         let fast = snapshot
-            .answer(&SqlSourceConfig::default(), &lower(qname), qtype)
+            .answer(
+                &SqlSourceConfig::default(),
+                DEFAULT_VIEW_ID,
+                &lower(qname),
+                qtype,
+            )
             .await
             .expect("snapshot answer");
         assert_eq!(format!("{lazy:?}"), format!("{fast:?}"), "{qname} {qtype}");
@@ -228,7 +245,12 @@ async fn an_empty_rrset_is_absent_in_both_modes() {
     // referral with an empty authority section.
     assert!(
         source
-            .lookup(&origin, &lower("cut.example.com."), RecordType::NS)
+            .lookup(
+                &origin,
+                DEFAULT_VIEW_ID,
+                &lower("cut.example.com."),
+                RecordType::NS,
+            )
             .await
             .is_err()
     );
@@ -236,6 +258,7 @@ async fn an_empty_rrset_is_absent_in_both_modes() {
         snapshot
             .answer(
                 &SqlSourceConfig::default(),
+                DEFAULT_VIEW_ID,
                 &lower("cut.example.com."),
                 RecordType::NS,
             )
@@ -268,7 +291,7 @@ async fn a_snapshot_refers_names_at_or_below_a_cut() {
         ("host.sub.example.com.", RecordType::A),
     ] {
         match snapshot
-            .answer(&config, &lower(qname), record_type)
+            .answer(&config, DEFAULT_VIEW_ID, &lower(qname), record_type)
             .await
             .expect("snapshot answer")
         {
@@ -293,7 +316,12 @@ async fn a_snapshot_refers_names_at_or_below_a_cut() {
 
     // The parent owns the DS at the cut; with DNSSEC refused it is NODATA.
     match snapshot
-        .answer(&config, &lower("sub.example.com."), RecordType::DS)
+        .answer(
+            &config,
+            DEFAULT_VIEW_ID,
+            &lower("sub.example.com."),
+            RecordType::DS,
+        )
         .await
         .expect("snapshot answer")
     {
@@ -323,6 +351,7 @@ async fn a_snapshot_handler_breaks_on_a_referral() {
             RecordType::A,
             None,
             LookupOptions::default(),
+            DEFAULT_VIEW_ID,
         )
         .await
     {
@@ -385,12 +414,17 @@ async fn snapshot_synthesizes_wildcards_like_lazy() {
         ("foo.alias.example.com.", RecordType::CNAME),
     ] {
         let lazy = source
-            .lookup(&origin, &lower(qname), record_type)
+            .lookup(&origin, DEFAULT_VIEW_ID, &lower(qname), record_type)
             .await
             .expect("lazy lookup")
             .response;
         let fast = snapshot
-            .answer(&SqlSourceConfig::default(), &lower(qname), record_type)
+            .answer(
+                &SqlSourceConfig::default(),
+                DEFAULT_VIEW_ID,
+                &lower(qname),
+                record_type,
+            )
             .await
             .expect("snapshot answer");
         assert_eq!(
@@ -511,6 +545,7 @@ async fn a_snapshot_ignores_cache_purges() {
             RecordType::A,
             None,
             LookupOptions::default(),
+            DEFAULT_VIEW_ID,
         )
         .await
     {
@@ -540,6 +575,7 @@ async fn a_snapshot_ignores_cache_purges() {
             RecordType::A,
             None,
             LookupOptions::default(),
+            DEFAULT_VIEW_ID,
         )
         .await
     {
@@ -566,7 +602,12 @@ async fn a_snapshot_clamps_a_negative_ttl() {
         ..SqlSourceConfig::default()
     };
     match snapshot
-        .answer(&config, &lower("missing.example.com."), RecordType::A)
+        .answer(
+            &config,
+            DEFAULT_VIEW_ID,
+            &lower("missing.example.com."),
+            RecordType::A,
+        )
         .await
         .expect("snapshot answer")
     {
@@ -632,6 +673,7 @@ async fn a_snapshot_handler_skips_a_name_outside_the_zone() {
                 RecordType::A,
                 None,
                 LookupOptions::default(),
+                DEFAULT_VIEW_ID,
             )
             .await,
         LookupControlFlow::Skip

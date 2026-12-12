@@ -108,6 +108,15 @@ pub struct RequestOutcome {
     /// entries written before it was switched on. `None` for shapes the
     /// limiter never charges.
     pub xdp_rrl_category: Option<RrlCategory>,
+    /// The view the client selected, part of the XDP cache key (`0` for
+    /// `default`). Two clients in different views must never share an entry, so
+    /// the cache writer stamps this on the key. `0` for a response produced
+    /// before a view is selected (ACL refusal, `BADVERS`, `NOTIMP`, `FORMERR`,
+    /// a middleware short-circuit, a parse error), and for a send failure after
+    /// selection (`handler/response.rs`). An empty-chain `REFUSED`, an RRL-suppressed or
+    /// RRL-truncated response do carry the selected view, though none is ever
+    /// cached: they have no response payload.
+    pub xdp_view_id: u32,
 }
 
 impl RequestOutcome {
@@ -122,6 +131,7 @@ impl RequestOutcome {
             negative: false,
             rrl: None,
             xdp_rrl_category: None,
+            xdp_view_id: 0,
         }
     }
 
@@ -136,6 +146,7 @@ impl RequestOutcome {
             negative: false,
             rrl: None,
             xdp_rrl_category: None,
+            xdp_view_id: 0,
         }
     }
 
@@ -155,6 +166,7 @@ impl RequestOutcome {
             negative: false,
             rrl: None,
             xdp_rrl_category: None,
+            xdp_view_id: 0,
         }
     }
 }

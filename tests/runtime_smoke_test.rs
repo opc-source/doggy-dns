@@ -553,6 +553,62 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
         }]),
         "{refreshed}"
     );
+    // A refresh reports the view it resolved through; naming none means the
+    // reserved default view.
+    assert_eq!(refreshed["view"], "default", "{refreshed}");
+
+    // `view = "default"` names that same reserved view, so it is accepted even
+    // though the catalog holds no entry for it.
+    let default_view = call_tool(
+        port,
+        session,
+        "flush_cache",
+        serde_json::json!({
+            "names": ["a.example.com"],
+            "record_types": ["A"],
+            "strategy": "refresh",
+            "view": "default",
+        }),
+    )
+    .await;
+    assert_eq!(default_view["view"], "default", "{default_view}");
+
+    // The adapter checks the name against the declared views.
+    let unknown_view = tools_call(
+        port,
+        session,
+        "flush_cache",
+        serde_json::json!({
+            "names": ["a.example.com"],
+            "record_types": ["A"],
+            "strategy": "refresh",
+            "view": "nope",
+        }),
+    )
+    .await;
+    assert_eq!(
+        unknown_view["error"]["code"],
+        serde_json::json!(-32602),
+        "an undeclared view must be rejected as invalid params: {unknown_view}"
+    );
+
+    // `view` belongs to a refresh; a clear has no view to resolve.
+    let view_with_clear = tools_call(
+        port,
+        session,
+        "flush_cache",
+        serde_json::json!({
+            "names": ["a.example.com"],
+            "record_types": ["A"],
+            "view": "default",
+        }),
+    )
+    .await;
+    assert_eq!(
+        view_with_clear["error"]["code"],
+        serde_json::json!(-32602),
+        "`view` without `strategy = refresh` must be rejected: {view_with_clear}"
+    );
 
     let failed = call_tool(
         port,

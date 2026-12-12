@@ -86,7 +86,7 @@ async fn resolve_in_process_reports_the_answers() {
     let handler = handler_with(upstream).await;
     let name = Name::from_str("refresh.test.").expect("name");
 
-    let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, None).await;
     assert_eq!(resolution.rcode, ResponseCode::NoError);
     assert_eq!(resolution.status(), "NOERROR");
     assert_eq!(resolution.answers.len(), 1);
@@ -99,7 +99,7 @@ async fn resolve_in_process_reports_the_answers() {
 
     // The resolver cache serves the second call; refresh itself is the caller's
     // purge, which this unit does not perform.
-    let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, None).await;
     assert_eq!(resolution.rcode, ResponseCode::NoError);
     assert_eq!(resolution.answers.len(), 1);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -110,7 +110,7 @@ async fn resolve_in_process_reports_nodata() {
     let (upstream, _hits) = spawn_mock(ResponseCode::NoError, false).await;
     let handler = handler_with(upstream).await;
     let name = Name::from_str("empty.test.").expect("name");
-    let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, None).await;
     assert_eq!(resolution.rcode, ResponseCode::NoError);
     assert!(resolution.answers.is_empty());
     assert_eq!(resolution.status(), "NODATA");
@@ -121,7 +121,7 @@ async fn resolve_in_process_reports_servfail() {
     let (upstream, _hits) = spawn_mock(ResponseCode::ServFail, false).await;
     let handler = handler_with(upstream).await;
     let name = Name::from_str("broken.test.").expect("name");
-    let resolution = resolve_in_process(&handler, &name, RecordType::A).await;
+    let resolution = resolve_in_process(&handler, &name, RecordType::A, None).await;
     assert_eq!(resolution.rcode, ResponseCode::ServFail);
     assert!(resolution.answers.is_empty());
     assert_eq!(resolution.status(), "SERVFAIL");

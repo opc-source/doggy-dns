@@ -228,5 +228,6 @@ fn limited_outcome(
         RequestOutcome::success(ctx.authority_owned(), 0, None, None)
     };
     outcome.rrl = Some(limited);
+    outcome.xdp_view_id = ctx.view;
     outcome
 }

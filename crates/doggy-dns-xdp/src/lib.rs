@@ -13,6 +13,8 @@ pub mod program;
 pub mod rrl;
 pub mod stats;
 pub mod types;
+#[cfg(target_os = "linux")]
+pub mod views;
 
 #[cfg(target_os = "linux")]
 pub use acl::XdpAcl;
@@ -22,6 +24,8 @@ pub use middleware::XdpCacheMiddleware;
 pub use program::XdpManager;
 #[cfg(target_os = "linux")]
 pub use rrl::XdpRrl;
+#[cfg(target_os = "linux")]
+pub use views::XdpViews;
 
 // Component benchmarks in this crate are re-measured against main
 // on every PR by the xdp-component-bench job in .github/workflows/xdp-ci.yml.

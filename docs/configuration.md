@@ -120,6 +120,11 @@ min_ttl = 30
 max_ttl = 600             # also caps the negative cache entry TTL and the emitted SOA's TTL
 #authoritative = true     # default; false hands NXDOMAIN/NODATA to a later plugin
 
+# Optional: client-region views over the SQL zones. See "Views" below.
+#[[views]]
+#name = "beijing"
+#match_clients = ["10.1.0.0/16", "10.2.0.0/16"]
+
 # Optional: hot-reload config from Nacos config service
 [remote_config]
 enabled = false
@@ -182,7 +187,7 @@ refresh_mode = "stale"      # "stale" replays an expired entry while one query
 refresh_lease_secs = 2      # one refresh leader per entry per lease, seconds
 attach_mode = "auto"        # "auto" attaches at startup, "manual" loads only
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
-                            # the bpffs file is <pin_path>_v1; a restart reuses
+                            # the bpffs file is <pin_path>_v3; a restart reuses
                             # that map, so the path must not contain a dot
 ```
 
@@ -428,6 +433,26 @@ are answered `REFUSED` for every plugin (see "Validation" and
 Schemas, read-only access, the writer contract and availability:
 [sql-zones.md](sql-zones.md).
 
+## Views
+
+BIND-style views: the same SQL zones answer different records depending on the
+client's source address. `default` is the implicit baseline; a view stores only
+override rows. A non-empty list requires an enabled `sql` plugin.
+
+```toml
+[[views]]
+name = "beijing"
+match_clients = ["10.1.0.0/16", "10.2.0.0/16"]
+
+[[views]]
+name = "shanghai"
+match_clients = ["10.3.0.0/16"]
+```
+
+`name` is `[a-z0-9_-]{1,63}`, unique, with `default` reserved; `match_clients`
+takes one or more addresses/CIDRs in `[acl]` syntax. Selection, merging, the
+XDP cache and `flush_cache`: [views.md](views.md).
+
 ## Non-authoritative overlay zones
 
 Zone-owning plugins (`nacos`, `sql`) are authoritative by default. An **overlay**
@@ -558,7 +583,14 @@ control plane is enabled; every `[acl]`
 `allow`/`deny` entry parses as an address or CIDR, compiled even when
 `enabled = false`; every `[rrl]` prefix length is in range, `window_secs` and
 `max_table_size` are above zero, and each `exempt_clients` entry parses as an
-address or CIDR, also compiled even when `enabled = false`.
+address or CIDR, also compiled even when `enabled = false`; every `[[views]]`
+entry compiles — name shape and uniqueness, at least one address or CIDR, no
+block claimed twice, no reserved or colliding id — and a non-empty `views` needs an enabled
+`sql` plugin.
+
+Parse-time strictness: unknown top-level keys and unknown keys inside `[acl]`,
+`[rrl]` and `[[views]]` entries are rejected, so a misspelled section (for
+example `[[view]]`) fails to load instead of being silently ignored.
 
 ## Control plane
 
@@ -578,7 +610,9 @@ same call. `flush_cache` purges
 the DNS response caches: pass `names` (optionally `record_types`, default
 `A/AAAA`, case-sensitive) or `all = true`. `strategy = "clear"` (default)
 removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
-`names`) re-resolves each (name, type) in process to overwrite the entries.
+`names`) re-resolves each (name, type) in process to overwrite the entries, and
+its optional `view` selects the view to resolve through (see
+[views.md#control-plane](views.md#control-plane); omitted is `default`).
 Both reach a `sql` plugin's lazy per-zone caches as well as the
 `native`/`forward` resolver caches; a snapshot zone holds immutable data, so
 `flush_cache` is a no-op there — bump its serial to replace it. Nacos' naming

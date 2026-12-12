@@ -36,6 +36,10 @@ pub struct RefreshedName {
 pub struct CacheFlushOutcome {
     pub strategy: FlushStrategy,
     pub record_types: Vec<String>,
+    /// The view a refresh resolved through: the requested name, or `default`
+    /// when the call named none. `None` for `clear` and `flush_all`, which
+    /// touch no view.
+    pub view: Option<String>,
     /// `None` when the XDP layer did not run (disabled, or refresh strategy);
     /// otherwise the deletion count, which may be 0.
     pub xdp_entries_removed: Option<u64>,
@@ -55,10 +59,14 @@ pub enum CacheAdminError {
 pub trait CacheAdmin: Send + Sync {
     async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError>;
 
+    /// Flush or refresh `names`. `view` selects the view a refresh resolves
+    /// through (an unknown name is `Invalid`); `default` is valid and omitting
+    /// it means the same.
     async fn flush_names(
         &self,
         names: &[String],
         record_types: &[String],
         strategy: FlushStrategy,
+        view: Option<&str>,
     ) -> Result<CacheFlushOutcome, CacheAdminError>;
 }

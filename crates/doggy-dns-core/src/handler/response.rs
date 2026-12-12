@@ -233,6 +233,9 @@ impl DoggyDnsHandler {
                 // operator can tune the rates before switching to enforcement.
                 outcome.rrl = limited;
                 outcome.xdp_rrl_category = category;
+                // The entry this reply is cached under belongs to the client's
+                // view; another view's client must not replay it.
+                outcome.xdp_view_id = ctx.view;
                 (info, outcome)
             }
             Err(e) => {
@@ -345,6 +348,7 @@ impl DoggyDnsHandler {
         // verdict returned above. Keep it for metrics.
         outcome.rrl = limited;
         outcome.xdp_rrl_category = category;
+        outcome.xdp_view_id = ctx.view;
         (
             send_error(request, response_handle, response_code, class, soa.as_ref()).await,
             outcome,
@@ -367,6 +371,10 @@ impl DoggyDnsHandler {
             response_code = ?ResponseCode::Refused,
             "no authority handled query"
         );
+        // A REFUSED reply is never cached, but stamping the view keeps every
+        // outcome that carries the request's context consistent.
+        let mut outcome = RequestOutcome::error(ResponseCode::Refused);
+        outcome.xdp_view_id = ctx.view;
         (
             send_error(
                 request,
@@ -376,7 +384,7 @@ impl DoggyDnsHandler {
                 None,
             )
             .await,
-            RequestOutcome::error(ResponseCode::Refused),
+            outcome,
         )
     }
 
