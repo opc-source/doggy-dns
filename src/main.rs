@@ -142,7 +142,7 @@ async fn async_main(
     telemetry.spawn_profiles();
 
     // Build middleware chain
-    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::new();
+    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::with_capacity(3);
     if config.middleware.logging {
         middlewares.push(Arc::new(LoggingMiddleware));
     }

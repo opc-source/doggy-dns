@@ -64,9 +64,9 @@ impl ViewCatalog {
         if views.len() > MAX_VIEWS {
             bail!("at most {MAX_VIEWS} views are supported");
         }
-        let mut by_id = HashMap::new();
-        let mut by_name = HashMap::new();
-        let mut rules = Vec::new();
+        let mut by_id = HashMap::with_capacity(views.len());
+        let mut by_name = HashMap::with_capacity(views.len());
+        let mut rules = Vec::with_capacity(views.len() * 4);
         for view in views {
             let name = view.name.as_str();
             let valid_name = (1..=63).contains(&name.len())
@@ -100,7 +100,7 @@ impl ViewCatalog {
         }
         // Two views claiming the same block would be ambiguous, and the winner
         // would depend on rule order rather than on the client address.
-        let mut seen: HashMap<(IpAddr, u8), u32> = HashMap::new();
+        let mut seen: HashMap<(IpAddr, u8), u32> = HashMap::with_capacity(rules.len());
         for rule in &rules {
             let key = (rule.cidr.network(), rule.cidr.prefix());
             if let Some(existing) = seen.insert(key, rule.id)

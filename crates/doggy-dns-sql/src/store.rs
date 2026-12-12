@@ -210,7 +210,9 @@ where
             merged.len() <= MAX_RRSETS_PER_NAME,
             "{name} holds more than {MAX_RRSETS_PER_NAME} RRsets"
         );
-        Ok(merged.into_values().collect())
+        let mut out = Vec::with_capacity(merged.len());
+        out.extend(merged.into_values());
+        Ok(out)
     }
 
     async fn load_records(
@@ -283,7 +285,7 @@ where
         // and PostgreSQL read that statement and this one from one snapshot, but
         // MySQL honours the session isolation (which may be READ COMMITTED), so
         // a concurrent record replace can leave this read empty. Treating that
-        // as absent keeps an empty view row from blanking `default`.
+        // as absent matches the filtered read; the merge then takes `default`.
         Ok(if records.is_empty() {
             None
         } else {

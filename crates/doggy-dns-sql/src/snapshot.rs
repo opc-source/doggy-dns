@@ -99,8 +99,8 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         owner: &LowerName,
     ) -> Result<Vec<(RecordType, Vec<Record>)>> {
         let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
+        let mut seen = HashSet::with_capacity(8);
+        let mut out = Vec::with_capacity(8);
         for rrset in self.view.rrsets.get(lookup).map_or(&[][..], Vec::as_slice) {
             seen.insert(rrset.record_type);
             out.push((rrset.record_type, copied_records(rrset, rewritten.as_ref())));

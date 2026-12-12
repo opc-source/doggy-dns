@@ -64,8 +64,8 @@ fn parse_inputs(
     names: &[String],
     record_types: &[String],
 ) -> Result<(Vec<Name>, Vec<RecordType>), CacheAdminError> {
-    let mut parsed_names = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut parsed_names = Vec::with_capacity(names.len());
+    let mut seen_names = HashSet::with_capacity(names.len());
     for raw in names {
         // `Name::from_str("")` parses as the root, which would silently turn an
         // empty string into a purge of `.`.
@@ -83,8 +83,8 @@ fn parse_inputs(
             parsed_names.push(name);
         }
     }
-    let mut parsed_types = Vec::new();
-    let mut seen_types = HashSet::new();
+    let mut parsed_types = Vec::with_capacity(record_types.len());
+    let mut seen_types = HashSet::with_capacity(record_types.len());
     for raw in record_types {
         let rtype = RecordType::from_str(raw).map_err(|error| {
             CacheAdminError::Invalid(format!("invalid record type `{raw}`: {error}"))
@@ -197,7 +197,9 @@ impl Caches {
                 Err(error) => errors.push(format!("refresh task failed: {error}")),
             }
         }
-        slots.into_iter().flatten().collect()
+        let mut refreshed = Vec::with_capacity(slots.len());
+        refreshed.extend(slots.into_iter().flatten());
+        refreshed
     }
 }
 

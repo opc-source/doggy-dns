@@ -295,7 +295,7 @@ impl SqlMetrics {
         let mut lazy_gauges = SqlGauges::default();
         let mut snapshot_total = SqlCounters::default();
         let mut snapshot_gauges = SqlGauges::default();
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::with_capacity(zones.len());
         for zone in zones {
             let key = format!("{}\u{2}{plugin}\u{1}{}", zone.mode.as_str(), zone.zone);
             let delta = self.take_delta(key, &zone.counters);

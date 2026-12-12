@@ -93,7 +93,7 @@ pub fn cache_shape_mismatch(
     pinned: &PinnedCacheShape,
     declared: &DeclaredCacheShape,
 ) -> Vec<CacheShapeMismatch> {
-    let mut mismatches = Vec::new();
+    let mut mismatches = Vec::with_capacity(4);
     if !pinned.is_lru_hash {
         mismatches.push(CacheShapeMismatch::NotLruHash);
     }

@@ -17,6 +17,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
+// Per-view maps start at a small estimate rather than counting the catalog on
+// every load.
+const ESTIMATED_VIEWS: usize = 8;
+
 // Every read below is generic over `DB: SqlBackend`, and each one states the
 // sqlx bounds `SqlBackend` does not: `&mut` of the backend's connection is an
 // executor, the backend's argument buffer is bindable, and the values bound and
@@ -204,7 +208,7 @@ where
         let mut rows = sqlx::query::<DB>(&sql).bind(zone_id).fetch(&mut *self.conn);
         // Grouped by view: a view's cut set is checked beside `default`'s, so a
         // view cut applies to that view and default's applies to every view.
-        let mut cuts: HashMap<String, HashSet<LowerName>> = HashMap::new();
+        let mut cuts: HashMap<String, HashSet<LowerName>> = HashMap::with_capacity(ESTIMATED_VIEWS);
         let mut warned = HashSet::new();
         while let Some(row) = rows.try_next().await? {
             let view: String = row.try_get("view")?;
@@ -266,7 +270,7 @@ where
             .await?;
 
         let mut rrsets: HashMap<u32, HashMap<LowerName, Vec<(RecordType, u32, Vec<Record>)>>> =
-            HashMap::new();
+            HashMap::with_capacity(ESTIMATED_VIEWS);
         let mut skipped_soa = HashSet::new();
         let mut record_count = 0usize;
         let sql = render_sql::<DB>(&[
@@ -395,8 +399,8 @@ where
     )> {
         let sql = render_sql::<DB>(&["SELECT view, name, is_cut FROM names WHERE zone_id = ", ""]);
         let mut rows = sqlx::query::<DB>(&sql).bind(zone_id).fetch(&mut *self.conn);
-        let mut names: HashMap<u32, HashSet<LowerName>> = HashMap::new();
-        let mut cuts: HashMap<u32, HashSet<LowerName>> = HashMap::new();
+        let mut names: HashMap<u32, HashSet<LowerName>> = HashMap::with_capacity(ESTIMATED_VIEWS);
+        let mut cuts: HashMap<u32, HashSet<LowerName>> = HashMap::with_capacity(ESTIMATED_VIEWS);
         while let Some(row) = rows.try_next().await? {
             let stored_view: String = row.try_get("view")?;
             let Some(view_id) = stored_view_id(views, origin, &stored_view, warned) else {

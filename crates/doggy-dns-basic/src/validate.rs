@@ -32,7 +32,7 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
             affinity.len(),
             config.server.worker_threads
         );
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(affinity.len());
         for &core_id in affinity {
             anyhow::ensure!(
                 seen.insert(core_id),
@@ -125,7 +125,7 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
             !config.control.endpoints.is_empty(),
             "control.endpoints must not be empty when the control plane is enabled"
         );
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(config.control.endpoints.len());
         for endpoint in &config.control.endpoints {
             anyhow::ensure!(
                 crate::CONTROL_ENDPOINTS.contains(&endpoint.as_str()),
@@ -156,7 +156,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
         "at least one plugin must be enabled: configure [[plugins]] with an enabled entry"
     );
 
-    let mut zones: HashSet<String> = HashSet::new();
+    let mut zones: HashSet<String> = HashSet::with_capacity(plugins.len() * 4);
     for (index, plugin) in plugins.iter().enumerate() {
         if !plugin.enabled {
             continue;
@@ -279,7 +279,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     );
                 }
                 anyhow::ensure!(!plugin.zones.is_empty(), "{label}.zones must not be empty");
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::with_capacity(plugin.zones.len());
                 for (index, zone) in plugin.zones.iter().enumerate() {
                     let field = format!("{label}.zones[{index}]");
                     let trimmed = zone.strip_suffix('.').unwrap_or(zone);
@@ -346,7 +346,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
 }
 
 fn validate_nameservers(label: &str, nameservers: &[String]) -> anyhow::Result<()> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(nameservers.len());
     for (index, value) in nameservers.iter().enumerate() {
         let field = format!("{label}.nameservers[{index}]");
         let name = value.strip_suffix('.').unwrap_or(value);

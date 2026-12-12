@@ -327,7 +327,7 @@ async fn chase_cname<S: ZoneStore>(
     start: &LowerName,
     qtype: RecordType,
 ) -> Result<Option<AuthorityResponse>> {
-    let mut answers = Vec::new();
+    let mut answers = Vec::with_capacity(MAX_CNAME_LINKS + 1);
     if !chase_chain(config, store, zone, &mut answers, start.clone(), qtype).await? {
         return Ok(None);
     }
@@ -358,7 +358,7 @@ async fn chase_chain<S: ZoneStore>(
         .iter()
         .filter(|record| record.record_type() == RecordType::CNAME)
         .count();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(MAX_CNAME_LINKS + 2);
     loop {
         if !seen.insert(current.clone()) {
             warn!(
@@ -490,7 +490,7 @@ fn minimal_any_record(qname: &LowerName) -> Record {
 
 /// Apply the `ANY` record cap to the records every RRset at one name holds.
 fn collect_any(rrsets: Vec<(RecordType, Vec<Record>)>, label: &LowerName) -> Result<Vec<Record>> {
-    let mut answers = Vec::new();
+    let mut answers = Vec::with_capacity(16);
     for (_, records) in rrsets {
         answers.extend(records);
         anyhow::ensure!(
@@ -565,8 +565,8 @@ async fn additionals_for<S: ZoneStore>(
     zone: &ZoneRow,
     answers: &[Record],
 ) -> Result<Vec<Record>> {
-    let mut targets: Vec<LowerName> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut targets: Vec<LowerName> = Vec::with_capacity(MAX_ADDITIONAL_TARGETS + 1);
+    let mut seen = HashSet::with_capacity(MAX_ADDITIONAL_TARGETS + 1);
     'collect: for record in answers {
         for target in targets_of(&record.data) {
             if !zone.origin.zone_of(&target) {
@@ -587,7 +587,7 @@ async fn additionals_for<S: ZoneStore>(
             }
         }
     }
-    let mut additionals = Vec::new();
+    let mut additionals = Vec::with_capacity(targets.len() * 2);
     for target in targets.into_iter().take(MAX_ADDITIONAL_TARGETS) {
         for record_type in [RecordType::A, RecordType::AAAA] {
             if let Some(records) = store.rrset(&target, &target, record_type).await? {

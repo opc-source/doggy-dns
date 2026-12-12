@@ -55,10 +55,11 @@ pub(crate) async fn build_authority_chain(
     config: &DoggyDnsConfig,
     views: &Arc<ViewCatalog>,
 ) -> Result<AuthorityBuild> {
-    let mut handlers: Vec<(String, Arc<dyn AuthorityHandler>)> = Vec::new();
-    let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::new();
-    let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::new();
-    let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::new();
+    let capacity = config.plugins.len();
+    let mut handlers: Vec<(String, Arc<dyn AuthorityHandler>)> = Vec::with_capacity(capacity);
+    let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::with_capacity(capacity);
+    let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::with_capacity(capacity);
+    let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::with_capacity(capacity);
 
     for (i, plugin) in config.plugins.iter().enumerate() {
         if !plugin.enabled {
