@@ -83,6 +83,22 @@ fn a_rule_count_over_the_cap_is_rejected() {
     );
 }
 
+/// The view cap is separate from the rule cap: every view here carries one
+/// rule, so only the count can reject this catalogue.
+#[test]
+fn a_view_count_over_the_cap_is_rejected() {
+    let views: Vec<ViewConfig> = (0..4097)
+        .map(|i| {
+            view(
+                &format!("view{i}"),
+                &[&format!("10.{}.{}.0/32", i / 256, i % 256)],
+            )
+        })
+        .collect();
+    let error = ViewCatalog::compile(&views).unwrap_err().to_string();
+    assert!(error.contains("at most 4096 views"), "{error}");
+}
+
 /// A bad entry is reported in the words of `[[views]]`, with the view and the
 /// index: the shared parser's `[acl]` lead-ins must not leak into the message.
 #[test]

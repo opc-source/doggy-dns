@@ -3745,4 +3745,89 @@ mod linux_tests {
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
+
+    /// A runtime ACL rebuild replaces only the ACL maps; the two view tries are
+    /// seeded once at attach, so a `set_acl` in between must not change which
+    /// entry a source's view selects. A cleared or reordered trie would miss
+    /// the cache and pass the query to userspace (no listener here), so a
+    /// replay is the proof it survived.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn acl_rebuild_keeps_the_view_tries() {
+        let port: u16 = 5598;
+        let pin = pin_path("acl-views", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+        let views = ViewCatalog::compile(&[
+            ViewConfig {
+                name: "metro".into(),
+                match_clients: vec!["127.0.1.0/24".into()],
+            },
+            ViewConfig {
+                name: "city".into(),
+                match_clients: vec!["127.0.1.2/32".into()],
+            },
+        ])
+        .expect("compile view catalog");
+        let metro = views.id("metro").expect("metro view id");
+        let city = views.id("city").expect("city view id");
+        let mut attach = attach_lo_with_views(&config_for(&pin), port, &views);
+        let mut cache = attach.manager.take_cache();
+
+        let name = Name::from_str("acl-view.example.").expect("name");
+        let metro_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 21));
+        let city_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 22));
+        let now = now_ktime_ns();
+        for (view, reply) in [(metro, &metro_reply), (city, &city_reply)] {
+            let (key, value) = fixture_entry_with_view(&name, 1, 1, view, reply, Some(60), 30, now);
+            cache.insert(&key, &value).expect("insert view entry");
+        }
+
+        let metro_socket = UdpSocket::bind("127.0.1.3:0").expect("bind metro source");
+        metro_socket
+            .send_to(&query_for(&name, 0x7777), ("127.0.0.1", port))
+            .expect("send metro query");
+        let reply = recv_datagram(&metro_socket).expect("metro reply before the rebuild");
+        let mut expected = metro_reply.clone();
+        expected[..2].copy_from_slice(&0x7777u16.to_be_bytes());
+        assert_eq!(reply, expected);
+
+        let mut acl = attach.manager.take_acl();
+        let policy = doggy_dns_basic::acl::AclConfig {
+            enabled: true,
+            default: doggy_dns_basic::acl::AclDefault::Allow,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            action: doggy_dns_basic::acl::AclAction::Refuse,
+        };
+        acl.apply(&policy.compile().expect("ACL policy compiles"))
+            .expect("rebuild the kernel ACL");
+
+        metro_socket
+            .send_to(&query_for(&name, 0x7778), ("127.0.0.1", port))
+            .expect("send metro query");
+        let reply = recv_datagram(&metro_socket).expect("metro reply after the rebuild");
+        let mut expected = metro_reply;
+        expected[..2].copy_from_slice(&0x7778u16.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "a rebuilt ACL must not disturb the metro view entry"
+        );
+
+        let city_socket = UdpSocket::bind("127.0.1.2:0").expect("bind city source");
+        city_socket
+            .send_to(&query_for(&name, 0x7779), ("127.0.0.1", port))
+            .expect("send city query");
+        let reply = recv_datagram(&city_socket).expect("city reply after the rebuild");
+        let mut expected = city_reply;
+        expected[..2].copy_from_slice(&0x7779u16.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "the longest-prefix order must survive the rebuild"
+        );
+
+        drop(acl);
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
 }
