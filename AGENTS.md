@@ -187,7 +187,7 @@ command reference; the subset here covers most tasks.
   build, with one `warn` per undeclared view. SOA/serial stay per zone.
 - XDP selects from the same catalog and keys the cache per view, so a hit never
   crosses views; an expired entry elects one refresh leader per view, and a
-  purge has no view dimension. Pinned entries written before views stay valid.
+  purge has no view dimension.
 - `flush_cache` `view` is refresh-only (`invalid_params` with `clear`/`all` or
   an unknown name); omitted means `default`, and the outcome echoes it.
 - `dns.view` is on the `dns.request`/`dns.resolve` spans and on the

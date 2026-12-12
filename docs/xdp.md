@@ -258,8 +258,7 @@ diagram leaves out:
   0 are passed to userspace, because their replies are client- or
   version-specific; userspace refuses to store them for the same reason.
 - Queries whose class is not `IN` are also passed to userspace, which answers
-  `REFUSED`. This keeps a non-IN entry written by an older build out of the
-  replay path even when the pinned map survives the upgrade.
+  `REFUSED`. This keeps a non-IN entry out of the replay path.
 - Only the standard `QUERY` opcode is replayed. `NOTIFY`, `UPDATE`, `STATUS`
   and reserved opcodes are passed to userspace, which answers `NOTIMP`; a hit
   must not bypass that verdict.

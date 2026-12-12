@@ -134,11 +134,9 @@ being keyed `default`, so the kernel never guesses a view.
 
 The id is folded into `CacheKey.view_id` (`0` = `default`), so a hit never
 crosses views: a client cannot replay another view's reply, and an expired
-entry elects one refresh leader per view. `CacheKey.view_id` reused the
-structure's former trailing padding, so the layout is unchanged,
-`CACHE_FORMAT_VERSION` stays `3`, and a pinned map written before views existed
-holds `0` there — the default view — which keeps the map valid with no cold
-start.
+entry elects one refresh leader per view. `CacheKey.view_id` occupies the
+structure's former trailing padding, so the entry layout and
+`CACHE_FORMAT_VERSION` (`3`) are unchanged.
 
 - Seeding happens before the program is attached, from the same `Arc` catalog
   the handler selects with, so the kernel id and the userspace verdict for one

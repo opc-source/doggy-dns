@@ -18,40 +18,7 @@ client ──UDP/TCP :53──▶ Service (LoadBalancer) ──▶ doggy-dns rep
 | `db-init.yaml` | A one-shot Job that applies the schema when missing and loads `demo-zone.sql`. |
 
 The schema itself lives in `crates/doggy-dns-sql/schema.postgres.sql` and is not
-copied here. `names`/`rrsets` now carry a `view` column and there is no
-migration, so a database created by an earlier version of this example must be
-recreated: `db-init.yaml` applies the schema only when the four tables are
-missing, and the current schema cannot be applied over the old tables. The
-`doggy_ro` role is a cluster object that outlives the tables and the Secret
-already exists, so replaying the apply order from the top fails at step 1
-("secret already exists") and step 2 ("role already exists"); skip both. In
-both paths below, refresh the two data ConfigMaps from this checkout first: the
-Job applies the schema and seed from them, so a stale `doggy-dns-schema` would
-recreate the pre-views tables and leave every zone unreadable (`SERVFAIL`).
-
-```bash
-kubectl -n doggy-dns create configmap doggy-dns-schema \
-  --from-file=schema.postgres.sql=crates/doggy-dns-sql/schema.postgres.sql \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n doggy-dns create configmap doggy-dns-demo-zone \
-  --from-file=demo-zone.sql=examples/deploy/authoritative/demo-zone.sql \
-  --dry-run=client -o yaml | kubectl apply -f -
-```
-
-Then either:
-
-- **Drop only the four tables** as the admin DSN
-  (`DROP TABLE records, rrsets, names, zones;`), then delete and re-apply the
-  init Job (`kubectl -n doggy-dns delete job doggy-dns-db-init
-  --ignore-not-found`, then re-run step 4) so it recreates and reseeds them.
-  Re-running step 5 is optional: the `ALTER DEFAULT PRIVILEGES` is attached to
-  the schema and the role, not to the dropped tables, so it already grants
-  `SELECT` on the recreated ones.
-- **Or drop and recreate the schema** (`DROP SCHEMA public CASCADE; CREATE
-  SCHEMA public;`), delete and re-apply the init Job (step 4), and **re-run the
-  step-5 grants**: dropping the schema also discards the default privileges,
-  and the read-only role needs them again or it cannot read the new tables
-  (every zone would answer `SERVFAIL`).
+copied here.
 
 ## Prerequisites
 

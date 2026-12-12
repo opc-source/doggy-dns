@@ -42,11 +42,6 @@ tooling. Deleting a `zones` row decommissions the zone; PostgreSQL/MySQL cascade
 the child rows, while SQLite (foreign keys off by default) needs the children
 removed with it.
 
-A database created before views (`names`/`rrsets` without the `view` column)
-must be recreated: the schema is not migrated, and the current schema cannot be
-applied over the old tables. Drop the four tables (or the schema), apply the
-current `schema.*.sql`, and reload the rows with `view` omitted for `default`.
-
 A row carrying an unknown `load_mode` is invalid data: a refresh round keeps the
 zone's previous metadata and logs a warning, while startup aborts.
 

@@ -82,9 +82,8 @@ pub const MAX_RESPONSE_SIZE: usize = 512;
 /// under the new path rather than misreading the old one. The previous path is
 /// left in bpffs and is safe to remove by hand.
 ///
-/// `CacheKey::view_id` reused the trailing padding slot without changing the
-/// layout: an entry written before views existed has `0` there, which selects
-/// `default`, so those entries stay correct and the version stays 3.
+/// `CacheKey::view_id` occupies the structure's trailing padding slot, so the
+/// entry layout is unchanged.
 pub const CACHE_FORMAT_VERSION: u32 = 3;
 
 #[repr(C)]
@@ -105,9 +104,7 @@ pub struct CacheKey {
     pub shape: u32,
     /// The view the client selected, or `0` for `default`. Two clients in
     /// different views must never replay each other's reply, so the view is part
-    /// of the key. This field used to be explicit tail padding; an entry written
-    /// by that build carries `0` here, which is the default view, so the pinned
-    /// map stays readable and [`CACHE_FORMAT_VERSION`] is unchanged.
+    /// of the key. The field occupies the structure's former tail padding.
     pub view_id: u32,
 }
 

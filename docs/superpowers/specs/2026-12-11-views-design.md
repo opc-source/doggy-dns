@@ -316,13 +316,12 @@ pub struct ZoneSnapshot {
 
 ## 9. XDP
 
-### 9.1 CacheKey 复用 padding
+### 9.1 CacheKey 布局
 
 `xdp/doggy-dns-xdp-abi/src/lib.rs` 的 `_pad: u32` 直接改名为 `view_id: u32`：
 
 - 结构仍是 24 字节，内核与用户态布局同时变化。
-- `view_id = 0` 表示 `default`。旧 pinned 条目的该字段由旧代码显式写 0，
-  语义正好是 `default`，因此 **不升 `CACHE_FORMAT_VERSION`、不做冷启动**。
+- `view_id = 0` 表示 `default`。该字段占用原 `_pad` 的槽位。
 - 非 `default` 客户端用新 key，自然 miss 后由用户态回填。
 - 已在 `CacheKey` 注释里写明这一约定；`make_cache_key` 增加 `view_id` 参数，
   当前调用点全部更新。
@@ -466,7 +465,7 @@ XDP 条目；`all` 清空全部视图。文档中写明这一点。
 - 纯函数：`make_cache_key` 的 view 字段、`PurgeFilter` 忽略视图。
 - root 集成（`--ignored`）：两个源网段命中不同视图，得到不同记录；同一问题在
   两个视图各有一条缓存。
-- ACL 重建后视图 map 仍在；旧 pinned 条目（view=0）仍可命中。
+- ACL 重建后视图 map 仍在。
 - stale refresh 按视图各自选举 leader。
 
 ## 14. 实施顺序
@@ -486,8 +485,8 @@ XDP 条目；`all` 清空全部视图。文档中写明这一点。
   覆盖两种模式；`ZoneStore` 仍是唯一读取接口。
 - **内核/用户态选择不一致**：两边都做 IPv4-mapped 归一化，规则编译结果确定；
   root 集成测试兜底。
-- **pinned map 复用**：`view_id = 0 = default` 让旧条目继续有效；视图名哈希
-  避免重排漂移。新增/删除视图后旧条目最长存活一个 TTL，可接受。
+- **视图变更后的条目**：新增或删除视图后，被移除视图的条目最长存活一个
+  TTL，可接受。
 - **lazy 双读**：`view != default` 时一次查询最多返回两行，而不是两次往返；
   命中率高的默认路径不受影响。
 - **内存**：snapshot 只保存视图覆盖行，不复制 `default`；名字并集在查询时
