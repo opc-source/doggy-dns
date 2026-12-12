@@ -5,10 +5,12 @@
 //! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
 
 use crate::authority::classify;
+use crate::limits::MAX_RRSETS_PER_NAME;
 use crate::query::{SqlSourceConfig, ZoneStore, answer, nearest_cut, route_cut};
 use crate::zone::ZoneRow;
 use crate::{LoadMode, SnapshotZoneStats};
 use anyhow::Result;
+use doggy_dns_basic::view::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -21,45 +23,59 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
+use tracing::warn;
 
 /// One zone loaded into memory. The query path only reads this structure; it
 /// holds no connection and no source, so a database outage cannot reach it.
 pub struct ZoneSnapshot {
     zone: ZoneRow,
-    cuts: HashSet<LowerName>,
-    names: HashSet<LowerName>,
-    rrsets: HashMap<LowerName, Vec<SnapshotRrset>>,
+    /// Every view's rows, keyed by the view id the configuration assigned.
+    /// `default` is always present (possibly empty) and answers whatever a
+    /// selected view does not hold (spec §7.1).
+    views: HashMap<u32, ViewData>,
     records: usize,
     bytes: usize,
 }
 
-struct SnapshotRrset {
+/// One view's rows within a snapshot. Its names and cuts are the union partners
+/// of `default`'s; its RRsets shadow `default`'s per type.
+pub(crate) struct ViewData {
+    pub(crate) names: HashSet<LowerName>,
+    pub(crate) cuts: HashSet<LowerName>,
+    pub(crate) rrsets: HashMap<LowerName, Vec<SnapshotRrset>>,
+}
+
+pub(crate) struct SnapshotRrset {
+    pub(crate) record_type: RecordType,
+    pub(crate) records: Arc<[Record]>,
+}
+
+/// The selected view's rows layered over `default`'s. Every read tries the view
+/// first and falls back to `default`; cuts and names are unions, because a view
+/// adds to `default` rather than replacing it.
+struct MergedSnapshotStore<'a> {
+    view: &'a ViewData,
+    default: &'a ViewData,
+}
+
+fn rrset_at<'a>(
+    data: &'a ViewData,
+    lookup: &LowerName,
     record_type: RecordType,
-    records: Arc<[Record]>,
+) -> Option<&'a SnapshotRrset> {
+    data.rrsets
+        .get(lookup)?
+        .iter()
+        .find(|rrset| rrset.record_type == record_type)
 }
 
-struct SnapshotStore<'a> {
-    names: &'a HashSet<LowerName>,
-    cuts: &'a HashSet<LowerName>,
-    rrsets: &'a HashMap<LowerName, Vec<SnapshotRrset>>,
-}
-
-impl SnapshotStore<'_> {
-    fn rrset_at(&self, lookup: &LowerName, record_type: RecordType) -> Option<&SnapshotRrset> {
-        self.rrsets
-            .get(lookup)?
-            .iter()
-            .find(|rrset| rrset.record_type == record_type)
-    }
-}
-
-impl ZoneStore for SnapshotStore<'_> {
+impl ZoneStore for MergedSnapshotStore<'_> {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool> {
-        Ok(self.cuts.contains(name))
+        Ok(self.view.cuts.contains(name) || self.default.cuts.contains(name))
     }
 
     async fn names_has(&mut self, name: &LowerName) -> Result<bool> {
-        Ok(self.names.contains(name))
+        Ok(self.view.names.contains(name) || self.default.names.contains(name))
     }
 
     async fn rrset(
@@ -68,7 +84,9 @@ impl ZoneStore for SnapshotStore<'_> {
         owner: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<Vec<Record>>> {
-        let Some(rrset) = self.rrset_at(lookup, record_type) else {
+        let Some(rrset) = rrset_at(self.view, lookup, record_type)
+            .or_else(|| rrset_at(self.default, lookup, record_type))
+        else {
             return Ok(None);
         };
         let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
@@ -80,14 +98,33 @@ impl ZoneStore for SnapshotStore<'_> {
         lookup: &LowerName,
         owner: &LowerName,
     ) -> Result<Vec<(RecordType, Vec<Record>)>> {
-        let Some(rrsets) = self.rrsets.get(lookup) else {
-            return Ok(Vec::new());
-        };
         let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
-        Ok(rrsets
-            .iter()
-            .map(|rrset| (rrset.record_type, copied_records(rrset, rewritten.as_ref())))
-            .collect())
+        let mut seen = HashSet::with_capacity(8);
+        let mut out = Vec::with_capacity(8);
+        for rrset in self.view.rrsets.get(lookup).map_or(&[][..], Vec::as_slice) {
+            seen.insert(rrset.record_type);
+            out.push((rrset.record_type, copied_records(rrset, rewritten.as_ref())));
+        }
+        for rrset in self
+            .default
+            .rrsets
+            .get(lookup)
+            .map_or(&[][..], Vec::as_slice)
+        {
+            if seen.insert(rrset.record_type) {
+                out.push((rrset.record_type, copied_records(rrset, rewritten.as_ref())));
+            }
+        }
+        // The merged set is the name's real RRset count. It can exceed what one
+        // view holds — the build caps each view, not the pair — so the documented
+        // per-name cap is applied here, exactly where the lazy source applies it
+        // after its own merge.
+        anyhow::ensure!(
+            out.len() <= MAX_RRSETS_PER_NAME,
+            "{lookup} holds more than {MAX_RRSETS_PER_NAME} RRsets in the merged view"
+        );
+        out.sort_by_key(|(record_type, _)| u16::from(*record_type));
+        Ok(out)
     }
 
     async fn has_dnssec(&mut self) -> Result<bool> {
@@ -139,37 +176,23 @@ impl ZoneSnapshot {
     }
 
     /// Assemble a snapshot from what [`crate::zone::Reads::build_snapshot`]
-    /// read: the zone row, its cut and name sets, and every RRset collected by
-    /// owner with its type, TTL and records.
+    /// read: the zone row and its rows already grouped by view. `default` is
+    /// inserted when the zone holds no row for it, so every answer has a
+    /// baseline to fall back to.
     pub(crate) fn assemble(
         zone: ZoneRow,
-        cuts: HashSet<LowerName>,
-        names: HashSet<LowerName>,
-        rrsets: HashMap<LowerName, Vec<(RecordType, u32, Vec<Record>)>>,
+        mut views: HashMap<u32, ViewData>,
         records: usize,
         bytes: usize,
     ) -> Self {
-        let rrsets = rrsets
-            .into_iter()
-            .map(|(name, mut rrsets)| {
-                // Keep ANY and wildcard-ANY order in step with the lazy source,
-                // which reads types in ascending order.
-                rrsets.sort_by_key(|(record_type, _, _)| u16::from(*record_type));
-                let rrsets = rrsets
-                    .into_iter()
-                    .map(|(record_type, _, records)| SnapshotRrset {
-                        record_type,
-                        records: records.into(),
-                    })
-                    .collect();
-                (name, rrsets)
-            })
-            .collect();
+        views.entry(DEFAULT_VIEW_ID).or_insert_with(|| ViewData {
+            names: HashSet::new(),
+            cuts: HashSet::new(),
+            rrsets: HashMap::new(),
+        });
         Self {
             zone,
-            cuts,
-            names,
-            rrsets,
+            views,
             records,
             bytes,
         }
@@ -178,18 +201,31 @@ impl ZoneSnapshot {
     pub async fn answer(
         &self,
         config: &SqlSourceConfig,
+        view: u32,
         name: &LowerName,
         record_type: RecordType,
     ) -> Result<AuthorityResponse> {
-        let mut store = SnapshotStore {
-            names: &self.names,
-            cuts: &self.cuts,
-            rrsets: &self.rrsets,
+        let default = self
+            .views
+            .get(&DEFAULT_VIEW_ID)
+            .expect("assemble inserts the default view");
+        // An id the configuration never assigned (or a stale one) answers from
+        // `default`, exactly as [`crate::source::GenericSource`] maps it.
+        let view_data = self.views.get(&view).unwrap_or(default);
+        let mut store = MergedSnapshotStore {
+            view: view_data,
+            default,
         };
         // The lazy handler routes names at or below a cut before it reaches the
-        // answer algorithm; a snapshot owns the same cut set in memory, so it
-        // must route too or a delegated name would look like the parent's.
-        if let Some(cut) = nearest_cut(&self.cuts, &self.zone.origin_lower, name) {
+        // answer algorithm; a snapshot owns the same cut sets in memory, so it
+        // must route too or a delegated name would look like the parent's. A
+        // default cut applies to every view; a view's own cuts are added on top.
+        if let Some(cut) = nearest_cut(
+            Some(&view_data.cuts),
+            Some(&default.cuts),
+            &self.zone.origin_lower,
+            name,
+        ) {
             return route_cut(config, &self.zone, &mut store, &cut, name, record_type).await;
         }
         answer(config, &self.zone, &mut store, name, record_type).await
@@ -300,6 +336,7 @@ impl AuthorityHandler for SnapshotZoneHandler {
         record_type: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
         _options: LookupOptions,
+        view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         if !self.origin.zone_of(name) {
             return LookupControlFlow::Skip;
@@ -308,12 +345,20 @@ impl AuthorityHandler for SnapshotZoneHandler {
         let authoritative = snapshot.authoritative();
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let outcome = snapshot
-            .answer(&self.config, name, record_type)
+            .answer(&self.config, view, name, record_type)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
                 self.lookup_failures.fetch_add(1, Ordering::Relaxed);
                 // The explicit caps and CNAME loop guard are the only failures
-                // left after a snapshot is built.
+                // left after a snapshot is built. Logged like the lazy path's
+                // lookup failure, so a name that trips one is diagnosable.
+                warn!(
+                    zone = %self.origin,
+                    name = %name,
+                    record_type = %record_type,
+                    error = %error,
+                    "zone source lookup failed"
+                );
                 LookupError::ResponseCode(ResponseCode::ServFail)
             });
         classify(authoritative, outcome)

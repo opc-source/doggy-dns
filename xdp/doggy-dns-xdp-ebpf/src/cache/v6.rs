@@ -61,8 +61,8 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let old_dns_len = udp_len - UDP_HDR_LEN;
     let dns_offset = udp_offset + UDP_HDR_LEN;
 
-    // Source address for the kernel RRL bucket. The IPv6 header bound above
-    // already proves these sixteen bytes.
+    // Source address for the kernel RRL bucket and the view lookup. The IPv6
+    // header bound above already proves these sixteen bytes.
     let src_ptr = (data + ip_offset + IPV6_SADDR_OFF) as *const u8;
 
     // 4-8a. DNS gates, cache lookup and RRL. `Err` means the frame was already

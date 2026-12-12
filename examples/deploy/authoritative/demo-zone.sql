@@ -29,7 +29,7 @@ CROSS JOIN (VALUES
     ('www.example.com.')
 ) AS v(name)
 WHERE z.name = 'example.com.'
-ON CONFLICT (zone_id, name) DO NOTHING;
+ON CONFLICT (zone_id, view, name) DO NOTHING;
 
 INSERT INTO rrsets (zone_id, name, record_type, ttl)
 SELECT z.id, v.name, v.record_type, v.ttl
@@ -40,27 +40,33 @@ CROSS JOIN (VALUES
     ('www.example.com.', 1, 60)    -- A
 ) AS v(name, record_type, ttl)
 WHERE z.name = 'example.com.'
-ON CONFLICT (zone_id, name, record_type) DO NOTHING;
+ON CONFLICT (zone_id, view, name, record_type) DO NOTHING;
 
 INSERT INTO records (rrset_id, ordinal, rdata)
 SELECT r.id, 0, decode('036e7331076578616d706c6503636f6d00', 'hex')
 FROM rrsets r
 JOIN zones z ON z.id = r.zone_id
-WHERE z.name = 'example.com.' AND r.name = 'example.com.' AND r.record_type = 2
+WHERE z.name = 'example.com.'
+  AND r.view = 'default'
+  AND r.name = 'example.com.' AND r.record_type = 2
 ON CONFLICT (rrset_id, ordinal) DO NOTHING;
 
 INSERT INTO records (rrset_id, ordinal, rdata)
 SELECT r.id, 0, decode('c0000235', 'hex')
 FROM rrsets r
 JOIN zones z ON z.id = r.zone_id
-WHERE z.name = 'example.com.' AND r.name = 'ns1.example.com.' AND r.record_type = 1
+WHERE z.name = 'example.com.'
+  AND r.view = 'default'
+  AND r.name = 'ns1.example.com.' AND r.record_type = 1
 ON CONFLICT (rrset_id, ordinal) DO NOTHING;
 
 INSERT INTO records (rrset_id, ordinal, rdata)
 SELECT r.id, 0, decode('c0000201', 'hex')
 FROM rrsets r
 JOIN zones z ON z.id = r.zone_id
-WHERE z.name = 'example.com.' AND r.name = 'www.example.com.' AND r.record_type = 1
+WHERE z.name = 'example.com.'
+  AND r.view = 'default'
+  AND r.name = 'www.example.com.' AND r.record_type = 1
 ON CONFLICT (rrset_id, ordinal) DO NOTHING;
 
 COMMIT;

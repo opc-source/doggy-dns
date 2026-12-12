@@ -141,6 +141,16 @@ Part of [README](../README.md).
 7. Middleware chain runs `after_request()` with elapsed time and the final
    outcome (response code, authority, answer count).
 
+## Views
+
+Client-region views answer the same SQL zones with different records per source
+address ([views.md](views.md)). The policy is compiled once in `main`
+(`ViewCatalog::compile`) and shared as one `Arc` by the handler, the SQL plugin
+and the XDP initialization, so all three select the same view for one client.
+The id is recorded as `dns.view`, handed to the authority chain, and reused for
+the XDP cache key; `nacos`/`native`/`forward` ignore it. Selection, merging and
+cache semantics: [views.md](views.md).
+
 ## Plugin axes
 
 | Layer | Trait | Purpose | Implementations |

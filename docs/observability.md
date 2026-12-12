@@ -349,12 +349,18 @@ can be turned off.
 
 | Span | Attributes |
 |------|------------|
-| `dns.request` | `request_id`, `dns.question.name`, `dns.question.type`, `network.protocol.name`, `client.address`, `client.port`, `dns.acl.action` (denials only), `dns.response.code`, `dns.authority`, `dns.answers.count`, `dns.duration_ms`, `otel.kind=server` |
-| `dns.resolve` | `dns.question.name`, `dns.question.type`, `dns.authority`, `dns.answers.count` |
+| `dns.request` | `request_id`, `dns.question.name`, `dns.question.type`, `network.protocol.name`, `client.address`, `client.port`, `dns.acl.action` (denials only), `dns.view`, `dns.response.code`, `dns.authority`, `dns.answers.count`, `dns.duration_ms`, `otel.kind=server` |
+| `dns.resolve` | `dns.question.name`, `dns.question.type`, `dns.view`, `dns.authority`, `dns.answers.count` |
 | `dns.forward` | `dns.question.name`, `dns.question.type`, `dns.upstream.count`, `dns.answers.count`, `otel.kind=client` |
 | `dns.error` | `error.message`, `error.target`, `code.filepath`, `code.lineno`, `otel.status_code=ERROR`, `doggy.force_sample=true` |
 
 Sampling is parent-based trace-ID ratio for normal traffic.
+
+`dns.view` is the selected view's name (`default` when no rule matched), chosen
+once per request before the ACL gate, so even a refused or early-error request
+carries it. It is a span field and a field on the `query resolved` /
+`authority returned negative response` logs. Views add no metric label. See
+[views.md](views.md#observability).
 
 **Every `tracing::error!` event is force-captured** as a dedicated `dns.error`
 span (attributes in the table above), regardless of `sample_ratio` — even at

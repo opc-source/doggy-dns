@@ -32,6 +32,7 @@ DOGGY_SQL_FIXTURE=$PWD/target/sql-fixture/zones.db \
     cargo test -p doggy-dns-sql --test sql_authority_test -- --ignored
 cargo build --release
 python3 scripts/sql_e2e_load.py --duration 30 --workers 4   # release binary e2e load (dnsperf)
+python3 scripts/views_e2e.py                                # views e2e (real binary, per-source answers)
 
 # PostgreSQL + MySQL backend suites (Podman compose)
 podman compose -f scripts/sql-backends-compose.yml up -d
@@ -233,9 +234,9 @@ checks alongside the per-zone counts.
 
 The PostgreSQL/MySQL contract suite is `#[ignore]`d too, so a workspace-wide
 `cargo test --workspace` never needs a database server. The cases are split over
-two files — `sql_multi_backend_test.rs` (6 per backend) and
+two files — `sql_multi_backend_test.rs` (7 per backend) and
 `sql_backend_lifecycle_test.rs` (4 per backend) — sharing `tests/common/suite.rs`,
-so each backend runs 10 cases and the pair runs 20 in total; a case without its
+so each backend runs 11 cases and the pair runs 22 in total; a case without its
 URL set reports a skip locally, while the suite fails under CI where a silently
 skipped case would look like a pass.
 `.github/workflows/sql-backends-ci.yml` starts PostgreSQL 15 and MySQL 8.4
@@ -288,6 +289,37 @@ a committed SQL change, so an entry keeps answering until its own deadline
 eventual consistency, not immediate.
 A recorded run and the userspace-vs-XDP A/B are in
 [benchmarks/sql-load-report-2026-12-04.md](benchmarks/sql-load-report-2026-12-04.md).
+
+### Views e2e
+
+`scripts/views_e2e.py` starts the real binary on a temporary SQLite zone whose
+rows carry a `view` column and declares `metro`, `city` and `loop` views plus
+`default`. It sends the same questions from different loopback source
+addresses, so each source must get its own view's answer:
+
+```bash
+cargo build --release
+python3 scripts/views_e2e.py                       # lazy and snapshot rounds
+python3 scripts/views_e2e.py --load-mode snapshot --report target/views-e2e.json
+sudo python3 scripts/views_e2e.py --xdp            # Linux, --features xdp
+```
+
+Each round covers the merge rules: a view answer overrides `default`, a name
+only one view holds is NXDOMAIN for the other views, a `default` name answers
+every view, an IPv4-mapped v4 source selects its v4 view, and a view CNAME is
+followed inside that view. Every case runs twice, so the cached reply must
+equal the first. `--xdp` also requires `/readyz` to report the program attached
+and the second pass to leave the SQL plugin's counters untouched: a
+kernel-served hit never reaches userspace, so twelve first-pass queries with
+no counter movement between the passes is the e2e proof that the kernel really
+answered. A name the cache cannot hold is queried afterwards and must move the
+counter, so a frozen `/readyz` snapshot cannot fake that comparison. Its unit
+suite (`scripts/test_views_e2e.py`) runs in CI.
+
+The view's source address must be local: Linux routes all of `127.0.0.0/8` to
+`lo`, other systems need aliases (macOS: `sudo ifconfig lo0 alias 127.0.1.2 up`,
+same for `127.0.1.3`, plus `127.0.1.0/24` for the prefix view). The server
+listens on `::` so one socket serves both families.
 
 ## Benchmark structure
 

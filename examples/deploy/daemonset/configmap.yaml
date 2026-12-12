@@ -113,7 +113,7 @@ data:
     # is the node's own uplink.
     #
     # `pin_path` is where the cache map is pinned. A restart opens
-    # <pin_path>_v1 first and continues on the map already there, so cached
+    # <pin_path>_v3 first and continues on the map already there, so cached
     # answers survive a pod restart on the same node; the path must not contain
     # a dot (bpffs cannot pin such a name). `cache_size` is applied only when the
     # map is created — changing it takes effect once the pin file is removed, and

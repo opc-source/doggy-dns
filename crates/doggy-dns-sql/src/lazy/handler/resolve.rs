@@ -14,13 +14,15 @@ impl LazyZoneHandler {
         &self,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
-        if let Some(cut) = self.nearest_cut(name) {
+        if let Some(cut) = self.nearest_cut(name, view) {
             // The parent owns DS at the cut; with DNSSEC RRsets refused this
             // phase, that answer is NODATA and needs no source.
             if cut == *name && record_type == RecordType::DS {
                 let key = CacheKey::NoData {
+                    view,
                     name: name.clone(),
                     qtype: record_type,
                 };
@@ -33,17 +35,17 @@ impl LazyZoneHandler {
                 self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
                 let (metadata, epoch) = self.metadata_and_epoch();
                 let response = self.apex_nodata(&metadata);
-                self.store_response(name, record_type, &response, epoch);
+                self.store_response(name, record_type, view, &response, epoch);
                 return Ok(response);
             }
-            return self.referral(cut, deadline).await;
+            return self.referral(cut, view, deadline).await;
         }
 
-        let keys = query_keys(name, record_type);
+        let keys = query_keys(name, record_type, view);
         for key in &keys {
             if let Some(entry) = self.peek(key) {
                 return self
-                    .handle_entry(key, entry, name, record_type, deadline)
+                    .handle_entry(key, entry, name, record_type, view, deadline)
                     .await;
             }
         }
@@ -54,11 +56,12 @@ impl LazyZoneHandler {
         }
 
         let flight_key = FlightKey::Query {
+            view,
             name: name.clone(),
             qtype: record_type,
         };
         match self
-            .resolve_miss(flight_key, None, name, record_type, deadline)
+            .resolve_miss(flight_key, None, name, record_type, view, deadline)
             .await
         {
             Ok(response) => Ok(response),
@@ -69,12 +72,16 @@ impl LazyZoneHandler {
     async fn referral(
         &self,
         cut: LowerName,
+        view: u32,
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
-        let key = CacheKey::Referral { cut: cut.clone() };
+        let key = CacheKey::Referral {
+            view,
+            cut: cut.clone(),
+        };
         let response = match self.peek(&key) {
             Some(entry) => {
-                self.handle_entry(&key, entry, &cut, RecordType::NS, deadline)
+                self.handle_entry(&key, entry, &cut, RecordType::NS, view, deadline)
                     .await?
             }
             None => {
@@ -83,9 +90,12 @@ impl LazyZoneHandler {
                     self.retired_response(std::slice::from_ref(&key))
                         .ok_or(ResponseCode::ServFail)?
                 } else {
-                    let flight_key = FlightKey::Referral { cut: cut.clone() };
+                    let flight_key = FlightKey::Referral {
+                        view,
+                        cut: cut.clone(),
+                    };
                     match self
-                        .resolve_miss(flight_key, None, &cut, RecordType::NS, deadline)
+                        .resolve_miss(flight_key, None, &cut, RecordType::NS, view, deadline)
                         .await
                     {
                         Ok(response) => response,
@@ -177,6 +187,7 @@ impl LazyZoneHandler {
         entry: CachedEntry,
         name: &LowerName,
         record_type: RecordType,
+        view: u32,
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
         let now = Instant::now();
@@ -188,7 +199,7 @@ impl LazyZoneHandler {
                 && now >= entry.refresh_at
                 && now >= entry.next_attempt_at
             {
-                self.spawn_refresh(key.clone(), name.clone(), record_type);
+                self.spawn_refresh(key.clone(), name.clone(), record_type, view);
             }
             return Ok(entry.value.to_response());
         }
@@ -220,11 +231,19 @@ impl LazyZoneHandler {
             return Ok(entry.value.to_response());
         }
         let flight_key = FlightKey::Query {
+            view,
             name: name.clone(),
             qtype: record_type,
         };
         match self
-            .resolve_miss(flight_key, Some(key.clone()), name, record_type, deadline)
+            .resolve_miss(
+                flight_key,
+                Some(key.clone()),
+                name,
+                record_type,
+                view,
+                deadline,
+            )
             .await
         {
             Ok(response) => {
@@ -259,14 +278,19 @@ impl LazyZoneHandler {
     }
 }
 
-fn query_keys(name: &LowerName, record_type: RecordType) -> [CacheKey; 3] {
+pub(super) fn query_keys(name: &LowerName, record_type: RecordType, view: u32) -> [CacheKey; 3] {
     [
-        CacheKey::NxDomain { name: name.clone() },
+        CacheKey::NxDomain {
+            view,
+            name: name.clone(),
+        },
         CacheKey::NoData {
+            view,
             name: name.clone(),
             qtype: record_type,
         },
         CacheKey::Positive {
+            view,
             name: name.clone(),
             qtype: record_type,
         },

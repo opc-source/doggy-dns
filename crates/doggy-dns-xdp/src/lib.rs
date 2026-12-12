@@ -13,6 +13,8 @@ pub mod program;
 pub mod rrl;
 pub mod stats;
 pub mod types;
+#[cfg(target_os = "linux")]
+mod views;
 
 #[cfg(target_os = "linux")]
 pub use acl::XdpAcl;

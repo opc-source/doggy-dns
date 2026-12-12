@@ -53,7 +53,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `refresh_mode` | `"stale"` | `stale`: an expired entry keeps answering while one query per lease is passed to userspace to refresh it. `off`: every expired query is passed, restoring the pre-refresh behaviour. |
 | `refresh_lease_secs` | `2` | How long one refresh leader owns an entry, in seconds (`1..=3600`, stale mode only). The lease is written when a leader is elected (at or after expiry) and stored in whole seconds, so it bounds retries — one leader per lease, not one per query. 2 s means a stale Nacos entry (6 s TTL) attempts a refresh every 2 s. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
-| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache format version, so the bpffs file is `<pin_path>_v2` today: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change, or a change in what the key or flag bits mean, bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
+| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Where the cache map is pinned. The loader appends the cache format version, so the bpffs file is `<pin_path>_v3` today: a restart opens that path first and continues on the map already pinned there, which is what lets cached answers survive a restart. A layout change, or a change in what the key or flag bits mean, bumps the version and starts cold. bpffs cannot pin a name containing a dot, so the path must not contain one. |
 
 ## How it works
 
@@ -79,6 +79,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |     opcode QUERY / no additionals, or one    no -> XDP_PASS          |
         |     clean OPT (version 0, no options, DO=0)?                         |
         |  3  hash the QNAME (word-wise FNV-1a), pack qtype|qclass             |
+        |  3b view id = VIEW_V4/VIEW_V6 LPM lookup(source); 0 = default        |
         |  4  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)               |
         |     expired, stale mode: one leader per lease PASSes to userspace,   |
         |                           the rest replay the entry                  |
@@ -101,12 +102,15 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |  8  UDP checksum over pseudo-header + header + payload, then XDP_TX  |
         +======================================================================+
              BPF maps     DNS_CACHE  LruHashMap, 65536 entries (both families)
-                         XDP_CONFIG Array[1] {dns_port, refresh_mode, _pad,
-                                              refresh_lease_secs}
+                         XDP_CONFIG Array[1] {dns_port, refresh_mode,
+                                              views_enabled, refresh_lease_secs}
                          ACL_CONFIG Array[1] {enabled, default_deny,
                                               deny_action, bypass_cache}
                          ACL_ALLOW_V4 / ACL_DENY_V4  LpmTrie<[u8; 4], u32>
                          ACL_ALLOW_V6 / ACL_DENY_V6  LpmTrie<[u8; 16], u32>
+                         VIEW_V4 / VIEW_V6  LpmTrie<[u8; 4|16], u32>
+                                            by source; 0 = default view
+                         VIEW_KEY_SCRATCH   PerCpuArray[1], LPM key off-stack
                          RRL_CONFIG Array[1] {per-CPU milli-rates, window,
                                               slip, flags, prefix lengths}
                          RRL_BUCKETS LruPerCpuHashMap<RrlKey, RrlBucket>
@@ -156,6 +160,14 @@ sequenceDiagram
     K-->>C: XDP_TX cached reply (userspace never sees it)
 ```
 
+### Views
+
+The kernel selects the view itself, from the same catalog userspace compiled
+(`VIEW_V4`/`VIEW_V6` LPM tries; a missing key is `default`), and folds the id
+into `CacheKey.view_id`, so a hit never crosses views. Seeding, per-view refresh
+leaders, the pinned-map layout and purge semantics:
+[views.md](views.md#xdp-fast-path).
+
 ### Kernel side (`xdp/doggy-dns-xdp-ebpf`)
 
 The numbered path in the runtime diagram above is the whole pipeline: anything
@@ -170,6 +182,10 @@ diagram leaves out:
   tries (allow/deny × IPv4/IPv6). Deny is looked up before allow, matching the
   userspace `deny` → `allow` → `default` order; `::ffff:a.b.c.d` sources use the
   IPv4 tries. The maps are not pinned: a restart reseeds them from `[acl]`.
+- **View maps.** `VIEW_V4`/`VIEW_V6` are LPM tries keyed by the parsed source
+  address and valued by the view id, seeded from `[[views]]` before attach.
+  Selection and normalization: [views.md](views.md#xdp-fast-path). These maps
+  are not pinned either: a restart reseeds them.
 - **Kernel refusal.** A query with `QR=0`, `QDCOUNT=1`, `ARCOUNT=0`, a claimed
   length of `17`–`271` bytes (a plain query's maximum) that fits in the frame
   is rewritten into `REFUSED` (`QDCOUNT` and the question kept, `AN/NS/AR=0`,
@@ -200,7 +216,10 @@ diagram leaves out:
   shape bit (`0` plain, `EDNS` for one clean OPT); the userspace key builder
   produces the identical hash and length. The shape keeps a plain reply, which
   carries no OPT, out of an EDNS client's replay and vice versa. The key carries
-  no address family, so both families share every entry. The hash runs one
+  no address family, so both families share every entry. It also carries the
+  selected view id (`0` = `default`), so two views never share an entry; the
+  layout and the pinned-map guarantee are in
+  [views.md](views.md#xdp-fast-path). The hash runs one
   **little-endian word per eight bytes** — `hash = (hash ^ word) * prime` —
   with the final partial word zero-padded, so the program multiplies once per
   block instead of once per byte. The QNAME is scanned in the same 8-byte
@@ -239,8 +258,7 @@ diagram leaves out:
   0 are passed to userspace, because their replies are client- or
   version-specific; userspace refuses to store them for the same reason.
 - Queries whose class is not `IN` are also passed to userspace, which answers
-  `REFUSED`. This keeps a non-IN entry written by an older build out of the
-  replay path even when the pinned map survives the upgrade.
+  `REFUSED`. This keeps a non-IN entry out of the replay path.
 - Only the standard `QUERY` opcode is replayed. `NOTIFY`, `UPDATE`, `STATUS`
   and reserved opcodes are passed to userspace, which answers `NOTIMP`; a hit
   must not bypass that verdict.
@@ -292,6 +310,12 @@ diagram leaves out:
   mismatch, because the pinned map is working state a restarted node has to come
   up on. The manager must stay alive for the server lifetime — dropping it
   detaches the program, but leaves the pinned map and its entries in bpffs.
+- **`XdpViews`** seeds `VIEW_V4`/`VIEW_V6` from the same `Arc<ViewCatalog>` the
+  handler selects with, before the program is attached, so the kernel id and the
+  userspace verdict for one client cannot disagree. A failed write aborts
+  initialization, which — like any other init failure — logs and leaves the fast
+  path off. Views are static, so ACL/RRL rebuilds never touch these maps. See
+  [views.md](views.md#xdp-fast-path).
 - **`XdpCacheMiddleware`** is appended to the middleware chain on success. In
   `after_request` it caches only `NoError` and `NXDomain` responses that carry
   the serialized reply: a positive entry expires at the smaller of the minimum
@@ -357,8 +381,8 @@ diagram leaves out:
   no options and DO=0 shares the cache; TSIG, extra additionals, EDNS options
   (including ECS and COOKIE), DO=1 and version above 0, and queries whose class
   is not `IN`, are passed to userspace before the lookup. Entries are keyed by
-  name/type/class, the question's wire length and a plain/EDNS shape bit, so the
-  two reply shapes never share a slot.
+  name/type/class, the question's wire length, a plain/EDNS shape bit and the
+  selected view, so neither the two reply shapes nor two views share a slot.
 - **Stale mode can serve past `expires_at` indefinitely** — with
   `refresh_mode = "stale"` the entry keeps answering until a refresh succeeds.
   If userspace is down or the upstream keeps failing, that can last far beyond
@@ -401,7 +425,9 @@ diagram leaves out:
   the 512-byte cache limit, which leaves it uncached and the old entry in place
   until its TTL expires. The synthetic refresh query carries no OPT, so an
   EDNS-shaped entry is not overwritten; it lives out its own deadline (or a
-  `stale`-mode lease).
+  `stale`-mode lease). A purge has no view dimension (it drops the name in
+  every view); `refresh` names one view and overwrites only that entry. See
+  [views.md](views.md#xdp-fast-path).
 - **`cache_size` is fixed when the map is created** — it is applied at load
   time, not resized in place, and a restart reuses the pinned map instead of
   creating a new one. Editing `cache_size` therefore changes nothing until the

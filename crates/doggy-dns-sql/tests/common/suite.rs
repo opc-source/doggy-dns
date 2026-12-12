@@ -12,12 +12,16 @@
 //! `ZoneSource`, `RData`/`A`, `Ipv4Addr`, …).
 
 use crate::common::lower;
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
+use doggy_dns_sql::lazy::LazyZoneConfig;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::rr::RecordType;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 /// One backend for the case, or the same skip line and an early return when
 /// the backend's URL is unset. On CI an unset URL fails instead: a skipped
@@ -47,17 +51,17 @@ pub(crate) use backend_db;
 
 /// The plugin handler over one zone of the test backend, built the way the
 /// binary builds it: metadata read at startup, plugin-level default
-/// authoritative.
-pub async fn build_authority(url: &str) -> std::sync::Arc<SqlAuthority> {
-    use doggy_dns_sql::SourceHealth;
-    use doggy_dns_sql::lazy::LazyZoneConfig;
-    use std::sync::Arc;
-
+/// authoritative, and the view catalog the case hands in.
+pub async fn build_authority_with_views(url: &str, views: Arc<ViewCatalog>) -> Arc<SqlAuthority> {
     Arc::new(
         SqlAuthority::build(
-            Arc::new(SqlZoneSource::connect(url, 2, SqlSourceConfig::default()).expect("source")),
+            Arc::new(
+                SqlZoneSource::connect(url, 2, SqlSourceConfig::default(), Arc::clone(&views))
+                    .expect("source"),
+            ),
             vec![lower("example.com.")],
             LazyZoneConfig::default(),
+            views,
             Arc::new(SourceHealth::default()),
             true,
         )
@@ -66,19 +70,63 @@ pub async fn build_authority(url: &str) -> std::sync::Arc<SqlAuthority> {
     )
 }
 
+/// The same authority for a case that does not exercise views: every source
+/// selects `default`.
+pub async fn build_authority(url: &str) -> Arc<SqlAuthority> {
+    build_authority_with_views(url, Arc::new(ViewCatalog::empty())).await
+}
+
 /// The first `A` record in a positive answer, if the authority broke with one;
 /// `None` for anything else (skip, continue or an error).
 pub async fn answer_ip(authority: &SqlAuthority, name: &str) -> Option<Ipv4Addr> {
+    answer_ip_in(authority, DEFAULT_VIEW_ID, name).await
+}
+
+/// The same answer for one view, so a case can compare what each view serves.
+pub async fn answer_ip_in(authority: &SqlAuthority, view: u32, name: &str) -> Option<Ipv4Addr> {
     use hickory_proto::rr::RData;
     use hickory_server::zone_handler::{LookupControlFlow, LookupOptions};
 
     match authority
-        .lookup(&lower(name), RecordType::A, None, LookupOptions::default())
+        .lookup(
+            &lower(name),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            view,
+        )
         .await
     {
         LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
             answers.iter().find_map(|record| match &record.data {
                 RData::A(a) => Some(a.0),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The first `AAAA` record in a positive answer for one view, if the authority
+/// broke with one; `None` for anything else. A type the view never wrote must
+/// still come from `default`, which is what a fallback assertion compares.
+pub async fn answer_aaaa_in(authority: &SqlAuthority, view: u32, name: &str) -> Option<Ipv6Addr> {
+    use hickory_proto::rr::RData;
+    use hickory_server::zone_handler::{LookupControlFlow, LookupOptions};
+
+    match authority
+        .lookup(
+            &lower(name),
+            RecordType::AAAA,
+            None,
+            LookupOptions::default(),
+            view,
+        )
+        .await
+    {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
+            answers.iter().find_map(|record| match &record.data {
+                RData::AAAA(aaaa) => Some(aaaa.0),
                 _ => None,
             })
         }
@@ -137,8 +185,13 @@ macro_rules! contract_tests {
             #[ignore = "needs the backend service container"]
             async fn the_source_session_is_read_only() {
                 let db = backend_db!($ctor);
-                let source = SqlZoneSource::connect(db.url(), 2, SqlSourceConfig::default())
-                    .expect("connect");
+                let source = SqlZoneSource::connect(
+                    db.url(),
+                    2,
+                    SqlSourceConfig::default(),
+                    Arc::new(ViewCatalog::empty()),
+                )
+                .expect("connect");
                 assert!(
                     source
                         .session_read_only()
@@ -162,11 +215,17 @@ macro_rules! contract_tests {
                 .await;
                 drop(conn);
 
-                let source = SqlZoneSource::connect(db.url(), 2, SqlSourceConfig::default())
-                    .expect("connect");
+                let source = SqlZoneSource::connect(
+                    db.url(),
+                    2,
+                    SqlSourceConfig::default(),
+                    Arc::new(ViewCatalog::empty()),
+                )
+                .expect("connect");
                 let result = source
                     .lookup(
                         &lower("example.com."),
+                        DEFAULT_VIEW_ID,
                         &lower("www.example.com."),
                         RecordType::A,
                     )
@@ -183,6 +242,85 @@ macro_rules! contract_tests {
                     }
                     other => panic!("expected an answer, got {other:?}"),
                 }
+            }
+
+            /// A view row over the same name and type takes precedence for a
+            /// client in the view's range, while a `default` lookup keeps the
+            /// default row (spec §7.1). The catalog is the one the plugin
+            /// compiles, so the id is what a real request would carry.
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn a_view_answers_over_the_default_rows() {
+                use crate::common::suite::{
+                    answer_aaaa_in, answer_ip_in, build_authority_with_views,
+                };
+                use doggy_dns_basic::view::ViewConfig;
+
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let default_aaaa = "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .expect("literal");
+                let zone_id = db
+                    .seed_a_zone(
+                        &mut conn,
+                        "example.com.",
+                        "www.example.com.",
+                        Ipv4Addr::new(192, 0, 2, 1),
+                    )
+                    .await;
+                // The schema's UNIQUE includes `view`, so this is a second
+                // RRset beside default's, not a conflict with it.
+                db.insert_a_in(
+                    &mut conn,
+                    zone_id,
+                    "city",
+                    "www.example.com.",
+                    Ipv4Addr::new(10, 0, 0, 1),
+                )
+                .await;
+                // A default-only `AAAA`: the view wrote no row of that type, so
+                // the merge has to fall back per type rather than per name.
+                db.insert_aaaa_in(
+                    &mut conn,
+                    zone_id,
+                    "default",
+                    "www.example.com.",
+                    default_aaaa,
+                )
+                .await;
+                drop(conn);
+
+                let views = std::sync::Arc::new(
+                    ViewCatalog::compile(&[ViewConfig {
+                        name: "city".into(),
+                        match_clients: vec!["10.1.0.0/16".into()],
+                    }])
+                    .expect("compile catalog"),
+                );
+                let city = views.id("city").expect("the catalog declares city");
+                let authority = build_authority_with_views(db.url(), views).await;
+
+                assert_eq!(
+                    answer_ip_in(&authority, city, "www.example.com.").await,
+                    Some(Ipv4Addr::new(10, 0, 0, 1)),
+                    "the view's A overrides default's for a client in its range"
+                );
+                assert_eq!(
+                    answer_ip_in(&authority, DEFAULT_VIEW_ID, "www.example.com.").await,
+                    Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    "the default view keeps its own A"
+                );
+                assert_eq!(
+                    answer_aaaa_in(&authority, city, "www.example.com.").await,
+                    Some(default_aaaa),
+                    "a type the view never wrote falls back to default's AAAA"
+                );
+                assert_eq!(
+                    answer_aaaa_in(&authority, DEFAULT_VIEW_ID, "www.example.com.").await,
+                    Some(default_aaaa),
+                    "default serves its own AAAA unchanged"
+                );
             }
 
             #[tokio::test]
@@ -207,8 +345,13 @@ macro_rules! contract_tests {
                     .await;
                 drop(conn);
 
-                let source = SqlZoneSource::connect(db.url(), 2, SqlSourceConfig::default())
-                    .expect("connect");
+                let source = SqlZoneSource::connect(
+                    db.url(),
+                    2,
+                    SqlSourceConfig::default(),
+                    Arc::new(ViewCatalog::empty()),
+                )
+                .expect("connect");
                 let metadata = source
                     .metadata(&lower("example.com."))
                     .await
@@ -362,6 +505,7 @@ macro_rules! lifecycle_tests {
                         RecordType::A,
                         None,
                         LookupOptions::default(),
+                        DEFAULT_VIEW_ID,
                     )
                     .await;
                 assert!(
@@ -384,6 +528,7 @@ macro_rules! lifecycle_tests {
                         RecordType::A,
                         None,
                         LookupOptions::default(),
+                        DEFAULT_VIEW_ID,
                     )
                     .await;
                 assert!(
@@ -427,6 +572,7 @@ macro_rules! lifecycle_tests {
                         RecordType::A,
                         None,
                         LookupOptions::default(),
+                        DEFAULT_VIEW_ID,
                     )
                     .await;
                 assert!(

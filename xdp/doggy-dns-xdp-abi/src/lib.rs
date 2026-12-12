@@ -81,10 +81,13 @@ pub const MAX_RESPONSE_SIZE: usize = 512;
 /// key/flag-semantics change, so the next start creates a fresh (cold) map
 /// under the new path rather than misreading the old one. The previous path is
 /// left in bpffs and is safe to remove by hand.
+///
+/// `CacheKey::view_id` occupies the structure's trailing padding slot, so the
+/// entry layout is unchanged.
 pub const CACHE_FORMAT_VERSION: u32 = 3;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheKey {
     pub name_hash: u64,
     pub qtype_class: u32,
@@ -99,9 +102,10 @@ pub struct CacheKey {
     /// and an EDNS request for the same name must not share an entry: their
     /// replies differ in ARCOUNT and OPT presence.
     pub shape: u32,
-    /// Explicit tail padding so the key has no implicit padding bytes; aya's
-    /// `Pod` contract wants every byte defined.
-    pub _pad: u32,
+    /// The view the client selected, or `0` for `default`. Two clients in
+    /// different views must never replay each other's reply, so the view is part
+    /// of the key. The field occupies the structure's former tail padding.
+    pub view_id: u32,
 }
 
 #[repr(C)]
@@ -220,6 +224,13 @@ pub const PROG_INDEX_CACHE_V6_FINISH: u32 = 2;
 /// Per-trie entry cap; nodes are allocated as rules are inserted.
 pub const ACL_TRIE_MAX_ENTRIES: u32 = 65536;
 
+/// Per-trie entry cap of the view tables. Like the ACL tries, the nodes are
+/// allocated as rules are inserted, and the configured rule cap (4096) does not
+/// bound the node count: one IPv6 `/128` rule already needs more than a single
+/// node, so an accepted catalogue can exhaust this cap. Seeding then fails
+/// closed: the fast path is not attached and userspace serves.
+pub const VIEW_TRIE_MAX_ENTRIES: u32 = 65536;
+
 /// Kernel ACL switch and default action, written into `ACL_CONFIG`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +257,10 @@ pub struct XdpRuntimeConfig {
     pub dns_port: u16,
     /// One of [`REFRESH_MODE_OFF`] / [`REFRESH_MODE_STALE`].
     pub refresh_mode: u8,
-    pub _pad: u8,
+    /// Non-zero when `[[views]]` declared at least one rule. The cache stages
+    /// skip the view LPM lookup and key `default` when this is zero, so a
+    /// deployment without views pays no extra map lookup.
+    pub views_enabled: u8,
     /// How long one refresh leader owns the entry, in monotonic seconds.
     pub refresh_lease_secs: u32,
 }
@@ -369,6 +383,14 @@ const _: () = {
     assert!(core::mem::align_of::<RrlKey>() == 4);
     assert!(core::mem::size_of::<RrlBucket>() == 24);
     assert!(core::mem::align_of::<CacheKey>() == 8);
+    // Pinned `dns_cache_v3` entries are read back field by field, so the field
+    // order is part of the on-disk layout: a transposed pair keeps the size
+    // assertions above green while reinterpreting every hit.
+    assert!(core::mem::offset_of!(CacheKey, name_hash) == 0);
+    assert!(core::mem::offset_of!(CacheKey, qtype_class) == 8);
+    assert!(core::mem::offset_of!(CacheKey, question_len) == 12);
+    assert!(core::mem::offset_of!(CacheKey, shape) == 16);
+    assert!(core::mem::offset_of!(CacheKey, view_id) == 20);
     assert!(core::mem::align_of::<CacheValue>() == 8);
     assert!(core::mem::align_of::<XdpRuntimeConfig>() == 4);
     assert!(core::mem::align_of::<XdpStats>() == 8);

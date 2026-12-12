@@ -7,6 +7,7 @@ mod dns;
 mod protocol;
 mod rrl;
 
+use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
@@ -15,7 +16,7 @@ use aya_ebpf::{
 };
 use doggy_dns_xdp_abi::{
     ACL_TRIE_MAX_ENTRIES, AclRuntimeConfig, CacheKey, CacheValue, RRL_BUCKET_MAX_ENTRIES,
-    RrlBucket, RrlKey, RrlRuntimeConfig, XdpRuntimeConfig, XdpStats,
+    RrlBucket, RrlKey, RrlRuntimeConfig, VIEW_TRIE_MAX_ENTRIES, XdpRuntimeConfig, XdpStats,
 };
 
 #[map]
@@ -72,6 +73,23 @@ static RRL_EXEMPT_V4: LpmTrie<[u8; 4], u8> = LpmTrie::with_max_entries(ACL_TRIE_
 
 #[map]
 static RRL_EXEMPT_V6: LpmTrie<[u8; 16], u8> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);
+
+/// Client-region view tables: source prefix -> view id. The cache key carries
+/// the view id, so a reply cached for one view is never replayed for another.
+/// The userspace loader seeds both before attach; an absent key is the default
+/// view (`0`).
+#[map]
+static VIEW_V4: LpmTrie<[u8; 4], u32> = LpmTrie::with_max_entries(VIEW_TRIE_MAX_ENTRIES, 0);
+
+#[map]
+static VIEW_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(VIEW_TRIE_MAX_ENTRIES, 0);
+
+/// Per-CPU scratch for the view lookup's LPM key. Kept off the BPF stack for
+/// the same reason as `RRL_KEY_SCRATCH`: the cache programs run with a tight
+/// stack budget, and a 16-byte address plus a 20-byte `Key<[u8; 16]>` local
+/// would leave too little headroom for the parse and replay frames.
+#[map]
+static VIEW_KEY_SCRATCH: PerCpuArray<Key<[u8; 16]>> = PerCpuArray::with_max_entries(1, 0);
 
 /// Tail-call targets; indexes [`doggy_dns_xdp_abi::PROG_INDEX_CACHE`],
 /// [`doggy_dns_xdp_abi::PROG_INDEX_CACHE_V6`] and

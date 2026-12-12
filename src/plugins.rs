@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{
     DoggyDnsConfig, NACOS_DEFAULT_DNS_ZONE, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE,
-    NACOS_DEFAULT_SERVER_ADDR, PluginKind,
+    NACOS_DEFAULT_SERVER_ADDR, PluginKind, ViewCatalog,
 };
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::{NacosServiceWatcher, ServiceFilter};
@@ -48,11 +48,18 @@ pub(crate) struct AuthorityBuild {
     pub(crate) caches: Vec<(String, Arc<dyn CachePurge>)>,
 }
 
-pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<AuthorityBuild> {
-    let mut handlers: Vec<(String, Arc<dyn AuthorityHandler>)> = Vec::new();
-    let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::new();
-    let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::new();
-    let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::new();
+/// `views` is the catalog `main` compiled once for the process: every `sql`
+/// plugin gets the same one, so a client's view id names the same rows the
+/// request was routed under.
+pub(crate) async fn build_authority_chain(
+    config: &DoggyDnsConfig,
+    views: &Arc<ViewCatalog>,
+) -> Result<AuthorityBuild> {
+    let capacity = config.plugins.len();
+    let mut handlers: Vec<(String, Arc<dyn AuthorityHandler>)> = Vec::with_capacity(capacity);
+    let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::with_capacity(capacity);
+    let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::with_capacity(capacity);
+    let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::with_capacity(capacity);
 
     for (i, plugin) in config.plugins.iter().enumerate() {
         if !plugin.enabled {
@@ -195,6 +202,7 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                             negative_ttl_cap: tuning.negative_cache_ttl_secs,
                             any,
                         },
+                        Arc::clone(views),
                     )
                     .with_context(|| format!("plugins[{i}].database_url"))?,
                 );
@@ -240,6 +248,7 @@ pub(crate) async fn build_authority_chain(config: &DoggyDnsConfig) -> Result<Aut
                         source,
                         origins,
                         config,
+                        Arc::clone(views),
                         source_health,
                         plugin.authoritative,
                     )

@@ -3,7 +3,7 @@
 use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::CachedInstance;
-use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -54,7 +54,9 @@ async fn chain_nacos_hit() {
 
     let name =
         LowerName::from(Name::from_str("web-app.DEFAULT_GROUP.public.nacos.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(result.outcome, LookupControlFlow::Break(Ok(_))));
     assert_eq!(result.handler_name.as_deref(), Some("nacos"));
@@ -71,7 +73,9 @@ async fn chain_outside_nacos_zone_falls_to_forward() {
     ]);
 
     let name = LowerName::from(Name::from_str("www.google.com.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     assert!(matches!(result.outcome, LookupControlFlow::Break(Ok(_))));
     assert_eq!(result.handler_name.as_deref(), Some("forward"));
@@ -89,7 +93,9 @@ async fn chain_unknown_service_in_nacos_zone_does_not_fall_to_forward() {
 
     let name =
         LowerName::from(Name::from_str("missing.DEFAULT_GROUP.public.nacos.local.").unwrap());
-    let result = chain.resolve(&name, RecordType::A, None).await;
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
 
     // The adapter answers the authoritative NXDOMAIN itself, so the forward
     // handler behind it never runs.

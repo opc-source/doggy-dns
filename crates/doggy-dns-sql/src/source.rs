@@ -11,6 +11,7 @@ use crate::zone::Reads;
 use crate::{LoadMode, LookupResult, ZoneMetadata, ZoneSource};
 use anyhow::Result;
 use async_trait::async_trait;
+use doggy_dns_basic::view::ViewCatalog;
 use hickory_proto::rr::{LowerName, RecordType};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ColumnIndex, Connection, Decode, Encode, Executor, IntoArguments, Pool, Type};
@@ -41,6 +42,9 @@ pub(crate) struct GenericSource<DB: SqlBackend> {
     pool: Pool<DB>,
     options: <DB::Connection as Connection>::Options,
     config: SqlSourceConfig,
+    /// The process-wide view policy. A lookup's view id is mapped to the view
+    /// name the rows are written under; an unknown id is `default`.
+    views: Arc<ViewCatalog>,
 }
 
 impl<DB> GenericSource<DB>
@@ -62,6 +66,7 @@ where
         url: &str,
         max_connections: u32,
         config: SqlSourceConfig,
+        views: Arc<ViewCatalog>,
     ) -> Result<Self> {
         let options = DB::connect_options(url)?;
         // Lazy pool: a temporarily unreachable database must not abort startup;
@@ -74,6 +79,7 @@ where
             pool,
             options,
             config,
+            views,
         })
     }
 
@@ -104,7 +110,7 @@ where
     ) -> Result<Option<ZoneMetadata>> {
         // The zone row supplies the SOA, the serial and the zone's mode
         // (`authoritative`); the cuts come with it from the same snapshot.
-        Reads::new(conn).metadata(origin).await
+        Reads::new(conn).metadata(origin, &self.views).await
     }
 
     /// Load one configured zone for startup in a single transaction. The row's
@@ -132,17 +138,19 @@ where
             LoadMode::Lazy => {
                 let metadata = tokio::time::timeout(
                     metadata_timeout,
-                    Reads::new(&mut *tx).metadata_for(origin, zone),
+                    Reads::new(&mut *tx).metadata_for(origin, zone, &self.views),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("zone metadata read timed out"))??;
                 LoadedZone::Lazy(Box::new(metadata))
             }
             LoadMode::Snapshot => {
-                let snapshot =
-                    tokio::time::timeout(build_timeout, Reads::new(&mut *tx).build_snapshot(zone))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
+                let snapshot = tokio::time::timeout(
+                    build_timeout,
+                    Reads::new(&mut *tx).build_snapshot(zone, &self.views),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
                 LoadedZone::Snapshot(Box::new(snapshot))
             }
         };
@@ -185,7 +193,7 @@ where
         let Some(zone) = reads.load_zone(origin).await? else {
             return Ok(None);
         };
-        Ok(Some(reads.build_snapshot(zone).await?))
+        Ok(Some(reads.build_snapshot(zone, &self.views).await?))
     }
 }
 
@@ -208,9 +216,11 @@ where
     async fn lookup(
         &self,
         origin: &LowerName,
+        view: u32,
         name: &LowerName,
         record_type: RecordType,
     ) -> Result<LookupResult> {
+        let view_name = self.views.name(view);
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
         let Some(zone) = Reads::new(&mut *tx).load_zone(origin).await? else {
@@ -218,7 +228,7 @@ where
         };
         let serial = zone.serial;
         let response = {
-            let mut store = SqlStore::new(&mut *tx, zone.id, &zone.origin_lower);
+            let mut store = SqlStore::new(&mut *tx, zone.id, &zone.origin_lower, view_name);
             answer(&self.config, &zone, &mut store, name, record_type).await?
         };
         tx.commit().await?;
@@ -259,25 +269,50 @@ macro_rules! on_source {
 /// [`SqlZoneSource::connect`]. The enum variant and the sqlx driver are named
 /// together in the same expansion, so the source and its backend cannot drift.
 macro_rules! connect_inner {
-    ($url:expr, $max_connections:expr, $config:expr, $backend:ident, $driver:ty) => {
+    ($url:expr, $max_connections:expr, $config:expr, $views:expr, $backend:ident, $driver:ty) => {
         Ok(SqlZoneSource {
             inner: SourceInner::$backend(Arc::new(GenericSource::<$driver>::connect(
                 $url,
                 $max_connections,
                 $config,
+                $views,
             )?)),
         })
     };
 }
 
 impl SqlZoneSource {
-    pub fn connect(url: &str, max_connections: u32, config: SqlSourceConfig) -> Result<Self> {
+    pub fn connect(
+        url: &str,
+        max_connections: u32,
+        config: SqlSourceConfig,
+        views: Arc<ViewCatalog>,
+    ) -> Result<Self> {
         match Backend::from_url(url)? {
-            Backend::Sqlite => connect_inner!(url, max_connections, config, Sqlite, sqlx::Sqlite),
-            Backend::Postgres => {
-                connect_inner!(url, max_connections, config, Postgres, sqlx::Postgres)
-            }
-            Backend::MySql => connect_inner!(url, max_connections, config, MySql, sqlx::MySql),
+            Backend::Sqlite => connect_inner!(
+                url,
+                max_connections,
+                config,
+                Arc::clone(&views),
+                Sqlite,
+                sqlx::Sqlite
+            ),
+            Backend::Postgres => connect_inner!(
+                url,
+                max_connections,
+                config,
+                Arc::clone(&views),
+                Postgres,
+                sqlx::Postgres
+            ),
+            Backend::MySql => connect_inner!(
+                url,
+                max_connections,
+                config,
+                Arc::clone(&views),
+                MySql,
+                sqlx::MySql
+            ),
         }
     }
 
@@ -322,12 +357,14 @@ impl ZoneSource for SqlZoneSource {
     async fn lookup(
         &self,
         origin: &LowerName,
+        view: u32,
         name: &LowerName,
         record_type: RecordType,
     ) -> Result<LookupResult> {
         on_source!(self, inner => ZoneSource::lookup(
             inner.as_ref(),
             origin,
+            view,
             name,
             record_type
         )

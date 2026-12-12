@@ -10,7 +10,7 @@ mod common;
 use common::backend::BackendDb;
 use common::suite::{answer_ip, backend_db, build_authority, lifecycle_tests};
 use common::*;
-use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::LoadMode;
 use hickory_proto::rr::RecordType;

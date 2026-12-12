@@ -56,7 +56,7 @@ moved up.
 - *Keep one increment below 2^31*: RFC 1982 arithmetic only orders values less
   than 2^31 apart (the schema bounds a value to `0..=4294967295`).
 - *Write no DNSSEC RRsets.* A zone holding `DS`/`RRSIG`/`NSEC`/`DNSKEY`/`NSEC3`/
-  `NSEC3PARAM` rows is refused at load. A lazy zone re-checks whenever a
+  `NSEC3PARAM` rows in any view is refused at load. A lazy zone re-checks whenever a
   DNSSEC/`ANY` lookup reaches the source, so a cache miss answers `SERVFAIL`
   while the rows exist; a cached answer keeps serving until it is evicted (a
   failed refresh may serve it as stale for up to `max_stale_secs`). A
@@ -77,6 +77,19 @@ A lookup whose read carries a serial newer than the cached metadata answers, so 
 commit opens no `SERVFAIL` window; a rollback answers `SERVFAIL` unless the
 retired generation has a positive or referral answer. `flush_cache` purges both
 generations.
+
+## Views
+
+`names` and `rrsets` carry a `view` column that is part of their keys; `zones`
+and `records` stay view-independent. One lookup merges the selected view over
+`default` per type, with `names`/cut unions, and answers a negative only when
+neither view holds the name. Lazy and snapshot stores merge identically, with
+the same writer contract: `default` is the baseline and a view only adds or
+overrides. Rows of an undeclared view are invisible to lazy reads and skipped
+by a snapshot build.
+
+Schema keys, merged-read rules, writer contract and XDP interaction:
+[views.md](views.md).
 
 ## Availability during a source outage
 
@@ -136,6 +149,10 @@ commits — but every kernel entry carries its own deadline, so the two converge
   and forces convergence at once; `refresh` re-resolves the named entries in
   process, which overwrites them. A snapshot zone ignores both, since its own
   rebuild is what it waits for.
+- Each view is cached under its own entry, so a change to one view leaves
+  another's entry until its own deadline. A serial bump retires the zone's lazy
+  entries for every view; a purge spans every view and `refresh` names one. See
+  [views.md](views.md#xdp-fast-path).
 
 So the fast path costs at most one entry lifetime of staleness on top of what
 the zone already does: a lazy zone's own cache and serve-stale window, or a

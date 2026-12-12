@@ -4,6 +4,7 @@ use dashmap::DashMap;
 use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
 use doggy_dns_nacos::test_support::{instances, qname};
 use doggy_dns_nacos::watcher::CachedInstance;
+use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
@@ -459,7 +460,13 @@ async fn apex_soa_matches_the_record_a_negative_answer_carries() {
 
     let adapter = authority.into_authority();
     let result = adapter
-        .lookup(&missing, RecordType::A, None, LookupOptions::default())
+        .lookup(
+            &missing,
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
         .await;
 
     let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) = result else {

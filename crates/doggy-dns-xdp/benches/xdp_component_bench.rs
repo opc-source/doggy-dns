@@ -27,7 +27,15 @@ fn bench_make_cache_key(c: &mut Criterion) {
     let name = Name::from_ascii("svc-1.nacos.default.doggy.test.").expect("valid benchmark name");
 
     c.bench_function("make_cache_key", |b| {
-        b.iter(|| make_cache_key(black_box(&name), black_box(1), black_box(1), black_box(0)))
+        b.iter(|| {
+            make_cache_key(
+                black_box(&name),
+                black_box(1),
+                black_box(1),
+                black_box(0),
+                0,
+            )
+        })
     });
 }
 

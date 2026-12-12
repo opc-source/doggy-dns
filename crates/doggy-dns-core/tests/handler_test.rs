@@ -1735,6 +1735,7 @@ impl AuthorityHandler for ReferralHandler {
         _record_type: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
         _options: LookupOptions,
+        _view: u32,
     ) -> LookupControlFlow<AuthorityResponse> {
         LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
             authorities: vec![Record::from_rdata(

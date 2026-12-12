@@ -20,6 +20,7 @@ fn compute_cache_entry_caps_a_positive_ttl() {
         1, // A
         1, // IN
         0, // plain
+        0, // default view
         false,
         RRL_CATEGORY_POSITIVE,
         &resp_bytes,
@@ -43,6 +44,7 @@ fn compute_cache_entry_keeps_a_shorter_answer_ttl() {
         1,
         1,
         0,
+        0,
         false,
         RRL_CATEGORY_POSITIVE,
         &[],
@@ -64,6 +66,7 @@ fn compute_cache_entry_negative_uses_negative_ttl() {
         &name("nonexistent.example.com."),
         1,
         1,
+        0,
         0,
         true,
         RRL_CATEGORY_NXDOMAIN,
@@ -88,6 +91,7 @@ fn compute_cache_entry_positive_without_ttl_falls_back_to_negative_ttl() {
         28,
         1,
         0,
+        0,
         false,
         RRL_CATEGORY_POSITIVE,
         &[],
@@ -108,6 +112,7 @@ fn compute_cache_entry_saturates_an_overflowing_negative_ttl() {
         1,
         1,
         0,
+        0,
         true,
         RRL_CATEGORY_NXDOMAIN,
         &[],
@@ -119,6 +124,44 @@ fn compute_cache_entry_saturates_an_overflowing_negative_ttl() {
     assert_eq!(value.expires_at, u64::MAX);
 }
 
+/// The selected view is part of the key: two clients that match different
+/// views must never replay each other's cached reply.
+#[test]
+fn cache_key_carries_the_view_id() {
+    let (default_key, _value) = compute_cache_entry(
+        &name("www.example.com."),
+        1, // A
+        1, // IN
+        0, // plain
+        0, // default view
+        false,
+        RRL_CATEGORY_POSITIVE,
+        &[],
+        Some(60),
+        300,
+        60,
+        0,
+    );
+    assert_eq!(default_key.view_id, 0);
+
+    let (city_key, _value) = compute_cache_entry(
+        &name("www.example.com."),
+        1,           // A
+        1,           // IN
+        0,           // plain
+        0x1234_5678, // another view
+        false,
+        RRL_CATEGORY_POSITIVE,
+        &[],
+        Some(60),
+        300,
+        60,
+        0,
+    );
+    assert_eq!(city_key.view_id, 0x1234_5678);
+    assert_ne!(default_key, city_key, "the view must separate the keys");
+}
+
 /// An EDNS shape separates the key and flags the stored reply as ending with
 /// an OPT the kernel must patch.
 #[test]
@@ -128,6 +171,7 @@ fn compute_cache_entry_stamps_the_edns_shape() {
         1,
         1,
         CACHE_SHAPE_EDNS,
+        0,
         false,
         RRL_CATEGORY_POSITIVE,
         &[],
@@ -169,6 +213,7 @@ fn compute_cache_entry_truncates_large_response() {
         &name("large.example.com."),
         1,
         1,
+        0,
         0,
         false,
         RRL_CATEGORY_POSITIVE,

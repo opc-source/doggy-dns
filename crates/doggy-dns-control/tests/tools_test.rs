@@ -287,11 +287,22 @@ fn flush_args(
     record_types: Option<&[&str]>,
     strategy: FlushStrategy,
 ) -> Parameters<FlushCacheArgs> {
+    flush_args_with_view(names, all, record_types, strategy, None)
+}
+
+fn flush_args_with_view(
+    names: Option<&[&str]>,
+    all: bool,
+    record_types: Option<&[&str]>,
+    strategy: FlushStrategy,
+    view: Option<&str>,
+) -> Parameters<FlushCacheArgs> {
     Parameters(FlushCacheArgs {
-        names: names.map(|v| v.iter().map(|s| s.to_string()).collect()),
+        names: names.map(|names| names.iter().map(|s| s.to_string()).collect()),
         all,
-        record_types: record_types.map(|v| v.iter().map(|s| s.to_string()).collect()),
+        record_types: record_types.map(|types| types.iter().map(|s| s.to_string()).collect()),
         strategy,
+        view: view.map(str::to_string),
     })
 }
 
@@ -304,6 +315,19 @@ fn server_with_caches(caches: Arc<dyn CacheAdmin>) -> DoggyMcpServer {
         )),
         test_live(),
     )
+}
+
+/// A typo'd argument is rejected instead of silently refreshing `default`:
+/// `flush_cache` accepts the same strict shape as `set_acl` and `set_rrl`.
+#[test]
+fn flush_cache_rejects_unknown_arguments() {
+    let error = serde_json::from_value::<FlushCacheArgs>(serde_json::json!({
+        "names": ["a.example.com"],
+        "strategy": "refresh",
+        "veiw": "city",
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("veiw"), "{error}");
 }
 
 #[tokio::test]
@@ -366,6 +390,75 @@ async fn flush_cache_refresh_echoes_per_type_results() {
             "data": "192.0.2.9",
         }])
     );
+}
+
+#[tokio::test]
+async fn flush_cache_refresh_passes_the_view() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let json = first_text_json(
+        &server
+            .flush_cache(flush_args_with_view(
+                Some(&["a.example.com"]),
+                false,
+                Some(&["A"]),
+                FlushStrategy::Refresh,
+                Some("city"),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["view"], "city");
+    assert_eq!(
+        caches.calls.lock().unwrap()[0].view.as_deref(),
+        Some("city")
+    );
+}
+
+/// `default` is the reserved view, not an unknown name: the tool passes it
+/// through like any declared view rather than rejecting it.
+///
+/// Note: this fake does not validate view names (it cannot see the handler
+/// catalog); the binary smoke test covers the real adapter's validation.
+#[tokio::test]
+async fn flush_cache_refresh_accepts_the_default_view() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let json = first_text_json(
+        &server
+            .flush_cache(flush_args_with_view(
+                Some(&["a.example.com"]),
+                false,
+                None,
+                FlushStrategy::Refresh,
+                Some("default"),
+            ))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(json["view"], "default");
+    assert_eq!(
+        caches.calls.lock().unwrap()[0].view.as_deref(),
+        Some("default")
+    );
+}
+
+#[tokio::test]
+async fn flush_cache_clear_omits_the_view() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let json = first_text_json(
+        &server
+            .flush_cache(flush_args(
+                Some(&["a.example.com"]),
+                false,
+                None,
+                FlushStrategy::Clear,
+            ))
+            .await
+            .unwrap(),
+    );
+    assert!(json.get("view").is_none(), "{json}");
 }
 
 #[tokio::test]
@@ -474,6 +567,51 @@ async fn flush_cache_rejects_empty_record_types() {
     .await;
 }
 
+#[tokio::test]
+async fn flush_cache_rejects_view_with_clear() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let error = server
+        .flush_cache(flush_args_with_view(
+            Some(&["a.example.com"]),
+            false,
+            None,
+            FlushStrategy::Clear,
+            Some("city"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        error.message.contains("requires `strategy = refresh`"),
+        "{error:?}"
+    );
+    assert!(caches.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flush_cache_rejects_view_with_all() {
+    let caches = FakeCaches::new();
+    let server = server_with_caches(caches.clone());
+    let error = server
+        .flush_cache(flush_args_with_view(
+            None,
+            true,
+            None,
+            FlushStrategy::Refresh,
+            Some("city"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        error.message.contains("cannot be combined with `all`"),
+        "{error:?}"
+    );
+    assert!(caches.calls.lock().unwrap().is_empty());
+    assert_eq!(*caches.all_calls.lock().unwrap(), 0);
+}
+
 /// A cache admin that refuses both entry points, one per error variant.
 struct RejectingCaches;
 
@@ -490,6 +628,7 @@ impl CacheAdmin for RejectingCaches {
         _names: &[String],
         _record_types: &[String],
         _strategy: FlushStrategy,
+        _view: Option<&str>,
     ) -> Result<CacheFlushOutcome, CacheAdminError> {
         Err(CacheAdminError::Invalid("invalid name `?`".to_string()))
     }

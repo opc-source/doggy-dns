@@ -132,6 +132,7 @@ impl AuthorityHandler for ReferralHandler {
         _record_type: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
         _options: LookupOptions,
+        _view: u32,
     ) -> LookupControlFlow<AuthorityResponse> {
         LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
             authorities: vec![Record::from_rdata(
@@ -175,6 +176,7 @@ impl AuthorityHandler for NetErrorNegativeHandler {
         record_type: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
         _options: LookupOptions,
+        _view: u32,
     ) -> LookupControlFlow<AuthorityResponse> {
         let mut query = Query::new();
         query.set_name(Name::from(name.clone()));
@@ -686,6 +688,7 @@ async fn the_in_process_refresh_path_bypasses_rrl() {
             &handler,
             &Name::from_str(NAME).expect("valid name"),
             RecordType::A,
+            None,
         )
         .await;
         assert_eq!(resolution.rcode, ResponseCode::NoError);

@@ -198,13 +198,14 @@ impl DoggyDnsHandler {
         match response_handle.send_response(response).await {
             Ok(info) => {
                 if negative {
-                    log_negative(ctx, sections.response_code);
+                    log_negative(ctx, self.views.name(ctx.view), sections.response_code);
                 } else {
                     tracing::info!(
                         request_id = ctx.request_id,
                         query = %ctx.query,
                         qtype = ?ctx.qtype,
                         authority = ctx.authority_name(),
+                        view = self.views.name(ctx.view),
                         answers = answer_count,
                         duration_ms = ctx.start.elapsed().as_millis() as u64,
                         response_code = ?sections.response_code,
@@ -335,7 +336,7 @@ impl DoggyDnsHandler {
                 "authority returned error"
             );
         } else {
-            log_negative(ctx, response_code);
+            log_negative(ctx, self.views.name(ctx.view), response_code);
         }
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
@@ -367,6 +368,9 @@ impl DoggyDnsHandler {
             response_code = ?ResponseCode::Refused,
             "no authority handled query"
         );
+        // A REFUSED reply is never cached; the outcome still carries the view
+        // from the single stamp in `dispatch`.
+        let outcome = RequestOutcome::error(ResponseCode::Refused);
         (
             send_error(
                 request,
@@ -376,7 +380,7 @@ impl DoggyDnsHandler {
                 None,
             )
             .await,
-            RequestOutcome::error(ResponseCode::Refused),
+            outcome,
         )
     }
 
@@ -420,12 +424,13 @@ fn response_code_for_lookup_error(error: &LookupError) -> ResponseCode {
 
 /// The debug line every negative response shares, whether it came back as a
 /// plugin-level `Negative` or as a `LookupError`.
-fn log_negative(ctx: &QueryContext<'_>, response_code: ResponseCode) {
+fn log_negative(ctx: &QueryContext<'_>, view: &str, response_code: ResponseCode) {
     tracing::debug!(
         request_id = ctx.request_id,
         query = %ctx.query,
         qtype = ?ctx.qtype,
         authority = ctx.authority_name(),
+        view,
         response_code = ?response_code,
         "authority returned negative response"
     );

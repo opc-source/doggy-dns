@@ -76,16 +76,17 @@ impl ZoneHandler {
         record_type: RecordType,
         request_info: Option<&RequestInfo<'_>>,
         options: LookupOptions,
+        view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         match self {
             Self::Lazy(handler) => {
                 handler
-                    .lookup(name, record_type, request_info, options)
+                    .lookup(name, record_type, request_info, options, view)
                     .await
             }
             Self::Snapshot(handler) => {
                 handler
-                    .lookup(name, record_type, request_info, options)
+                    .lookup(name, record_type, request_info, options, view)
                     .await
             }
         }

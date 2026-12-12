@@ -10,6 +10,7 @@
 #[cfg(target_os = "linux")]
 mod linux_tests {
     use doggy_dns_basic::rrl::RrlConfig;
+    use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
     use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
     use doggy_dns_xdp::XdpManager;
     use doggy_dns_xdp::cache::make_cache_key;
@@ -80,6 +81,7 @@ mod linux_tests {
             qtype,
             qclass,
             shape,
+            0,
             response_code == ResponseCode::NXDomain,
             0,
             resp_bytes,
@@ -88,6 +90,50 @@ mod linux_tests {
             negative_ttl,
             now_ns,
         )
+    }
+
+    /// A positive entry written into an explicit view. The cache key carries
+    /// the view, so a reply cached for one view is never replayed for another.
+    #[allow(clippy::too_many_arguments)]
+    fn fixture_entry_with_view(
+        qname: &Name,
+        qtype: u16,
+        qclass: u16,
+        view_id: u32,
+        resp_bytes: &[u8],
+        min_answer_ttl: Option<u32>,
+        negative_ttl: u64,
+        now_ns: u64,
+    ) -> (CacheKey, CacheValue) {
+        build_cache_entry(
+            qname,
+            qtype,
+            qclass,
+            0,
+            view_id,
+            false,
+            0,
+            resp_bytes,
+            min_answer_ttl,
+            u64::MAX,
+            negative_ttl,
+            now_ns,
+        )
+    }
+
+    /// A positive reply for `name` whose answer section holds one A record for
+    /// `ip`, so a replay is distinguishable and has bytes beyond the question
+    /// to copy. hickory emits the question in canonical lowercase; a caller
+    /// wanting a specific 0x20 case stamps it onto the QNAME wire bytes
+    /// afterwards.
+    fn positive_response(name: &Name, ip: Ipv4Addr) -> Vec<u8> {
+        let mut message = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
+        let mut query = Query::new();
+        query.set_name(name.clone());
+        query.set_query_type(RecordType::A);
+        message.add_query(query);
+        message.add_answer(Record::from_rdata(name.clone(), 60, RData::A(A(ip))));
+        message.to_vec().expect("serialize reply")
     }
 
     fn query_for(name: &Name, id: u16) -> Vec<u8> {
@@ -233,6 +279,55 @@ mod linux_tests {
         }
     }
 
+    /// Pin the calling thread to one CPU for the guard's lifetime.
+    ///
+    /// The kernel RRL table is per-CPU and the XDP program runs in the
+    /// loopback softirq of the sending CPU, so two clients only share one
+    /// bucket when both queries are processed on the same CPU. A test that
+    /// wants that sharing must not let the scheduler move it between sends.
+    struct OneCpu {
+        previous: libc::cpu_set_t,
+    }
+
+    impl OneCpu {
+        fn pin() -> Self {
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            // Safety: both sets are initialised before use, and each call
+            // writes at most `size` bytes into the set it is given.
+            unsafe {
+                let mut previous: libc::cpu_set_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::sched_getaffinity(0, size, &mut previous),
+                    0,
+                    "read thread affinity: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut selected: libc::cpu_set_t = std::mem::zeroed();
+                let cpu = (0..libc::CPU_SETSIZE as usize)
+                    .find(|&cpu| libc::CPU_ISSET(cpu, &previous))
+                    .expect("the test process is allowed on at least one CPU");
+                libc::CPU_SET(cpu, &mut selected);
+                assert_eq!(
+                    libc::sched_setaffinity(0, size, &selected),
+                    0,
+                    "pin thread to CPU {cpu}: {}",
+                    std::io::Error::last_os_error()
+                );
+                Self { previous }
+            }
+        }
+    }
+
+    impl Drop for OneCpu {
+        fn drop(&mut self) {
+            // Safety: `previous` was filled by `sched_getaffinity` and has not
+            // been modified since.
+            unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &self.previous);
+            }
+        }
+    }
+
     /// Receive one datagram, or `None` when nothing arrives before the
     /// timeout. XDP answers land on the sending socket within microseconds;
     /// a query the kernel passes on has no listener here and yields an ICMP
@@ -293,6 +388,26 @@ mod linux_tests {
         port: u16,
         acl: &doggy_dns_basic::acl::AclConfig,
     ) -> LoXdpGuard {
+        attach_lo_with_all(config, port, acl, &ViewCatalog::empty())
+    }
+
+    /// [`attach_lo`] with a client-region view catalog.
+    fn attach_lo_with_views(config: &XdpConfig, port: u16, views: &ViewCatalog) -> LoXdpGuard {
+        attach_lo_with_all(
+            config,
+            port,
+            &doggy_dns_basic::acl::AclConfig::default(),
+            views,
+        )
+    }
+
+    /// Load and attach `lo` with both kernel-side policies.
+    fn attach_lo_with_all(
+        config: &XdpConfig,
+        port: u16,
+        acl: &doggy_dns_basic::acl::AclConfig,
+        views: &ViewCatalog,
+    ) -> LoXdpGuard {
         // A panicking test poisons the lock but still releases it, and this
         // thread re-attaches from scratch, so recover the guard rather than
         // failing on the poison.
@@ -304,6 +419,7 @@ mod linux_tests {
             port,
             acl,
             &doggy_dns_basic::rrl::RrlConfig::default(),
+            views,
         ) {
             Ok(manager) => LoXdpGuard {
                 manager,
@@ -483,7 +599,7 @@ mod linux_tests {
         // bytes. Checksum correctness is verified by
         // `xdp_cache_hit_ipv6_checksum`.
         let writer_name = Name::from_str("test.example.").expect("name");
-        let mut cached = positive_response_with_answer(&writer_name);
+        let mut cached = positive_response(&writer_name, Ipv4Addr::new(203, 0, 113, 9));
         let writer_case = b"\x04TeSt\x07ExAmPlE\x00";
         cached[12..12 + writer_case.len()].copy_from_slice(writer_case);
         let (key, value) = fixture_entry(
@@ -784,7 +900,7 @@ mod linux_tests {
         let mut cache = attach.manager.take_cache();
 
         let name = Name::from_str("checksum6.example.").expect("name");
-        let cached = positive_response_with_answer(&name);
+        let cached = positive_response(&name, Ipv4Addr::new(203, 0, 113, 9));
         let (key, value) = fixture_entry(
             &name,
             1,
@@ -1540,6 +1656,7 @@ mod linux_tests {
             1,
             1,
             0,
+            0,
             true,
             0,
             &cached,
@@ -1656,7 +1773,7 @@ mod linux_tests {
         let mut cache = attach.manager.take_cache();
 
         let name = Name::from_str("cd.example.").expect("name");
-        let mut cached = positive_response_with_answer(&name);
+        let mut cached = positive_response(&name, Ipv4Addr::new(203, 0, 113, 9));
         if cached_cd {
             cached[3] |= 0x10;
         }
@@ -2253,7 +2370,7 @@ mod linux_tests {
 
         /// Assert that `name` is present when read through `cache`.
         fn assert_held(cache: &mut DnsCacheMap, name: &str) {
-            let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0);
+            let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0, 0);
             assert!(
                 cache.get(&key).expect("lookup entry").is_some(),
                 "{name} missing when read back through this handle"
@@ -2366,6 +2483,12 @@ mod linux_tests {
         let _subscriber = tracing_subscriber::registry()
             .with(CountLayer(counter.clone()))
             .set_default();
+        // A callsite first hit outside a scoped subscriber caches the global
+        // (absent) dispatcher's verdict, `never`; installing a scoped default
+        // does not re-evaluate it. Rebuild while this thread's subscriber is
+        // current so a parallel test cannot have disabled the event before it
+        // reaches this collector.
+        tracing::callsite::rebuild_interest_cache();
 
         let mut cache = attach.manager.take_cache();
         let logger = attach
@@ -2475,7 +2598,7 @@ mod linux_tests {
             "the second start must reuse the pinned map, whose capacity comes \
              from the first config, not the 2048 the second one asks for"
         );
-        let survivor_key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0);
+        let survivor_key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0, 0);
         assert!(
             cache
                 .get(&survivor_key)
@@ -2588,6 +2711,9 @@ mod linux_tests {
         let _default = tracing_subscriber::registry()
             .with(CollectLayer(subscriber.clone()))
             .set_default();
+        // See the kernel-log test: a callsite first hit without a subscriber is
+        // cached `never` globally, and `set_default` alone does not rebuild it.
+        tracing::callsite::rebuild_interest_cache();
         let mut attach = attach_lo(&second, port);
         let cache = attach.manager.take_cache();
         assert_eq!(
@@ -2606,24 +2732,8 @@ mod linux_tests {
         let _ = std::fs::remove_file(&on_disk);
     }
 
-    /// A positive reply for `name` whose answer section holds one A record,
-    /// so a replay has bytes beyond the question to copy. hickory emits the
-    /// question in canonical lowercase; a caller wanting a specific 0x20 case
-    /// stamps it onto the QNAME wire bytes afterwards.
-    fn positive_response_with_answer(name: &Name) -> Vec<u8> {
-        let mut message = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
-        let mut query = Query::new();
-        query.set_name(name.clone());
-        query.set_query_type(RecordType::A);
-        message.add_query(query);
-        message.add_answer(Record::from_rdata(
-            name.clone(),
-            60,
-            RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
-        ));
-        message.to_vec().expect("serialize response")
-    }
-
+    /// A hit keeps the live query's 0x20 case even though the cached bytes
+    /// were emitted in canonical lowercase.
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn positive_hit_preserves_query_case() {
@@ -2640,7 +2750,7 @@ mod linux_tests {
         // is stamped onto the question's QNAME wire bytes after serialising;
         // the key hashes lowercased bytes and is unaffected.
         let writer_name = Name::from_str("test.example.").expect("name");
-        let mut cached = positive_response_with_answer(&writer_name);
+        let mut cached = positive_response(&writer_name, Ipv4Addr::new(203, 0, 113, 9));
         let writer_case = b"\x04TeSt\x07ExAmPlE\x00";
         cached[12..12 + writer_case.len()].copy_from_slice(writer_case);
         let (key, value) = fixture_entry(
@@ -2756,15 +2866,11 @@ mod linux_tests {
     /// fragment field reaches XDP exactly as built (a UDP socket cannot set
     /// it). The frame takes the same loopback receive path as ordinary
     /// traffic, which is where the XDP program runs.
-    fn send_frame_on_lo(frame: &[u8]) {
+    fn send_frame_on_lo(frame: &[u8], eth_proto: u16) {
         // Safety: a zeroed sockaddr_ll is a valid initialised value, and the
         // pointers below stay live for the duration of each call.
         unsafe {
-            let fd = libc::socket(
-                libc::AF_PACKET,
-                libc::SOCK_RAW,
-                (libc::ETH_P_IP as u16).to_be() as i32,
-            );
+            let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, eth_proto.to_be() as i32);
             assert!(
                 fd >= 0,
                 "open AF_PACKET socket: {}",
@@ -2778,7 +2884,7 @@ mod linux_tests {
             );
             let mut addr: libc::sockaddr_ll = std::mem::zeroed();
             addr.sll_family = libc::AF_PACKET as u16;
-            addr.sll_protocol = (libc::ETH_P_IP as u16).to_be();
+            addr.sll_protocol = eth_proto.to_be();
             addr.sll_ifindex = ifindex as i32;
             addr.sll_halen = 6;
             let sent = libc::sendto(
@@ -2892,6 +2998,27 @@ mod linux_tests {
         Some(&ip[ip_hdr_len + 8..limit])
     }
 
+    /// The same for an Ethernet + IPv6 + UDP frame: the trailing bytes past the
+    /// datagram are Ethernet padding, so trim by the IPv6 payload length.
+    fn tapped_dns_payload_v6(frame: &[u8]) -> Option<&[u8]> {
+        if frame.len() < 14 + 40 + 8 {
+            return None;
+        }
+        if u16::from_be_bytes([frame[12], frame[13]]) != ETH_P_IPV6 {
+            return None;
+        }
+        let ip = &frame[14..54];
+        if ip[6] != 17 {
+            return None;
+        }
+        let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+        let limit = (54 + payload_len).min(frame.len());
+        if limit < 54 + 8 {
+            return None;
+        }
+        Some(&frame[62..limit])
+    }
+
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn fragmented_query_passes() {
@@ -2929,7 +3056,7 @@ mod linux_tests {
         // queues separate so the frames can never complete a datagram.
         for (ip_id, frag_off) in [(0x0F01u16, 0x2000u16), (0x0F02, 0x0001)] {
             let frame = fragmented_udp_frame(src_port, port, ip_id, frag_off, &payload);
-            send_frame_on_lo(&frame);
+            send_frame_on_lo(&frame, libc::ETH_P_IP as u16);
             assert!(
                 recv_datagram(&socket).is_none(),
                 "fragment field {frag_off:#06x} must not be answered with XDP_TX"
@@ -2945,7 +3072,7 @@ mod linux_tests {
         // the reply is a response (QR=1), the injected query a query (QR=0).
         let sniffer = open_lo_sniffer();
         let frame = fragmented_udp_frame(src_port, port, 0x0F03, 0x4000, &payload);
-        send_frame_on_lo(&frame);
+        send_frame_on_lo(&frame, libc::ETH_P_IP as u16);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let reply = loop {
             if let Some(tapped) = recv_tapped_frame(sniffer)
@@ -3014,6 +3141,7 @@ mod linux_tests {
             &Name::from_str(name).expect("name"),
             1,
             1,
+            0,
             0,
             false,
             RRL_CATEGORY_POSITIVE,
@@ -3103,6 +3231,7 @@ mod linux_tests {
             1,
             1,
             0,
+            0,
             false,
             RRL_CATEGORY_POSITIVE,
             &cached,
@@ -3161,6 +3290,8 @@ mod linux_tests {
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn xdp_rrl_masks_a_partial_prefix_byte() {
+        // Both clients must be charged on one CPU's bucket; see `OneCpu`.
+        let _cpu = OneCpu::pin();
         let port: u16 = 5556;
         let pin = pin_path("rrl-partial", port);
         let _ = std::fs::remove_file(pinned_file(&pin));
@@ -3190,6 +3321,7 @@ mod linux_tests {
             &Name::from_str(name).expect("name"),
             1,
             1,
+            0,
             0,
             false,
             RRL_CATEGORY_POSITIVE,
@@ -3330,6 +3462,7 @@ mod linux_tests {
             1,
             1,
             0,
+            0,
             false,
             RRL_CATEGORY_POSITIVE,
             &cached,
@@ -3346,7 +3479,10 @@ mod linux_tests {
 
         const QUERIES: u16 = 256;
         for id in 0..QUERIES {
-            send_frame_on_lo(&ipv6_frame(port, src, dst, &query_for(&qname, id)));
+            send_frame_on_lo(
+                &ipv6_frame(port, src, dst, &query_for(&qname, id)),
+                libc::ETH_P_IPV6 as u16,
+            );
         }
 
         let snapshot = wait_for_stats(&stats, |snapshot| {
@@ -3440,6 +3576,257 @@ mod linux_tests {
             "the refusal is counted once: {snapshot:?}"
         );
 
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// The cache key carries the view the source address selects: clients that
+    /// match different views replay their own entry for the same question, over
+    /// both families and including the kernel's IPv4-mapped normalization.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_selects_the_view_from_the_source_address() {
+        let port: u16 = 5599;
+        let pin = pin_path("views", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+        let views = ViewCatalog::compile(&[
+            ViewConfig {
+                name: "metro".into(),
+                match_clients: vec!["127.0.1.0/24".into()],
+            },
+            ViewConfig {
+                name: "city".into(),
+                match_clients: vec!["127.0.1.2/32".into()],
+            },
+            // The IPv6 branch of the kernel view lookup: only this view's rule
+            // can match a `::1` source.
+            ViewConfig {
+                name: "loop".into(),
+                match_clients: vec!["::1/128".into()],
+            },
+        ])
+        .expect("compile view catalog");
+        let metro = views.id("metro").expect("metro view id");
+        let city = views.id("city").expect("city view id");
+        let loopback = views.id("loop").expect("loop view id");
+        let mut attach = attach_lo_with_views(&config_for(&pin), port, &views);
+        let mut cache = attach.manager.take_cache();
+
+        let name = Name::from_str("vip.example.").expect("name");
+        let default_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 1));
+        let metro_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 2));
+        let city_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 3));
+        let loop_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 4));
+        let now = now_ktime_ns();
+        for (view, reply) in [
+            (0, &default_reply),
+            (metro, &metro_reply),
+            (city, &city_reply),
+            (loopback, &loop_reply),
+        ] {
+            let (key, value) = fixture_entry_with_view(&name, 1, 1, view, reply, Some(60), 30, now);
+            cache.insert(&key, &value).expect("insert view entry");
+        }
+
+        // 127.0.0.1 matches no rule, so it selects the default view.
+        let default_socket = UdpSocket::bind("127.0.0.1:0").expect("bind default source");
+        default_socket
+            .send_to(&query_for(&name, 0x1111), ("127.0.0.1", port))
+            .expect("send default query");
+        let reply = recv_datagram(&default_socket).expect("default reply");
+        let mut expected = default_reply;
+        expected[..2].copy_from_slice(&0x1111u16.to_be_bytes());
+        assert_eq!(reply, expected);
+
+        // 127.0.1.2 matches both `metro/24` and `city/32`; the longest prefix
+        // must win.
+        let city_socket = UdpSocket::bind("127.0.1.2:0").expect("bind city source");
+        city_socket
+            .send_to(&query_for(&name, 0x2222), ("127.0.0.1", port))
+            .expect("send city query");
+        let reply = recv_datagram(&city_socket).expect("city reply");
+        let mut expected = city_reply.clone();
+        expected[..2].copy_from_slice(&0x2222u16.to_be_bytes());
+        assert_eq!(reply, expected);
+
+        // 127.0.1.3 matches only `metro/24`, so the kernel's LPM order must
+        // fall back from the narrower `city/32` rule to the wider one.
+        let metro_socket = UdpSocket::bind("127.0.1.3:0").expect("bind metro source");
+        metro_socket
+            .send_to(&query_for(&name, 0x3333), ("127.0.0.1", port))
+            .expect("send metro query");
+        let reply = recv_datagram(&metro_socket).expect("metro reply");
+        let mut expected = metro_reply;
+        expected[..2].copy_from_slice(&0x3333u16.to_be_bytes());
+        assert_eq!(reply, expected);
+
+        // `::1` matches `loop/128`, so the IPv6 branch of the kernel lookup keys
+        // the hit under that view; a lookup that missed it would replay default.
+        let loop_socket = UdpSocket::bind("[::1]:0").expect("bind loop source");
+        loop_socket
+            .send_to(&query_for(&name, 0x5555), ("::1", port))
+            .expect("send loop query");
+        let reply = recv_datagram(&loop_socket).expect("loop reply");
+        let mut expected = loop_reply;
+        expected[..2].copy_from_slice(&0x5555u16.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "a `::1` client must replay the `loop` view's entry"
+        );
+
+        // A view with no entry for the name must miss: the packet goes to
+        // userspace instead of replaying `default`'s reply. `fallback` holds
+        // only a default entry, and the metro source selects `metro`.
+        let fallback_name = Name::from_str("fallback.example.").expect("name");
+        let fallback_reply = positive_response(&fallback_name, Ipv4Addr::new(192, 0, 2, 9));
+        let (key, value) =
+            fixture_entry_with_view(&fallback_name, 1, 1, 0, &fallback_reply, Some(60), 30, now);
+        cache
+            .insert(&key, &value)
+            .expect("insert default-only entry");
+        let miss_socket = UdpSocket::bind("127.0.1.3:0").expect("bind metro source");
+        miss_socket
+            .send_to(&query_for(&fallback_name, 0x6666), ("127.0.0.1", port))
+            .expect("send miss query");
+        assert!(
+            recv_datagram_with_timeout(&miss_socket, Duration::from_millis(300)).is_none(),
+            "a view with no entry must miss instead of replaying default"
+        );
+
+        // An IPv4-mapped IPv6 source must be normalized to its IPv4 form before
+        // the view lookup, so it selects `city` rather than default or `loop`.
+        // A dual-stack socket cannot present such a source (Linux converts the
+        // frame to plain IPv4), so the frame is injected; loopback does not
+        // deliver an XDP_TX reply to an injected query, so tap the wire.
+        let mapped_src: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 1, 2];
+        let dst: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let query_id: u16 = 0x4444;
+        let sniffer = open_lo_sniffer();
+        send_frame_on_lo(
+            &ipv6_frame(port, mapped_src, dst, &query_for(&name, query_id)),
+            libc::ETH_P_IPV6 as u16,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut tapped = None;
+        while tokio::time::Instant::now() < deadline {
+            let Some(frame) = recv_tapped_frame(sniffer) else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            if frame.len() < 62 || u16::from_be_bytes([frame[12], frame[13]]) != ETH_P_IPV6 {
+                continue;
+            }
+            // The reply swapped the addresses and ports back, so it leaves the
+            // server port for the injected frame's own source port.
+            let sport = u16::from_be_bytes([frame[54], frame[55]]);
+            let dport = u16::from_be_bytes([frame[56], frame[57]]);
+            if sport != port || dport != 12345 {
+                continue;
+            }
+            if let Some(dns) = tapped_dns_payload_v6(&frame)
+                && dns.len() >= 12
+                && dns[2] & 0x80 != 0
+            {
+                tapped = Some(dns.to_vec());
+                break;
+            }
+        }
+        // Safety: `sniffer` is a valid open fd returned by `open_lo_sniffer`.
+        unsafe { libc::close(sniffer) };
+        let reply = tapped.expect("the IPv4-mapped query's reply was not seen on the wire");
+        let mut expected = city_reply;
+        expected[..2].copy_from_slice(&query_id.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "`::ffff:127.0.1.2` normalizes to 127.0.1.2, so it must replay the city entry"
+        );
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// A runtime ACL rebuild replaces only the ACL maps; the two view tries are
+    /// seeded once at attach, so a `set_acl` in between must not change which
+    /// entry a source's view selects. A cleared or reordered trie would miss
+    /// the cache and pass the query to userspace (no listener here), so a
+    /// replay is the proof it survived.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn acl_rebuild_keeps_the_view_tries() {
+        let port: u16 = 5598;
+        let pin = pin_path("acl-views", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+        let views = ViewCatalog::compile(&[
+            ViewConfig {
+                name: "metro".into(),
+                match_clients: vec!["127.0.1.0/24".into()],
+            },
+            ViewConfig {
+                name: "city".into(),
+                match_clients: vec!["127.0.1.2/32".into()],
+            },
+        ])
+        .expect("compile view catalog");
+        let metro = views.id("metro").expect("metro view id");
+        let city = views.id("city").expect("city view id");
+        let mut attach = attach_lo_with_views(&config_for(&pin), port, &views);
+        let mut cache = attach.manager.take_cache();
+
+        let name = Name::from_str("acl-view.example.").expect("name");
+        let metro_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 21));
+        let city_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 22));
+        let now = now_ktime_ns();
+        for (view, reply) in [(metro, &metro_reply), (city, &city_reply)] {
+            let (key, value) = fixture_entry_with_view(&name, 1, 1, view, reply, Some(60), 30, now);
+            cache.insert(&key, &value).expect("insert view entry");
+        }
+
+        let metro_socket = UdpSocket::bind("127.0.1.3:0").expect("bind metro source");
+        metro_socket
+            .send_to(&query_for(&name, 0x7777), ("127.0.0.1", port))
+            .expect("send metro query");
+        let reply = recv_datagram(&metro_socket).expect("metro reply before the rebuild");
+        let mut expected = metro_reply.clone();
+        expected[..2].copy_from_slice(&0x7777u16.to_be_bytes());
+        assert_eq!(reply, expected);
+
+        let mut acl = attach.manager.take_acl();
+        let policy = doggy_dns_basic::acl::AclConfig {
+            enabled: true,
+            default: doggy_dns_basic::acl::AclDefault::Allow,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            action: doggy_dns_basic::acl::AclAction::Refuse,
+        };
+        acl.apply(&policy.compile().expect("ACL policy compiles"))
+            .expect("rebuild the kernel ACL");
+
+        metro_socket
+            .send_to(&query_for(&name, 0x7778), ("127.0.0.1", port))
+            .expect("send metro query");
+        let reply = recv_datagram(&metro_socket).expect("metro reply after the rebuild");
+        let mut expected = metro_reply;
+        expected[..2].copy_from_slice(&0x7778u16.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "a rebuilt ACL must not disturb the metro view entry"
+        );
+
+        let city_socket = UdpSocket::bind("127.0.1.2:0").expect("bind city source");
+        city_socket
+            .send_to(&query_for(&name, 0x7779), ("127.0.0.1", port))
+            .expect("send city query");
+        let reply = recv_datagram(&city_socket).expect("city reply after the rebuild");
+        let mut expected = city_reply;
+        expected[..2].copy_from_slice(&0x7779u16.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "the longest-prefix order must survive the rebuild"
+        );
+
+        drop(acl);
+        drop(cache);
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }

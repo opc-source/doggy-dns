@@ -134,6 +134,7 @@ impl Middleware for XdpCacheMiddleware {
             qtype,
             qclass,
             shape,
+            outcome.xdp_view_id,
             outcome.negative,
             rrl_category_code(outcome.xdp_rrl_category),
             resp_bytes,

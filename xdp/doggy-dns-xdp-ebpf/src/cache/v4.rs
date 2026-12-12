@@ -74,9 +74,9 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let old_dns_len = udp_len - UDP_HDR_LEN;
     let dns_offset = udp_offset + UDP_HDR_LEN;
 
-    // Source address for the kernel RRL bucket. The IPv4 header bound above
-    // already proves these four bytes; `lookup` never does unproven
-    // packet-pointer arithmetic.
+    // Source address for the kernel RRL bucket and the view lookup. The IPv4
+    // header bound above already proves these four bytes; neither stage does
+    // unproven packet-pointer arithmetic.
     let src_ptr = (data + ip_offset + IPV4_SADDR_OFF) as *const u8;
 
     // 4-8a. DNS gates, cache lookup and RRL. `Err` means the frame was already

@@ -26,7 +26,9 @@ pub fn payload_ends_with_clean_opt(bytes: &[u8]) -> bool {
 ///
 /// This is a pure function (no side effects) exported for testing. `negative`
 /// is the authority's verdict, not something derived here: a NODATA and an
-/// empty positive reply share a `NoError` response code.
+/// empty positive reply share a `NoError` response code. `view_id` is the view
+/// the client selected (`0` for `default`), part of the key so two clients in
+/// different views never replay each other's reply.
 ///
 /// A negative entry lives `negative_ttl`. A positive one lives the smaller of
 /// `min_answer_ttl` and `positive_ttl`, falling back to `negative_ttl` when
@@ -38,6 +40,7 @@ pub fn compute_cache_entry(
     qtype: u16,
     qclass: u16,
     shape: u32,
+    view_id: u32,
     negative: bool,
     category: u8,
     resp_bytes: &[u8],
@@ -63,7 +66,7 @@ pub fn compute_cache_entry(
         CacheValue::new_positive(resp_bytes, expires_at, category, has_opt)
     };
 
-    (make_cache_key(qname, qtype, qclass, shape), value)
+    (make_cache_key(qname, qtype, qclass, shape, view_id), value)
 }
 
 // ---------------------------------------------------------------------------

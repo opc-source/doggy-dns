@@ -18,7 +18,7 @@ fn resolve_with_env(
     config: &ObservabilityConfig,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<HashMap<String, String>> {
-    let mut headers = HashMap::new();
+    let mut headers = HashMap::with_capacity(config.headers.len() + 1);
 
     if let Some(raw) = env("OTEL_EXPORTER_OTLP_HEADERS").filter(|value| !value.trim().is_empty()) {
         for pair in raw.split(',') {

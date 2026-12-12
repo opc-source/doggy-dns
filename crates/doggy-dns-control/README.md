@@ -322,10 +322,16 @@ resolver caches. Nacos' naming cache is not a response cache and is untouched.
   expires. Use `all` to purge every type.
 - `strategy` — `"clear"` (default) drops entries; `"refresh"` re-resolves them
   and requires `names`.
+- `view` — only with `strategy = "refresh"`: the view the refresh resolves
+  through (see [views.md](../../docs/views.md#control-plane)). Any declared view
+  name, or an explicit `"default"`; omitted means `default`. An unknown name is
+  invalid params, and `clear`/`all` have no view dimension, so combining either
+  with `view` is rejected.
 
 Validation rejects `names` together with `all`, neither, an empty `names` or
-`record_types` list, `all` with `record_types`, `refresh` with `all`, and an
-unparsable name or record type — all before any cache is touched. A process
+`record_types` list, `all` with `record_types`, `refresh` with `all`, `view`
+without `refresh`, and an unparsable name or record type — all before any
+cache is touched. A process
 with no purge layer at all (XDP off and no `forward`/`native` plugin) answers
 `internal_error`. When one layer fails mid-call the others have already run;
 the tool still answers `internal_error` with the collected errors, so a failure
@@ -357,13 +363,15 @@ request is rejected as invalid params.
 ```
 
 ```json
-{"strategy":"refresh","record_types":["A","AAAA"],"xdp":null,"resolvers":["native"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
+{"strategy":"refresh","view":"default","record_types":["A","AAAA"],"xdp":null,"resolvers":["native"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
 ```
 
 `xdp` is `null` when the XDP layer did not run (fast path disabled, or
 `refresh`, which never deletes); otherwise it reports `entries_removed`,
 which may be 0. `record_types` is the effective set, and `all` reports an
-empty list. Per-name purging matches the FNV64 name hash stored in the key, so
+empty list. `view` is the view a refresh resolved through, `default` when the
+call named none; it is absent for `clear` and `all`, which purge every view.
+Per-name purging matches the FNV64 name hash stored in the key, so
 a hash collision could also drop another name's entry
 ([xdp.md](../../docs/xdp.md)); such an entry refills on the next query. Input
 names are echoed FQDN-normalized, so `a.example.com` comes back as
@@ -523,7 +531,7 @@ The following JSON field names are part of the stable contract and must not be r
 - `set_acl` → `policy.enabled`, `policy.default`, `policy.allow`, `policy.deny`,
   `policy.action`, `denied`, `dropped`
 - `set_rrl` → `policy.*`, `overLimit`, `dropped`, `truncated`, `logged`
-- `flush_cache` → `strategy`, `record_types`, `xdp.entries_removed`,
+- `flush_cache` → `strategy`, `record_types`, `view`, `xdp.entries_removed`,
   `resolvers`, `refreshed[].name`, `refreshed[].record_type`,
   `refreshed[].status`, `refreshed[].answers`, `refreshed[].records[].name`,
   `record_type`, `ttl`, `data`

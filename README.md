@@ -68,6 +68,10 @@ doggy-dns/                    # Binary entrypoint
   **overlay** (`zones.authoritative = 0`) that hijacks the names it knows and
   leaves the rest to later plugins.
   → [docs/sql-zones.md](docs/sql-zones.md)
+- **Views**: BIND-style client-region views let one SQL zone answer different
+  records per source address, over a `default` baseline, with per-view caching
+  in userspace and in the XDP fast path.
+  → [docs/views.md](docs/views.md)
 - **Protocols**: UDP/TCP on the configured port; DoT (853) and DoH (443,
   `/dns-query`) when `[server.tls]` / `[server.https]` are enabled.
 - **OTLP observability**: logs/metrics/traces on by default, CPU profiles opt-in;
@@ -153,6 +157,7 @@ cargo tarpaulin --config tarpaulin.toml
 | [docs/architecture.md](docs/architecture.md) | Dependency graph, request flow, plugins, Nacos, protocols, log events |
 | [docs/configuration.md](docs/configuration.md) | Full TOML reference, validation rules, MCP |
 | [docs/sql-zones.md](docs/sql-zones.md) | SQL zones: schemas, read-only access, writer contract, availability |
+| [docs/views.md](docs/views.md) | Client-region views: config, selection, merged reads, writer contract, XDP cache, control plane |
 | [docs/observability.md](docs/observability.md) | OTLP signals, backend presets, metrics/traces/profiles, troubleshooting |
 | [docs/xdp.md](docs/xdp.md) | XDP kernel fast path: build, enable, how it works, limits |
 | [docs/benchmarks/allocator-ab.md](docs/benchmarks/allocator-ab.md) | Local system-vs-jemalloc A/B: method, numbers, caveats |

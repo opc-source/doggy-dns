@@ -11,6 +11,7 @@ mod common;
 use common::dns_request;
 use dashmap::DashMap;
 use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
+use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::security::Acl;
 use doggy_dns_nacos::authority::NacosAuthority;
@@ -173,4 +174,52 @@ async fn denied_request_span_names_the_client_and_the_action() {
             "the denial span must record `{expected}`: {text}"
         );
     }
+}
+
+/// The view is selected before the ACL gate, so a denied request's span still
+/// names it. Ordering has no other observable effect, and the span is where the
+/// contract states it.
+#[tokio::test]
+async fn denied_request_span_carries_the_selected_view() {
+    let views = Arc::new(
+        ViewCatalog::compile(&[ViewConfig {
+            name: "loop".into(),
+            match_clients: vec!["127.0.0.0/8".into()],
+        }])
+        .unwrap(),
+    );
+    let logs = SharedLogs(Arc::new(std::sync::Mutex::new(Vec::new())));
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    denying_handler(AclAction::Refuse)
+        .with_views(views)
+        .handle_request::<_, TokioTime>(
+            &dns_request(
+                1234,
+                "my-svc.DEFAULT_GROUP.public.nacos.local.",
+                RecordType::A,
+                None,
+            ),
+            CapturingHandler::default(),
+        )
+        .await;
+    drop(guard);
+
+    let text = logs.take();
+    assert!(
+        text.contains("dns.view=loop"),
+        "a refused request still reports the source's view: {text}"
+    );
+    assert!(
+        text.contains("dns.response.code=REFUSED"),
+        "the refusal must still be logged: {text}"
+    );
 }

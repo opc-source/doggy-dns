@@ -1,9 +1,11 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_basic::AnyPolicy;
+use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
+use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::rdata;
-use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
+use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone};
 use doggy_dns_sql::{LookupResult, ZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, MX, NS, SOA, TXT};
@@ -11,13 +13,19 @@ use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use sqlx::Connection;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 mod common;
 use common::*;
 
 async fn lookup(source: &SqlZoneSource, qname: &str, rtype: RecordType) -> LookupResult {
     source
-        .lookup(&lower("example.com."), &lower(qname), rtype)
+        .lookup(
+            &lower("example.com."),
+            DEFAULT_VIEW_ID,
+            &lower(qname),
+            rtype,
+        )
         .await
         .expect("lookup")
 }
@@ -74,7 +82,13 @@ async fn an_exact_answer_uses_the_rrset_ttl() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "www.example.com.", RecordType::A).await;
     assert_eq!(result.serial, 1);
     match result.response {
@@ -98,7 +112,8 @@ async fn a_missing_name_is_nxdomain_with_a_clamped_soa() {
         negative_ttl_cap: Some(30),
         ..SqlSourceConfig::default()
     };
-    let source = SqlZoneSource::connect(&db.url(), 4, config).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, config, Arc::new(ViewCatalog::empty()))
+        .expect("connect");
     let result = lookup(&source, "missing.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Negative {
@@ -122,7 +137,13 @@ async fn an_existing_name_without_the_type_is_nodata() {
     insert_name(&mut conn, zone_id, "www.example.com.", false).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "www.example.com.", RecordType::AAAA).await;
     assert!(matches!(
         result.response,
@@ -149,7 +170,13 @@ async fn an_empty_non_terminal_is_nodata_not_nxdomain() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "ent.example.com.", RecordType::A).await;
     assert!(matches!(
         result.response,
@@ -175,7 +202,13 @@ async fn a_wildcard_synthesizes_at_the_qname() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "foo.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -201,7 +234,13 @@ async fn a_wildcard_without_the_type_is_nodata() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "foo.example.com.", RecordType::AAAA).await;
     assert!(matches!(
         result.response,
@@ -239,7 +278,13 @@ async fn a_cname_chain_stays_inside_the_zone() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "alias.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -277,7 +322,8 @@ async fn full_any_returns_every_rrset_at_the_name() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY, Arc::new(ViewCatalog::empty()))
+        .expect("connect");
     let result = lookup(&source, "www.example.com.", RecordType::ANY).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -318,7 +364,13 @@ async fn the_default_any_is_a_minimal_hinfo() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "www.example.com.", RecordType::ANY)
         .await
         .response
@@ -356,7 +408,13 @@ async fn the_default_any_at_the_apex_is_the_minimal_hinfo() {
     insert_zone(&mut conn, "example.com.", 1).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "example.com.", RecordType::ANY)
         .await
         .response
@@ -390,7 +448,13 @@ async fn the_default_any_synthesizes_at_a_wildcard() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "host.example.com.", RecordType::ANY)
         .await
         .response
@@ -436,7 +500,13 @@ async fn the_default_any_at_a_cname_returns_the_link() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "alias.example.com.", RecordType::ANY)
         .await
         .response
@@ -462,7 +532,13 @@ async fn the_default_any_keeps_nxdomain_for_a_missing_name() {
     insert_zone(&mut conn, "example.com.", 1).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "missing.example.com.", RecordType::ANY)
         .await
         .response
@@ -504,7 +580,13 @@ async fn a_cname_query_does_not_chase() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "alias.example.com.", RecordType::CNAME).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -540,7 +622,13 @@ async fn a_non_canonical_cname_node_answers_its_exact_type() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "both.example.com.", RecordType::A)
         .await
         .response
@@ -581,7 +669,13 @@ async fn a_cname_to_an_out_of_zone_target_stops_the_chain() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "alias.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -606,10 +700,17 @@ async fn a_cname_loop_is_an_error() {
     }
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = source
         .lookup(
             &lower("example.com."),
+            DEFAULT_VIEW_ID,
             &lower("a.example.com."),
             RecordType::A,
         )
@@ -652,7 +753,13 @@ async fn a_cname_to_a_target_without_the_type_returns_the_chain() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "alias.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -680,7 +787,13 @@ async fn a_wildcard_cname_is_chased() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "foo.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -706,7 +819,13 @@ async fn a_wildcard_cname_to_an_out_of_zone_target_returns_the_chain() {
     insert_cname(&mut conn, zone_id, "*.example.com.", "lb.example.net.").await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "foo.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -741,7 +860,13 @@ async fn a_chain_target_can_be_synthesized_by_a_wildcard() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "alias.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -766,7 +891,13 @@ async fn apex_soa_comes_from_the_zones_row() {
     insert_zone(&mut conn, "example.com.", 7).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "example.com.", RecordType::SOA).await;
     assert_eq!(result.serial, 7);
     match result.response {
@@ -795,7 +926,13 @@ async fn metadata_defaults_to_authoritative() {
     insert_zone(&mut conn, "example.com.", 7).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let metadata = source
         .metadata(&lower("example.com."))
         .await
@@ -816,7 +953,13 @@ async fn metadata_reads_the_overlay_column() {
     set_authoritative(&mut conn, zone_id, false).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let metadata = source
         .metadata(&lower("example.com."))
         .await
@@ -826,6 +969,78 @@ async fn metadata_reads_the_overlay_column() {
         !metadata.authoritative,
         "the row's 0 makes the zone an overlay"
     );
+}
+
+/// A label longer than 63 bytes is lowercase and dot-terminated, so the schema
+/// `CHECK` accepts it, but it is not a DNS name the parser can read.
+fn oversized_label_name() -> String {
+    format!("{}.example.com.", "a".repeat(64))
+}
+
+/// A declared `city` view, the one the lazy load maps its rows against.
+fn city_catalog() -> Arc<ViewCatalog> {
+    Arc::new(
+        ViewCatalog::compile(&[ViewConfig {
+            name: "city".into(),
+            match_clients: vec!["10.1.0.0/16".into()],
+        }])
+        .expect("compile catalog"),
+    )
+}
+
+/// A cut row under a view the configuration does not declare is invisible to a
+/// lazy load: parsing it, and failing on a malformed name, would abort startup
+/// and every refresh round for a row no lookup can ever see. `default`'s cuts
+/// still load.
+#[tokio::test]
+async fn a_cut_under_an_undeclared_view_does_not_fail_a_lazy_load() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, "sub.example.com.", true).await;
+    // Both a well-formed and a malformed cut under the undeclared view: the
+    // view is stale or renamed, and the load must skip all of it.
+    insert_name_in(&mut conn, zone_id, "ghost", "hidden.example.com.", true).await;
+    insert_name_in(&mut conn, zone_id, "ghost", &oversized_label_name(), true).await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default(), city_catalog())
+        .expect("connect");
+    let metadata = source
+        .metadata(&lower("example.com."))
+        .await
+        .expect("an undeclared view's rows cannot fail the load")
+        .expect("the zone exists");
+    assert!(
+        !metadata.cuts.contains_key("ghost"),
+        "an undeclared view's cuts are invisible"
+    );
+    assert_eq!(
+        metadata.cuts.get("default").map(|cuts| cuts.len()),
+        Some(1),
+        "default's cut still loads"
+    );
+}
+
+/// The same malformed cut name under `default` stays fail-closed: a canonical
+/// cut name is part of the writer contract, and a row breaking it is a data
+/// error, not a row to ignore.
+#[tokio::test]
+async fn a_malformed_cut_under_default_is_an_invalid_zone() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone_id, &oversized_label_name(), true).await;
+    conn.close().await.expect("close");
+
+    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default(), city_catalog())
+        .expect("connect");
+    let error = source
+        .metadata(&lower("example.com."))
+        .await
+        .err()
+        .expect("a malformed default cut fails the load");
+    assert!(is_invalid_zone(&error), "{error:#}");
 }
 
 #[tokio::test]
@@ -843,7 +1058,8 @@ async fn apex_any_includes_the_soa() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY, Arc::new(ViewCatalog::empty()))
+        .expect("connect");
     let result = lookup(&source, "example.com.", RecordType::ANY).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -899,7 +1115,8 @@ async fn a_stored_soa_rrset_is_ignored() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY, Arc::new(ViewCatalog::empty()))
+        .expect("connect");
     for record_type in [RecordType::SOA, RecordType::ANY] {
         let result = lookup(&source, "example.com.", record_type).await;
         match result.response {
@@ -954,10 +1171,17 @@ async fn a_cut_returns_a_referral_with_glue() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = source
         .lookup(
             &lower("example.com."),
+            DEFAULT_VIEW_ID,
             &lower("sub.example.com."),
             RecordType::NS,
         )
@@ -1024,7 +1248,13 @@ async fn mx_targets_add_in_bailiwick_glue() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "example.com.", RecordType::MX).await;
     match result.response {
         AuthorityResponse::Answer {
@@ -1062,7 +1292,8 @@ async fn a_negative_ttl_cap_above_the_soa_minimum_keeps_the_minimum() {
         negative_ttl_cap: Some(120),
         ..SqlSourceConfig::default()
     };
-    let source = SqlZoneSource::connect(&db.url(), 4, config).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, config, Arc::new(ViewCatalog::empty()))
+        .expect("connect");
     let result = lookup(&source, "missing.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Negative {
@@ -1100,7 +1331,13 @@ async fn an_eight_link_cname_chain_resolves() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = lookup(&source, "n0.example.com.", RecordType::A).await;
     match result.response {
         AuthorityResponse::Answer { answers, .. } => {
@@ -1141,10 +1378,17 @@ async fn a_cname_chain_longer_than_eight_links_is_an_error() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let result = source
         .lookup(
             &lower("example.com."),
+            DEFAULT_VIEW_ID,
             &lower("n0.example.com."),
             RecordType::A,
         )
@@ -1163,7 +1407,8 @@ async fn an_apex_without_a_names_row_still_exists() {
     // Deliberately no `names` row for the apex: the zones row alone makes it.
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY).expect("connect");
+    let source = SqlZoneSource::connect(&db.url(), 4, FULL_ANY, Arc::new(ViewCatalog::empty()))
+        .expect("connect");
     for record_type in [RecordType::A, RecordType::NS, RecordType::TXT] {
         let result = lookup(&source, "example.com.", record_type).await;
         match result.response {
@@ -1228,7 +1473,13 @@ async fn a_cname_does_not_resolve_below_a_delegation() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     match lookup(&source, "www.example.com.", RecordType::A)
         .await
         .response
@@ -1262,7 +1513,13 @@ async fn a_wildcard_below_a_label_the_parser_cannot_reparse_does_not_panic() {
     insert_a_record(&mut conn, zone_id, wildcard, Ipv4Addr::new(192, 0, 2, 7)).await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     let qname = LowerName::from(
         Name::from_labels(vec![
             b"z".to_vec(),
@@ -1273,7 +1530,12 @@ async fn a_wildcard_below_a_label_the_parser_cannot_reparse_does_not_panic() {
         .expect("query name"),
     );
     let result = source
-        .lookup(&lower("example.com."), &qname, RecordType::A)
+        .lookup(
+            &lower("example.com."),
+            DEFAULT_VIEW_ID,
+            &qname,
+            RecordType::A,
+        )
         .await
         .expect("the wildcard must answer, not panic");
     match result.response {
@@ -1304,7 +1566,13 @@ async fn a_dnssec_rrset_committed_after_load_fails_closed() {
     .await;
     conn.close().await.expect("close");
 
-    let source = SqlZoneSource::connect(&db.url(), 4, SqlSourceConfig::default()).expect("connect");
+    let source = SqlZoneSource::connect(
+        &db.url(),
+        4,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .expect("connect");
     lookup(&source, "www.example.com.", RecordType::A).await;
 
     // A writer commits a signature row; the metadata poll has not run yet.
@@ -1321,6 +1589,7 @@ async fn a_dnssec_rrset_committed_after_load_fails_closed() {
         let result = source
             .lookup(
                 &lower("example.com."),
+                DEFAULT_VIEW_ID,
                 &lower("www.example.com."),
                 record_type,
             )

@@ -5,6 +5,7 @@
 
 use crate::cache_admin::XdpCachePurge;
 use doggy_dns_core::config::DoggyDnsConfig;
+use doggy_dns_core::config::ViewCatalog;
 use doggy_dns_core::config::acl::CompiledAcl;
 use doggy_dns_core::security::{AclKernelSink, RrlKernelSink};
 use doggy_dns_observability::XdpMetrics;
@@ -108,7 +109,14 @@ impl XdpCachePurge for MapPurger {
 ///
 /// On success the cache middleware is appended to `middlewares`. A failed
 /// initialization is logged and degrades to running without the fast path.
-pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>) -> Xdp {
+///
+/// `views` is the same compiled catalog the handler selects from, so the kernel
+/// key's view id and the userspace verdict cannot disagree.
+pub fn init(
+    config: &DoggyDnsConfig,
+    middlewares: &mut Vec<Arc<dyn Middleware>>,
+    views: &ViewCatalog,
+) -> Xdp {
     if !config.xdp.enabled {
         return Xdp {
             manager: None,
@@ -117,7 +125,13 @@ pub fn init(config: &DoggyDnsConfig, middlewares: &mut Vec<Arc<dyn Middleware>>)
             rrl: None,
         };
     }
-    match XdpManager::new(&config.xdp, config.server.port, &config.acl, &config.rrl) {
+    match XdpManager::new(
+        &config.xdp,
+        config.server.port,
+        &config.acl,
+        &config.rrl,
+        views,
+    ) {
         Ok(mut mgr) => {
             let acl_maps = mgr.take_acl();
             let rrl_maps = mgr.take_rrl();

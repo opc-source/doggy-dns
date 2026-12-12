@@ -164,7 +164,7 @@ data_id = "doggy-dns.toml"
 # refresh_lease_secs = 2      # One refresh leader per entry per lease, seconds
 # attach_mode = "auto"        # "auto" or "manual"
 # pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
-#                             # bpffs file is <pin_path>_v1; a restart reuses
+#                             # bpffs file is <pin_path>_v3; a restart reuses
 #                             # that map, so no '.' in the path
 
 # Node-side service control plane. Disabled by default.
@@ -222,3 +222,14 @@ endpoints = ["mcp", "healthz", "readyz"]
 #                           # the XDP kernel map has its own fixed capacity
 # With [xdp] on, cache hits are charged by the kernel from this policy too;
 # the two tables keep separate budgets and the kernel rate is per-CPU.
+
+# BIND-style client-region views (optional; needs an enabled `sql` plugin).
+# A source that matches `match_clients` gets that view's rows; every other
+# source gets `default`. Views are startup configuration, and the XDP cache is
+# keyed per view, so a hit never crosses views. Rules: docs/views.md.
+#[[views]]
+#name = "beijing"
+#match_clients = ["10.1.0.0/16", "10.2.0.0/16"]
+#[[views]]
+#name = "shanghai"
+#match_clients = ["10.3.0.0/16"]

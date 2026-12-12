@@ -18,6 +18,7 @@ pub mod rrl;
 pub mod server;
 pub mod time;
 pub mod validate;
+pub mod view;
 pub mod walk;
 pub mod xdp;
 
@@ -43,9 +44,11 @@ pub use remote::RemoteConfig;
 pub use rrl::{CompiledRrl, RrlConfig};
 pub use server::{HttpsConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
+pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};
 pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DoggyDnsConfig {
     pub server: ServerConfig,
     #[serde(default)]
@@ -56,6 +59,8 @@ pub struct DoggyDnsConfig {
     pub middleware: MiddlewareConfig,
     #[serde(default)]
     pub plugins: Vec<PluginConfig>,
+    #[serde(default)]
+    pub views: Vec<ViewConfig>,
     #[serde(default)]
     pub remote_config: RemoteConfig,
     #[serde(default)]

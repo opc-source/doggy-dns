@@ -59,7 +59,7 @@ this pod deliberately does not have. The systemd unit in the file's header is th
 prerequisite. Without bpffs the server still starts — the fast path logs a warning
 and the pod serves from userspace.
 
-The cache map is pinned at `<pin_path>_v1`, and a restart reuses that map instead
+The cache map is pinned at `<pin_path>_v3`, and a restart reuses that map instead
 of creating an empty one, so answers already in the cache survive the pod being
 replaced. Three rules follow from that:
 

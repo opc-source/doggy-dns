@@ -6,6 +6,7 @@
 #[cfg(target_os = "linux")]
 mod linux_tests {
     use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
+    use doggy_dns_basic::view::ViewCatalog;
     use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
     use doggy_dns_xdp::XdpManager;
     use doggy_dns_xdp::cache::{DnsCacheMap, make_cache_key, now_ktime_ns};
@@ -57,6 +58,7 @@ mod linux_tests {
             port,
             acl,
             &doggy_dns_basic::rrl::RrlConfig::default(),
+            &ViewCatalog::empty(),
         )
         .expect("load and attach XDP")
     }
@@ -78,7 +80,7 @@ mod linux_tests {
     }
 
     fn insert_cached(cache: &mut DnsCacheMap, name: &str) {
-        let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0);
+        let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0, 0);
         let value = CacheValue::new_positive(
             &cached_reply(name),
             now_ktime_ns() + 30_000_000_000,

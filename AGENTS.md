@@ -12,7 +12,8 @@ command reference; the subset here covers most tasks.
 
 - Pipeline order: ACL → EDNS version → opcode → `before_request` → request parse
   → class/transfer gate → authority chain → RRL (authoritative UDP) →
-  `after_request`.
+  `after_request`. The view is selected from the source address once at the
+  start of `dispatch`, before the ACL gate, and is fixed for the request.
 - ACL: listener-wide, `deny` wins, then `allow`, then `default`. `refuse`
   answers `REFUSED` with `AA=0`/`RA=0`; `drop` sends nothing. It runs before the
   opcode and EDNS checks. UDP is also enforced in XDP before the cache: `drop`
@@ -83,8 +84,11 @@ command reference; the subset here covers most tasks.
   and the rest stay `hit`/`negative_hit` and also count `stale_hit`, while
   `expired` counts only the elected leaders; the leader burst is bounded by CPU
   count, not query rate, and there is no max-stale bound. A failed refresh
-  leaves the old entry in service; `"off"` passes every expired query. See
-  [docs/xdp.md](docs/xdp.md).
+  leaves the old entry in service; `"off"` passes every expired query. The key
+  also carries the source's view id (`CacheKey.view_id`, `0` = `default`, chosen
+  by the `VIEW_V4`/`VIEW_V6` tries from the same catalog), so a hit never
+  crosses views. See [docs/xdp.md](docs/xdp.md) and
+  [views.md](docs/views.md#xdp-fast-path).
 
 ### Chain and response model
 
@@ -153,6 +157,9 @@ command reference; the subset here covers most tasks.
   RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
   per name, 1024 records per RRset, 4096 records for a full `ANY` and 32
   additional targets.
+- `names`/`rrsets` carry a `view` column that is part of their keys; reads merge
+  the selected view over `default`. Schema, merged-read rules and the writer
+  contract: [views.md](docs/views.md#sql-storage).
 - The XDP fast path may be on for SQL zones: a commit does not invalidate the
   kernel cache, but every entry expires on its own deadline
   (`min(smallest answer TTL, xdp.positive_ttl)`, or `xdp.negative_ttl` for a
@@ -163,6 +170,29 @@ command reference; the subset here covers most tasks.
 - Mechanism: [architecture.md](docs/architecture.md#sql-zones); writer/ops:
   [sql-zones.md](docs/sql-zones.md); fields:
   [configuration.md](docs/configuration.md#sql-zones).
+
+### Views
+
+- Startup config `[[views]]` (`name`/`match_clients`) requires an enabled `sql`
+  plugin; `set_acl`/`reset` do not touch it, and a view's id is stable across
+  restarts so a pinned XDP entry keeps matching its view. Fields and rules:
+  [views.md](docs/views.md).
+- Selection is once per request, from the source address (IPv4-mapped
+  normalized), before the ACL gate; longest prefix wins and no match is
+  `default`. The in-process refresh passes an explicit view instead.
+- `default` is the baseline and a view only adds or overrides — no tombstone.
+  An RRset is view-first; `names_has`/`is_cut` are unions, so a `default` cut
+  applies to every view; `NXDOMAIN` only when neither view has the name. Rows of
+  an undeclared view are invisible to lazy reads and skipped by a snapshot
+  build, with one `warn` per undeclared view. SOA/serial stay per zone.
+- XDP selects from the same catalog and keys the cache per view, so a hit never
+  crosses views; an expired entry elects one refresh leader per view, and a
+  purge has no view dimension.
+- `flush_cache` `view` is refresh-only (`invalid_params` with `clear`/`all` or
+  an unknown name); omitted means `default`, and the outcome echoes it.
+- `dns.view` is on the `dns.request`/`dns.resolve` spans and on the
+  query-completion and negative logs; views add no metric label. Details:
+  [views.md](docs/views.md).
 
 ### Response shaping
 
@@ -183,7 +213,9 @@ command reference; the subset here covers most tasks.
   overwrites the plain-shaped XDP entry (the synthetic query has no OPT, so an
   EDNS entry lives out its own deadline). It covers SQL lazy caches and
   native/forward resolver caches; snapshot zones and the Nacos naming cache are
-  untouched. Refresh bypasses the ACL.
+  untouched. Refresh bypasses the ACL. `refresh` takes an optional `view`
+  (refresh only; omitted means `default`; an unknown name is invalid params);
+  `clear` has no view dimension and purges every view.
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
@@ -215,6 +247,7 @@ DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
   cargo test -p doggy-dns-sql --test sql_multi_backend_test \
   --test sql_backend_lifecycle_test -- --ignored
 cargo build --release && python3 scripts/sql_e2e_load.py --duration 30 --workers 4
+python3 scripts/views_e2e.py
 cargo build --release --features jemalloc
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test --test xdp_acl_test -- --ignored
 ```
@@ -296,8 +329,8 @@ shutdown). The DNS runtime is a `worker_threads` runtime whose workers are
 
 TOML config at `config/doggy-dns.toml`. Structs live in `crates/doggy-dns-basic`
 (`DoggyDnsConfig`, `ServerConfig`, `PluginConfig` with `authoritative` on every
-kind, `PluginKind`, `AclConfig`); `doggy-dns-core` re-exports the module as
-`config`.
+kind, `PluginKind`, `AclConfig`, `ViewConfig`/`ViewCatalog`); `doggy-dns-core`
+re-exports the module as `config`.
 
 `validate_config()` enforces: `worker_threads` and TLS/HTTPS file rules;
 remote-config fields; every `[acl]` entry as a CIDR (even when disabled); plugin
@@ -305,7 +338,10 @@ rules (at least one enabled plugin — a config with no `[[plugins]]` at all is
 rejected, and so is one whose entries are all disabled — Nacos fields and
 zone, `nameservers` only on zone owners, `service_pattern` non-blank,
 `min_ttl <= max_ttl`, forward upstream as IP or IP:port, SQL `database_url` and
-unique zones, Nacos-only fields rejected on SQL, limits above zero); observability
+unique zones, Nacos-only fields rejected on SQL, limits above zero); every
+`[[views]]` entry (name shape/uniqueness, at least one address or CIDR, no
+block claimed twice, no reserved or colliding id, at most 4096 rules in total),
+with a non-empty list needing an enabled `sql` plugin; observability
 ranges/URLs; control-plane `listen_addr`/`endpoints`; XDP config. Every config
 string may use `${ENV_VAR}`; expansion happens before deserialisation and a
 missing variable is fatal. The MCP `get_config` tool sees the raw file.
@@ -328,8 +364,8 @@ Full field reference: [configuration.md](docs/configuration.md).
   ```
 - The PostgreSQL/MySQL cases are `#[ignore]`d and skip locally when
   `DOGGY_TEST_PG_URL`/`DOGGY_TEST_MYSQL_URL` is unset (under CI an unset URL
-  fails). They share `tests/common/suite.rs`: 6 contract cases plus 4 lifecycle
-  cases per backend, 20 in total. CI uses `sql-backends-ci.yml`; locally use
+  fails). They share `tests/common/suite.rs`: 7 contract cases plus 4 lifecycle
+  cases per backend, 22 in total. CI uses `sql-backends-ci.yml`; locally use
   `scripts/sql-backends-compose.yml` or the two images directly.
 - The SQL e2e load test starts the release binary against that fixture and drives
   dnsperf. It samples existing names and NXDOMAIN candidates, and fails on an
@@ -339,6 +375,13 @@ Full field reference: [configuration.md](docs/configuration.md).
   `--load-mode lazy|snapshot|mixed` rewrites a fixture copy; `--bump-serial`
   moves every serial after warm-up. `--xdp` enables the fast path on `lo`.
   Details: [development.md](docs/development.md).
+- The views e2e starts the real binary on a temporary SQL zone with `view` rows
+  and a `[[views]]` catalog, sends each question from several loopback source
+  addresses, and fails unless every source gets its own view's answer (override,
+  union NXDOMAIN, `default` fallback, in-view CNAME) on both passes. With
+  `--xdp` the second pass must also leave the SQL plugin's counters untouched,
+  proving the kernel cache answered it. Its unit suite runs in CI.
+  Details: [development.md](docs/development.md#views-e2e).
 - Benchmarks live in `crates/*/benches/` and use criterion 0.8, parameterized
   over `worker_threads` 1..4. Benchmark output starts with "running 0 tests"
   from the default harness; criterion results follow.

@@ -114,7 +114,7 @@ impl Cidr {
 
     /// The same test on an already-normalized address, so a caller matching one
     /// client against a whole list normalizes once instead of once per rule.
-    fn matches(&self, ip: IpAddr) -> bool {
+    pub(crate) fn matches(&self, ip: IpAddr) -> bool {
         match (self.network, ip) {
             (IpAddr::V4(network), IpAddr::V4(ip)) => prefix_eq_v4(network, ip, self.prefix),
             (IpAddr::V4(_), IpAddr::V6(_)) => false,

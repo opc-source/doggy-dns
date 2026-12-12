@@ -7,6 +7,7 @@ use doggy_dns_control::cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
 };
 use doggy_dns_control::server::FlushStrategy;
+use doggy_dns_core::config::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME};
 use doggy_dns_core::handler::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_plugin::CachePurge;
 use hickory_server::proto::rr::{Name, RecordType};
@@ -63,8 +64,8 @@ fn parse_inputs(
     names: &[String],
     record_types: &[String],
 ) -> Result<(Vec<Name>, Vec<RecordType>), CacheAdminError> {
-    let mut parsed_names = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut parsed_names = Vec::with_capacity(names.len());
+    let mut seen_names = HashSet::with_capacity(names.len());
     for raw in names {
         // `Name::from_str("")` parses as the root, which would silently turn an
         // empty string into a purge of `.`.
@@ -82,8 +83,8 @@ fn parse_inputs(
             parsed_names.push(name);
         }
     }
-    let mut parsed_types = Vec::new();
-    let mut seen_types = HashSet::new();
+    let mut parsed_types = Vec::with_capacity(record_types.len());
+    let mut seen_types = HashSet::with_capacity(record_types.len());
     for raw in record_types {
         let rtype = RecordType::from_str(raw).map_err(|error| {
             CacheAdminError::Invalid(format!("invalid record type `{raw}`: {error}"))
@@ -144,10 +145,16 @@ impl Caches {
     /// Resolve every `(name, type)` concurrently, one task each, and return the
     /// outcomes in the caller's order. A task that panicked has nothing to
     /// report, so its slot stays empty and its failure joins the errors.
+    ///
+    /// `view` is the already-resolved view the entry belongs to: the synthetic
+    /// request's source is loopback, so without it the resolution would select
+    /// whatever view that address falls into rather than the one the entry was
+    /// written for.
     async fn refresh(
         &self,
         names: &[Name],
         record_types: &[RecordType],
+        view: u32,
         errors: &mut Vec<String>,
     ) -> Vec<RefreshedName> {
         let mut jobs = JoinSet::new();
@@ -155,9 +162,12 @@ impl Caches {
             for (j, &rtype) in record_types.iter().enumerate() {
                 let handler = Arc::clone(&self.handler);
                 let name = name.clone();
-                jobs.spawn(
-                    async move { ((i, j), resolve_in_process(&handler, &name, rtype).await) },
-                );
+                jobs.spawn(async move {
+                    (
+                        (i, j),
+                        resolve_in_process(&handler, &name, rtype, Some(view)).await,
+                    )
+                });
             }
         }
         let mut slots: Vec<Option<RefreshedName>> = vec![None; names.len() * record_types.len()];
@@ -187,7 +197,9 @@ impl Caches {
                 Err(error) => errors.push(format!("refresh task failed: {error}")),
             }
         }
-        slots.into_iter().flatten().collect()
+        let mut refreshed = Vec::with_capacity(slots.len());
+        refreshed.extend(slots.into_iter().flatten());
+        refreshed
     }
 }
 
@@ -211,6 +223,8 @@ impl CacheAdmin for Caches {
         Ok(CacheFlushOutcome {
             strategy: FlushStrategy::Clear,
             record_types: Vec::new(),
+            // A full purge touches no view.
+            view: None,
             xdp_entries_removed,
             resolvers_flushed,
             refreshed: Vec::new(),
@@ -222,9 +236,39 @@ impl CacheAdmin for Caches {
         names: &[String],
         record_types: &[String],
         strategy: FlushStrategy,
+        view: Option<&str>,
     ) -> Result<CacheFlushOutcome, CacheAdminError> {
         let (names, record_types) = parse_inputs(names, record_types)?;
+        // The catalog only holds declared views, so `default` (the reserved
+        // one) is absent from it and has to be admitted explicitly; anything
+        // else the catalog does not know is a caller error, not a silent
+        // fallback. Checked before the layer set: a bad argument is the
+        // caller's fault even on a node that has nothing to purge.
+        if let Some(view) = view
+            && view != DEFAULT_VIEW_NAME
+            && self.handler.view_id(view).is_none()
+        {
+            return Err(CacheAdminError::Invalid(format!("unknown view `{view}`")));
+        }
+        if view.is_some() && strategy != FlushStrategy::Refresh {
+            return Err(CacheAdminError::Invalid(
+                "`view` requires `strategy = \"refresh\"`".into(),
+            ));
+        }
         self.ensure_layers()?;
+        // An omitted view means the reserved `default`, not "whatever view the
+        // synthetic loopback source falls into": the refresh always names one,
+        // so a view whose `match_clients` covers loopback cannot capture an
+        // entry the call meant for `default`. The outcome echoes this same
+        // value, so the report cannot disagree with where the entries went.
+        let refresh_view = view.unwrap_or(DEFAULT_VIEW_NAME);
+        let refresh_view_id = if refresh_view == DEFAULT_VIEW_NAME {
+            DEFAULT_VIEW_ID
+        } else {
+            self.handler
+                .view_id(refresh_view)
+                .expect("the view name was validated above")
+        };
         if strategy == FlushStrategy::Refresh {
             let pairs = names.len().saturating_mul(record_types.len());
             if pairs > REFRESH_TASK_LIMIT {
@@ -256,16 +300,22 @@ impl CacheAdmin for Caches {
             // Refresh re-resolves through the handler, which repopulates the
             // caches it needs; the XDP entries are left to expire.
             FlushStrategy::Refresh => {
-                let refreshed = self.refresh(&names, &record_types, &mut errors).await;
+                let refreshed = self
+                    .refresh(&names, &record_types, refresh_view_id, &mut errors)
+                    .await;
                 (None, refreshed)
             }
         };
         if !errors.is_empty() {
             return Err(CacheAdminError::Internal(errors.join("; ")));
         }
+        // A refresh reports the view it resolved through, which is the default
+        // one when the call named none; clear has no view to report.
+        let view = (strategy == FlushStrategy::Refresh).then(|| refresh_view.to_string());
         Ok(CacheFlushOutcome {
             strategy,
             record_types: record_types.iter().map(ToString::to_string).collect(),
+            view,
             xdp_entries_removed,
             resolvers_flushed,
             refreshed,

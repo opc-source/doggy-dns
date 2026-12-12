@@ -37,30 +37,34 @@ CREATE TABLE zones (
 
 CREATE TABLE names (
     zone_id     BIGINT NOT NULL,
+    view        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL DEFAULT 'default'
+                CHECK (view <> '' AND view = lower(view)),
     name        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL
                 CHECK (name = lower(name) AND right(name, 1) = '.'),
     is_cut      BIGINT NOT NULL DEFAULT 0,
-    PRIMARY KEY (zone_id, name),
+    PRIMARY KEY (zone_id, view, name),
     CONSTRAINT names_zone_fk FOREIGN KEY (zone_id) REFERENCES zones(id)
         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX names_cuts ON names(zone_id, is_cut);
+CREATE INDEX names_cuts ON names(zone_id, is_cut, view);
 CREATE INDEX names_name ON names(name);
 
 CREATE TABLE rrsets (
     id          BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     zone_id     BIGINT NOT NULL,
+    view        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL DEFAULT 'default'
+                CHECK (view <> '' AND view = lower(view)),
     name        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL
                 CHECK (name = lower(name) AND right(name, 1) = '.'),
     record_type BIGINT NOT NULL,
     ttl         BIGINT NOT NULL,
-    UNIQUE (zone_id, name, record_type),
+    UNIQUE (zone_id, view, name, record_type),
     CONSTRAINT rrsets_zone_fk FOREIGN KEY (zone_id) REFERENCES zones(id)
         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX rrsets_type_check ON rrsets(zone_id, record_type);
+CREATE INDEX rrsets_type_check ON rrsets(zone_id, record_type, view);
 CREATE INDEX rrsets_name ON rrsets(name);
 
 CREATE TABLE records (

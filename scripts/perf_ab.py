@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PIN_DIR = Path("/sys/fs/bpf/doggy-dns-perf")
-PIN_FILE = PIN_DIR / "dns_cache_v1"
+PIN_FILE = PIN_DIR / "dns_cache_v3"
 BPFFS = Path("/sys/fs/bpf")
 
 

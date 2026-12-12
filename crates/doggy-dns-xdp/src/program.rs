@@ -21,9 +21,10 @@ use crate::pin::{cache_shape_mismatch, declared_cache_shape, versioned_pin_path}
 use crate::rrl::XdpRrl;
 use crate::stats::XdpStatsReader;
 use crate::types::{REFRESH_MODE_OFF, REFRESH_MODE_STALE, XdpRuntimeConfig};
+use crate::views::XdpViews;
 use doggy_dns_basic::acl::AclConfig;
 use doggy_dns_basic::rrl::RrlConfig;
-use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
+use doggy_dns_basic::{ViewCatalog, XdpAttachMode, XdpConfig, XdpRefreshMode};
 use doggy_dns_xdp_abi::{PROG_INDEX_CACHE, PROG_INDEX_CACHE_V6, PROG_INDEX_CACHE_V6_FINISH};
 
 /// Manages the XDP eBPF program lifecycle: loading, map setup, and attach.
@@ -50,12 +51,14 @@ impl XdpManager {
     /// optionally attach to the configured network interface.
     ///
     /// `dns_port` must be the UDP port the userspace server listens on: the
-    /// program only answers queries addressed to it.
+    /// program only answers queries addressed to it. `views` is the client
+    /// region policy the cache key's view id is selected from.
     pub fn new(
         config: &XdpConfig,
         dns_port: u16,
         acl: &AclConfig,
         rrl: &RrlConfig,
+        views: &ViewCatalog,
     ) -> Result<Self> {
         let iface =
             resolve_interface(&config.interface).context("failed to resolve XDP interface")?;
@@ -169,7 +172,7 @@ impl XdpManager {
                 &XdpRuntimeConfig {
                     dns_port,
                     refresh_mode,
-                    _pad: 0,
+                    views_enabled: u8::from(!views.is_empty()),
                     refresh_lease_secs,
                 },
                 0,
@@ -197,6 +200,16 @@ impl XdpManager {
         rrl_maps
             .apply(&compiled_rrl)
             .map_err(|error| anyhow::anyhow!("failed to seed kernel RRL: {error}"))?;
+
+        // Seed the kernel view tables before attach. The cache key carries the
+        // view id, so a half-installed table would key one query under the wrong
+        // view and cache a reply another view must not see. The handles are
+        // dropped after the programs are loaded; a loaded program keeps its map
+        // references alive, and nothing re-seeds these tables at runtime.
+        let mut view_maps = XdpViews::from_ebpf(&mut ebpf)?;
+        view_maps
+            .apply(views)
+            .map_err(|error| anyhow::anyhow!("failed to seed kernel view rules: {error}"))?;
 
         let mut progs: ProgramArray<MapData> = ProgramArray::try_from(
             ebpf.take_map("PROGS")
