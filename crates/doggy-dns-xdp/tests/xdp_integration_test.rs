@@ -276,6 +276,55 @@ mod linux_tests {
         }
     }
 
+    /// Pin the calling thread to one CPU for the guard's lifetime.
+    ///
+    /// The kernel RRL table is per-CPU and the XDP program runs in the
+    /// loopback softirq of the sending CPU, so two clients only share one
+    /// bucket when both queries are processed on the same CPU. A test that
+    /// wants that sharing must not let the scheduler move it between sends.
+    struct OneCpu {
+        previous: libc::cpu_set_t,
+    }
+
+    impl OneCpu {
+        fn pin() -> Self {
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            // Safety: both sets are initialised before use, and each call
+            // writes at most `size` bytes into the set it is given.
+            unsafe {
+                let mut previous: libc::cpu_set_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::sched_getaffinity(0, size, &mut previous),
+                    0,
+                    "read thread affinity: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut selected: libc::cpu_set_t = std::mem::zeroed();
+                let cpu = (0..libc::CPU_SETSIZE as usize)
+                    .find(|&cpu| libc::CPU_ISSET(cpu, &previous))
+                    .expect("the test process is allowed on at least one CPU");
+                libc::CPU_SET(cpu, &mut selected);
+                assert_eq!(
+                    libc::sched_setaffinity(0, size, &selected),
+                    0,
+                    "pin thread to CPU {cpu}: {}",
+                    std::io::Error::last_os_error()
+                );
+                Self { previous }
+            }
+        }
+    }
+
+    impl Drop for OneCpu {
+        fn drop(&mut self) {
+            // Safety: `previous` was filled by `sched_getaffinity` and has not
+            // been modified since.
+            unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &self.previous);
+            }
+        }
+    }
+
     /// Receive one datagram, or `None` when nothing arrives before the
     /// timeout. XDP answers land on the sending socket within microseconds;
     /// a query the kernel passes on has no listener here and yields an ICMP
@@ -2431,6 +2480,12 @@ mod linux_tests {
         let _subscriber = tracing_subscriber::registry()
             .with(CountLayer(counter.clone()))
             .set_default();
+        // A callsite first hit outside a scoped subscriber caches the global
+        // (absent) dispatcher's verdict, `never`; installing a scoped default
+        // does not re-evaluate it. Rebuild while this thread's subscriber is
+        // current so a parallel test cannot have disabled the event before it
+        // reaches this collector.
+        tracing::callsite::rebuild_interest_cache();
 
         let mut cache = attach.manager.take_cache();
         let logger = attach
@@ -2653,6 +2708,9 @@ mod linux_tests {
         let _default = tracing_subscriber::registry()
             .with(CollectLayer(subscriber.clone()))
             .set_default();
+        // See the kernel-log test: a callsite first hit without a subscriber is
+        // cached `never` globally, and `set_default` alone does not rebuild it.
+        tracing::callsite::rebuild_interest_cache();
         let mut attach = attach_lo(&second, port);
         let cache = attach.manager.take_cache();
         assert_eq!(
@@ -3245,6 +3303,8 @@ mod linux_tests {
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn xdp_rrl_masks_a_partial_prefix_byte() {
+        // Both clients must be charged on one CPU's bucket; see `OneCpu`.
+        let _cpu = OneCpu::pin();
         let port: u16 = 5556;
         let pin = pin_path("rrl-partial", port);
         let _ = std::fs::remove_file(pinned_file(&pin));
