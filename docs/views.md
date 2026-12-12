@@ -37,7 +37,10 @@ match_clients = ["10.3.0.0/16"]
 - `match_clients` takes at least one address or CIDR, in the same syntax as
   `[acl]`. An `::ffff:a.b.c.d` block is rejected because a source is normalized
   to IPv4 and the rule could never match, and the same block may not be claimed
-  by two views.
+  by two views. The rules across every view are capped at 4096: each request
+  scans the list once and the kernel tables hold one entry per rule, so an
+  unbounded list would either cost every query or silently drop the XDP fast
+  path.
 - A view's id is the FNV-1a 32-bit hash of its name. `0` is reserved for
   `default`, and a name hashing to `0` or to another view's id is rejected. Ids
   stay stable when views are added or reordered, so an entry pinned in an XDP
@@ -64,7 +67,7 @@ explicit view instead of a source address; omitted means `default`.
 
 | Table | Keys |
 |-------|------|
-| `names` | `PRIMARY KEY (zone_id, view, name)`, plus `names_cuts` on `(zone_id, view) WHERE is_cut = 1` (MySQL: a plain `(zone_id, view, is_cut)` index) |
+| `names` | `PRIMARY KEY (zone_id, view, name)`, plus `names_cuts` on `(zone_id, view) WHERE is_cut = 1` (MySQL: a plain `(zone_id, is_cut, view)` index, so the zone's cut list is ranged, not scanned) |
 | `rrsets` | `UNIQUE (zone_id, view, name, record_type)`, plus `(zone_id, record_type, view)` |
 
 `zones` is unchanged: SOA, serial, `authoritative` and `load_mode` stay per
@@ -123,9 +126,11 @@ With `[xdp]` on, the kernel selects the view itself from the same compiled
 catalog: `VIEW_V4`/`VIEW_V6` are LPM tries keyed by the parsed source address,
 where the longest prefix wins and a missing key is `0` (`default`), matching
 `ViewCatalog::select`. An IPv4-mapped IPv6 source is looked up in `VIEW_V4`
-through the same normalization `Cidr::contains` applies. With no `[[views]]`,
-the runtime config tells the kernel to skip the lookup and key `default`, so a
-deployment without views pays nothing on the cache path.
+through the same normalization the userspace catalog applies. With no
+`[[views]]`, the runtime config tells the kernel to skip the lookup and key
+`default`, so a deployment without views pays nothing on the cache path. If the
+per-CPU key scratch cannot be read, the packet goes to userspace instead of
+being keyed `default`, so the kernel never guesses a view.
 
 The id is folded into `CacheKey.view_id` (`0` = `default`), so a hit never
 crosses views: a client cannot replay another view's reply, and an expired
@@ -161,8 +166,9 @@ snapshot zone ignores `flush_cache` and waits for its next serial bump.
 ## Observability
 
 `dns.view` is a span attribute on `dns.request` and `dns.resolve`, holding the
-selected view's name (`default` when no rule matched). Views add no metric
-label.
+selected view's name (`default` when no rule matched), and a field on the
+`query resolved` / `authority returned negative response` logs. Views add no
+metric label.
 
 ## Limits and notes
 

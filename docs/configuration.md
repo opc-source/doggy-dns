@@ -450,8 +450,9 @@ match_clients = ["10.3.0.0/16"]
 ```
 
 `name` is `[a-z0-9_-]{1,63}`, unique, with `default` reserved; `match_clients`
-takes one or more addresses/CIDRs in `[acl]` syntax. Selection, merging, the
-XDP cache and `flush_cache`: [views.md](views.md).
+takes one or more addresses/CIDRs in `[acl]` syntax, at most 4096 rules in total
+across every view. Selection, merging, the XDP cache and `flush_cache`:
+[views.md](views.md).
 
 ## Non-authoritative overlay zones
 

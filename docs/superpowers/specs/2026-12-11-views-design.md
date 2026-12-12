@@ -172,7 +172,9 @@ CREATE INDEX rrsets_type_check
 - `crates/doggy-dns-sql/schema.sql`、`schema.postgres.sql`、`schema.mysql.sql`
   同步修改；PostgreSQL 沿用 `BIGINT`/`TEXT`，MySQL 的 `view` 用
   `VARCHAR(255) COLLATE utf8mb4_0900_as_cs`，`names_cuts` 改成
-  `names(zone_id, view, is_cut)` 的普通复合索引（MySQL 无部分索引）。
+  `names(zone_id, is_cut, view)` 的普通复合索引（MySQL 无部分索引；读端只
+  按 `zone_id` + `is_cut = 1` 过滤，所以 `is_cut` 必须排在 `view` 前面才能
+  范围定位）。
 - `records` 继续按 `rrset_id` 关联，不加 `view`。
 - `zones` 仍是每个 zone 一行：SOA、serial、`authoritative`、`load_mode`
   全视图共享。
@@ -338,15 +340,19 @@ static VIEW_V6: LpmTrie<[u8; 16], u32> =
     LpmTrie::with_max_entries(VIEW_TRIE_MAX_ENTRIES, 0);
 ```
 
-`VIEW_TRIE_MAX_ENTRIES = 65536`，与 ACL trie 同量级。规则数在配置校验时还可以
-加一个上限（例如 4096 条），避免一个配置把 map 撑满。
+`VIEW_TRIE_MAX_ENTRIES = 65536`，与 ACL trie 同量级。配置校验同时把
+`[[views]]` 的 `match_clients` 规则总数限制为 4096（`ViewCatalog::compile`
+拒绝超限），既限制每请求的排序扫描，也避免一个配置把 map 撑满后静默失去
+XDP 快路径。
 
-`cache/lookup.rs::lookup` 在构造 `CacheKey` 前用已解析的 `src` 与 `family`：
+`cache/lookup.rs::lookup` 在构造 `CacheKey` 前、通过 DNS gate 之后用已解析的
+`src` 与 `family` 选视图（被用户态接管的包不做 LPM 查询）：
 
 1. IPv4：`VIEW_V4.get(&Key::new(32, addr))`。
 2. IPv6：若 `mapped_v4(&src6)` 命中，按 IPv4 查；否则
    `VIEW_V6.get(&Key::new(128, addr))`。
-3. 未命中返回 0。
+3. 未命中返回 0；per-CPU scratch 表读取失败时返回 `None`，包交给用户态选视图，
+   不猜测 `default`。
 
 这与 ACL 的 `decide` 使用同一套归一化逻辑。LPM 本身提供最长前缀匹配，
 与用户态 `ViewCatalog::select` 的排序扫描结果一致。
@@ -366,7 +372,8 @@ static VIEW_V6: LpmTrie<[u8; 16], u32> =
 ### 9.4 回填与 stale refresh
 
 - `RequestOutcome` 新增 `xdp_view_id: u32`（错误/未计算时为 0）。core 在请求开始时
-  算好视图并写入；`XdpCacheMiddleware` 不再自己选视图，直接使用该字段。
+  选好视图，链返回后统一写入一次；`XdpCacheMiddleware` 不再自己选视图，直接使用
+  该字段。
 - `compute_cache_entry` / `make_cache_key` 增加 `view_id`；中间件把它写进 key。
 - stale 模式的过期条目 key 含视图，因此每个视图各自选举刷新 leader；
   回填请求带着客户端真实源地址进入用户态，命中同一个视图。
@@ -410,7 +417,7 @@ XDP 条目；`all` 清空全部视图。文档中写明这一点。
 |---|---|
 | 配置错误（名称/CIDR/重复/哈希冲突/无 SQL 插件） | 启动失败，指出字段 |
 | 请求未命中任何规则 | 用 `default` |
-| 请求解析失败，走不到链 | 不选视图；错误响应按现有路径 |
+| 请求解析失败，走不到链 | 视图已在解析前选好（日志/span 已带）；错误响应按现有路径 |
 | 数据库中未知视图行 | lazy 读不到；snapshot 跳过并 `warn` |
 | 视图 map 写入失败 | XDP 初始化失败 → 不启用快路径，用户态照常 |
 | 某视图在 DB 中没有任何行 | 等价于 `default`（全部叠加） |

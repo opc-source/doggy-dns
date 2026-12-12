@@ -358,7 +358,8 @@ Sampling is parent-based trace-ID ratio for normal traffic.
 
 `dns.view` is the selected view's name (`default` when no rule matched), chosen
 once per request before the ACL gate, so even a refused or early-error request
-carries it. Views add no metric label; `dns.view` is a span field only. See
+carries it. It is a span field and a field on the `query resolved` /
+`authority returned negative response` logs. Views add no metric label. See
 [views.md](views.md#observability).
 
 **Every `tracing::error!` event is force-captured** as a dedicated `dns.error`

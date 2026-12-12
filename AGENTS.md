@@ -190,8 +190,9 @@ command reference; the subset here covers most tasks.
   purge has no view dimension. Pinned entries written before views stay valid.
 - `flush_cache` `view` is refresh-only (`invalid_params` with `clear`/`all` or
   an unknown name); omitted means `default`, and the outcome echoes it.
-- `dns.view` is on the `dns.request`/`dns.resolve` spans; views add no metric
-  label. Details: [views.md](docs/views.md).
+- `dns.view` is on the `dns.request`/`dns.resolve` spans and on the
+  query-completion and negative logs; views add no metric label. Details:
+  [views.md](docs/views.md).
 
 ### Response shaping
 
@@ -338,8 +339,8 @@ zone, `nameservers` only on zone owners, `service_pattern` non-blank,
 `min_ttl <= max_ttl`, forward upstream as IP or IP:port, SQL `database_url` and
 unique zones, Nacos-only fields rejected on SQL, limits above zero); every
 `[[views]]` entry (name shape/uniqueness, at least one address or CIDR, no
-block claimed twice, no reserved or colliding id), with a non-empty list needing
-an enabled `sql` plugin; observability
+block claimed twice, no reserved or colliding id, at most 4096 rules in total),
+with a non-empty list needing an enabled `sql` plugin; observability
 ranges/URLs; control-plane `listen_addr`/`endpoints`; XDP config. Every config
 string may use `${ENV_VAR}`; expansion happens before deserialisation and a
 missing variable is fatal. The MCP `get_config` tool sees the raw file.
