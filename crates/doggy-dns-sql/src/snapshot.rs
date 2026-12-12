@@ -222,7 +222,7 @@ impl ZoneSnapshot {
         // default cut applies to every view; a view's own cuts are added on top.
         if let Some(cut) = nearest_cut(
             Some(&view_data.cuts),
-            &default.cuts,
+            Some(&default.cuts),
             &self.zone.origin_lower,
             name,
         ) {

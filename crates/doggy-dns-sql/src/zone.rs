@@ -346,7 +346,7 @@ where
             .copied()
             .collect();
         all.insert(DEFAULT_VIEW_ID);
-        let views: HashMap<u32, ViewData> = all
+        let per_view: HashMap<u32, ViewData> = all
             .into_iter()
             .map(|view| {
                 let names = names.remove(&view).unwrap_or_default();
@@ -379,7 +379,7 @@ where
                 )
             })
             .collect();
-        Ok(ZoneSnapshot::assemble(zone, views, record_count, bytes))
+        Ok(ZoneSnapshot::assemble(zone, per_view, record_count, bytes))
     }
 
     /// Every `names` row of one zone, grouped by view into that view's whole

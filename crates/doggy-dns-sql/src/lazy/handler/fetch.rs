@@ -2,6 +2,7 @@
 
 use super::super::cache::{CacheKey, CachedEntry, CachedValue};
 use super::super::flight::FlightState;
+use super::resolve::query_keys;
 use super::{FlightKey, LazyZoneHandler, cached_form};
 use crate::LookupResult;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -86,10 +87,10 @@ impl LazyZoneHandler {
     }
 
     /// Read what the leader just filled. The entry may have moved to another
-    /// key, so the old key is tried first and the four possible new keys after.
-    /// The referral key covers a cold referral miss, where the leader stores a
-    /// `Referral` for the cut and a follower must read it instead of answering
-    /// `SERVFAIL`; for an ordinary lookup the extra probe simply misses.
+    /// key, so the old key is tried first and the query keys after. The referral
+    /// key covers a cold referral miss, where the leader stores a `Referral` for
+    /// the cut and a follower must read it instead of answering `SERVFAIL`; for
+    /// an ordinary lookup the extra probe simply misses.
     fn cached_after_success(
         &self,
         fallback: Option<&CacheKey>,
@@ -104,27 +105,15 @@ impl LazyZoneHandler {
         {
             return Some(entry.value.to_response());
         }
-        for key in [
-            CacheKey::NxDomain {
-                view,
-                name: name.clone(),
-            },
-            CacheKey::NoData {
-                view,
-                name: name.clone(),
-                qtype: record_type,
-            },
-            CacheKey::Positive {
-                view,
-                name: name.clone(),
-                qtype: record_type,
-            },
-            CacheKey::Referral {
-                view,
-                cut: name.clone(),
-            },
-        ] {
-            if let Some(entry) = cache.get(&key)
+        let referral = CacheKey::Referral {
+            view,
+            cut: name.clone(),
+        };
+        for key in query_keys(name, record_type, view)
+            .iter()
+            .chain(std::iter::once(&referral))
+        {
+            if let Some(entry) = cache.get(key)
                 && entry.epoch == epoch
             {
                 return Some(entry.value.to_response());

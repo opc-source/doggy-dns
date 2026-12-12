@@ -278,7 +278,7 @@ impl LazyZoneHandler {
     }
 }
 
-fn query_keys(name: &LowerName, record_type: RecordType, view: u32) -> [CacheKey; 3] {
+pub(super) fn query_keys(name: &LowerName, record_type: RecordType, view: u32) -> [CacheKey; 3] {
     [
         CacheKey::NxDomain {
             view,

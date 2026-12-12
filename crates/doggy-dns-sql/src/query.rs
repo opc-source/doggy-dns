@@ -50,19 +50,21 @@ pub(crate) trait ZoneStore: Send {
 /// the walk stops before it.
 pub(crate) fn nearest_cut(
     view_cuts: Option<&HashSet<LowerName>>,
-    default_cuts: &HashSet<LowerName>,
+    default_cuts: Option<&HashSet<LowerName>>,
     origin: &LowerName,
     name: &LowerName,
 ) -> Option<LowerName> {
     if !origin.zone_of(name) {
         return None;
     }
-    if view_cuts.is_none_or(HashSet::is_empty) && default_cuts.is_empty() {
+    if view_cuts.is_none_or(HashSet::is_empty) && default_cuts.is_none_or(HashSet::is_empty) {
         return None;
     }
     let mut probe = name.clone();
     while probe != *origin {
-        if view_cuts.is_some_and(|cuts| cuts.contains(&probe)) || default_cuts.contains(&probe) {
+        if view_cuts.is_some_and(|cuts| cuts.contains(&probe))
+            || default_cuts.is_some_and(|cuts| cuts.contains(&probe))
+        {
             return Some(probe);
         }
         probe = probe.base_name();
@@ -568,23 +570,24 @@ async fn additionals_for<S: ZoneStore>(
     let mut targets: Vec<LowerName> = Vec::with_capacity(MAX_ADDITIONAL_TARGETS + 1);
     let mut seen = HashSet::with_capacity(MAX_ADDITIONAL_TARGETS + 1);
     'collect: for record in answers {
-        for target in targets_of(&record.data) {
-            if !zone.origin.zone_of(&target) {
-                continue;
-            }
-            let target = LowerName::from(target);
-            if !seen.insert(target.clone()) {
-                continue;
-            }
-            targets.push(target);
-            if targets.len() > MAX_ADDITIONAL_TARGETS {
-                warn!(
-                    zone = %zone.origin_lower,
-                    name = %record.name,
-                    "truncating additional-section targets to {MAX_ADDITIONAL_TARGETS}"
-                );
-                break 'collect;
-            }
+        let Some(target) = targets_of(&record.data) else {
+            continue;
+        };
+        if !zone.origin.zone_of(target) {
+            continue;
+        }
+        let target = LowerName::from(target.clone());
+        if !seen.insert(target.clone()) {
+            continue;
+        }
+        targets.push(target);
+        if targets.len() > MAX_ADDITIONAL_TARGETS {
+            warn!(
+                zone = %zone.origin_lower,
+                name = %record.name,
+                "truncating additional-section targets to {MAX_ADDITIONAL_TARGETS}"
+            );
+            break 'collect;
         }
     }
     let mut additionals = Vec::with_capacity(targets.len() * 2);
@@ -598,14 +601,15 @@ async fn additionals_for<S: ZoneStore>(
     Ok(additionals)
 }
 
-/// The names an answer record points at, when the type carries a target the
-/// additional section may hold addresses for.
-fn targets_of(data: &RData) -> Vec<Name> {
+/// The name an answer record points at, when the type carries a target the
+/// additional section may hold addresses for. Every such type has exactly one
+/// target, so this borrows it instead of building a list per record.
+fn targets_of(data: &RData) -> Option<&Name> {
     match data {
-        RData::MX(mx) => vec![mx.exchange.clone()],
-        RData::SRV(srv) => vec![srv.target.clone()],
-        RData::NS(ns) => vec![ns.0.clone()],
-        _ => Vec::new(),
+        RData::MX(mx) => Some(&mx.exchange),
+        RData::SRV(srv) => Some(&srv.target),
+        RData::NS(ns) => Some(&ns.0),
+        _ => None,
     }
 }
 

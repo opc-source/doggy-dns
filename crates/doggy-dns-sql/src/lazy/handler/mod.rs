@@ -11,7 +11,7 @@ use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
 use async_trait::async_trait;
-use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_basic::view::{DEFAULT_VIEW_NAME, ViewCatalog};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -263,23 +263,12 @@ impl LazyZoneHandler {
     fn nearest_cut(&self, name: &LowerName, view: u32) -> Option<LowerName> {
         let view_name = self.inner.views.name(view);
         let state = self.inner.state.read().expect("state lock poisoned");
-        let view_cuts = state.metadata.cuts.get(view_name);
-        let default_cuts = state.metadata.cuts.get("default");
-        match (view_cuts, default_cuts) {
-            (Some(view), Some(default)) => {
-                crate::query::nearest_cut(Some(view), default, &self.inner.origin, name)
-            }
-            // No `default` cut in this zone: only a view wrote one, so the
-            // selected view's own set is the only one to consult (passed twice,
-            // as a view cut applies to that view and never to another).
-            (Some(view), None) => {
-                crate::query::nearest_cut(Some(view), view, &self.inner.origin, name)
-            }
-            (None, Some(default)) => {
-                crate::query::nearest_cut(None, default, &self.inner.origin, name)
-            }
-            (None, None) => None,
-        }
+        crate::query::nearest_cut(
+            state.metadata.cuts.get(view_name),
+            state.metadata.cuts.get(DEFAULT_VIEW_NAME),
+            &self.inner.origin,
+            name,
+        )
     }
 
     /// Snapshot the metadata and the epoch in one state read, so an entry

@@ -47,7 +47,7 @@ CREATE TABLE names (
         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE INDEX names_cuts ON names(zone_id, view, is_cut);
+CREATE INDEX names_cuts ON names(zone_id, is_cut, view);
 CREATE INDEX names_name ON names(name);
 
 CREATE TABLE rrsets (
