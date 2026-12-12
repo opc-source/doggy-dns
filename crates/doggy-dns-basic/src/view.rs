@@ -23,6 +23,12 @@ pub const DEFAULT_VIEW_ID: u32 = 0;
 
 const MAX_VIEWS: usize = 4096;
 
+/// A cap on the total `match_clients` rules, across every view. Each request
+/// scans this list once and the kernel tables hold one entry per rule, so an
+/// unbounded list is both a per-request cost and a silent way to lose the XDP
+/// fast path; a config-time error is the cheaper failure.
+const MAX_VIEW_RULES: usize = 4096;
+
 /// One `[[views]]` entry.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -80,12 +86,15 @@ impl ViewCatalog {
             if view.match_clients.is_empty() {
                 bail!("view `{name}` needs at least one match_clients entry");
             }
+            if by_name.contains_key(name) {
+                bail!("view `{name}` is declared more than once");
+            }
             let id = fnv1a_32(name.as_bytes());
             if id == DEFAULT_VIEW_ID {
                 bail!("view `{name}` hashes to the reserved default id; rename it");
             }
             if let Some(other) = by_id.insert(id, name.to_string()) {
-                bail!("views `{other}` and `{name}` hash to the same id; rename one");
+                bail!("view `{name}` hashes to the same id as `{other}`; rename one");
             }
             by_name.insert(name.to_string(), id);
             for (index, raw) in view.match_clients.iter().enumerate() {
@@ -96,6 +105,9 @@ impl ViewCatalog {
                     )
                 })?;
                 rules.push(ViewRule { cidr, id });
+                if rules.len() > MAX_VIEW_RULES {
+                    bail!("at most {MAX_VIEW_RULES} match_clients rules are supported");
+                }
             }
         }
         // Two views claiming the same block would be ambiguous, and the winner
@@ -123,12 +135,15 @@ impl ViewCatalog {
 
     /// The id of the view whose rule matches `ip` longest, or `default`.
     ///
-    /// `Cidr::contains` normalizes an IPv4-mapped IPv6 source, so a client that
-    /// arrives over a mapped socket selects the same view as its plain IPv4 form.
+    /// The source is normalized once, then matched against every rule, the same
+    /// way [`crate::acl::CompiledAcl::decide`] scans its table: a client that
+    /// arrives over an IPv4-mapped IPv6 socket selects the same view as its
+    /// plain IPv4 form.
     pub fn select(&self, ip: IpAddr) -> u32 {
+        let ip = crate::acl::normalize_ip(ip);
         self.rules
             .iter()
-            .find(|rule| rule.cidr.contains(ip))
+            .find(|rule| rule.cidr.matches(ip))
             .map_or(DEFAULT_VIEW_ID, |rule| rule.id)
     }
 

@@ -57,6 +57,32 @@ fn default_and_empty_views_are_rejected() {
     assert!(ViewCatalog::compile(&[view("Bad Name", &["10.0.0.0/8"])]).is_err());
 }
 
+#[test]
+fn a_view_declared_twice_is_named_as_a_duplicate_not_a_hash_collision() {
+    let error = ViewCatalog::compile(&[
+        view("city", &["10.0.0.0/8"]),
+        view("city", &["192.0.2.0/24"]),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("declared more than once"), "{error}");
+}
+
+#[test]
+fn a_rule_count_over_the_cap_is_rejected() {
+    let nets: Vec<String> = (0..4097)
+        .map(|i| format!("10.{}.{}.0/32", i / 256, i % 256))
+        .collect();
+    let nets: Vec<&str> = nets.iter().map(String::as_str).collect();
+    let error = ViewCatalog::compile(&[view("wide", &nets)])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("at most 4096 match_clients rules"),
+        "{error}"
+    );
+}
+
 /// A bad entry is reported in the words of `[[views]]`, with the view and the
 /// index: the shared parser's `[acl]` lead-ins must not leak into the message.
 #[test]
@@ -79,5 +105,17 @@ fn a_bad_match_clients_entry_names_the_view_not_the_acl_table() {
     assert!(
         error.starts_with("view `city` match_clients[0]: prefix out of range:"),
         "{error}"
+    );
+
+    let error = ViewCatalog::compile(&[view("city", &["10.0.0.0/x"])])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("view `city` match_clients[0]: invalid prefix:"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("ACL"),
+        "a view error must not speak in ACL terms: {error}"
     );
 }
