@@ -120,7 +120,11 @@ mod args {
     }
 
     /// Arguments of `flush_cache`; exactly one of `names` and `all` is required.
+    ///
+    /// `deny_unknown_fields` makes a typo'd top-level key (`veiw`) an error
+    /// rather than a refresh that silently resolves the wrong view.
     #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub struct FlushCacheArgs {
         /// Names to purge; mutually exclusive with `all`.
         pub names: Option<Vec<String>>,

@@ -317,6 +317,19 @@ fn server_with_caches(caches: Arc<dyn CacheAdmin>) -> DoggyMcpServer {
     )
 }
 
+/// A typo'd argument is rejected instead of silently refreshing `default`:
+/// `flush_cache` accepts the same strict shape as `set_acl` and `set_rrl`.
+#[test]
+fn flush_cache_rejects_unknown_arguments() {
+    let error = serde_json::from_value::<FlushCacheArgs>(serde_json::json!({
+        "names": ["a.example.com"],
+        "strategy": "refresh",
+        "veiw": "city",
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("veiw"), "{error}");
+}
+
 #[tokio::test]
 async fn flush_cache_clear_uses_default_types() {
     let caches = FakeCaches::new();
