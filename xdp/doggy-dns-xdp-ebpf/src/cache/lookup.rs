@@ -50,42 +50,27 @@ pub(crate) enum Decision {
     Replay(Replay),
 }
 
-/// The view id an IPv4 source selects, or `0` (`default`) when no rule
-/// matches. `src` must already be proven readable for four bytes.
+/// The view id an IPv4 source selects, or `None` when the per-CPU scratch table
+/// answered nothing usable. The caller then passes the packet to userspace
+/// instead of guessing `default`, so a hit can never cross views.
 ///
-/// The LPM key is built in the per-CPU [`VIEW_KEY_SCRATCH`], never on the BPF
-/// stack: the cache programs' 512-byte frame is already tight, so a
-/// `[u8; 16]` address plus a `Key<[u8; 16]>` local would crowd out the parse
-/// and replay code (see `rrl.rs`, which keeps its key off the stack for the
-/// same reason).
+/// `src` must already be proven readable for four bytes.
 #[inline(always)]
-pub(super) fn view_id_v4(src: *const u8) -> u32 {
-    let Some(scratch) = VIEW_KEY_SCRATCH.get_ptr_mut(0) else {
-        return 0;
-    };
-    let dst = scratch.cast::<u8>();
+fn view_id_v4(src: *const u8) -> Option<u32> {
+    let scratch = VIEW_KEY_SCRATCH.get_ptr_mut(0)?;
     // Safety: the per-CPU scratch belongs to the current CPU, XDP runs with
     // bottom halves disabled, and `src` is proven readable for four bytes by
     // the IPv4 stage before it calls here.
-    unsafe {
-        core::ptr::addr_of_mut!((*scratch).prefix_len).write(32);
-        *(dst.add(4) as *mut [u8; 4]) = *(src as *const [u8; 4]);
-        VIEW_V4
-            .get(&*(scratch.cast::<Key<[u8; 4]>>()))
-            .copied()
-            .unwrap_or(0)
-    }
+    Some(unsafe { trie_v4(scratch, *(src as *const [u8; 4])) })
 }
 
-/// The IPv6 counterpart, or `0` when no rule matches. `src` must already be
-/// proven readable for sixteen bytes. An IPv4-mapped IPv6 source
-/// (`::ffff:a.b.c.d`) is looked up as its IPv4 form, exactly as the userspace
-/// `Cidr::contains` normalizes it.
+/// The IPv6 counterpart, or `None` when no usable scratch entry exists. `src`
+/// must already be proven readable for sixteen bytes. An IPv4-mapped IPv6
+/// source (`::ffff:a.b.c.d`) is looked up as its IPv4 form, exactly as the
+/// userspace catalog normalizes it.
 #[inline(always)]
-pub(super) fn view_id_v6(src: *const u8) -> u32 {
-    let Some(scratch) = VIEW_KEY_SCRATCH.get_ptr_mut(0) else {
-        return 0;
-    };
+fn view_id_v6(src: *const u8) -> Option<u32> {
+    let scratch = VIEW_KEY_SCRATCH.get_ptr_mut(0)?;
     let dst = scratch.cast::<u8>();
     // Safety: as in `view_id_v4`; `src` is proven readable for sixteen bytes
     // by the IPv6 stage.
@@ -98,19 +83,51 @@ pub(super) fn view_id_v6(src: *const u8) -> u32 {
         *(dst.add(12) as *mut u64) = hi;
         // Safety: the two writes above cover all sixteen address bytes.
         match mapped_v4(&*(dst.add(4) as *const [u8; 16])) {
-            Some(v4) => {
-                core::ptr::addr_of_mut!((*scratch).prefix_len).write(32);
-                *(dst.add(4) as *mut [u8; 4]) = v4;
-                VIEW_V4
-                    .get(&*(scratch.cast::<Key<[u8; 4]>>()))
-                    .copied()
-                    .unwrap_or(0)
-            }
+            Some(v4) => Some(trie_v4(scratch, v4)),
             None => {
                 core::ptr::addr_of_mut!((*scratch).prefix_len).write(128);
-                VIEW_V6.get(&*scratch).copied().unwrap_or(0)
+                Some(VIEW_V6.get(&*scratch).copied().unwrap_or(0))
             }
         }
+    }
+}
+
+/// Look one IPv4 address up in `VIEW_V4`, sharing the scratch-table key
+/// construction between a plain IPv4 source and a mapped IPv6 one.
+///
+/// The key lives in the per-CPU scratch, never on the BPF stack: the cache
+/// programs' 512-byte frame is already tight, so a `[u8; 16]` address plus a
+/// `Key<[u8; 16]>` local would crowd out the parse and replay code (see
+/// `rrl.rs`, which keeps its key off the stack for the same reason).
+///
+/// # Safety
+/// `scratch` must be this CPU's `VIEW_KEY_SCRATCH` entry, and `addr`'s bytes
+/// must have been proven readable by the family stage.
+#[inline(always)]
+unsafe fn trie_v4(scratch: *mut Key<[u8; 16]>, addr: [u8; 4]) -> u32 {
+    unsafe {
+        let dst = scratch.cast::<u8>();
+        core::ptr::addr_of_mut!((*scratch).prefix_len).write(32);
+        *(dst.add(4) as *mut [u8; 4]) = addr;
+        VIEW_V4
+            .get(&*(scratch.cast::<Key<[u8; 4]>>()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The view id this packet selects, or `None` when it cannot be resolved. An
+/// empty catalog keys the default view without touching the LPM tries, so a
+/// deployment without `[[views]]` pays nothing.
+#[inline(always)]
+fn view_id(config: &XdpRuntimeConfig, family: u8, src: *const u8) -> Option<u32> {
+    if config.views_enabled == 0 {
+        return Some(0);
+    }
+    if family == 6 {
+        view_id_v6(src)
+    } else {
+        view_id_v4(src)
     }
 }
 
@@ -129,7 +146,6 @@ pub(crate) fn lookup(
     end: usize,
     dns_offset: usize,
     old_dns_len: usize,
-    view_id: u32,
 ) -> Result<Decision, ()> {
     let data = ctx.data();
     let data_end = ctx.data_end();
@@ -184,6 +200,14 @@ pub(crate) fn lookup(
             return Ok(Decision::Pass(None));
         };
         (CACHE_SHAPE_EDNS, payload)
+    };
+
+    // The view keys the cache, so it is selected only for a query the fast
+    // path could answer: a packet headed for userspace pays no LPM lookup.
+    // Both sides read the same catalog; an id the kernel cannot resolve sends
+    // the packet to userspace instead of guessing `default`.
+    let Some(view_id) = view_id(config, family, src) else {
+        return Ok(Decision::Pass(None));
     };
 
     // `question_len` is part of the key. The name hash is only 64 bits and is

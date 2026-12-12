@@ -1,6 +1,6 @@
 //! IPv6 cache stage and its checksum tail-call target.
 
-use super::lookup::{Decision, lookup, view_id_v6};
+use super::lookup::{Decision, lookup};
 use crate::dns::{DNS_HDR_LEN, patch_replayed_opt, write_cached_reply};
 use crate::protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_DADDR_OFF, IPV6_HDR_LEN,
@@ -61,30 +61,13 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let old_dns_len = udp_len - UDP_HDR_LEN;
     let dns_offset = udp_offset + UDP_HDR_LEN;
 
-    // Source address for the kernel RRL bucket. The IPv6 header bound above
-    // already proves these sixteen bytes.
+    // Source address for the kernel RRL bucket and the view lookup. The IPv6
+    // header bound above already proves these sixteen bytes.
     let src_ptr = (data + ip_offset + IPV6_SADDR_OFF) as *const u8;
-
-    // An empty view catalog keys the default view without touching the LPM
-    // tries, so a deployment without `[[views]]` pays nothing here.
-    let view_id = if config.views_enabled == 0 {
-        0
-    } else {
-        view_id_v6(src_ptr)
-    };
 
     // 4-8a. DNS gates, cache lookup and RRL. `Err` means the frame was already
     // rewritten and must be dropped rather than passed on.
-    let replay = match lookup(
-        ctx,
-        config,
-        6,
-        src_ptr,
-        end,
-        dns_offset,
-        old_dns_len,
-        view_id,
-    )? {
+    let replay = match lookup(ctx, config, 6, src_ptr, end, dns_offset, old_dns_len)? {
         Decision::Pass(outcome) => return Ok((xdp_action::XDP_PASS, outcome)),
         Decision::RrlDropped => {
             return Ok((xdp_action::XDP_DROP, Some(Outcome::RrlDropped)));

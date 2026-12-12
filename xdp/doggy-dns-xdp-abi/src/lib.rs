@@ -387,8 +387,11 @@ const _: () = {
     assert!(core::mem::size_of::<RrlBucket>() == 24);
     assert!(core::mem::align_of::<CacheKey>() == 8);
     // Pinned `dns_cache_v3` entries are read back field by field, so the field
-    // order is part of the on-disk layout: a transposed `shape`/`view_id` pair
-    // would keep the size assertions above green while reinterpreting every hit.
+    // order is part of the on-disk layout: a transposed pair keeps the size
+    // assertions above green while reinterpreting every hit.
+    assert!(core::mem::offset_of!(CacheKey, name_hash) == 0);
+    assert!(core::mem::offset_of!(CacheKey, qtype_class) == 8);
+    assert!(core::mem::offset_of!(CacheKey, question_len) == 12);
     assert!(core::mem::offset_of!(CacheKey, shape) == 16);
     assert!(core::mem::offset_of!(CacheKey, view_id) == 20);
     assert!(core::mem::align_of::<CacheValue>() == 8);

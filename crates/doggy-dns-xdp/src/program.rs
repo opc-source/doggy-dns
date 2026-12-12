@@ -39,10 +39,6 @@ pub struct XdpManager {
     stats: Option<XdpStatsReader>,
     acl: Option<XdpAcl>,
     rrl: Option<XdpRrl>,
-    /// The kernel view tables, seeded before attach. Held for symmetry with the
-    /// other map handles; nothing reads it after `apply`, and the loaded program
-    /// keeps the unpinned maps alive on its own.
-    _views: XdpViews,
     /// Kept open on purpose: dropping the PROGS fd while the program runs makes
     /// the tail call fail in practice (verified: three cache-hit ACL tests).
     _progs: ProgramArray<MapData>,
@@ -207,15 +203,13 @@ impl XdpManager {
 
         // Seed the kernel view tables before attach. The cache key carries the
         // view id, so a half-installed table would key one query under the wrong
-        // view and cache a reply another view must not see.
+        // view and cache a reply another view must not see. The handles are
+        // dropped after the programs are loaded; a loaded program keeps its map
+        // references alive, and nothing re-seeds these tables at runtime.
         let mut view_maps = XdpViews::from_ebpf(&mut ebpf)?;
-        // The catalogue may hold more rules than the kernel trie can take (the
-        // config caps views, not `match_clients` per view), so the failure says
-        // how many rules were attempted before the fast path is dropped.
-        let view_rule_count = views.rules().count();
-        view_maps.apply(views).map_err(|error| {
-            anyhow::anyhow!("failed to seed {view_rule_count} kernel view rules: {error}")
-        })?;
+        view_maps
+            .apply(views)
+            .map_err(|error| anyhow::anyhow!("failed to seed kernel view rules: {error}"))?;
 
         let mut progs: ProgramArray<MapData> = ProgramArray::try_from(
             ebpf.take_map("PROGS")
@@ -274,7 +268,6 @@ impl XdpManager {
             stats: Some(stats),
             acl: Some(acl_maps),
             rrl: Some(rrl_maps),
-            _views: view_maps,
             _progs: progs,
             logger,
             interface: iface,

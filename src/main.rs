@@ -141,8 +141,9 @@ async fn async_main(
     // Profiles need a Tokio runtime for their HTTP exporter.
     telemetry.spawn_profiles();
 
-    // Build middleware chain
-    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::with_capacity(3);
+    // Build middleware chain. Four with XDP on (logging, metrics, the XDP cache
+    // writer and its RRL-aware sibling), three without.
+    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::with_capacity(4);
     if config.middleware.logging {
         middlewares.push(Arc::new(LoggingMiddleware));
     }

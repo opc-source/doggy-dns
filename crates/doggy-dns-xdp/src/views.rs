@@ -38,20 +38,26 @@ impl XdpViews {
     pub fn apply(&mut self, catalog: &ViewCatalog) -> Result<(), String> {
         clear_lpm(&mut self.v4, "view v4")?;
         clear_lpm(&mut self.v6, "view v6")?;
-        for (cidr, id) in catalog.rules() {
+        let total = catalog.rules().count();
+        for (index, (cidr, id)) in catalog.rules().enumerate() {
             let prefix = u32::from(cidr.prefix());
+            let nth = index + 1;
             match cidr.network() {
                 IpAddr::V4(address) => self
                     .v4
                     .insert(&Key::new(prefix, address.octets()), &id, 0)
                     .map_err(|error| {
-                        format!("insert view rule {address}/{prefix} (view {id}): {error}")
+                        format!(
+                            "insert view rule {nth}/{total} {address}/{prefix} (view {id}): {error}"
+                        )
                     })?,
                 IpAddr::V6(address) => self
                     .v6
                     .insert(&Key::new(prefix, address.octets()), &id, 0)
                     .map_err(|error| {
-                        format!("insert view rule {address}/{prefix} (view {id}): {error}")
+                        format!(
+                            "insert view rule {nth}/{total} {address}/{prefix} (view {id}): {error}"
+                        )
                     })?,
             }
         }

@@ -121,8 +121,11 @@ mod linux_tests {
         )
     }
 
-    /// A positive reply carrying an A record for `ip`, so a hit is
-    /// distinguishable by the address it replays.
+    /// A positive reply for `name` whose answer section holds one A record for
+    /// `ip`, so a replay is distinguishable and has bytes beyond the question
+    /// to copy. hickory emits the question in canonical lowercase; a caller
+    /// wanting a specific 0x20 case stamps it onto the QNAME wire bytes
+    /// afterwards.
     fn positive_response(name: &Name, ip: Ipv4Addr) -> Vec<u8> {
         let mut message = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
         let mut query = Query::new();
@@ -596,7 +599,7 @@ mod linux_tests {
         // bytes. Checksum correctness is verified by
         // `xdp_cache_hit_ipv6_checksum`.
         let writer_name = Name::from_str("test.example.").expect("name");
-        let mut cached = positive_response_with_answer(&writer_name);
+        let mut cached = positive_response(&writer_name, Ipv4Addr::new(203, 0, 113, 9));
         let writer_case = b"\x04TeSt\x07ExAmPlE\x00";
         cached[12..12 + writer_case.len()].copy_from_slice(writer_case);
         let (key, value) = fixture_entry(
@@ -897,7 +900,7 @@ mod linux_tests {
         let mut cache = attach.manager.take_cache();
 
         let name = Name::from_str("checksum6.example.").expect("name");
-        let cached = positive_response_with_answer(&name);
+        let cached = positive_response(&name, Ipv4Addr::new(203, 0, 113, 9));
         let (key, value) = fixture_entry(
             &name,
             1,
@@ -1770,7 +1773,7 @@ mod linux_tests {
         let mut cache = attach.manager.take_cache();
 
         let name = Name::from_str("cd.example.").expect("name");
-        let mut cached = positive_response_with_answer(&name);
+        let mut cached = positive_response(&name, Ipv4Addr::new(203, 0, 113, 9));
         if cached_cd {
             cached[3] |= 0x10;
         }
@@ -2729,24 +2732,8 @@ mod linux_tests {
         let _ = std::fs::remove_file(&on_disk);
     }
 
-    /// A positive reply for `name` whose answer section holds one A record,
-    /// so a replay has bytes beyond the question to copy. hickory emits the
-    /// question in canonical lowercase; a caller wanting a specific 0x20 case
-    /// stamps it onto the QNAME wire bytes afterwards.
-    fn positive_response_with_answer(name: &Name) -> Vec<u8> {
-        let mut message = Message::new(CACHED_ID, MessageType::Response, OpCode::Query);
-        let mut query = Query::new();
-        query.set_name(name.clone());
-        query.set_query_type(RecordType::A);
-        message.add_query(query);
-        message.add_answer(Record::from_rdata(
-            name.clone(),
-            60,
-            RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
-        ));
-        message.to_vec().expect("serialize response")
-    }
-
+    /// A hit keeps the live query's 0x20 case even though the cached bytes
+    /// were emitted in canonical lowercase.
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn positive_hit_preserves_query_case() {
@@ -2763,7 +2750,7 @@ mod linux_tests {
         // is stamped onto the question's QNAME wire bytes after serialising;
         // the key hashes lowercased bytes and is unaffected.
         let writer_name = Name::from_str("test.example.").expect("name");
-        let mut cached = positive_response_with_answer(&writer_name);
+        let mut cached = positive_response(&writer_name, Ipv4Addr::new(203, 0, 113, 9));
         let writer_case = b"\x04TeSt\x07ExAmPlE\x00";
         cached[12..12 + writer_case.len()].copy_from_slice(writer_case);
         let (key, value) = fixture_entry(
@@ -3685,6 +3672,25 @@ mod linux_tests {
         assert_eq!(
             reply, expected,
             "a `::1` client must replay the `loop` view's entry"
+        );
+
+        // A view with no entry for the name must miss: the packet goes to
+        // userspace instead of replaying `default`'s reply. `fallback` holds
+        // only a default entry, and the metro source selects `metro`.
+        let fallback_name = Name::from_str("fallback.example.").expect("name");
+        let fallback_reply = positive_response(&fallback_name, Ipv4Addr::new(192, 0, 2, 9));
+        let (key, value) =
+            fixture_entry_with_view(&fallback_name, 1, 1, 0, &fallback_reply, Some(60), 30, now);
+        cache
+            .insert(&key, &value)
+            .expect("insert default-only entry");
+        let miss_socket = UdpSocket::bind("127.0.1.3:0").expect("bind metro source");
+        miss_socket
+            .send_to(&query_for(&fallback_name, 0x6666), ("127.0.0.1", port))
+            .expect("send miss query");
+        assert!(
+            recv_datagram_with_timeout(&miss_socket, Duration::from_millis(300)).is_none(),
+            "a view with no entry must miss instead of replaying default"
         );
 
         // An IPv4-mapped IPv6 source must be normalized to its IPv4 form before
