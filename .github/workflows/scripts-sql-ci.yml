@@ -12,11 +12,14 @@ on:
       - 'scripts/test_generate_sql_zone_fixture.py'
       - 'scripts/sql_e2e_load.py'
       - 'scripts/test_sql_e2e_load.py'
+      - 'scripts/views_e2e.py'
+      - 'scripts/test_views_e2e.py'
       # The fixture generator writes through this schema, so a schema change
       # must re-run the drift check.
       - 'crates/doggy-dns-sql/schema.sql'
       # test_sql_e2e_load.py pins the /readyz `sql` JSON shape (camelCase
-      # counters, lazy/snapshot blocks), which these crates produce.
+      # counters, lazy/snapshot blocks), which these crates produce. The views
+      # e2e reads the same shape.
       - 'crates/doggy-dns-sql/src/**'
       - 'crates/doggy-dns-control/src/**'
       - '.github/workflows/scripts-sql-ci.yml'
@@ -27,6 +30,8 @@ on:
       - 'scripts/test_generate_sql_zone_fixture.py'
       - 'scripts/sql_e2e_load.py'
       - 'scripts/test_sql_e2e_load.py'
+      - 'scripts/views_e2e.py'
+      - 'scripts/test_views_e2e.py'
       - 'crates/doggy-dns-sql/schema.sql'
       - 'crates/doggy-dns-sql/src/**'
       - 'crates/doggy-dns-control/src/**'
@@ -49,3 +54,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run suite
         run: python3 scripts/test_sql_e2e_load.py
+  views:
+    name: Views harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run suite
+        run: python3 scripts/test_views_e2e.py

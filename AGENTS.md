@@ -247,6 +247,7 @@ DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
   cargo test -p doggy-dns-sql --test sql_multi_backend_test \
   --test sql_backend_lifecycle_test -- --ignored
 cargo build --release && python3 scripts/sql_e2e_load.py --duration 30 --workers 4
+python3 scripts/views_e2e.py
 cargo build --release --features jemalloc
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test --test xdp_acl_test -- --ignored
 ```
@@ -374,6 +375,13 @@ Full field reference: [configuration.md](docs/configuration.md).
   `--load-mode lazy|snapshot|mixed` rewrites a fixture copy; `--bump-serial`
   moves every serial after warm-up. `--xdp` enables the fast path on `lo`.
   Details: [development.md](docs/development.md).
+- The views e2e starts the real binary on a temporary SQL zone with `view` rows
+  and a `[[views]]` catalog, sends each question from several loopback source
+  addresses, and fails unless every source gets its own view's answer (override,
+  union NXDOMAIN, `default` fallback, in-view CNAME) on both passes. With
+  `--xdp` the second pass must also leave the SQL plugin's counters untouched,
+  proving the kernel cache answered it. Its unit suite runs in CI.
+  Details: [development.md](docs/development.md#views-e2e).
 - Benchmarks live in `crates/*/benches/` and use criterion 0.8, parameterized
   over `worker_threads` 1..4. Benchmark output starts with "running 0 tests"
   from the default harness; criterion results follow.
