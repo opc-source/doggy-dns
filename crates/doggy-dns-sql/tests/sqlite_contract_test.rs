@@ -325,6 +325,29 @@ async fn the_schema_rejects_non_canonical_names() {
     insert_name(&mut conn, zone_id, "www.example.com.", false).await;
 }
 
+/// A view name is compared byte-for-byte against the selected view, which is
+/// always lowercase; an undeclarable spelling must fail at write time instead
+/// of vanishing from every read.
+#[tokio::test]
+async fn the_schema_rejects_a_non_canonical_view() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+
+    let result = sqlx::query(
+        "INSERT INTO names (zone_id, view, name, is_cut) \
+         VALUES (?1, 'City', 'www.example.com.', 0)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await;
+    assert!(
+        result.is_err(),
+        "an uppercase view must be rejected by the schema"
+    );
+    insert_name(&mut conn, zone_id, "www.example.com.", false).await;
+}
+
 async fn plan(conn: &mut SqliteConnection, sql: &str) -> String {
     sqlx::query(sql)
         .fetch_all(&mut *conn)

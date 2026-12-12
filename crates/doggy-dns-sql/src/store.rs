@@ -6,6 +6,7 @@ use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::query::ZoneStore;
 use crate::rdata;
 use anyhow::Result;
+use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Row, Type};
 use tracing::warn;
@@ -111,6 +112,18 @@ where
         name: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<(i64, u32)>> {
+        let view = self.view;
+        self.load_rrset_in(name, record_type, view).await
+    }
+
+    /// [`Self::load_rrset`] bound to an explicit view, so the record-level
+    /// fallback below can ask `default` directly.
+    async fn load_rrset_in(
+        &mut self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: &str,
+    ) -> Result<Option<(i64, u32)>> {
         let zone_origin = self.origin;
         let key = name.to_string();
         let code = i64::from(u16::from(record_type));
@@ -123,7 +136,7 @@ where
         ]);
         let rows = sqlx::query::<DB>(&sql)
             .bind(self.zone_id)
-            .bind(self.view)
+            .bind(view)
             .bind(key.as_str())
             .bind(code)
             .fetch_all(&mut *self.conn)
@@ -138,7 +151,7 @@ where
                 u32::try_from(row.try_get::<i64, _>("ttl")?)
                     .map_err(|_| invalid_zone(zone_origin, "rrset ttl"))?,
             );
-            if stored == self.view {
+            if stored == view {
                 found = Some(candidate);
                 break;
             }
@@ -281,11 +294,26 @@ where
             return Ok(None);
         };
         let records = self.load_records(rrset_id, owner, ttl, record_type).await?;
-        // `load_rrset` keeps only an rrset that has a record (`EXISTS`). SQLite
-        // and PostgreSQL read that statement and this one from one snapshot, but
-        // MySQL honours the session isolation (which may be READ COMMITTED), so
-        // a concurrent record replace can leave this read empty. Treating that
-        // as absent matches the filtered read; the merge then takes `default`.
+        if !records.is_empty() {
+            return Ok(Some(records));
+        }
+        // `load_rrset` keeps only an rrset that has a record (`EXISTS`), and
+        // SQLite and PostgreSQL read both statements from one snapshot. MySQL
+        // honours the session isolation (which may be READ COMMITTED), so a
+        // concurrent record replace can empty the selected view's rrset here.
+        // The probe treats a record-less row as absent and answers from
+        // `default`, so this read must fall back to it as well instead of
+        // hiding default's records behind a NODATA.
+        if self.view == DEFAULT_VIEW_NAME {
+            return Ok(None);
+        }
+        let Some((rrset_id, ttl)) = self
+            .load_rrset_in(lookup, record_type, DEFAULT_VIEW_NAME)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let records = self.load_records(rrset_id, owner, ttl, record_type).await?;
         Ok(if records.is_empty() {
             None
         } else {

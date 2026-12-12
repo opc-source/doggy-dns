@@ -38,7 +38,7 @@ CREATE TABLE zones (
 CREATE TABLE names (
     zone_id     BIGINT NOT NULL,
     view        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL DEFAULT 'default'
-                CHECK (view <> ''),
+                CHECK (view <> '' AND view = lower(view)),
     name        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL
                 CHECK (name = lower(name) AND right(name, 1) = '.'),
     is_cut      BIGINT NOT NULL DEFAULT 0,
@@ -54,7 +54,7 @@ CREATE TABLE rrsets (
     id          BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
     zone_id     BIGINT NOT NULL,
     view        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL DEFAULT 'default'
-                CHECK (view <> ''),
+                CHECK (view <> '' AND view = lower(view)),
     name        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL
                 CHECK (name = lower(name) AND right(name, 1) = '.'),
     record_type BIGINT NOT NULL,

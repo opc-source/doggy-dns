@@ -30,7 +30,8 @@ CREATE TABLE names (
     -- A client-region view. `default` is the implicit baseline every lookup
     -- falls back to; a view row only ever overlays it, so `default` cannot be
     -- deleted by writing a view.
-    view        TEXT NOT NULL DEFAULT 'default' CHECK (view <> ''),
+    view        TEXT NOT NULL DEFAULT 'default'
+                CHECK (view <> '' AND view = lower(view)),
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND substr(name, -1) = '.'),
     is_cut      INTEGER NOT NULL DEFAULT 0,
@@ -54,7 +55,8 @@ CREATE INDEX names_name
 CREATE TABLE rrsets (
     id          INTEGER PRIMARY KEY,
     zone_id     INTEGER NOT NULL REFERENCES zones(id),
-    view        TEXT NOT NULL DEFAULT 'default' CHECK (view <> ''),
+    view        TEXT NOT NULL DEFAULT 'default'
+                CHECK (view <> '' AND view = lower(view)),
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND substr(name, -1) = '.'),
     record_type INTEGER NOT NULL,
