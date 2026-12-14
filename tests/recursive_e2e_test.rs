@@ -4,7 +4,7 @@
 //! 53 and a root hints file, so the case is `#[ignore]`d and built only with
 //! the `recursor` feature. Point `DOGGY_ROOT_HINTS` at IANA's `named.root`
 //! (the `dns-root-data` package installs `/usr/share/dns/root.hints`).
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods)]
 #![cfg(feature = "recursor")]
 
 use doggy_dns_plugin::builtin::recursive::{

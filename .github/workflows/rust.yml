@@ -36,7 +36,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --verbose
       - name: Run recursor feature tests
-        run: cargo test -p doggy-dns-plugin --features recursor
+        run: |
+          cargo test -p doggy-dns-plugin --features recursor
+          cargo test --features recursor --test recursive_binary_test
 
   bench:
     name: Benchmarks

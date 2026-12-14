@@ -67,6 +67,7 @@ sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignor
 # Built-in recursive resolver (optional `recursor` feature; see resolvers.md).
 cargo build --features recursor                # Root binary with `kind = "recursive"`
 cargo test -p doggy-dns-plugin --features recursor          # Recursor unit/chain suites
+cargo test --features recursor --test recursive_binary_test  # Binary wiring + /readyz
 DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
     cargo test --features recursor --test recursive_e2e_test -- --ignored  # Live roots
 ```

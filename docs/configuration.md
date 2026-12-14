@@ -125,8 +125,7 @@ min_ttl = 30
 max_ttl = 600             # also caps the negative cache entry TTL and the emitted SOA's TTL
 #authoritative = true     # default; false hands NXDOMAIN/NODATA to a later plugin
 
-# Optional: iterative resolution from the root servers. Needs the `recursor`
-# build feature (the published images include it) and a root hints file.
+# Optional: iterative resolution from the root servers.
 #[[plugins]]
 #kind = "recursive"
 #enabled = false
@@ -521,8 +520,7 @@ are also the amplification ceiling for one client query:
 
 doggy-dns adds one fixed bound of its own: **one recursive lookup has a 20 s
 deadline**, after which the in-flight recursion is aborted and the query
-answers provisional `SERVFAIL`. The deadline, not the upstream bounds, is what
-caps how long a `max_inflight_lookups` permit can be held.
+answers provisional `SERVFAIL`.
 
 ## Views
 
@@ -717,14 +715,11 @@ removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
 `names`) re-resolves each (name, type) in process to overwrite the entries, and
 its optional `view` selects the view to resolve through (see
 [views.md#control-plane](views.md#control-plane); omitted is `default`).
-Both reach a `sql` plugin's lazy per-zone caches as well as the
-`native`/`forward` resolver caches; a snapshot zone holds immutable data, so
-`flush_cache` is a no-op there — bump its serial to replace it. A `recursive`
-cache is rebuilt only by `all = true`: a name-scoped `clear` or `refresh`
-declines to touch it (a targeted flush would cold-start the whole cache), so
-the layer is absent from `resolvers_flushed` for a name-scoped call and
-present for `all`, and an entry re-resolves when its TTL expires. Nacos' naming
-cache is not a response cache and is not touched. The Bearer
+Both reach a `sql` plugin's lazy per-zone caches as well as the resolver
+caches; a snapshot zone holds immutable data, so `flush_cache` is a no-op
+there — bump its serial to replace it. A `recursive` cache is rebuilt only by
+`all = true`; see [resolvers.md](resolvers.md#operational-notes). Nacos'
+naming cache is not a response cache and is not touched. The Bearer
 token guards this endpoint only. `healthz` is a
 trivial liveness probe and `readyz` reports live runtime signals (per-zone Nacos
 subscribed-name count, each `sql` plugin's per-zone stats — origin, serial,

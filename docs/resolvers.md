@@ -66,8 +66,7 @@ contract:
   to the kernel cache like any other cacheable answer, subject to the shape
   rules (plain query or one clean OPT) and the 512-byte cap. A positive entry
   lives `min(smallest answer TTL, xdp.positive_ttl)`; a negative one lives
-  `xdp.negative_ttl`. Kernel hits on recursive answers are not RRL-charged.
-  See [xdp.md](xdp.md).
+  `xdp.negative_ttl`. See [xdp.md](xdp.md).
 - **RRL.** Recursive answers are never RRL-charged, in userspace or in the
   kernel; RRL covers the authoritative UDP surface only.
 - **Views.** `native`, `forward` and `recursive` ignore the selected view;
@@ -164,8 +163,8 @@ mounted. Fields and defaults:
   could still answer; at the end of the chain the client sees `SERVFAIL`).
   Load is shed instead of waiting, so a recursion storm cannot grow memory or
   latency for callers that are already served.
-- **A 20-second deadline covers one lookup.** The deadline, not the
-  fixed upstream bounds
+- **A 20-second deadline covers one lookup.** The deadline, not the fixed
+  upstream bounds
   ([configuration.md](configuration.md#recursive-resolver-bounds)), caps how
   long one permit can be held; a timeout is a provisional `SERVFAIL` and
   releases the permit.
@@ -177,16 +176,18 @@ mounted. Fields and defaults:
   threads, parked when idle). One thread already provides that isolation;
   more add headroom only when recursion is CPU-bound, such as against fast
   local or anycast upstreams — a lookup waiting on a remote server holds no
-  worker, so under an upstream-RTT-bound load leaving it unset is usually
-  cheapest. `cpu_affinity` does not apply to that pool. Multiple recursive
+  worker, so under an RTT-bound load one thread (or the shared runtime) is
+  enough. `cpu_affinity` does not apply to that pool. Multiple recursive
   plugins each get their own pool and all report under the one
   `recursive` runtime-metrics label.
-- **No cross-runtime reuse.** A recursor instance is driven only on the handle
-  it was built for, including the probe and every `clear all` rebuild's probe.
-  The recursion itself never runs on the management runtime: `flush_cache`
-  `strategy = "refresh"` does await `resolve_in_process` on the management
-  runtime, so a refresh waits for its lookup (under the same 20 s deadline)
-  while `/healthz`, `/readyz`, XDP polling and shutdown stay responsive.
+- **One executor per instance.** Every client lookup and the probe run through
+  the plugin's `RecursionExecutor` — the shared DNS runtime or its dedicated
+  pool — including a new instance built by `clear all`; hickory's connections
+  and background tasks follow the ambient runtime of each call. The one
+  exception is `flush_cache` `strategy = "refresh"`, which awaits
+  `resolve_in_process` on the management runtime; the 20 s deadline bounds
+  that wait while `/healthz`, `/readyz`, XDP polling and shutdown stay
+  responsive.
 
 ### Security notes
 
@@ -200,8 +201,7 @@ mounted. Fields and defaults:
   to internal clients; an open recursor is an amplifier. The ACL runs before
   the chain, so `drop`/`refuse` decisions happen before any root traffic.
 - **DNSSEC validation is out of scope.** The recursor is built
-  security-unaware, matching the chain's current DO handling. A validating
-  recursor is a separate contract.
+  security-unaware; a validating recursor is a separate contract.
 - **Query filters are pinned.** The recursor keeps Hickory's recommended
   `deny_server` set (loopback, RFC 1918, CGNAT, link-local, multicast, ...),
   so resolution never queries a private or special-use address; QNAME
@@ -229,10 +229,7 @@ mounted. Fields and defaults:
   is therefore not listed in `resolvers_flushed` for a name-scoped call, but
   it is for `all`. If a name must be re-resolved immediately, use `clear all`
   (which drops the whole recursive cache).
-- **No view dimension.** Like `native`/`forward`, the selected view is ignored.
-- **XDP.** Cached recursive answers are replayable from the kernel like any
-  other entry, but XDP never performs recursion; a miss always reaches
-  userspace.
+- **XDP.** Never performs recursion; a miss always reaches userspace.
 
 ## Topologies
 

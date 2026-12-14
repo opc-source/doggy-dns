@@ -241,14 +241,15 @@ impl ZoneHandler for RecursiveAuthority {
             "dns.answers.count" = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-        // The permit stays in this future: the spawned task must be `'static`.
+        // Held here so it releases exactly when this future returns, including
+        // on the timeout/abort path below.
         let Some(_permit) = self.gate.clone().try_acquire_owned().ok() else {
             span.record("otel.status_code", "ERROR");
             return LookupControlFlow::Continue(Err(LookupError::ResponseCode(
                 ResponseCode::ServFail,
             )));
         };
-        let recursor = (*self.current.load_full()).clone();
+        let recursor = (*self.current.load()).clone();
         let query = Query::query(crate::builtin::wire_query_name(name), rtype);
         let now = tokio::time::Instant::now();
         let deadline = now + self.deadline;

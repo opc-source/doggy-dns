@@ -293,9 +293,9 @@ runtime's tasks are not represented. A `recursive` plugin with
 `tokio.runtime.name = "recursive"`, and every such pool shares that one label,
 so two recursive plugins are indistinguishable there (use `/readyz` to tell
 them apart). A plugin without `worker_threads` adds no series: it runs on the
-`dns` runtime. The `dns.authority` label names the chain entry that answered,
-so a recursive plugin appears as `recursive[<index>]` (the same label
-`/readyz` uses); recursion adds no metric *names* of its own.
+`dns` runtime. A recursive entry appears as `recursive[<index>]` in
+`dns.authority` (the same label `/readyz` uses); recursion adds no metric
+*names* of its own.
 
 `acl_refused` counts kernel-generated `REFUSED` replies and `acl_dropped` counts
 kernel drops; refusals and drops that reach userspace are not included.
