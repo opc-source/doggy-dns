@@ -8,15 +8,15 @@
 #   docker build --target runtime -t ghcr.io/<org>/doggy-dns:main .
 #
 #   # userspace with the opt-in jemalloc allocator
-#   docker build --build-arg FEATURES=jemalloc --target runtime \
+#   docker build --build-arg FEATURES=jemalloc,recursor --target runtime \
 #          -t ghcr.io/<org>/doggy-dns:main-jemalloc .
 #
 #   # same binary plus the XDP fast path (feature `xdp`, eBPF program embedded)
-#   docker build --build-arg FEATURES=xdp --target runtime-xdp \
+#   docker build --build-arg FEATURES=xdp,recursor --target runtime-xdp \
 #          -t ghcr.io/<org>/doggy-dns:main-xdp .
 #
 #   # XDP plus the opt-in jemalloc allocator
-#   docker build --build-arg FEATURES=xdp,jemalloc --target runtime-xdp \
+#   docker build --build-arg FEATURES=xdp,jemalloc,recursor --target runtime-xdp \
 #          -t ghcr.io/<org>/doggy-dns:main-xdp-jemalloc .
 #
 # The eBPF stage needs nightly + rust-src + bpf-linker, so it only runs for the
@@ -42,10 +42,12 @@ ARG RUNTIME_IMAGE=docker.io/library/debian:12-slim
 # ----------------------------------------------------------------------------
 FROM ${BUILDER_IMAGE} AS builder
 
-# `FEATURES` is the cargo feature list, empty for the userspace-only binary.
+# `FEATURES` is the cargo feature list. The default includes the built-in
+# recursive resolver, so a local `docker build` matches the published images
+# (CI passes the list explicitly); a plain `cargo build` still excludes it.
 # `BPF_LINKER_VERSION` is pinned to what .github/workflows/xdp-ci.yml installs,
 # so the image and CI load the same linker into the same verifier.
-ARG FEATURES=
+ARG FEATURES=recursor
 ARG BPF_LINKER_VERSION=v0.12.0
 ARG CARGO_MIRROR_INDEX=
 ARG GHPROXY=

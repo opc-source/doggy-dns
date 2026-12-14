@@ -15,7 +15,9 @@ name: Image
 #
 # Each build job compiles one architecture on a native runner (no QEMU: the
 # workspace's fat-LTO release profile is slow enough without emulation), smoke
-# tests it, and pushes a per-arch tag. The publish job then joins the two
+# tests it, and pushes a per-arch tag. Every variant passes `recursor` in its
+# feature list, so the shipped binary has the built-in recursive resolver even
+# though a plain `cargo build` does not. The publish job then joins the two
 # per-arch images into a manifest list under the rolling names, so a node pulls
 # e.g. `:main-xdp-jemalloc` and gets the image built for its own architecture.
 #
@@ -61,56 +63,56 @@ jobs:
             arch: amd64
             runner: ubuntu-latest
             target: runtime
-            features: ""
+            features: recursor
             user: "65532:65532"
             allocator: system
           - variant: userspace
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime
-            features: ""
+            features: recursor
             user: "65532:65532"
             allocator: system
           - variant: jemalloc
             arch: amd64
             runner: ubuntu-latest
             target: runtime
-            features: jemalloc
+            features: jemalloc,recursor
             user: "65532:65532"
             allocator: jemalloc
           - variant: jemalloc
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime
-            features: jemalloc
+            features: jemalloc,recursor
             user: "65532:65532"
             allocator: jemalloc
           - variant: xdp
             arch: amd64
             runner: ubuntu-latest
             target: runtime-xdp
-            features: xdp
+            features: xdp,recursor
             user: root
             allocator: system
           - variant: xdp
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime-xdp
-            features: xdp
+            features: xdp,recursor
             user: root
             allocator: system
           - variant: xdp-jemalloc
             arch: amd64
             runner: ubuntu-latest
             target: runtime-xdp
-            features: "xdp,jemalloc"
+            features: "xdp,jemalloc,recursor"
             user: root
             allocator: jemalloc
           - variant: xdp-jemalloc
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime-xdp
-            features: "xdp,jemalloc"
+            features: "xdp,jemalloc,recursor"
             user: root
             allocator: jemalloc
 
@@ -127,13 +129,18 @@ jobs:
           variant="${{ matrix.variant }}"
           features="${{ matrix.features }}"
           target="${{ matrix.target }}"
-          case "$variant" in
-            userspace) [ -z "$features" ] ;;
-            jemalloc) [ "$features" = jemalloc ] ;;
-            xdp) [ "$features" = xdp ] ;;
-            xdp-jemalloc) [ "$features" = "xdp,jemalloc" ] ;;
+          case " userspace jemalloc xdp xdp-jemalloc " in
+            *" $variant "*) ;;
             *) echo "unknown variant: $variant"; exit 1 ;;
           esac
+          # A variant's features are its names (minus `userspace`) plus
+          # `recursor`, in build order: jemalloc first, then xdp.
+          expected_features=recursor
+          case "$variant" in *jemalloc*) expected_features="jemalloc,$expected_features" ;; esac
+          case "$variant" in *xdp*) expected_features="xdp,$expected_features" ;; esac
+          if [ "$features" != "$expected_features" ]; then
+            echo "variant $variant needs features $expected_features, got $features"; exit 1
+          fi
           case "$variant" in
             *xdp*) expected_target=runtime-xdp; expected_user=root ;;
             *) expected_target=runtime; expected_user=65532:65532 ;;
