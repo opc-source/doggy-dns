@@ -75,7 +75,7 @@ zones = ["nacos.local."]
 # apex NS queries at NODATA.
 nameservers = ["ns1.example.com.", "ns2.example.com."]
 # Nacos synthesizes records, so max_ttl is their exact TTL (default 6 s);
-# on native/forward the same field is a ceiling (default 300 s).
+# on the resolver kinds the same field is a ceiling (default 300 s).
 max_ttl = 6
 #authoritative = true   # default true. false makes this an overlay: see
 #                       # "Non-authoritative overlay zones" below.
@@ -124,6 +124,24 @@ cache_size = 1024
 min_ttl = 30
 max_ttl = 600             # also caps the negative cache entry TTL and the emitted SOA's TTL
 #authoritative = true     # default; false hands NXDOMAIN/NODATA to a later plugin
+
+# Optional: iterative resolution from the root servers. Needs the `recursor`
+# build feature (the published images include it) and a root hints file.
+#[[plugins]]
+#kind = "recursive"
+#enabled = false
+#roots = "/usr/share/dns/root.hints"   # IANA root hints from dns-root-data; required
+#zones = ["."]             # optional; "." is the explicit catch-all
+#cache_size = 131072       # response entries; default 65536
+#min_ttl = 10              # seconds, default 10
+#max_ttl = 300             # seconds, default 300; also caps the negative entry
+#max_inflight_lookups = 1024  # in-flight recursion cap; overflow answers SERVFAIL
+#worker_threads = 4        # dedicated recursion pool; unset shares the DNS workers
+#case_randomization = true # DNS 0x20 anti-spoofing; default true for this kind
+#authoritative = true      # default; false hands NXDOMAIN/NODATA to a later plugin
+
+# Choosing between native, forward and recursive, and the topologies each
+# implies: [resolvers.md](resolvers.md).
 
 # Optional: client-region views over the SQL zones. See "Views" below.
 #[[views]]
@@ -200,10 +218,10 @@ pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 be written bare (`::1`, `::`) or bracketed (`[::1]`); `::` listens on all
 interfaces. TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
-`cache_size` on `native`/`forward` bounds entries, not bytes: hickory keeps the
-resolved messages and has no byte cap (`max_cache_bytes` is a SQL-zone knob), so
-size it to the pod's memory. `min_ttl`/`max_ttl` clamp the answer and negative
-TTLs.
+`cache_size` on `native`/`forward`/`recursive` bounds entries, not bytes:
+hickory keeps the resolved messages and has no byte cap (`max_cache_bytes` is a
+SQL-zone knob), so size it to the pod's memory. `min_ttl`/`max_ttl` clamp the
+answer and negative TTLs.
 
 At least one plugin must be enabled: a config with no `[[plugins]]`, or one whose
 entries are all disabled, is rejected at startup. A name every enabled plugin
@@ -380,8 +398,9 @@ flood of new spoofed prefixes cannot grow memory without bound. Prefixes,
 `window_secs`, `max_table_size` and every exempt CIDR are validated at startup
 even when `enabled = false`, and unknown keys are a parse error.
 
-Not covered: TCP, DoT and DoH; recursive (`native`/`forward`) and overlay
-answers; early errors (`FORMERR`, `NOTIMP`, `BADVERS`, ACL `REFUSED`/drops);
+Not covered: TCP, DoT and DoH; recursive (`native`/`forward`/`recursive`) and
+overlay answers; early errors (`FORMERR`, `NOTIMP`, `BADVERS`, ACL
+`REFUSED`/drops);
 and the in-process `flush_cache` refresh. A referral is charged by response
 shape, so a delegation served by an overlay zone (`authoritative = false`) is
 still charged; only an overlay's positive answer is exempt. A limited response
@@ -447,9 +466,9 @@ caches, epochs and per-zone counters. A deleted zone's tombstone keeps no share.
 because the apex `NS`/`SOA` are database rows, not config. `any` is the
 reverse: only the `sql` kind reads it today, and validation rejects it on a
 kind that does not support it. `upstream` is forward-only and `min_ttl` takes
-effect only on `native`/`forward`; `max_ttl` also serves as the Nacos record
-TTL (default 6 s), while `sql` rejects both TTL knobs. Every kind accepts
-`zones`.
+effect only on a resolver (`native`/`forward`/`recursive`); `max_ttl` also
+serves as the Nacos record TTL (default 6 s), while `sql` rejects both TTL
+knobs. Every kind accepts `zones`.
 
 **Not served.** DNSSEC records are not synthesized or validated, and `AXFR`/`IXFR`
 are answered `REFUSED` for every plugin (see "Validation" and
@@ -457,6 +476,53 @@ are answered `REFUSED` for every plugin (see "Validation" and
 
 Schemas, read-only access, the writer contract and availability:
 [sql-zones.md](sql-zones.md).
+
+## Resolvers (native / forward / recursive)
+
+The three resolver kinds sit at the end of the chain: they never own a zone,
+answer `AA=0`/`RA=1`, and take whatever an earlier plugin skips. Choosing one,
+the shared negative/failure semantics and the topologies each implies:
+[resolvers.md](resolvers.md).
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `upstream` | required on `forward` | One or more `IP` or `IP:port` servers; the port defaults to 53 and both UDP and TCP use it |
+| `roots` | required on `recursive` | Path to an IANA root hints file (the `dns-root-data` `named.root`). A missing, unreadable or address-free file aborts startup |
+| `case_randomization` | `true` on `recursive` | DNS 0x20 QNAME case randomization, verified on the reply. `false` is the escape hatch for servers that lowercase the question |
+| `worker_threads` | unset on `recursive` | Unset runs recursion on the DNS worker runtime; N builds a dedicated N-thread pool (`doggy-dns-recursive`) for that plugin. `cpu_affinity` does not apply to that pool |
+| `max_inflight_lookups` | `1024` on `recursive`, `256` on `sql` | Shared with SQL. On `recursive` it is a hard cap with no queue: a lookup over it answers `SERVFAIL` immediately. On `sql` it is a plugin total split across the lazy zones |
+| `cache_size` | `65536` | Response entries, not bytes. On `sql` it is a plugin total split across the lazy zones |
+| `min_ttl` / `max_ttl` | `10` / `300` s | Clamp positive entries and the negative entry; `max_ttl` also caps the SOA carried on a `forward`/`recursive` negative |
+| `zones` | empty (every name) | Optional name scope; `.` is the explicit catch-all |
+| `authoritative` | `true` | `false` hands `NXDOMAIN`/`NODATA` to a later plugin instead of answering them |
+
+`recursive` exists only in a binary built with the `recursor` cargo feature
+(`cargo build --features recursor`); every published image variant includes
+it, and a config with that kind on a binary built without it fails at startup
+with an error that names the feature. DNSSEC is not validated and DO is not
+forwarded on any resolver kind (see
+[resolvers.md](resolvers.md#shared-semantics)).
+
+### Recursive resolver bounds
+
+Hickory's recursion internals add fixed bounds that are not configurable. They
+are also the amplification ceiling for one client query:
+
+| Bound | Value |
+|-------|-------|
+| Per-upstream-request timeout | 5 s |
+| Retries per upstream request | 2 |
+| Concurrent upstream requests per query | 1 |
+| Upstream queries per client query | 200 |
+| Recursion depth | 24 |
+| CNAME chain | 64 lookups |
+| Glueless NS follows | 5 |
+| Root NS transport | UDP with TCP fallback |
+
+doggy-dns adds one fixed bound of its own: **one recursive lookup has a 20 s
+deadline**, after which the in-flight recursion is aborted and the query
+answers provisional `SERVFAIL`. The deadline, not the upstream bounds, is what
+caps how long a `max_inflight_lookups` permit can be held.
 
 ## Views
 
@@ -541,7 +607,8 @@ accepts the same names as `[A-Za-z0-9_-]+` (bare application names) without
 running a regex; it rejects dotted identifiers (`com.foo.Bar`), non-ASCII names
 and the `DEFAULT_GROUP@@order` form. A name the filter rejects is never
 subscribed or fetched, and since the authority owns its zone, querying it
-answers `NXDOMAIN` rather than falling through to `native`/`forward`.
+answers `NXDOMAIN` rather than falling through to
+`native`/`forward`/`recursive`.
 
 The query that first answers a name also subscribes it; later pushes and the
 periodic refresh keep the cache current, so a service registered after start
@@ -594,10 +661,15 @@ non-empty `zones` list (each a trailing-dot FQDN), optional `nameservers`
 syntactically valid,
 unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
 regex syntax is judged when the plugin is built, which aborts startup before any
-Nacos connection), optional `zones` on native/forward (a root `.` is allowed
-there only), exact zone duplicates across enabled owners rejected, `min_ttl <=
-max_ttl` for native/forward, forward
-`upstream` entries parse as IP or IP:port, SQL `database_url` present with an
+Nacos connection), optional `zones` on native/forward/recursive (a root `.` is
+allowed there only), exact zone duplicates across enabled owners rejected,
+`min_ttl <= max_ttl` for native/forward/recursive, forward
+`upstream` entries parse as IP or IP:port, `recursive` `roots` present and
+non-blank with `cache_size`, `max_inflight_lookups` and `worker_threads` above
+zero when given, a field of another kind rejected on every entry (`upstream`
+on a `recursive` entry, `roots`/`case_randomization`/`worker_threads` on
+another kind; `max_inflight_lookups` is shared by `sql` and `recursive`, so
+both accept it), SQL `database_url` present with an
 optional `zones` pre-filter (each a valid name) and no field of another kind,
 `cache_size > 0` when given, and every other SQL limit above zero when given
 (`min_cache_ttl_secs` defaults to 0 and is allowed; the scheme and the
@@ -647,14 +719,20 @@ its optional `view` selects the view to resolve through (see
 [views.md#control-plane](views.md#control-plane); omitted is `default`).
 Both reach a `sql` plugin's lazy per-zone caches as well as the
 `native`/`forward` resolver caches; a snapshot zone holds immutable data, so
-`flush_cache` is a no-op there — bump its serial to replace it. Nacos' naming
+`flush_cache` is a no-op there — bump its serial to replace it. A `recursive`
+cache is rebuilt only by `all = true`: a name-scoped `clear` or `refresh`
+declines to touch it (a targeted flush would cold-start the whole cache), so
+the layer is absent from `resolvers_flushed` for a name-scoped call and
+present for `all`, and an entry re-resolves when its TTL expires. Nacos' naming
 cache is not a response cache and is not touched. The Bearer
 token guards this endpoint only. `healthz` is a
 trivial liveness probe and `readyz` reports live runtime signals (per-zone Nacos
 subscribed-name count, each `sql` plugin's per-zone stats — origin, serial,
 mode (`lazy`/`snapshot`), epoch, the mode's nested block (cache/retired
 counters or snapshot footprint/build/lookup counters) and the `sourceDown`
-flag — and the XDP attach state); both are plain GET,
+flag — each recursive plugin's `recursive[<index>]` block (see
+[resolvers.md](resolvers.md#recursive)) and the XDP attach state); both are
+plain GET,
 never require auth and always answer 200 — `readyz` is a report, not a verdict,
 so deciding what counts as "not ready" stays with the operator or
 doggy-dns-console. Full

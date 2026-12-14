@@ -69,7 +69,8 @@ Part of [README](../README.md).
    does not exist. `REFUSED` carries no SOA and is never XDP-cached. Errors that
    never reach a handler (this `REFUSED`, a middleware short-circuit, `NOTIMP`,
    `BADVERS`, `FORMERR`) set `RA=1` only when the chain contains a
-   `native`/`forward` resolver; an authoritative-only server answers `AA=0`/`RA=0`.
+   `native`/`forward`/`recursive` resolver; an authoritative-only server answers
+   `AA=0`/`RA=0`.
 5. **Response model, flags and negative caching**: a successful result is an
    `AuthorityResponse`, and its variant states the `AA`/`RA` pair:
    - `Answer { answers, additionals }` -- `AA=1`, `RA=0`; both record sets reach
@@ -97,8 +98,9 @@ Part of [README](../README.md).
      unknown name re-enters the chain. A backend failure is a provisional
      `Continue(SERVFAIL)`.
      This is why an overlay implies a resolver after it in the chain.
-   - `External(AuthLookup)` -- `AA=0`, `RA=1`: a native/forward answer, kept in
-     hickory's own shape so a `Resolved` lookup is still read in place.
+   - `External(AuthLookup)` -- `AA=0`, `RA=1`: a native/forward/recursive
+     answer, kept in hickory's own shape so a `Resolved` lookup is still read
+     in place.
 
    The `Err` channel keeps its lookup errors and has no variant to read a class
    from, so `AuthorityHandler::is_authoritative_for(name)` decides `AA`/`RA` for
@@ -148,15 +150,15 @@ address ([views.md](views.md)). The policy is compiled once in `main`
 (`ViewCatalog::compile`) and shared as one `Arc` by the handler, the SQL plugin
 and the XDP initialization, so all three select the same view for one client.
 The id is recorded as `dns.view`, handed to the authority chain, and reused for
-the XDP cache key; `nacos`/`native`/`forward` ignore it. Selection, merging and
-cache semantics: [views.md](views.md).
+the XDP cache key; `nacos`/`native`/`forward`/`recursive` ignore it. Selection,
+merging and cache semantics: [views.md](views.md).
 
 ## Plugin axes
 
 | Layer | Trait | Purpose | Implementations |
 |-------|-------|---------|-----------------|
 | Middleware | `Middleware` | Cross-cutting concerns | `LoggingMiddleware`, OTel metrics in `doggy-dns-observability` |
-| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NativeAuthority`/`ForwardAuthority`, `ZoneScopedAuthority` over any of them, `NacosAuthority`, `SqlAuthority` (its own entry, several zones) |
+| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NativeAuthority`/`ForwardAuthority`/`RecursiveAuthority`, `ZoneScopedAuthority` over any of them, `NacosAuthority`, `SqlAuthority` (its own entry, several zones) |
 
 The resolver kinds answer through hickory's `ZoneHandler`; `ZoneAuthority` is the
 adapter that turns one into a chain entry and supplies what the plugin-level result
@@ -181,6 +183,7 @@ covers a zone whose metadata has not loaded.
 | `nacos` | Resolves service names from the Nacos client's naming cache. Format: `<service>.<zone>.` for every configured zone suffix (longest match); `group`/`namespace` are client config, not DNS labels |
 | `native` | Resolves using the OS system resolver (`/etc/resolv.conf`), consulting `/etc/hosts` first |
 | `forward` | Resolves using explicit upstream DNS servers. Accepts `IP` or `IP:port` (port defaults to 53) and uses the configured port for both UDP and TCP; never consults `/etc/hosts` |
+| `recursive` | Resolves iteratively from the IANA root servers named by `roots`; exists only in a build with the `recursor` feature. See [resolvers.md](resolvers.md#recursive) |
 | `sql` | Serves authoritative zones from a read-only SQL database (SQLite/PostgreSQL/MySQL); see [SQL zones](#sql-zones) |
 
 Plugins are evaluated in the order defined in the `[[plugins]]` config array. The first handler that returns `Break` wins; a `Continue` is kept as a fallback in case no later handler breaks.

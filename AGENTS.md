@@ -54,7 +54,8 @@ command reference; the subset here covers most tasks.
   answer `REFUSED` after middleware and before any authority.
 - Requests that never reach a handler (middleware short-circuit, `NOTIMP`,
   `BADVERS`, `FORMERR`, the empty-chain `REFUSED`) set `RA=1` only when the chain
-  contains a `native`/`forward` resolver. ACL refusals are always `AA=0`/`RA=0`.
+  contains a `native`/`forward`/`recursive` resolver. ACL refusals are always
+  `AA=0`/`RA=0`.
 - XDP is four programs (one attached, three tail-call targets):
   `dns_xdp_acl` (attached) dispatches on the EtherType when no ACL is in
   effect, applies the ACL LPM tries (deny first) to parsed IPv4/IPv6 UDP when
@@ -112,18 +113,19 @@ command reference; the subset here covers most tasks.
   - `Referral`: `AA=0`, `RA=0`; NS in the authority section and glue in the
     additional one.
   - `Overlay`: `AA=0`, `RA=1`; a non-authoritative zone owner's positive answer.
-  - `External`: `AA=0`, `RA=1`; a native/forward lookup in hickory's shape.
+  - `External`: `AA=0`, `RA=1`; a native/forward/recursive lookup in hickory's
+    shape.
 - Failures stay on the `Err` channel, which has no class:
   `AuthorityHandler::is_authoritative_for(name)` decides AA/RA there.
 - Overlay: positives and referrals `Break`; `NXDOMAIN`/`NODATA`/empty `Skip`; a
   backend failure is `Continue(SERVFAIL)`. An overlay implies a resolver after
   it — with none, an unknown name ends as `REFUSED`. It never answers from a
   negative cache.
-- Resolvers: native/forward negatives are final by default (`Break`,
-  `AA=0`/`RA=1`). `forward` carries the upstream SOA clamped to `max_ttl`;
-  `native` carries none. `SERVFAIL` and transport failures stay provisional
-  `Continue(SERVFAIL)`. With `authoritative = false` a negative `Skip`s; a
-  non-negative upstream code (for example `REFUSED`) is still final. An
+- Resolvers: native/forward/recursive negatives are final by default (`Break`,
+  `AA=0`/`RA=1`). `forward` and `recursive` carry the upstream SOA clamped to
+  `max_ttl`; `native` carries none. `SERVFAIL` and transport failures stay
+  provisional `Continue(SERVFAIL)`. With `authoritative = false` a negative
+  `Skip`s; a non-negative upstream code (for example `REFUSED`) is still final. An
   authoritative zone owner's backend failure is a final `SERVFAIL`.
 
 ### Nacos zone owner
@@ -216,6 +218,25 @@ command reference; the subset here covers most tasks.
   query-completion and negative logs; views add no metric label. Details:
   [views.md](docs/views.md).
 
+### Recursive resolver
+
+- `kind = "recursive"` exists only in a binary built with the `recursor` cargo
+  feature (published images include it); a plain build fails at startup with an
+  error naming the feature. It needs `roots`, an IANA root hints file; a
+  missing, unreadable or address-free file aborts startup.
+- One lookup has a fixed 20 s deadline: the in-flight recursion is aborted and
+  the query answers provisional `SERVFAIL`. `max_inflight_lookups` (default
+  1024) is a non-queuing cap — a lookup over it answers `SERVFAIL` immediately.
+  An empty upstream answer is NODATA (`NameExists`), never a cached positive.
+- A failed delegation (`ForwardNS`) is provisional like `SERVFAIL`. DO is not
+  forwarded and nothing is validated locally, so an answer carries no RRSIG or
+  AD. XDP may replay a cached recursive answer but never recurses, so a miss
+  reaches userspace.
+- The `. NS` probe starts after the DNS port is bound and retries with backoff.
+  It is a readiness signal only, never a warm-up or a gate on serving. Fields:
+  [configuration.md](docs/configuration.md#resolvers-native--forward--recursive);
+  behavior: [resolvers.md](docs/resolvers.md#recursive).
+
 ### Response shaping
 
 - `[server] rotate_answers` (default `true`) rotates only the trailing A/AAAA
@@ -231,10 +252,12 @@ command reference; the subset here covers most tasks.
 
 - `/mcp` is the only token-guarded endpoint. `/healthz` and `/readyz` need no
   auth and always answer 200; `readyz` is a report, not a verdict.
-- `flush_cache` `clear` purges plugin caches then XDP; `refresh` re-resolves and
-  overwrites the plain-shaped XDP entry (the synthetic query has no OPT, so an
-  EDNS entry lives out its own deadline). It covers SQL lazy caches and
-  native/forward resolver caches; snapshot zones and the Nacos naming cache are
+- `flush_cache` `clear` purges plugin caches then XDP; `refresh` re-resolves
+  and overwrites the plain-shaped XDP entry (the synthetic query has no OPT, so
+  an EDNS entry lives out its own deadline). It covers SQL lazy caches and the
+  `native`/`forward`/`recursive` resolver caches, but a recursive cache answers
+  only `all = true` (a name-scoped call skips it and omits it from
+  `resolvers_flushed`); snapshot zones and the Nacos naming cache are
   untouched. Refresh bypasses the ACL. `refresh` takes an optional `view`
   (refresh only; omitted means `default`; an unknown name is invalid params);
   `clear` has no view dimension and purges every view.
@@ -314,10 +337,12 @@ xdp/
 | `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<zone>` for each configured zone (group/namespace are client config); apex SOA/NS come from config |
 | `native` | `NativeAuthority` | doggy-dns-plugin | Forwards to the OS system resolver (`/etc/resolv.conf`), consulting `/etc/hosts` first |
 | `forward` | `ForwardAuthority` | doggy-dns-plugin | Forwards to explicit upstream servers (for example `8.8.8.8`); never consults `/etc/hosts` |
+| `recursive` | `RecursiveAuthority` | doggy-dns-plugin (`recursor` feature) | Resolves iteratively from the root servers; its own response cache, no OS resolver |
 | `sql` | `SqlAuthority` | doggy-dns-sql | Serves every zone in the database's `zones` table (an optional plugin `zones` list pre-filters); SOA/NS are rows |
 
 The resolver/registry kinds implement hickory's `ZoneHandler`;
-`NativeAuthority`/`ForwardAuthority` reach the chain through `ZoneAuthority`
+`NativeAuthority`/`ForwardAuthority`/`RecursiveAuthority` reach the chain
+through `ZoneAuthority`
 (`external()` supplies `AA=0`/`RA=1`, `overlay()` the non-authoritative zone
 owner's policy), `NacosAuthority` implements `AuthorityHandler` too
 (`into_authority(authoritative)` supplies each zone's SOA), and
@@ -331,7 +356,9 @@ serves several zones.
 when `[server.tls]`/`[server.https]` are enabled. The management runtime is
 single-threaded on the main thread (control plane, XDP polling, pprof, signals,
 shutdown). The DNS runtime is a `worker_threads` runtime whose workers are
-`doggy-dns-worker-{id}`; `cpu_affinity` applies to those workers only.
+`doggy-dns-worker-{id}`; `cpu_affinity` applies to those workers only. A
+`recursive` plugin with `worker_threads` set adds its own pool
+(`doggy-dns-recursive`), reported under `tokio.runtime.name = "recursive"`.
 
 ## Enforced Coding Rules
 
@@ -361,8 +388,11 @@ remote-config fields; every `[acl]` entry as a CIDR (even when disabled); plugin
 rules (at least one enabled plugin — a config with no `[[plugins]]` at all is
 rejected, and so is one whose entries are all disabled — Nacos fields and
 zone, `nameservers` only on zone owners, `service_pattern` non-blank,
-`min_ttl <= max_ttl`, forward upstream as IP or IP:port, SQL `database_url` and
-unique zones, Nacos-only fields rejected on SQL, limits above zero); every
+`min_ttl <= max_ttl`, forward upstream as IP or IP:port, recursive `roots` and
+its above-zero limits, SQL `database_url` and
+unique zones, Nacos-only fields rejected on SQL, another kind's fields rejected
+(`max_inflight_lookups` is shared by `sql` and `recursive`), limits above
+zero); every
 `[[views]]` entry (name shape/uniqueness, at least one address or CIDR, no
 block claimed twice, no reserved or colliding id, at most 4096 rules in total),
 with a non-empty list needing an enabled `sql` plugin; observability
@@ -406,6 +436,10 @@ Full field reference: [configuration.md](docs/configuration.md).
   `--xdp` the second pass must also leave the SQL plugin's counters untouched,
   proving the kernel cache answered it. Its unit suite runs in CI.
   Details: [development.md](docs/development.md#views-e2e).
+- The recursive e2e (`tests/recursive_e2e_test.rs`) is `#[ignore]`d behind the
+  `recursor` feature and needs root-server egress plus a hints file
+  (`DOGGY_ROOT_HINTS`, else `/usr/share/dns/root.hints`). Details:
+  [development.md](docs/development.md).
 - Benchmarks live in `crates/*/benches/` and use criterion 0.8, parameterized
   over `worker_threads` 1..4. Benchmark output starts with "running 0 tests"
   from the default harness; criterion results follow.

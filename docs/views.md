@@ -2,9 +2,9 @@
 
 BIND-style views let one SQL zone answer different records depending on the
 client's source address. Views apply to `kind = "sql"` zones only; `nacos`,
-`native` and `forward` ignore the selected view. `default` is the implicit
-baseline: it is never declared, holds the rows every client sees, and answers
-any source that matches no rule.
+`native`, `forward` and `recursive` ignore the selected view. `default` is the
+implicit baseline: it is never declared, holds the rows every client sees, and
+answers any source that matches no rule.
 
 ```mermaid
 flowchart TD
@@ -13,7 +13,7 @@ flowchart TD
     C --> H[view fixed for the request<br/>dns.view on the span]
     H --> A[authority chain]
     A -->|sql| M[merged read: view over default]
-    A -->|nacos / native / forward| X[view ignored]
+    A -->|nacos / native / forward / recursive| X[view ignored]
     C -. same catalog .-> K[XDP VIEW_V4 / VIEW_V6<br/>id into CacheKey.view_id]
 ```
 

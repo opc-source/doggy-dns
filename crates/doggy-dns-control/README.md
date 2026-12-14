@@ -92,8 +92,9 @@ Returns the instance's identity, version, uptime, and enabled protocols.
 Returns all configured DNS authority plugins in evaluation order. Each
 `details.authoritative` is the effective mode: for `nacos` one plugin-level mode
 covering every configured zone, `sql`'s plugin-level default (a loaded zone's
-own mode is reported per zone in the live signal), and for `native`/`forward`
-whether their negative answer is final (both default to true). `details.zones`
+own mode is reported per zone in the live signal), and for
+`native`/`forward`/`recursive` whether their negative answer is final (all
+default to true). `details.zones`
 is the configured match list; an empty array means every name for a resolver,
 no pre-filter for `sql`, and is never empty for `nacos`.
 
@@ -309,8 +310,10 @@ own crates, so the bridge never re-exports the SDK's logs.
 
 ### `flush_cache`
 
-Purges the DNS response caches — the XDP kernel map and the `forward`/`native`
-resolver caches. Nacos' naming cache is not a response cache and is untouched.
+Purges the DNS response caches — the XDP kernel map and the `forward`/`native`/
+`recursive` resolver caches (a `recursive` layer answers only `all: true`: its
+recursion cache is dropped whole rather than name by name). Nacos' naming cache
+is not a response cache and is untouched.
 
 **Input:** exactly one of `names` and `all`.
 
@@ -336,10 +339,12 @@ Validation rejects `names` together with `all`, neither, an empty `names` or
 `record_types` list, `all` with `record_types`, `refresh` with `all`, `view`
 without `refresh`, and an unparsable name or record type — all before any
 cache is touched. A process
-with no purge layer at all (XDP off and no `forward`/`native` plugin) answers
-`internal_error`. When one layer fails mid-call the others have already run;
-the tool still answers `internal_error` with the collected errors, so a failure
-does not mean nothing was purged.
+with no purge layer at all (XDP off and no `forward`/`native`/`recursive` or
+`sql` plugin) answers `internal_error`; a recursive-only config is a layer for
+`clear all` but declines a name-scoped `clear` or `refresh`, whose resolution
+then simply refills that cache. When one layer fails mid-call the others have
+already run; the tool still answers `internal_error` with the collected errors,
+so a failure does not mean nothing was purged.
 
 `clear` removes resolver entries first, then XDP entries: a window miss then
 resolves fresh data instead of refilling XDP from a stale resolver cache. A
