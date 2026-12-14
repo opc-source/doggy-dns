@@ -136,7 +136,7 @@ impl RecursiveAuthority {
                         // in flight; remember which instance it is answering for.
                         let probed = this.prime.generation();
                         let query = Query::query(Name::root(), RecordType::NS);
-                        let now = std::time::Instant::now();
+                        let now = Instant::now();
                         let deadline = tokio::time::Instant::now() + this.deadline;
                         let outcome = match tokio::time::timeout_at(
                             deadline,

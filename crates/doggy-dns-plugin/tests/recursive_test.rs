@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods)]
 #![cfg(feature = "recursor")]
 
 use doggy_dns_plugin::CachePurge;
@@ -46,7 +46,7 @@ impl RecursiveLookup for Scripted {
     async fn resolve(
         &self,
         _query: Query,
-        _now: std::time::Instant,
+        _now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
         self.results
             .lock()
@@ -269,7 +269,7 @@ impl RecursiveLookup for Pending {
     async fn resolve(
         &self,
         _query: Query,
-        _now: std::time::Instant,
+        _now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
         std::future::pending::<()>().await;
         unreachable!()
@@ -307,7 +307,7 @@ impl RecursiveLookup for SlowFirstThenAnswer {
     async fn resolve(
         &self,
         _query: Query,
-        _now: std::time::Instant,
+        _now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
         if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             std::future::pending::<()>().await;
@@ -370,7 +370,7 @@ impl RecursiveLookup for Gated {
     async fn resolve(
         &self,
         _query: Query,
-        _now: std::time::Instant,
+        _now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
         self.started.notify_one();
         self.release.notified().await;
@@ -440,7 +440,7 @@ impl RecursiveLookup for Recovering {
     async fn resolve(
         &self,
         _query: Query,
-        _now: std::time::Instant,
+        _now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
         if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             Err(RecursorError::Timeout)
@@ -528,7 +528,7 @@ impl RecursiveLookup for Stuck {
     async fn resolve(
         &self,
         _query: Query,
-        _now: std::time::Instant,
+        _now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::future::pending::<Result<Message, RecursorError>>().await

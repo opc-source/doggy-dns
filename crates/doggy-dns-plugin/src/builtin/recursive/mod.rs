@@ -1,7 +1,3 @@
-// hickory's `Recursor::resolve` takes a `std::time::Instant` as its request
-// timestamp, so this module cannot avoid the type the workspace lints ban.
-#![allow(clippy::disallowed_types)]
-
 use crate::builtin::resolver_support;
 use anyhow::{Context, Result};
 use hickory_proto::op::{Message, Query, ResponseCode};
@@ -135,13 +131,14 @@ fn build_recursor(
 ///
 /// hickory's `Recursor` is a concrete type, so a trait keeps a scripted lookup
 /// able to drive the chain in tests and leaves the swap/rebuild seam in one
-/// place.
+/// place. The timestamp is the workspace's `tokio::time::Instant`; only the
+/// hickory call converts it to the `std` type its signature demands.
 #[async_trait::async_trait]
 pub trait RecursiveLookup: Send + Sync {
     async fn resolve(
         &self,
         query: Query,
-        now: std::time::Instant,
+        now: tokio::time::Instant,
     ) -> Result<Message, RecursorError>;
 }
 
@@ -150,9 +147,9 @@ impl RecursiveLookup for Recursor<TokioRuntimeProvider> {
     async fn resolve(
         &self,
         query: Query,
-        now: std::time::Instant,
+        now: tokio::time::Instant,
     ) -> Result<Message, RecursorError> {
-        Recursor::resolve(self, query, now, false).await
+        Recursor::resolve(self, query, now.into_std(), false).await
     }
 }
 
@@ -259,8 +256,8 @@ impl ZoneHandler for RecursiveAuthority {
         };
         let recursor = (*self.current.load_full()).clone();
         let query = Query::query(crate::builtin::wire_query_name(name), rtype);
-        let now = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now() + self.deadline;
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.deadline;
         let mut joined = self
             .executor
             .spawn(async move { recursor.resolve(query, now).await });
