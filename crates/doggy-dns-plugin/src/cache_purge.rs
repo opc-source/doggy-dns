@@ -14,6 +14,11 @@ pub trait CachePurge: Send + Sync {
     fn clear_all(&self);
     /// Drop the `(name, type)` lookups for each requested type.
     fn clear_name(&self, name: &Name, record_types: &[RecordType]);
+    /// Whether a name-scoped clear reaches this layer. A recursion cache is
+    /// dropped whole; a targeted flush would cold-start it.
+    fn flushes_by_name(&self) -> bool {
+        true
+    }
 }
 
 /// The `clear_name` body of the forward/native authorities, which hold the

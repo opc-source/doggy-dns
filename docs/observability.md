@@ -13,7 +13,7 @@ authentication) changes.
 |--------|----------|---------|-------|
 | Logs | `/v1/logs` | enabled, level `info` | stdout uses the same level |
 | Metrics | `/v1/metrics` | enabled, 15s interval | DNS-aware histogram buckets |
-| Traces | `/v1/traces` | enabled, 5% sampling | `dns.request` / `dns.resolve` / `dns.forward` spans |
+| Traces | `/v1/traces` | enabled, 5% sampling | `dns.request` / `dns.resolve` / `dns.forward` / `dns.recursive` spans |
 | Profiles | `/v1/profiles` | disabled | CPU only, Linux/macOS, OTLP Profiles Alpha |
 
 ## Runtime log level
@@ -253,7 +253,7 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `sql.lazy.lookup_failures`, `sql.lazy.rejected_stale`, `sql.lazy.rejected_inflight` | counter | `1` | same |
 | `sql.lazy.refreshes` | counter | `1` | same |
 | `sql.refresh.failures` | counter | `1` | `dns.authority` |
-| `tokio.runtime.workers` | gauge | `1` | `tokio.runtime.name` (`dns`) |
+| `tokio.runtime.workers` | gauge | `1` | `tokio.runtime.name` (`dns`, `recursive`) |
 | `tokio.runtime.alive_tasks` | gauge | `1` | same |
 | `tokio.runtime.global_queue_depth` | gauge | `1` | same |
 
@@ -286,8 +286,16 @@ attributes (cardinality); use logs/traces for those.
 
 The `tokio.runtime.*` gauges come from Tokio's stable `RuntimeMetrics` API and
 are read by the metric reader at each export, so a point is a snapshot taken at
-the `interval_secs` tick rather than a continuously updated value. Only the DNS
-runtime is instrumented; the management runtime's tasks are not represented.
+the `interval_secs` tick rather than a continuously updated value. The DNS
+runtime and every dedicated recursion pool are instrumented; the management
+runtime's tasks are not represented. A `recursive` plugin with
+`worker_threads` set contributes its own series under
+`tokio.runtime.name = "recursive"`, and every such pool shares that one label,
+so two recursive plugins are indistinguishable there (use `/readyz` to tell
+them apart). A plugin without `worker_threads` adds no series: it runs on the
+`dns` runtime. A recursive entry appears as `recursive[<index>]` in
+`dns.authority` (the same label `/readyz` uses); recursion adds no metric
+*names* of its own.
 
 `acl_refused` counts kernel-generated `REFUSED` replies and `acl_dropped` counts
 kernel drops; refusals and drops that reach userspace are not included.
@@ -345,6 +353,14 @@ outage. `/readyz` reads the same snapshot, so its SQL section is at most one
 high-cardinality on a deployment with many zones, which is why per-zone output
 can be turned off.
 
+`/readyz` (and the MCP `get_runtime_status`) reports each `recursive` plugin
+under `recursive[<index>]`: `pool`
+(`shared` when it runs on the DNS runtime, `dedicated` with its own threads),
+`workerThreads`, `primed` (the root-reachability probe last succeeded),
+`lastError` and `lastSuccessAgeSecs`. The probe re-runs after `clear all`; it is
+a readiness signal only and never affects a client lookup, and `/readyz` still
+answers 200.
+
 ## Traces
 
 | Span | Attributes |
@@ -352,6 +368,7 @@ can be turned off.
 | `dns.request` | `request_id`, `dns.question.name`, `dns.question.type`, `network.protocol.name`, `client.address`, `client.port`, `dns.acl.action` (denials only), `dns.view`, `dns.response.code`, `dns.authority`, `dns.answers.count`, `dns.duration_ms`, `otel.kind=server` |
 | `dns.resolve` | `dns.question.name`, `dns.question.type`, `dns.view`, `dns.authority`, `dns.answers.count` |
 | `dns.forward` | `dns.question.name`, `dns.question.type`, `dns.upstream.count`, `dns.answers.count`, `otel.kind=client` |
+| `dns.recursive` | `dns.question.name`, `dns.question.type`, `dns.answers.count`, `otel.status_code`, `otel.kind=client` |
 | `dns.error` | `error.message`, `error.target`, `code.filepath`, `code.lineno`, `otel.status_code=ERROR`, `doggy.force_sample=true` |
 
 Sampling is parent-based trace-ID ratio for normal traffic.
@@ -371,7 +388,9 @@ feedback loop.
 
 > This is driven by `tracing::error!`, not by DNS response codes. Authority
 > paths that log at `WARN` do not trigger it; the forward authority logs
-> upstream lookup failures at `ERROR`, so those do.
+> upstream lookup failures at `ERROR`, so those do. The `recursive` authority
+> logs failures (including a deadline hit) at `WARN`, and its negatives at
+> `DEBUG`, so recursion does not force-sample.
 
 ## Profiles
 

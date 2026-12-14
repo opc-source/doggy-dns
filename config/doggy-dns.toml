@@ -148,6 +148,22 @@ min_ttl = 30
 max_ttl = 600
 #authoritative = true   # default; false hands negatives to a later plugin
 
+# Recursive resolver (optional; requires the `recursor` build feature). Resolves
+# iteratively from the root servers instead of forwarding, for names no earlier
+# plugin owns. Needs egress to the roots on UDP/TCP 53 and a root hints file.
+#[[plugins]]
+#kind = "recursive"
+#enabled = false
+#zones = ["."]                         # optional scope; empty means every name
+#roots = "/usr/share/dns/root.hints"   # IANA root hints from the dns-root-data package
+#cache_size = 131072                   # response entries; default 65536
+#max_inflight_lookups = 1024           # in-flight recursion cap; overflow answers SERVFAIL
+#worker_threads = 1                    # dedicated recursion pool; unset shares DNS workers
+#min_ttl = 10
+#max_ttl = 300
+#case_randomization = true             # DNS 0x20 anti-spoofing; default true for this kind
+#authoritative = true                  # default; false hands negatives to a later plugin
+
 [remote_config]
 enabled = false
 server_addr = "127.0.0.1:8848"

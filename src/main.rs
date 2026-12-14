@@ -108,8 +108,8 @@ fn main() -> Result<()> {
         .context("failed to build the management runtime")?;
     tracing::info!("management runtime built");
 
-    // Only the DNS runtime serves queries, so only its runtime gauges are exported.
-    telemetry.register_tokio_runtimes(&[(dns_handle, "dns")]);
+    // Runtime gauges are registered in `async_main`, once the authority chain
+    // has revealed any dedicated recursive pools.
 
     let drained = management.block_on(async_main(
         config,
@@ -128,6 +128,18 @@ fn main() -> Result<()> {
 
     telemetry.shutdown();
     Ok(())
+}
+
+/// Aborts the root probes on every exit from `async_main`, including the
+/// server-stopped-on-its-own path and the early `?` arms.
+struct PrimeTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for PrimeTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// Returns whether the DNS drain finished inside `shutdown_timeout`. `false`
@@ -175,7 +187,18 @@ async fn async_main(
         sql,
         chain,
         caches,
-    } = plugins::build_authority_chain(&config, &views).await?;
+        runtimes,
+        recursive,
+    } = plugins::build_authority_chain(&config, &views, dns_handle).await?;
+    {
+        let mut runtime_refs: Vec<(&tokio::runtime::Handle, &'static str)> =
+            Vec::with_capacity(1 + runtimes.len());
+        runtime_refs.push((dns_handle, "dns"));
+        for (handle, label) in &runtimes {
+            runtime_refs.push((handle, *label));
+        }
+        telemetry.register_tokio_runtimes(&runtime_refs);
+    }
     let has_sql = !sql.is_empty();
 
     // One snapshot per interval, shared by `/readyz` and the OTLP recorder.
@@ -262,11 +285,23 @@ async fn async_main(
 
     tracing::info!("doggy-dns is ready");
 
+    // The probe starts only after the port is bound: startup (and its logs)
+    // reads as "serving, probing the roots", never "probing while unbindable".
+    let mut live = control_plane::build_live_state(&watchers, sql_store.as_ref(), xdp.enabled());
+    let mut probes = Vec::with_capacity(recursive.len());
+    for plugin in recursive {
+        plugin.register(&mut live);
+        probes.push(plugin.start());
+    }
+    // Bound to the end of this function, so the guard's drop stops probing
+    // before the recursor instances (and their pools) drop, on every exit path.
+    let _prime_tasks = PrimeTasks(probes);
+    let live = Arc::new(live);
+
     // Start the control plane if enabled, keeping its port if the previous
     // process has not released it yet (non-fatal either way). The XDP
     // attach flag is fixed after startup — the manager lives as long as this
     // function and dropping it detaches the program.
-    let live = control_plane::build_live_state(&watchers, sql_store.as_ref(), xdp.enabled());
     let cache_admin =
         cache_admin::build_cache_admin(xdp.take_cache_purge(), caches, handler.clone());
     let mcp_handle = control_plane::start_control_plane(

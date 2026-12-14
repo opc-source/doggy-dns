@@ -160,6 +160,7 @@ cargo tarpaulin --config tarpaulin.toml
 | [docs/configuration.md](docs/configuration.md) | Full TOML reference, validation rules, MCP |
 | [docs/sql-zones.md](docs/sql-zones.md) | SQL zones: schemas, read-only access, writer contract, availability |
 | [docs/views.md](docs/views.md) | Client-region views: config, selection, merged reads, writer contract, XDP cache, control plane |
+| [docs/resolvers.md](docs/resolvers.md) | Resolver kinds (`native`/`forward`/`recursive`): choosing one, shared semantics, topologies |
 | [docs/observability.md](docs/observability.md) | OTLP signals, backend presets, metrics/traces/profiles, troubleshooting |
 | [docs/xdp.md](docs/xdp.md) | XDP kernel fast path: build, enable, how it works, limits |
 | [docs/benchmarks/allocator-ab.md](docs/benchmarks/allocator-ab.md) | Local system-vs-jemalloc A/B: method, numbers, caveats |

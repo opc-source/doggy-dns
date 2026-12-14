@@ -39,6 +39,9 @@ workspace = true
 
 [features]
 xdp = ["dep:doggy-dns-xdp"]
+# Opt-in built-in recursive resolver. The plugin-side module lives behind the
+# same name in doggy-dns-plugin, so the default build stays free of it.
+recursor = ["doggy-dns-plugin/recursor"]
 # Opt-in global allocator. The dependency and `src/main.rs`'s
 # `#[global_allocator]` share one cfg: non-musl, non-MSVC. Enabling the feature
 # on musl/MSVC is a no-op and the binary keeps the system allocator.

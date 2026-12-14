@@ -1,6 +1,7 @@
 //! Authority chain wiring: builds the plugins `[[plugins]]` describes.
 
 use anyhow::{Context, Result};
+use doggy_dns_control::live::LiveState;
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{
     DoggyDnsConfig, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE, NACOS_DEFAULT_SERVER_ADDR,
@@ -13,12 +14,17 @@ use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
+#[cfg(feature = "recursor")]
+use doggy_dns_plugin::builtin::recursive::{
+    RecursionExecutor, RecursionPool, RecursiveAuthority, RecursiveConfig,
+};
 use doggy_dns_plugin::zone_scope::{ZoneScopedAuthority, ZoneSet};
 use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
 use doggy_dns_sql::lazy::LazyZoneConfig;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_server::proto::rr::{LowerName, Name};
+use hickory_server::zone_handler::ZoneHandler;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,10 +64,31 @@ fn zone_scoped(entry: Arc<dyn AuthorityHandler>, zones: ZoneSet) -> Arc<dyn Auth
     }
 }
 
-/// Everything `build_authority_chain` produces, kept together because three
-/// consumers need a different part of it: the handler takes `chain`, the live
-/// state keeps `watchers` alive and renders the `sql` zones' stats, and the
-/// cache admin flushes `caches`.
+/// Register one resolver-backed authority: wrap it as an external handler
+/// (`AA`/`RA` from `authoritative`), scope it to `zones`, and hand the cache
+/// admin the same instance.
+fn add_resolver_entry<T>(
+    handlers: &mut Vec<(String, Arc<dyn AuthorityHandler>)>,
+    caches: &mut Vec<(String, Arc<dyn CachePurge>)>,
+    name: String,
+    authority: Arc<T>,
+    zones: ZoneSet,
+    authoritative: bool,
+) where
+    T: ZoneHandler + CachePurge + Send + Sync + 'static,
+{
+    let handler: Arc<dyn ZoneHandler> = authority.clone();
+    let cache: Arc<dyn CachePurge> = authority;
+    let entry: Arc<dyn AuthorityHandler> = Arc::new(ZoneAuthority::external_with_authoritative(
+        handler,
+        authoritative,
+    ));
+    handlers.push((name.clone(), zone_scoped(entry, zones)));
+    caches.push((name, cache));
+}
+
+/// Everything `build_authority_chain` produces, kept together because the
+/// handler, the live state and the cache admin each take a different part.
 pub(crate) struct AuthorityBuild {
     pub(crate) watchers: Vec<(String, Arc<NacosServiceWatcher>)>,
     /// Each `sql` plugin's authority under its `sql[<index>]` (no filter) or
@@ -71,20 +98,89 @@ pub(crate) struct AuthorityBuild {
     pub(crate) sql: Vec<(String, Arc<SqlAuthority>)>,
     pub(crate) chain: AuthorityChain,
     pub(crate) caches: Vec<(String, Arc<dyn CachePurge>)>,
+    /// Runtimes the telemetry gauges must cover, beyond the DNS runtime.
+    pub(crate) runtimes: Vec<(tokio::runtime::Handle, &'static str)>,
+    /// Probes the binary starts after the DNS port is bound.
+    pub(crate) recursive: Vec<RecursivePlugin>,
+}
+
+/// One `kind = "recursive"` plugin's probe and live signal. Holding the
+/// authority (rather than two closures) keeps both reading one instance.
+pub(crate) struct RecursivePlugin {
+    name: String,
+    #[cfg(feature = "recursor")]
+    authority: Arc<RecursiveAuthority>,
+}
+
+impl RecursivePlugin {
+    /// Report the probe state to the control plane.
+    pub(crate) fn register(&self, live: &mut LiveState) {
+        #[cfg(feature = "recursor")]
+        {
+            let authority = Arc::clone(&self.authority);
+            live.register_recursive(self.name.clone(), move || recursive_signal(&authority));
+        }
+        #[cfg(not(feature = "recursor"))]
+        let _ = live;
+    }
+
+    /// The probe task `main` aborts on exit.
+    pub(crate) fn start(&self) -> tokio::task::JoinHandle<()> {
+        #[cfg(feature = "recursor")]
+        {
+            self.authority.spawn_prime()
+        }
+        #[cfg(not(feature = "recursor"))]
+        unreachable!(
+            "{}: a recursive plugin cannot exist without the `recursor` feature",
+            self.name
+        )
+    }
+}
+
+#[cfg(feature = "recursor")]
+fn recursive_signal(authority: &RecursiveAuthority) -> doggy_dns_control::live::RecursiveSignal {
+    let snapshot = authority.prime_state().snapshot();
+    let (pool, worker_threads) = match authority.dedicated() {
+        Some((_, threads)) => ("dedicated", Some(threads)),
+        None => ("shared", None),
+    };
+    doggy_dns_control::live::RecursiveSignal {
+        pool: pool.to_string(),
+        worker_threads,
+        primed: snapshot.primed,
+        last_error: snapshot.last_error,
+        last_success_age_secs: snapshot.last_success_age_secs,
+    }
 }
 
 /// `views` is the catalog `main` compiled once for the process: every `sql`
 /// plugin gets the same one, so a client's view id names the same rows the
-/// request was routed under.
+/// request was routed under. `dns_handle` is the runtime a shared-pool
+/// recursive plugin reuses.
 pub(crate) async fn build_authority_chain(
     config: &DoggyDnsConfig,
     views: &Arc<ViewCatalog>,
+    dns_handle: &tokio::runtime::Handle,
 ) -> Result<AuthorityBuild> {
+    // Only the recursive arm reads the DNS runtime's handle (feature
+    // `recursor`); without it the parameter is still part of the signature the
+    // binary calls uniformly.
+    #[cfg(not(feature = "recursor"))]
+    let _ = dns_handle;
+
     let capacity = config.plugins.len();
     let mut handlers: Vec<(String, Arc<dyn AuthorityHandler>)> = Vec::with_capacity(capacity);
     let mut watchers: Vec<(String, Arc<NacosServiceWatcher>)> = Vec::with_capacity(capacity);
     let mut sql: Vec<(String, Arc<SqlAuthority>)> = Vec::with_capacity(capacity);
     let mut caches: Vec<(String, Arc<dyn CachePurge>)> = Vec::with_capacity(capacity);
+    // Both stay empty without the `recursor` feature: no arm can push into
+    // them, but they are still returned so `main`'s unpacking is
+    // feature-independent.
+    #[cfg_attr(not(feature = "recursor"), allow(unused_mut))]
+    let mut runtimes: Vec<(tokio::runtime::Handle, &'static str)> = Vec::new();
+    #[cfg_attr(not(feature = "recursor"), allow(unused_mut))]
+    let mut recursive: Vec<RecursivePlugin> = Vec::new();
 
     for (i, plugin) in config.plugins.iter().enumerate() {
         if !plugin.enabled {
@@ -165,13 +261,14 @@ pub(crate) async fn build_authority_chain(
                     authoritative = plugin.authoritative,
                     "loaded plugin"
                 );
-                let entry: Arc<dyn AuthorityHandler> =
-                    Arc::new(ZoneAuthority::external_with_authoritative(
-                        authority.clone(),
-                        plugin.authoritative,
-                    ));
-                handlers.push((name.clone(), zone_scoped(entry, zones)));
-                caches.push((name, authority));
+                add_resolver_entry(
+                    &mut handlers,
+                    &mut caches,
+                    name,
+                    authority,
+                    zones,
+                    plugin.authoritative,
+                );
             }
             PluginKind::Forward => {
                 let (addrs, configured) = match &plugin.upstream {
@@ -207,13 +304,14 @@ pub(crate) async fn build_authority_chain(
                     authoritative = plugin.authoritative,
                     "loaded plugin"
                 );
-                let entry: Arc<dyn AuthorityHandler> =
-                    Arc::new(ZoneAuthority::external_with_authoritative(
-                        authority.clone(),
-                        plugin.authoritative,
-                    ));
-                handlers.push((name.clone(), zone_scoped(entry, zones)));
-                caches.push((name, authority));
+                add_resolver_entry(
+                    &mut handlers,
+                    &mut caches,
+                    name,
+                    authority,
+                    zones,
+                    plugin.authoritative,
+                );
             }
             PluginKind::Sql => {
                 let url = plugin.database_url.as_deref().unwrap_or_default();
@@ -275,6 +373,65 @@ pub(crate) async fn build_authority_chain(
                 sql.push((name.clone(), Arc::clone(&authority)));
                 caches.push((name, authority));
             }
+            PluginKind::Recursive => {
+                #[cfg(feature = "recursor")]
+                {
+                    let name = format!("recursive[{i}]");
+                    let config = RecursiveConfig {
+                        label: name.clone(),
+                        roots_path: std::path::PathBuf::from(
+                            plugin.roots.as_deref().unwrap_or_default(),
+                        ),
+                        cache_size: plugin.cache_size() as u64,
+                        min_ttl: Duration::from_secs(u64::from(plugin.min_ttl())),
+                        max_ttl: Duration::from_secs(u64::from(plugin.max_ttl())),
+                        case_randomization: plugin.case_randomization(),
+                        max_inflight: plugin.max_inflight_lookups(),
+                    };
+                    // A dedicated pool never touches the DNS runtime, so only the
+                    // shared mode reads `dns_handle`.
+                    let executor = match plugin.worker_threads {
+                        Some(threads) => RecursionExecutor::Dedicated(
+                            RecursionPool::new(threads)
+                                .with_context(|| format!("plugins[{i}].worker_threads"))?,
+                        ),
+                        None => RecursionExecutor::Shared(dns_handle.clone()),
+                    };
+                    let authority = Arc::new(
+                        RecursiveAuthority::new(config, executor)
+                            .with_context(|| format!("plugins[{i}].roots"))?,
+                    );
+                    let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
+                    tracing::info!(
+                        plugin = %name,
+                        zones = plugin.zones.len(),
+                        authoritative = plugin.authoritative,
+                        worker_threads = ?plugin.worker_threads,
+                        "loaded plugin"
+                    );
+                    // One `recursive` label for every dedicated pool, so two
+                    // recursors' gauge series are indistinguishable.
+                    if let Some((handle, _)) = authority.dedicated() {
+                        runtimes.push((handle.clone(), "recursive"));
+                    }
+                    add_resolver_entry(
+                        &mut handlers,
+                        &mut caches,
+                        name.clone(),
+                        Arc::clone(&authority),
+                        zones,
+                        plugin.authoritative,
+                    );
+                    recursive.push(RecursivePlugin { name, authority });
+                }
+                #[cfg(not(feature = "recursor"))]
+                {
+                    anyhow::bail!(
+                        "plugins[{i}]: this binary was built without the `recursor` feature; \
+                         rebuild with `--features recursor`"
+                    );
+                }
+            }
         }
     }
 
@@ -284,5 +441,7 @@ pub(crate) async fn build_authority_chain(
         sql,
         chain: AuthorityChain::new(handlers),
         caches,
+        runtimes,
+        recursive,
     })
 }

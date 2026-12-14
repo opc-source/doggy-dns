@@ -27,11 +27,15 @@ use std::sync::Arc;
 /// snapshot), plus the XDP attach state. Forward/native upstream health is
 /// deliberately not probed here — active upstream checks are a separate
 /// concern.
+///
+/// The recursive plugins' signals are registered by the caller: their probe
+/// handles are started only after the DNS port is bound, so the two halves are
+/// wired together there.
 pub(crate) fn build_live_state(
     watchers: &[(String, Arc<NacosServiceWatcher>)],
     sql: Option<&Arc<SqlSnapshotStore>>,
     xdp_attached: bool,
-) -> Arc<LiveState> {
+) -> LiveState {
     let mut live = LiveState::new();
     for (zone, watcher) in watchers {
         let watcher = Arc::clone(watcher);
@@ -53,7 +57,7 @@ pub(crate) fn build_live_state(
         }
     }
     live.register_xdp(move || xdp_attached);
-    Arc::new(live)
+    live
 }
 
 /// Render one collector snapshot. The zone list is already sorted by origin.

@@ -30,6 +30,20 @@ pub const SQL_DEFAULT_MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const SQL_DEFAULT_MAX_STALE_SECS: u64 = 3_600;
 pub const SQL_DEFAULT_MIN_CACHE_TTL_SECS: u64 = 0;
 
+/// In-flight recursion limit when a `recursive` plugin omits
+/// `max_inflight_lookups`. A recursion storm is load-shed here rather than
+/// queued, so the cap is the whole back-pressure story for that kind.
+pub const RECURSIVE_DEFAULT_MAX_INFLIGHT_LOOKUPS: usize = 1024;
+
+/// The in-flight lookup cap a kind falls back to when `max_inflight_lookups`
+/// is omitted. SQL queues on its zone's pool; recursion sheds instead.
+fn default_lookup_cap(kind: &PluginKind) -> usize {
+    match kind {
+        PluginKind::Recursive => RECURSIVE_DEFAULT_MAX_INFLIGHT_LOOKUPS,
+        _ => SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS,
+    }
+}
+
 /// One SQL plugin's effective tuning: every knob `[[plugins]]` may override,
 /// already resolved to the configured value or its default. The binary and the
 /// control plane read the same struct, so neither restates a default.
@@ -70,6 +84,7 @@ pub enum PluginKind {
     Native,
     Forward,
     Sql,
+    Recursive,
 }
 
 impl PluginKind {
@@ -81,6 +96,7 @@ impl PluginKind {
             Self::Native => "native",
             Self::Forward => "forward",
             Self::Sql => "sql",
+            Self::Recursive => "recursive",
         }
     }
 
@@ -134,6 +150,13 @@ pub struct PluginConfig {
     pub max_ttl: Option<u32>,
     // Forward-specific
     pub upstream: Option<Vec<String>>,
+    // Recursive-specific
+    /// Recursive: IANA root hints file; the bootstrap address list.
+    pub roots: Option<String>,
+    /// Recursive: DNS 0x20 case randomization. This kind defaults to `true`.
+    pub case_randomization: Option<bool>,
+    /// Recursive: dedicated recursion pool size; unset shares the DNS runtime.
+    pub worker_threads: Option<usize>,
     // SQL-specific
     pub database_url: Option<String>,
     /// SQL: how `QTYPE=ANY` is answered. `minimal` (the default) is one
@@ -149,7 +172,9 @@ pub struct PluginConfig {
     /// `max_inflight_lookups` bounds how many lookups may queue on the pool,
     /// so the pool, not the semaphore, is the real concurrency limit.
     pub max_connections: Option<u32>,
-    /// SQL: a lookup-concurrency total split across the plugin's lazy zones.
+    /// SQL/recursive: how many lookups may be in flight at once. SQL splits the
+    /// total across its lazy zones and reads the default through
+    /// `sql_tuning`; a recursive plugin keeps no lookup queue.
     pub max_inflight_lookups: Option<usize>,
     /// SQL: a cache-byte total split across the plugin's lazy zones.
     pub max_cache_bytes: Option<u64>,
@@ -171,7 +196,7 @@ impl PluginConfig {
             max_connections: self.max_connections.unwrap_or(SQL_DEFAULT_MAX_CONNECTIONS),
             max_inflight_lookups: self
                 .max_inflight_lookups
-                .unwrap_or(SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS),
+                .unwrap_or_else(|| default_lookup_cap(&self.kind)),
             cache_size: self.cache_size(),
             max_cache_bytes: self.max_cache_bytes.unwrap_or(SQL_DEFAULT_MAX_CACHE_BYTES),
             max_stale_secs: self.max_stale_secs.unwrap_or(SQL_DEFAULT_MAX_STALE_SECS),
@@ -202,6 +227,15 @@ impl PluginConfig {
     /// Effective resolver answer TTL ceiling.
     pub fn max_ttl(&self) -> u32 {
         self.max_ttl.unwrap_or(PLUGIN_DEFAULT_MAX_TTL)
+    }
+
+    pub fn max_inflight_lookups(&self) -> usize {
+        self.max_inflight_lookups
+            .unwrap_or_else(|| default_lookup_cap(&self.kind))
+    }
+
+    pub fn case_randomization(&self) -> bool {
+        self.case_randomization.unwrap_or(true)
     }
 }
 

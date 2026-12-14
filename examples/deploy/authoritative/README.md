@@ -12,7 +12,7 @@ client ──UDP/TCP :53──▶ Service (LoadBalancer) ──▶ doggy-dns rep
 
 | File | What it is |
 |------|------------|
-| `config.toml` | Server config: one `sql` plugin, no `native`/`forward`, `rotate_answers = false`, ACL `default = "allow"`, control plane on `healthz`/`readyz` only. |
+| `config.toml` | Server config: one `sql` plugin, no `native`/`forward`/`recursive`, `rotate_answers = false`, ACL `default = "allow"`, control plane on `healthz`/`readyz` only. |
 | `demo-zone.sql` | A demo `example.com.` zone (SOA row, apex `NS`, `ns1` glue, `www` A) proving the service answers. Replace it with your own data. |
 | `deployment.yaml` | The Deployment (3 replicas, `readOnlyRootFilesystem`, uid 65532), the `LoadBalancer` Service (UDP + TCP 53, `externalTrafficPolicy: Local`) and a `PodDisruptionBudget`. |
 | `db-init.yaml` | A one-shot Job that applies the schema when missing and loads `demo-zone.sql`. |
@@ -141,8 +141,8 @@ kubectl -n doggy-dns rollout restart deployment/doggy-dns-authoritative
 ## Public-exposure checklist
 
 - **Serving only SQL zones.** `config.toml` lists a single `sql` plugin. Never
-  add `native`/`forward` to a publicly reachable listener — that turns it into
-  an open resolver.
+  add `native`/`forward`/`recursive` to a publicly reachable listener — that
+  turns it into an open resolver.
 - **No DNSSEC, no zone transfer.** Signed zones are refused at load, so keep the
   zone unsigned. `AXFR`/`IXFR` are refused and `NOTIFY`/`UPDATE` answer
   `NOTIMP`; replicas converge through the database, not DNS.

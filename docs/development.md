@@ -63,6 +63,13 @@ cargo test -p doggy-dns-xdp                    # XDP userspace crate tests
 cargo bench -p doggy-dns-xdp                   # XDP components
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored  # Integration (root)
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignored  # Kernel ACL (root)
+
+# Built-in recursive resolver (optional `recursor` feature; see resolvers.md).
+cargo build --features recursor                # Root binary with `kind = "recursive"`
+cargo test -p doggy-dns-plugin --features recursor          # Recursor unit/chain suites
+cargo test --features recursor --test recursive_binary_test  # Binary wiring + /readyz
+DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
+    cargo test --features recursor --test recursive_e2e_test -- --ignored  # Live roots
 ```
 
 > The `cd xdp && cargo build …` line builds the eBPF crate on its own, for
@@ -128,7 +135,7 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
 | **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
-| **Image** | builds all four container variants (userspace/xdp × system/jemalloc) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io |
+| **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io |
 
 Every job that compiles Rust caches the dependency build
 (`Swatinem/rust-cache@v2`); the format-only checks do not need it, and the Image

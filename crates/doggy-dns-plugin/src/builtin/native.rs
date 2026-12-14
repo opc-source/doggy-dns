@@ -1,7 +1,7 @@
+use crate::builtin::resolver_support::{classify_error, is_negative, resolver_flow};
 use crate::builtin::wire_query_name;
 use anyhow::Result;
 use async_trait::async_trait;
-use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_resolver::Resolver;
 use hickory_resolver::config::ResolveHosts;
@@ -97,32 +97,26 @@ impl ZoneHandler for NativeAuthority {
                     LookupControlFlow::Break(Ok(AuthLookup::Resolved(lookup)))
                 }
             }
-            Err(e) if e.is_nx_domain() => {
-                tracing::debug!(
-                    query = %name,
-                    qtype = ?rtype,
-                    detail = %e,
-                    "system resolver returned NXDOMAIN"
-                );
-                LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-            }
-            Err(e) if e.is_no_records_found() => {
-                tracing::debug!(
-                    query = %name,
-                    qtype = ?rtype,
-                    detail = %e,
-                    "system resolver returned NODATA"
-                );
-                LookupControlFlow::Break(Err(LookupError::NameExists))
-            }
             Err(e) => {
-                tracing::warn!(
-                    query = %name,
-                    qtype = ?rtype,
-                    error = %e,
-                    "system resolver lookup failed, answering SERVFAIL"
-                );
-                LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+                let (response_code, lookup_error) = classify_error(&e);
+                if is_negative(response_code) {
+                    tracing::debug!(
+                        query = %name,
+                        qtype = ?rtype,
+                        response_code = ?response_code,
+                        detail = %e,
+                        "system resolver returned a negative answer"
+                    );
+                } else {
+                    tracing::warn!(
+                        query = %name,
+                        qtype = ?rtype,
+                        response_code = ?response_code,
+                        error = %e,
+                        "system resolver lookup failed"
+                    );
+                }
+                resolver_flow(response_code, lookup_error)
             }
         }
     }

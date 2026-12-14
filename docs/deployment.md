@@ -36,7 +36,7 @@ The runtime base is glibc Debian rather than a musl or distroless image because
                           │                                │  hit: replay reply,
                           ▼                                │  redirect, no copy
                     authority chain                        ▼
-                    (nacos/native/forward/sql)       miss: map → :53 socket
+                    (nacos/native/forward/recursive/sql)      miss: map → :53 socket
                           ▼                                      │
                       response                                   ▼
                                                           doggy-dns (root)
@@ -59,23 +59,28 @@ RSS at the measured 2-worker setting, and more arenas/threads can widen that.
 docker build --target runtime -t doggy-dns:local .
 
 # userspace + jemalloc
-docker build --build-arg FEATURES=jemalloc --target runtime \
+docker build --build-arg FEATURES=jemalloc,recursor --target runtime \
   -t doggy-dns:local-jemalloc .
 
 # with the XDP fast path
-docker build --build-arg FEATURES=xdp --target runtime-xdp -t doggy-dns:local-xdp .
+docker build --build-arg FEATURES=xdp,recursor --target runtime-xdp \
+  -t doggy-dns:local-xdp .
 
 # XDP + jemalloc
-docker build --build-arg FEATURES=xdp,jemalloc --target runtime-xdp \
+docker build --build-arg FEATURES=xdp,jemalloc,recursor --target runtime-xdp \
   -t doggy-dns:local-xdp-jemalloc .
 ```
 
 `FEATURES` composes, and CI builds and publishes both allocator variants on
 amd64 and arm64; each smoke asserts the startup log reports the allocator the
-matrix built (`system` or `jemalloc`), so a silent no-op fails. The opt-in
-jemalloc allocator is available on non-musl, non-MSVC targets (Linux/glibc and
-macOS are the supported builds); add `jemalloc` to the list
-(`FEATURES=jemalloc`, or `FEATURES=xdp,jemalloc`). The default
+matrix built (`system` or `jemalloc`), so a silent no-op fails. Every published
+variant, including a bare `--target runtime` build, defaults to
+`FEATURES=recursor`; `--build-arg FEATURES=...` replaces that wholesale, so keep
+`recursor` in the list unless recursion should be compiled out (a plain `cargo
+build` still excludes it). The opt-in jemalloc allocator is available on
+non-musl, non-MSVC targets (Linux/glibc and macOS are the supported builds); add
+`jemalloc` to the list (`FEATURES=jemalloc,recursor`, or
+`FEATURES=xdp,jemalloc,recursor`). The default
 `:main`/`:main-xdp` images keep the system allocator; `:main-jemalloc` and
 `:main-xdp-jemalloc` enable it. arm64 builds export
 `JEMALLOC_SYS_WITH_LG_PAGE=16`, so the same image runs on 4, 16 and 64 KiB-page
@@ -319,10 +324,10 @@ picks it up. `externalTrafficPolicy: Local` keeps the client source address for
 
 Its `README.md` carries the apply order (Secret, read-only role, ConfigMaps,
 init Job, Deployment), verification queries, and the public-exposure checklist:
-no `native`/`forward`, unsigned zones only, no DNS cookies, opt-in RRL (with
-`log_only` while tuning), edge rate limiting, control plane not published,
-`SELECT`-only database role over a cleartext connection, and a serial bump on
-every write. The shipped
+no `native`/`forward`/`recursive`, unsigned zones only, no DNS cookies, opt-in
+RRL (with `log_only` while tuning), edge rate limiting, control plane not
+published, `SELECT`-only database role over a cleartext connection, and a serial
+bump on every write. The shipped
 `demo-zone.sql` makes the example answer `www.example.com` end to end.
 
 ## Upgrading and rolling back
