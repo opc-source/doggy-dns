@@ -6,11 +6,10 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// Root-reachability state behind `/readyz` and `get_runtime_status`.
-/// `generation` lets one long-lived probe task re-arm after `clear all`
-/// without cancelling and recreating it. The generation is checked inside the
-/// same lock that applies an outcome, so a probe answering for a replaced
-/// instance cannot mark the replacement primed.
+/// Root-reachability state behind `/readyz` and `get_runtime_status`. The
+/// generation is checked under the same lock that applies an outcome, so a
+/// probe answering for a replaced instance cannot mark its replacement primed;
+/// one long-lived probe re-arms after `clear all` instead of being recreated.
 #[derive(Default)]
 pub struct PrimeState {
     inner: Mutex<PrimeInner>,
@@ -74,7 +73,7 @@ impl PrimeState {
         true
     }
 
-    /// `mark_success`'s counterpart; likewise generation-guarded.
+    /// Generation-guarded like [`mark_success`](Self::mark_success).
     pub fn mark_error(&self, probed: u64, error: String) -> bool {
         let mut inner = self.lock();
         if inner.generation != probed {
@@ -111,8 +110,7 @@ impl RecursiveAuthority {
     /// reports an error instead of parking the task with its permit held.
     pub fn spawn_prime(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::clone(self);
-        // Spawn through `self` so the borrow does not clash with the `this`
-        // move into the future.
+        // Borrow through `self`: `this` moves into the task.
         self.executor.spawn(async move {
             let mut seen = this.prime.generation();
             'generation: loop {
@@ -123,10 +121,9 @@ impl RecursiveAuthority {
                 }
                 let mut backoff = Duration::from_secs(1);
                 loop {
-                    // A full gate is not a probe failure: the probe waits for a
-                    // free permit instead of reporting an unreachable root.
-                    // The permit is scoped to the resolve call so it is released
-                    // before any backoff sleep.
+                    // A full gate is not a probe failure: wait for a permit
+                    // rather than report an unreachable root. The permit is
+                    // scoped to the resolve call so it drops before any sleep.
                     let (probed, outcome) = {
                         let Some(_permit) = this.gate.clone().try_acquire_owned().ok() else {
                             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -137,7 +134,7 @@ impl RecursiveAuthority {
                         let probed = this.prime.generation();
                         let query = Query::query(Name::root(), RecordType::NS);
                         let now = Instant::now();
-                        let deadline = tokio::time::Instant::now() + this.deadline;
+                        let deadline = now + this.deadline;
                         let outcome = match tokio::time::timeout_at(
                             deadline,
                             this.current.load_full().resolve(query, now),

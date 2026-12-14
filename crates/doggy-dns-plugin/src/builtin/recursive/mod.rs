@@ -24,8 +24,6 @@ pub mod roots;
 pub use executor::{RecursionExecutor, RecursionPool};
 pub use prime::PrimeState;
 
-/// Build the recursor options for one authority.
-///
 /// Negatives are clamped to `max_ttl` as well: `TtlConfig` defaults
 /// `negative_max_ttl` to one day, so without the explicit value a negative
 /// answer would outlive the configured ceiling.
@@ -85,8 +83,6 @@ pub struct RecursiveAuthority {
 }
 
 impl RecursiveAuthority {
-    /// `executor` decides where recursion runs. A dedicated pool needs no DNS
-    /// runtime handle, so the caller supplies one only for the shared mode.
     pub fn new(config: RecursiveConfig, executor: RecursionExecutor) -> Result<Self> {
         let roots = roots::parse_roots(&config.roots_path)?;
         let options = recursor_options(
@@ -115,8 +111,6 @@ impl RecursiveAuthority {
     }
 }
 
-/// Build one recursor over already-parsed roots.
-///
 /// `RecursorDnsHandle::new` asserts on an empty root list, so this is only
 /// reached after `parse_roots` has rejected an empty file.
 fn build_recursor(
@@ -295,12 +289,11 @@ impl ZoneHandler for RecursiveAuthority {
             Ok(Ok(Ok(message))) => {
                 let answers = message.answers.len();
                 span.record("dns.answers.count", tracing::field::display(answers));
+                span.record("otel.status_code", "OK");
                 if answers == 0 {
-                    span.record("otel.status_code", "OK");
                     tracing::debug!(query = %name, qtype = ?rtype, "recursive returned an empty answer");
                     LookupControlFlow::Break(Err(LookupError::NameExists))
                 } else {
-                    span.record("otel.status_code", "OK");
                     LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
                 }
             }
@@ -337,9 +330,7 @@ impl crate::CachePurge for RecursiveAuthority {
         }
     }
 
-    fn clear_name(&self, _name: &Name, _record_types: &[RecordType]) {
-        // A recursor has no per-name purge; only `clear_all` replaces it.
-    }
+    fn clear_name(&self, _name: &Name, _record_types: &[RecordType]) {}
 
     fn flushes_by_name(&self) -> bool {
         false
