@@ -174,8 +174,12 @@ mounted. Fields and defaults:
   threads, but a recursion storm competes with SQL/Nacos/zone answers. Set to
   N, it builds a dedicated N-thread pool named `doggy-dns-recursive` for this
   plugin, so recursion cannot starve authoritative serving (at the cost of N
-  idle threads). `cpu_affinity` does not apply to that pool. Multiple
-  recursive plugins each get their own pool and all report under the one
+  threads, parked when idle). One thread already provides that isolation;
+  more add headroom only when recursion is CPU-bound, such as against fast
+  local or anycast upstreams — a lookup waiting on a remote server holds no
+  worker, so under an upstream-RTT-bound load leaving it unset is usually
+  cheapest. `cpu_affinity` does not apply to that pool. Multiple recursive
+  plugins each get their own pool and all report under the one
   `recursive` runtime-metrics label.
 - **No cross-runtime reuse.** A recursor instance is driven only on the handle
   it was built for, including the probe and every `clear all` rebuild's probe.

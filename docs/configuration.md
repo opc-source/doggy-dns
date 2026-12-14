@@ -136,7 +136,7 @@ max_ttl = 600             # also caps the negative cache entry TTL and the emitt
 #min_ttl = 10              # seconds, default 10
 #max_ttl = 300             # seconds, default 300; also caps the negative entry
 #max_inflight_lookups = 1024  # in-flight recursion cap; overflow answers SERVFAIL
-#worker_threads = 4        # dedicated recursion pool; unset shares the DNS workers
+#worker_threads = 1        # dedicated recursion pool; unset shares the DNS workers
 #case_randomization = true # DNS 0x20 anti-spoofing; default true for this kind
 #authoritative = true      # default; false hands NXDOMAIN/NODATA to a later plugin
 
