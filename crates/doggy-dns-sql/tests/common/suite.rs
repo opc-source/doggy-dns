@@ -76,6 +76,27 @@ pub async fn build_authority(url: &str) -> Arc<SqlAuthority> {
     build_authority_with_views(url, Arc::new(ViewCatalog::empty())).await
 }
 
+/// An authority with no `zones` pre-filter: the database's `zones` table alone
+/// decides what is served, so a row added later is discovered by a round.
+pub async fn build_unfiltered_authority(url: &str) -> Arc<SqlAuthority> {
+    let views = Arc::new(ViewCatalog::empty());
+    Arc::new(
+        SqlAuthority::build(
+            Arc::new(
+                SqlZoneSource::connect(url, 2, SqlSourceConfig::default(), Arc::clone(&views))
+                    .expect("source"),
+            ),
+            Vec::new(),
+            LazyZoneConfig::default(),
+            views,
+            Arc::new(SourceHealth::default()),
+            true,
+        )
+        .await
+        .expect("build authority"),
+    )
+}
+
 /// The first `A` record in a positive answer, if the authority broke with one;
 /// `None` for anything else (skip, continue or an error).
 pub async fn answer_ip(authority: &SqlAuthority, name: &str) -> Option<Ipv4Addr> {
@@ -584,6 +605,88 @@ macro_rules! lifecycle_tests {
                     ),
                     "an unloaded authoritative zone must break with SERVFAIL, got {flow}"
                 );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn a_zone_added_after_startup_is_discovered_by_the_poller() {
+                use std::time::Duration;
+                use tokio::time::Instant;
+
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                db.seed_a_zone(
+                    &mut conn,
+                    "example.com.",
+                    "www.example.com.",
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )
+                .await;
+                let authority = build_unfiltered_authority(db.url()).await;
+                assert_eq!(
+                    authority.snapshot().zones.len(),
+                    1,
+                    "the startup enumeration did not load the seeded zone"
+                );
+                let _refresh_task = authority.spawn_refresh(Duration::from_millis(100));
+
+                // The manifest moves (a row appeared), so the next round must
+                // enumerate the set again instead of only refreshing the zones
+                // it knew at startup.
+                let zone = db.insert_zone(&mut conn, "late.test.", 1).await;
+                db.insert_a(
+                    &mut conn,
+                    zone,
+                    "www.late.test.",
+                    Ipv4Addr::new(192, 0, 2, 4),
+                )
+                .await;
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if answer_ip(&authority, "www.late.test.").await
+                        == Some(Ipv4Addr::new(192, 0, 2, 4))
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "the manifest poller did not discover the new zone"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+
+                // A deletion is another manifest change: the poller must drop
+                // the handler and leave the origin answering SERVFAIL.
+                use hickory_proto::op::ResponseCode;
+                use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+
+                db.delete_zone(&mut conn, "late.test.").await;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let flow = authority
+                        .lookup(
+                            &lower("www.late.test."),
+                            RecordType::A,
+                            None,
+                            LookupOptions::default(),
+                            DEFAULT_VIEW_ID,
+                        )
+                        .await;
+                    if matches!(
+                        flow,
+                        LookupControlFlow::Break(Err(LookupError::ResponseCode(
+                            ResponseCode::ServFail
+                        )))
+                    ) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "the manifest poller did not drop the deleted zone: {flow}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
         }
     };

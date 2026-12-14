@@ -182,8 +182,9 @@ impl LiveState {
 
     /// Signal for one `sql` plugin: `{"zones": [...]}`.
     ///
-    /// The caller passes the plugin's chain name (`sql[<index>][<origins>]`),
-    /// which is unique per plugin and deliberately not namespaced further.
+    /// The caller passes the plugin's chain name (`sql[<index>]` or
+    /// `sql[<index>][<origins>]`), which is unique per plugin and deliberately
+    /// not namespaced further.
     pub fn register_sql(
         &mut self,
         name: impl Into<String>,

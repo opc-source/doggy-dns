@@ -19,9 +19,10 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_testutil::CapturingHandler;
-use hickory_proto::rr::RecordType;
+use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::server::RequestHandler;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Captures formatted log output so the test can assert the rendered values.
@@ -55,19 +56,21 @@ fn hit_authority() -> Arc<dyn AuthorityHandler> {
             healthy: true,
         }],
     );
-    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60).into_authority()
+    NacosAuthority::new(
+        cache,
+        vec![LowerName::from(
+            Name::from_str("nacos.local.").expect("zone name"),
+        )],
+        60,
+    )
+    .into_authority(true)
 }
 
 #[tokio::test]
 async fn handler_renders_the_same_log_field_values_as_before() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), hit_authority())]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
-    let request = dns_request(
-        1234,
-        "my-svc.DEFAULT_GROUP.public.nacos.local.",
-        RecordType::A,
-        None,
-    );
+    let request = dns_request(1234, "my-svc.nacos.local.", RecordType::A, None);
 
     let logs = SharedLogs(Arc::new(std::sync::Mutex::new(Vec::new())));
     let writer = logs.clone();
@@ -146,12 +149,7 @@ async fn denied_request_span_names_the_client_and_the_action() {
     for action in [AclAction::Refuse, AclAction::Drop] {
         denying_handler(action)
             .handle_request::<_, TokioTime>(
-                &dns_request(
-                    1234,
-                    "my-svc.DEFAULT_GROUP.public.nacos.local.",
-                    RecordType::A,
-                    None,
-                ),
+                &dns_request(1234, "my-svc.nacos.local.", RecordType::A, None),
                 CapturingHandler::default(),
             )
             .await;
@@ -165,7 +163,7 @@ async fn denied_request_span_names_the_client_and_the_action() {
         "client.address=127.0.0.1",
         "client.port=12345",
         "network.protocol.name=udp",
-        "dns.question.name=my-svc.default_group.public.nacos.local.",
+        "dns.question.name=my-svc.nacos.local.",
         "dns.question.type=A",
         "dns.response.code=REFUSED",
     ] {
@@ -202,12 +200,7 @@ async fn denied_request_span_carries_the_selected_view() {
     denying_handler(AclAction::Refuse)
         .with_views(views)
         .handle_request::<_, TokioTime>(
-            &dns_request(
-                1234,
-                "my-svc.DEFAULT_GROUP.public.nacos.local.",
-                RecordType::A,
-                None,
-            ),
+            &dns_request(1234, "my-svc.nacos.local.", RecordType::A, None),
             CapturingHandler::default(),
         )
         .await;

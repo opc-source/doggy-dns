@@ -30,7 +30,8 @@ fn make_populated_cache(count: usize) -> Arc<DashMap<String, Vec<CachedInstance>
 /// The authority lookup against the 100-service cache, for one query name.
 fn bench_authority_lookup(c: &mut Criterion, group_name: &str, query: &str) {
     let cache = make_populated_cache(100);
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let zone = LowerName::from(Name::from_str("nacos.local.").expect("bench zone"));
+    let authority = NacosAuthority::new(cache, vec![zone], 6);
     let name = qname(query);
 
     let mut group = c.benchmark_group(group_name);
@@ -54,66 +55,35 @@ fn bench_authority_lookup(c: &mut Criterion, group_name: &str, query: &str) {
 }
 
 fn bench_nacos_authority_lookup_hit(c: &mut Criterion) {
-    bench_authority_lookup(
-        c,
-        "nacos_authority_lookup_hit",
-        "service-50.default_group.public.nacos.local.",
-    );
+    bench_authority_lookup(c, "nacos_authority_lookup_hit", "service-50.nacos.local.");
 }
 
 fn bench_nacos_authority_lookup_miss(c: &mut Criterion) {
-    bench_authority_lookup(
-        c,
-        "nacos_authority_lookup_miss",
-        "unknown-svc.default_group.public.nacos.local.",
-    );
+    bench_authority_lookup(c, "nacos_authority_lookup_miss", "unknown-svc.nacos.local.");
 }
 
 fn bench_service_name_from_name_hit(c: &mut Criterion) {
-    let zone = Name::from_str("nacos.local").unwrap();
-    let name = LowerName::from(Name::from_str("my-svc.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let zone = LowerName::from(Name::from_str("nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("my-svc.nacos.local.").unwrap());
     c.bench_function("service_name_from_name_hit", |b| {
-        b.iter(|| {
-            black_box(service_name_from_name(
-                &name,
-                &zone,
-                "DEFAULT_GROUP",
-                "public",
-            ))
-        });
+        b.iter(|| black_box(service_name_from_name(&name, &zone)));
     });
 }
 
 fn bench_service_name_from_name_miss(c: &mut Criterion) {
-    let zone = Name::from_str("nacos.local").unwrap();
-    // Two labels above the zone: too few to carry group and namespace.
-    let name = LowerName::from(Name::from_str("my-svc.group.nacos.local.").unwrap());
+    let zone = LowerName::from(Name::from_str("nacos.local.").unwrap());
+    // No label above the zone: there is no service name to return.
+    let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
     c.bench_function("service_name_from_name_miss", |b| {
-        b.iter(|| {
-            black_box(service_name_from_name(
-                &name,
-                &zone,
-                "DEFAULT_GROUP",
-                "public",
-            ))
-        });
+        b.iter(|| black_box(service_name_from_name(&name, &zone)));
     });
 }
 
 fn bench_service_name_dotted_service(c: &mut Criterion) {
-    let zone = Name::from_str("nacos.local").unwrap();
-    let name = LowerName::from(
-        Name::from_str("com.example.api.DEFAULT_GROUP.public.nacos.local.").unwrap(),
-    );
+    let zone = LowerName::from(Name::from_str("nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("com.example.api.nacos.local.").unwrap());
     c.bench_function("service_name_dotted_service", |b| {
-        b.iter(|| {
-            black_box(service_name_from_name(
-                &name,
-                &zone,
-                "DEFAULT_GROUP",
-                "public",
-            ))
-        });
+        b.iter(|| black_box(service_name_from_name(&name, &zone)));
     });
 }
 

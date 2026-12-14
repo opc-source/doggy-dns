@@ -6,7 +6,18 @@ use serde::Deserialize;
 pub const NACOS_DEFAULT_SERVER_ADDR: &str = "127.0.0.1:8848";
 pub const NACOS_DEFAULT_NAMESPACE: &str = "public";
 pub const NACOS_DEFAULT_GROUP: &str = "DEFAULT_GROUP";
-pub const NACOS_DEFAULT_DNS_ZONE: &str = "nacos.local";
+
+/// Record TTL for a Nacos zone when `[[plugins]].max_ttl` is omitted. A
+/// registry answer is synthesized, so there is no upstream TTL to clamp;
+/// the resolver ceiling's much longer default would keep a removed instance
+/// alive in downstream caches.
+pub const PLUGIN_DEFAULT_NACOS_TTL: u32 = 6;
+/// Resolver cache entry count when `cache_size` is omitted.
+pub const PLUGIN_DEFAULT_CACHE_SIZE: u32 = 65_536;
+/// Resolver answer TTL floor when `min_ttl` is omitted.
+pub const PLUGIN_DEFAULT_MIN_TTL: u32 = 10;
+/// Resolver answer TTL ceiling when `max_ttl` is omitted.
+pub const PLUGIN_DEFAULT_MAX_TTL: u32 = 300;
 
 /// Defaults a SQL plugin falls back to when a field is omitted. They stay out of
 /// the config file so a deployment that never sets them cannot drift from the
@@ -89,9 +100,10 @@ impl PluginKind {
 }
 
 /// Flat plugin config. Each field is optional; only the fields relevant
-/// to the plugin's `kind` are used. Unknown fields for a given kind
-/// are simply ignored at runtime.
+/// to the plugin's `kind` are used. Unknown keys fail deserialisation, and a
+/// field that belongs to another kind is rejected by validation.
 #[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     pub kind: PluginKind,
     #[serde(default = "default_enabled")]
@@ -108,20 +120,18 @@ pub struct PluginConfig {
     pub server_addr: Option<String>,
     pub namespace: Option<String>,
     pub group: Option<String>,
-    pub dns_zone: Option<String>,
     pub service_pattern: Option<String>,
     /// Apex NS targets for the zone. Empty keeps the apex NS query at NODATA.
     #[serde(default)]
     pub nameservers: Vec<String>,
-    #[serde(default = "default_ttl")]
-    pub ttl: u32,
     /// SQL: an entry total split across the plugin's lazy zones.
-    #[serde(default = "default_cache_size")]
-    pub cache_size: u32,
-    #[serde(default = "default_min_ttl")]
-    pub min_ttl: u32,
-    #[serde(default = "default_max_ttl")]
-    pub max_ttl: u32,
+    pub cache_size: Option<u32>,
+    /// Resolver answer TTL floor; `native`/`forward` only.
+    pub min_ttl: Option<u32>,
+    /// Answer TTL ceiling for `native`/`forward`; for `nacos` every
+    /// synthesized record (and the negative TTL) carries this value instead,
+    /// because the registry supplies no TTL to clamp.
+    pub max_ttl: Option<u32>,
     // Forward-specific
     pub upstream: Option<Vec<String>>,
     // SQL-specific
@@ -129,8 +139,8 @@ pub struct PluginConfig {
     /// SQL: how `QTYPE=ANY` is answered. `minimal` (the default) is one
     /// synthesized `HINFO`; `full` expands every RRset at the name.
     pub any: Option<AnyPolicy>,
-    /// The zones this plugin serves. A SQL plugin owns all of them, so the
-    /// apex NS and SOA come from the database, not from config.
+    /// The zones this plugin is tried for. Empty means every name for a
+    /// resolver; an owner has its own required-set rule.
     #[serde(default)]
     pub zones: Vec<String>,
     pub metadata_refresh_interval_secs: Option<u64>,
@@ -162,7 +172,7 @@ impl PluginConfig {
             max_inflight_lookups: self
                 .max_inflight_lookups
                 .unwrap_or(SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS),
-            cache_size: self.cache_size,
+            cache_size: self.cache_size(),
             max_cache_bytes: self.max_cache_bytes.unwrap_or(SQL_DEFAULT_MAX_CACHE_BYTES),
             max_stale_secs: self.max_stale_secs.unwrap_or(SQL_DEFAULT_MAX_STALE_SECS),
             min_cache_ttl_secs: self
@@ -170,6 +180,28 @@ impl PluginConfig {
                 .unwrap_or(SQL_DEFAULT_MIN_CACHE_TTL_SECS),
             negative_cache_ttl_secs: self.negative_cache_ttl_secs,
         }
+    }
+
+    /// Effective Nacos record TTL: `max_ttl`, or the registry-friendly 6 s
+    /// default. Nacos supplies no TTL to clamp, so this is the value each
+    /// synthesized record carries rather than a ceiling applied to one.
+    pub fn nacos_ttl(&self) -> u32 {
+        self.max_ttl.unwrap_or(PLUGIN_DEFAULT_NACOS_TTL)
+    }
+
+    /// Effective resolver cache entry count (and SQL's plugin-level total).
+    pub fn cache_size(&self) -> u32 {
+        self.cache_size.unwrap_or(PLUGIN_DEFAULT_CACHE_SIZE)
+    }
+
+    /// Effective resolver answer TTL floor.
+    pub fn min_ttl(&self) -> u32 {
+        self.min_ttl.unwrap_or(PLUGIN_DEFAULT_MIN_TTL)
+    }
+
+    /// Effective resolver answer TTL ceiling.
+    pub fn max_ttl(&self) -> u32 {
+        self.max_ttl.unwrap_or(PLUGIN_DEFAULT_MAX_TTL)
     }
 }
 
@@ -183,7 +215,6 @@ impl std::fmt::Debug for PluginConfig {
             .field("kind", &self.kind)
             .field("enabled", &self.enabled)
             .field("authoritative", &self.authoritative)
-            .field("dns_zone", &self.dns_zone)
             .field("zones", &self.zones)
             .field(
                 "database_url",
@@ -201,20 +232,4 @@ fn default_enabled() -> bool {
 /// into an overlay or hands a resolver's negatives to the next plugin.
 fn default_authoritative() -> bool {
     true
-}
-
-fn default_ttl() -> u32 {
-    6
-}
-
-fn default_cache_size() -> u32 {
-    4096
-}
-
-fn default_min_ttl() -> u32 {
-    10
-}
-
-fn default_max_ttl() -> u32 {
-    300
 }

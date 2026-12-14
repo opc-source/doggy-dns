@@ -70,11 +70,13 @@ enabled = false
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "nacos.local"
+zones = ["nacos.local."]
 # Optional apex NS set; the first entry becomes the SOA MNAME. Omit to keep
 # apex NS queries at NODATA.
 nameservers = ["ns1.example.com.", "ns2.example.com."]
-ttl = 6
+# Nacos synthesizes records, so max_ttl is their exact TTL (default 6 s);
+# on native/forward the same field is a ceiling (default 300 s).
+max_ttl = 6
 #authoritative = true   # default true. false makes this an overlay: see
 #                       # "Non-authoritative overlay zones" below.
 # Omit service_pattern for the built-in bare-application-name rule. Setting it to
@@ -89,6 +91,7 @@ ttl = 6
 #database_url = "sqlite:///var/lib/doggy-dns/zones.db"
 #database_url = "postgres://doggy:doggy@127.0.0.1:5432/doggy"
 #database_url = "mysql://doggy:doggy@127.0.0.1:3306/doggy"
+# Optional pre-filter; omit to serve every zone in the database.
 #zones = ["example.com.", "internal.example.com."]
 #any = "minimal"                      # QTYPE=ANY: one RFC 8482 HINFO by default; "full" expands every RRset
 #authoritative = true                 # plugin-level default, used only while a zone's metadata is unloaded;
@@ -97,7 +100,7 @@ ttl = 6
 #query_timeout_secs = 3               # default 3
 #max_connections = 4                  # default 4
 #max_inflight_lookups = 256           # default 256, split across the plugin's lazy zones
-#cache_size = 65536                   # default 4096, split across the plugin's lazy zones
+#cache_size = 65536                   # default 65536, split across the plugin's lazy zones
 #max_cache_bytes = 268435456          # default 256 MiB, split across the plugin's lazy zones
 #max_stale_secs = 3600                # default 3600
 #min_cache_ttl_secs = 0               # default 0
@@ -106,15 +109,17 @@ ttl = 6
 [[plugins]]
 kind = "native"
 enabled = true
-cache_size = 4096         # default 4096
+#zones = ["corp.internal."]   # optional; omit to match every name
+cache_size = 65536        # default 65536
 min_ttl = 10              # seconds, default 10
-max_ttl = 300             # seconds, default 300; also caps the negative (NXDOMAIN/NODATA) cache
+max_ttl = 300             # seconds, default 300
 authoritative = false     # forward below owns NXDOMAIN/NODATA; a negative is looked up twice
 
 [[plugins]]
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8:53", "1.1.1.1:53"]   # IP or IP:port; port defaults to 53
+#zones = ["."]            # optional; "." is the explicit catch-all
 cache_size = 1024
 min_ttl = 30
 max_ttl = 600             # also caps the negative cache entry TTL and the emitted SOA's TTL
@@ -195,11 +200,24 @@ pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 be written bare (`::1`, `::`) or bracketed (`[::1]`); `::` listens on all
 interfaces. TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
+`cache_size` on `native`/`forward` bounds entries, not bytes: hickory keeps the
+resolved messages and has no byte cap (`max_cache_bytes` is a SQL-zone knob), so
+size it to the pod's memory. `min_ttl`/`max_ttl` clamp the answer and negative
+TTLs.
+
 At least one plugin must be enabled: a config with no `[[plugins]]`, or one whose
 entries are all disabled, is rejected at startup. A name every enabled plugin
 skips is answered `REFUSED`; the server does not claim it does not exist.
 `authoritative = false` makes any plugin hand its negatives on; see
 [Non-authoritative overlay zones](#non-authoritative-overlay-zones).
+
+`zones` is the entry's match set; config order is the only precedence, and
+matching is a label suffix (`evil-example.com.` is not inside `example.com.`).
+Omit it (or use `["."]`) on a resolver to match every name; `nacos` requires a
+non-empty list; `sql` uses it only as a pre-filter over the database set. Zone
+names are trailing-dot FQDNs, canonicalized to lowercase, and exact duplicate
+owner zones are rejected (SQL checks only the configured filter entries). Each
+label is letters, digits and `-` (no `_`, `*`, or edge hyphens).
 
 ## CPU affinity
 
@@ -388,43 +406,50 @@ enforcing every response that reaches it either way.
 
 ## SQL zones
 
-`kind = "sql"` serves zones whose data lives in a SQL database: SQLite,
-PostgreSQL 15+ or MySQL 8.4, chosen per plugin by `database_url`. The `zones`
-row carries the SOA and the zone's mode (`authoritative`, `0`/`1`, default `1`)
-plus its load mode (`load_mode`, `lazy` by default or `snapshot`), `names` holds
-each name and its delegation flag, and `rrsets`/`records` hold the RDATA as
-hickory wire blobs. The plugin owns the zones it lists, and each zone carries
-its own mode: an authoritative zone answers an unknown
-name inside it with `NXDOMAIN` instead of falling through to `native`/`forward`,
-while a zone whose row has `authoritative = 0` is an overlay and a negative falls
-through (see "Non-authoritative overlay zones"). Routing inside the plugin is by
-the longest configured suffix, so the order of the `[[plugins]]` entry's `zones`
-does not matter. `zones.load_mode` selects how the zone is read: `lazy` reads
-the database on a cache miss, `snapshot` loads the whole zone into memory at
-startup and whenever its serial moves, so queries never touch the database. A
-load-mode flip is a zone change like any other and needs a serial bump.
+`kind = "sql"` serves zones from SQLite, PostgreSQL 15+ or MySQL 8.4, chosen
+by `database_url`. The database's `zones` table owns the served set; the
+plugin-level `zones` list is only a pre-filter. A new row is served after the
+next metadata round; a deleted row's handler is dropped and its names answer
+`SERVFAIL` until the row returns. Each row carries the SOA, the zone mode
+(`authoritative`, `0`/`1`, default `1`) and `load_mode`; `names`, `rrsets` and
+`records` hold the data as hickory wire blobs. Routing uses the longest served
+suffix, so neither config nor database row order matters. An authoritative zone
+answers an unknown in-zone name with `NXDOMAIN`; a row with `authoritative = 0`
+is an overlay and hands negatives on (see "Non-authoritative overlay zones").
+`load_mode = "lazy"` reads on a cache miss; `"snapshot"` loads the whole zone
+into memory and rebuilds it when the serial moves. A load-mode flip needs a
+serial bump like any other zone change.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path or one that asks for TLS. Opened read-only |
-| `zones` | required | Origins this plugin serves. Non-empty, unique; **every** listed zone must have a `zones` row at startup |
+| `zones` | optional | Pre-filter: only database zones whose origin is listed are served. Omit (or `[]`) to serve every zone in the database. The database's `zones` table remains the authority; a listed origin with no row is ignored with one `warn` |
 | `authoritative` | `true` | Plugin-level default, used only for a configured zone whose metadata is not loaded (database unavailable at startup). Once loaded, each zone's own `zones.authoritative` column decides; see "Non-authoritative overlay zones" |
-| `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of the configured zones' serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA and cut list, and rebuilds a snapshot zone whose serial moved |
+| `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of every served zone's serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA and cut list, and rebuilds a snapshot zone whose serial moved |
 | `query_timeout_secs` | 3 | Bound on one lookup source read, including the retry after a serial change. A metadata round gets 30 s and a snapshot build 300 s; both are internal, not configurable |
 | `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for the change probe |
-| `max_inflight_lookups` | 256 | Plugin total; split evenly across the plugin's lazy zones (at least one each); a snapshot zone takes no share and a zone not loaded at startup counts as lazy. A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
-| `cache_size` | 4096 | Entries, plugin total, split across the plugin's lazy zones (a snapshot zone takes no share; a zone not loaded at startup counts as lazy). The default comes from the resolver field, so a multi-zone plugin should set it |
-| `max_cache_bytes` | 268435456 | Bytes, plugin total, split across the plugin's lazy zones (same shares) |
+| `max_inflight_lookups` | 256 | Plugin total, split across the lazy zones (see below). A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
+| `cache_size` | 65536 | Entries, plugin total, split across the lazy zones (see below). The default comes from the resolver field, so a multi-zone plugin should set it |
+| `max_cache_bytes` | 268435456 | Bytes, plugin total, split across the lazy zones (same shares) |
 | `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see [sql-zones.md](sql-zones.md#availability-during-a-source-outage) |
 | `min_cache_ttl_secs` | 0 | Floor on a positive or referral entry's lifetime |
 | `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
 | `any` | `"minimal"` | How `QTYPE=ANY` is answered at an existing name: `"minimal"` returns one synthesized `HINFO` (`RFC8482`, empty OS, TTL 300), and a CNAME still answers ANY, so a small query cannot expand every RRset; `"full"` expands every RRset at the name (still under the per-lookup caps). A missing name stays `NXDOMAIN` either way |
 
-`nameservers`, `dns_zone`, `server_addr`, `namespace`, `group` and
+The three cache/in-flight totals are split evenly across the lazy zones (at
+least one unit each). A snapshot zone takes no share, a zone not loaded at
+startup counts as lazy, and adding a lazy zone at runtime (or a lazy/snapshot
+flip) re-splits every share and rebuilds those handlers, restarting their
+caches, epochs and per-zone counters. A deleted zone's tombstone keeps no share.
+
+`nameservers`, `server_addr`, `namespace`, `group` and
 `service_pattern` are Nacos fields: validation rejects them on a SQL plugin,
 because the apex `NS`/`SOA` are database rows, not config. `any` is the
 reverse: only the `sql` kind reads it today, and validation rejects it on a
-kind that does not support it.
+kind that does not support it. `upstream` is forward-only and `min_ttl` takes
+effect only on `native`/`forward`; `max_ttl` also serves as the Nacos record
+TTL (default 6 s), while `sql` rejects both TTL knobs. Every kind accepts
+`zones`.
 
 **Not served.** DNSSEC records are not synthesized or validated, and `AXFR`/`IXFR`
 are answered `REFUSED` for every plugin (see "Validation" and
@@ -507,9 +532,11 @@ ledger and the SDK behaviour are in
 
 `service_pattern` selects which names may reach Nacos. A configured pattern is a
 regex wrapped in whole-name anchors (`order-service` therefore cannot match
-`legacy-order-service`), matched case-sensitively against the service label as
-the query asks for it — a `LowerName` label, so already lowercase, and a pattern
-with capitals in it selects nothing. With the field omitted, the built-in rule
+`legacy-order-service`), matched case-sensitively against the service name as
+the query asks for it — a `LowerName` label run, so already lowercase, and a
+pattern with capitals in it selects nothing. The service name is everything
+above the configured zone, so a dotted service is one joined name. With the field
+omitted, the built-in rule
 accepts the same names as `[A-Za-z0-9_-]+` (bare application names) without
 running a regex; it rejects dotted identifiers (`com.foo.Bar`), non-ASCII names
 and the `DEFAULT_GROUP@@order` form. A name the filter rejects is never
@@ -562,14 +589,17 @@ the available set aborts startup when the runtime is built); TLS and HTTPS cert
 files exist when enabled; `remote_config` fields non-empty when
 enabled; plugin rules — at least one enabled plugin (a config with no
 `[[plugins]]` at all is rejected, and so is one whose entries are all disabled),
-Nacos `server_addr`/`namespace`/`group`/`dns_zone` present with a
-syntactically valid and unique zone, optional `nameservers` syntactically valid,
+Nacos `server_addr`/`namespace`/`group` present with a
+non-empty `zones` list (each a trailing-dot FQDN), optional `nameservers`
+syntactically valid,
 unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
 regex syntax is judged when the plugin is built, which aborts startup before any
-Nacos connection), `min_ttl <= max_ttl` for native/forward, forward
-`upstream` entries parse as IP or IP:port, SQL `database_url` present with a
-non-empty unique `zones` list (each a valid name) and no Nacos-only field,
-`cache_size > 0`, and every other SQL limit above zero when given
+Nacos connection), optional `zones` on native/forward (a root `.` is allowed
+there only), exact zone duplicates across enabled owners rejected, `min_ttl <=
+max_ttl` for native/forward, forward
+`upstream` entries parse as IP or IP:port, SQL `database_url` present with an
+optional `zones` pre-filter (each a valid name) and no field of another kind,
+`cache_size > 0` when given, and every other SQL limit above zero when given
 (`min_cache_ttl_secs` defaults to 0 and is allowed; the scheme and the
 PostgreSQL/MySQL database path and TLS stance are checked here, and sqlx opens
 the database when the plugin is built); observability signal
@@ -590,8 +620,9 @@ block claimed twice, no reserved or colliding id — and a non-empty `views` nee
 `sql` plugin.
 
 Parse-time strictness: unknown top-level keys and unknown keys inside `[acl]`,
-`[rrl]` and `[[views]]` entries are rejected, so a misspelled section (for
-example `[[view]]`) fails to load instead of being silently ignored.
+`[rrl]`, `[[plugins]]` and `[[views]]` entries are rejected, so a misspelled
+section (for example `[[view]]`) fails to load instead of being silently
+ignored.
 
 ## Control plane
 

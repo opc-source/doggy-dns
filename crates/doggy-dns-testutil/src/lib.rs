@@ -310,3 +310,32 @@ where
         negative_ttl,
     ))
 }
+
+/// A name from the host's `/etc/hosts` that maps to an IPv4 address and is not
+/// one of hickory's RFC 6761 special-use zones (`.localhost.`, `.invalid.`,
+/// `.local.`, `.onion.`).
+///
+/// Those names are answered inside the resolver before the hosts file is read,
+/// so they cannot prove that a resolver consults it. Returns `None` when the
+/// file holds only such entries (a minimal Linux image); the caller should skip
+/// its assertion instead of assuming a particular file.
+pub fn hosts_a_entry() -> Option<(String, Ipv4Addr)> {
+    let contents = std::fs::read_to_string("/etc/hosts").ok()?;
+    for line in contents.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let mut fields = line.split_whitespace();
+        let Some(ip) = fields.next().and_then(|ip| ip.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        for label in fields {
+            let fqdn = format!("{}.", label.to_ascii_lowercase());
+            let special = ["localhost.", "invalid.", "local.", "onion."]
+                .iter()
+                .any(|zone| fqdn.ends_with(&format!(".{zone}")) || fqdn == *zone);
+            if !special && Name::from_ascii(&fqdn).is_ok() {
+                return Some((fqdn, ip));
+            }
+        }
+    }
+    None
+}

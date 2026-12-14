@@ -6,7 +6,6 @@ mod resolve;
 use super::cache::{BoundedCache, CacheKey, CachedValue, min_ttl};
 use super::config::LazyZoneConfig;
 use super::flight::Flights;
-use crate::authority::classify;
 use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
@@ -14,7 +13,7 @@ use async_trait::async_trait;
 use doggy_dns_basic::view::{DEFAULT_VIEW_NAME, ViewCatalog};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
-use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, SerialNumber};
 use hickory_server::server::RequestInfo;
@@ -200,6 +199,17 @@ impl LazyZoneHandler {
             .expect("state lock poisoned")
             .metadata
             .authoritative
+    }
+
+    /// The current metadata, cloned for a reshard rebuild that replaces this
+    /// handler with an equivalent one under a new per-zone budget share.
+    pub(crate) fn metadata_clone(&self) -> ZoneMetadata {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .metadata
+            .clone()
     }
 
     /// Apply refreshed metadata. Returns the `(old, new)` serial pair when the
@@ -407,7 +417,7 @@ impl AuthorityHandler for LazyZoneHandler {
         // `zones.authoritative` while the source was reading must classify this
         // answer under the new mode, not the one the lookup started with.
         let authoritative = self.authoritative();
-        classify(authoritative, outcome.map_err(LookupError::ResponseCode))
+        enter_chain(authoritative, outcome.map_err(LookupError::ResponseCode))
     }
 
     fn is_authoritative(&self) -> bool {

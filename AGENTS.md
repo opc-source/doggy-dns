@@ -92,12 +92,19 @@ command reference; the subset here covers most tasks.
 
 ### Chain and response model
 
-- Plugins are evaluated in `[[plugins]]` order. Each returns `Skip` (try next),
-  `Continue` (provisional), or `Break` (final). The first `Break` wins; the first
-  `Continue` is the fallback; an all-`Skip` chain answers `REFUSED`.
+- Plugins are evaluated in `[[plugins]]` order. Each entry is first matched
+  against its `zones` set (label suffix; empty means every name for a resolver);
+  a name outside it is `Skip`, never a side effect of the entry. The first
+  `Break` wins, the first `Continue` is the fallback, and an all-`Skip` chain
+  answers `REFUSED`. Config order is the only precedence: put a specific zone
+  before a catch-all.
 - `authoritative` is a plain bool defaulting to `true` on every kind. For a zone
   owner, `false` makes it an overlay; for a resolver, `false` hands
   `NXDOMAIN`/`NODATA` to the next plugin.
+- A `native` entry reads the daemon host's `/etc/hosts` before its system
+  resolver (`use_hosts_file = Always`); the file is read once at startup, and
+  its records keep hickory's fixed TTL. A `forward` entry never reads hosts
+  (`Never`).
 - `AuthorityResponse` fixes AA/RA:
   - `Answer`: `AA=1`, `RA=0`; answers plus additionals.
   - `Negative`: `AA=1`, `RA=0`; a response code plus the zone SOA fixed when the
@@ -121,9 +128,11 @@ command reference; the subset here covers most tasks.
 
 ### Nacos zone owner
 
-- Owns `<service>.<group>.<namespace>.<zone>.`; only `A`/`AAAA` are answered.
-  Answers come from the Nacos client's naming cache; the authority keeps no
-  instance table.
+- Owns every `<service>.<zone>.` name for each configured `zones` entry; only
+  `A`/`AAAA` are answered. Answers come from the Nacos client's naming cache; the
+  authority keeps no instance table. `group`/`namespace` are client config, not
+  DNS labels; the zone suffix is matched (longest first) and everything above it
+  is the service name.
 - Unknown service, or a known service with no usable instance (`get_all_instances`
   returns an empty list), answers authoritative `NXDOMAIN`. A known service
   without the requested family/type answers `NODATA`.
@@ -140,18 +149,31 @@ command reference; the subset here covers most tasks.
 
 ### SQL zones
 
-- One `kind = "sql"` plugin is one chain entry owning every listed zone. Routing
-  uses the longest configured suffix (config order is irrelevant).
+- One `kind = "sql"` plugin is one chain entry. The database's `zones` table is
+  the authority for the served set; the plugin-level `zones` list is an optional
+  pre-filter (a listed origin with no row is ignored with one `warn`). The set is
+  re-read every metadata round: a new row is served after that round, and a
+  deleted row's handler is dropped while its origin stays a tombstone answering
+  `SERVFAIL` until the row returns. Routing inside the plugin uses the longest
+  served suffix.
 - Mode is per zone: `zones.authoritative` (`1` = owner, `0` = overlay) and
   `zones.load_mode` (`lazy` or `snapshot`). Bump the serial on every change:
   PostgreSQL/MySQL detect only a serial move, and a snapshot zone rebuilds only
   on a forward serial move. A rollback, or an exact 2^31 difference, is refused
   and the old metadata stays.
-- A configured zone whose metadata is not loaded answers `SERVFAIL` (a
-  `Continue` when the plugin-level default is overlay), never `NXDOMAIN`.
+- A configured zone whose metadata is not loaded (database unavailable at
+  startup) answers `SERVFAIL` (a `Continue` when the plugin-level default is
+  overlay), never `NXDOMAIN`. A filter used as that provisional set is replaced
+  by the first successful enumeration: filter entries with no row are dropped
+  with one `warn`. A failed set enumeration marks the source down (it is not a
+  zone-local error).
 - Authoritative negatives `Break`; overlay negatives `Skip`. A retired
   generation serves positives and referrals only, never negatives. Deleting a
   zone's `zones` row decommissions it (`SERVFAIL`).
+- A lazy zone added at runtime, or a lazy/snapshot flip, re-splits the plugin's
+  cache and in-flight totals over the current lazy handlers and rebuilds them:
+  their caches, epochs and per-zone counters restart. A deleted zone's
+  tombstone takes no share and the deletion itself does not re-split.
 - Names must be canonical (lowercase, dot-terminated). DNSSEC rows fail closed.
   `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
   RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
@@ -289,16 +311,18 @@ xdp/
 
 | Kind | Struct | Crate | What it does |
 |------|--------|-------|-------------|
-| `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<group>.<ns>.<zone>` from the Nacos client's naming cache; apex SOA/NS come from config |
-| `native` | `NativeAuthority` | doggy-dns-plugin | Forwards to the OS system resolver (`/etc/resolv.conf`) |
-| `forward` | `ForwardAuthority` | doggy-dns-plugin | Forwards to explicit upstream servers (for example `8.8.8.8`) |
-| `sql` | `SqlAuthority` | doggy-dns-sql | Serves zones from a read-only SQL database; SOA/NS are rows, and one entry owns every listed zone |
+| `nacos` | `NacosAuthority` | doggy-dns-nacos | Resolves `<svc>.<zone>` for each configured zone (group/namespace are client config); apex SOA/NS come from config |
+| `native` | `NativeAuthority` | doggy-dns-plugin | Forwards to the OS system resolver (`/etc/resolv.conf`), consulting `/etc/hosts` first |
+| `forward` | `ForwardAuthority` | doggy-dns-plugin | Forwards to explicit upstream servers (for example `8.8.8.8`); never consults `/etc/hosts` |
+| `sql` | `SqlAuthority` | doggy-dns-sql | Serves every zone in the database's `zones` table (an optional plugin `zones` list pre-filters); SOA/NS are rows |
 
-The resolver/registry kinds implement hickory's `ZoneHandler` and reach the
-chain through `ZoneAuthority`: `authoritative()`/`into_authority()` supplies the
-zone SOA, `external_with_authoritative()` supplies `AA=0`/`RA=1` and the
-negative hand-off mode, and `overlay()` supplies the non-authoritative zone
-owner's policy. `SqlAuthority` implements `AuthorityHandler` directly because it
+The resolver/registry kinds implement hickory's `ZoneHandler`;
+`NativeAuthority`/`ForwardAuthority` reach the chain through `ZoneAuthority`
+(`external()` supplies `AA=0`/`RA=1`, `overlay()` the non-authoritative zone
+owner's policy), `NacosAuthority` implements `AuthorityHandler` too
+(`into_authority(authoritative)` supplies each zone's SOA), and
+`ZoneScopedAuthority` gates any of them on the plugin's `zones` list.
+`SqlAuthority` implements `AuthorityHandler` directly because it
 serves several zones.
 
 ### Runtimes

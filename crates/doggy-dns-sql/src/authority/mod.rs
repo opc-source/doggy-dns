@@ -13,7 +13,7 @@ mod refresh;
 mod retry;
 mod wrapper;
 
-pub(crate) use handler::{ZoneHandler, classify};
+pub(crate) use handler::ZoneHandler;
 pub use wrapper::SqlAuthority;
 
 use crate::backend::SqlBackend;
@@ -26,15 +26,15 @@ use crate::{SourceHealth, ZoneMetadata, ZoneStats};
 use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
-use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use retry::BuildRetries;
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -56,18 +56,33 @@ pub(super) const SNAPSHOT_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 /// these, picked from the source at build time.
 pub(crate) struct Inner<DB: SqlBackend> {
     source: Arc<GenericSource<DB>>,
-    /// Every configured origin, whether or not its handler is loaded yet: the
-    /// suffix walk routes on config, not on the handlers that happen to exist.
-    /// Ordered so a refresh round visits the zones in a stable order.
-    configured: BTreeSet<LowerName>,
-    /// `configured` as the names a backend's change probe asks for: PostgreSQL
-    /// reads these `zones` rows and compares them, a SQLite poll ignores them.
-    configured_names: Vec<String>,
+    /// The served origins: the database's `zones` rows, narrowed by the
+    /// configured filter. A zone whose row was deleted stays here as a
+    /// tombstone (its handler is removed) so its names keep answering SERVFAIL
+    /// instead of leaking to a later plugin. Guarded because the database can
+    /// add zones at runtime.
+    configured: RwLock<BTreeSet<LowerName>>,
+    /// The configured `zones` pre-filter: `None` means every database zone.
+    /// `Some` names are canonical lowercase FQDNs.
+    filter: Option<Vec<String>>,
+    /// Whether the served set is known. A filterless plugin that never reached
+    /// the database has an unknown set and answers SERVFAIL for every name
+    /// rather than silently skipping (which could leak internal names).
+    set_known: AtomicBool,
+    /// Whether `configured` still holds the startup filter as a provisional set
+    /// because the database was unreachable. The first successful enumeration
+    /// replaces it with the database's actual zones and warns about filter
+    /// entries that no row backs.
+    provisional: AtomicBool,
     zones: RwLock<HashMap<LowerName, Arc<ZoneHandler>>>,
-    /// The plugin-level budgets already divided across the zones served
-    /// lazily at startup; a zone whose mode startup could not read counts as
-    /// lazy, and a later flip to lazy reuses this per-zone share.
+    /// The plugin-level budgets divided across the zones served lazily at
+    /// startup (a zone whose mode could not be read counts as lazy). Snapshot
+    /// handlers only read the negative-TTL/ANY fields from it; a lazy zone
+    /// installed later re-splits through `reshard_lazy`.
     zone_config: LazyZoneConfig,
+    /// The unsplit plugin-level budgets, used to re-split every lazy zone when
+    /// the database adds one at runtime.
+    base_config: LazyZoneConfig,
     /// The process-wide view policy, shared with every lazy handler so a
     /// lookup's view id names the rows its answer merges.
     views: Arc<ViewCatalog>,
@@ -129,9 +144,10 @@ where
     Vec<u8>: Type<DB>,
     str: Type<DB>,
 {
-    /// Load every configured zone's metadata. A zone row that is missing is a
-    /// configuration error; an unreadable database is not — the zones load
-    /// empty and answer SERVFAIL until the refresh task reaches them.
+    /// Load every zone the database serves. The database owns the set; an
+    /// unreadable database is not fatal — a filter becomes a provisional set
+    /// and a filterless plugin leaves the set unknown, so both answer SERVFAIL
+    /// until the refresh task reaches the database.
     pub(crate) async fn build(
         source: Arc<GenericSource<DB>>,
         origins: Vec<LowerName>,
@@ -140,22 +156,77 @@ where
         source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
-        let configured: BTreeSet<LowerName> = origins.iter().cloned().collect();
-        let configured_names: Vec<String> = origins.iter().map(ToString::to_string).collect();
-        let mut loaded = Vec::with_capacity(origins.len());
+        // The database owns the zone set; a non-empty `origins` is a pre-filter.
+        let filter = (!origins.is_empty())
+            .then(|| origins.iter().map(ToString::to_string).collect::<Vec<_>>());
+
+        let (configured, enumerated) = match source.zone_names().await {
+            Ok(names) => {
+                if let Some(filter) = &filter {
+                    for name in filter {
+                        if !names.iter().any(|db_name| db_name == name) {
+                            warn!(
+                                zone = %name,
+                                "configured zones filter entry is not in the database; ignored"
+                            );
+                        }
+                    }
+                }
+                let filter_set: Option<HashSet<&str>> = filter
+                    .as_ref()
+                    .map(|names| names.iter().map(String::as_str).collect());
+                let configured = names
+                    .into_iter()
+                    .filter(|name| {
+                        filter_set
+                            .as_ref()
+                            .is_none_or(|set| set.contains(name.as_str()))
+                    })
+                    .filter_map(|name| match Name::from_ascii(&name) {
+                        Ok(name) => Some(LowerName::from(name)),
+                        Err(error) => {
+                            warn!(zone = %name, error = %error, "skipping an invalid zone row");
+                            None
+                        }
+                    })
+                    .collect::<BTreeSet<_>>();
+                (configured, true)
+            }
+            // Without a filter there is no provisional set: the authority cannot
+            // claim any name safely, so every query answers SERVFAIL until the
+            // first successful enumeration. With a filter, those zones are the
+            // operator's explicit claim and answer SERVFAIL as before.
+            Err(error) => {
+                if filter.is_some() {
+                    warn!(error = %error, "database unavailable at startup; serving the configured zones");
+                    (origins.iter().cloned().collect::<BTreeSet<_>>(), false)
+                } else {
+                    warn!(error = %error, "database unavailable at startup; every name answers SERVFAIL until it returns");
+                    (BTreeSet::new(), false)
+                }
+            }
+        };
+        let set_known = enumerated || filter.is_some();
+        // Only a filter can supply a provisional set without the database; the
+        // first successful enumeration replaces it with the real one.
+        let provisional = !enumerated && filter.is_some();
+
+        let mut loaded = Vec::with_capacity(configured.len());
         let mut unavailable = false;
         // Startup shares the management runtime with the control plane, so a
         // database that accepts the connection but never answers must not park
         // it: metadata gets its own budget and a whole snapshot the build one.
         let metadata_timeout = METADATA_READ_TIMEOUT;
-        for origin in &origins {
+        for origin in &configured {
             match source
                 .load(origin, metadata_timeout, SNAPSHOT_BUILD_TIMEOUT)
                 .await
             {
                 Ok(Some(zone)) => loaded.push((origin.clone(), zone)),
+                // The set was read from the same database; a row that vanished
+                // between the two reads is not a configuration error.
                 Ok(None) => {
-                    anyhow::bail!("configured zone {origin} is missing from the database")
+                    warn!(zone = %origin, "zone disappeared during startup");
                 }
                 // A data condition — DNSSEC RRsets, or a value the columns
                 // cannot represent — is a configuration error, not an
@@ -176,13 +247,16 @@ where
             .iter()
             .filter(|(_, zone)| matches!(zone, LoadedZone::Lazy(_)))
             .count()
-            + (origins.len() - loaded.len());
+            + (configured.len() - loaded.len());
         let authority = Self {
             source,
-            configured,
-            configured_names,
+            configured: RwLock::new(configured),
+            filter,
+            set_known: AtomicBool::new(set_known),
+            provisional: AtomicBool::new(provisional),
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
             zone_config: config.split(lazy_zones),
+            base_config: config,
             views,
             source_health,
             default_authoritative,
@@ -192,7 +266,9 @@ where
         };
         for (origin, zone) in loaded {
             match zone {
-                LoadedZone::Lazy(metadata) => authority.install_lazy(&origin, *metadata),
+                LoadedZone::Lazy(metadata) => {
+                    authority.install_lazy(&origin, *metadata, authority.zone_config.clone())
+                }
                 LoadedZone::Snapshot(snapshot) => {
                     let (serial, records, bytes) =
                         (snapshot.serial(), snapshot.records(), snapshot.bytes());
@@ -207,21 +283,31 @@ where
                 }
             }
         }
+        info!(
+            zones = authority
+                .configured
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            filtered = authority.filter.is_some(),
+            "SQL zone set loaded"
+        );
         if unavailable {
             authority.mark_source_down();
-            info!("configured SQL zones answer SERVFAIL until the database returns");
+            info!("SQL zones answer SERVFAIL until the database returns");
         }
         Ok(authority)
     }
 
-    /// Build a lazy handler under the plugin-level budgets and install it. The one
-    /// construction site, so startup and the refresh round cannot drift apart.
-    fn install_lazy(&self, origin: &LowerName, metadata: ZoneMetadata) {
+    /// Build a lazy handler and install it. The one construction site, so
+    /// startup and the refresh round cannot drift apart. `config` is the
+    /// already-split per-zone share.
+    fn install_lazy(&self, origin: &LowerName, metadata: ZoneMetadata, config: LazyZoneConfig) {
         let handler = LazyZoneHandler::new(
             origin.clone(),
             self.source.clone(),
             metadata,
-            self.zone_config.clone(),
+            config,
             Arc::clone(&self.source_health),
             Arc::clone(&self.views),
         );
@@ -232,6 +318,42 @@ where
                 origin.clone(),
                 Arc::new(ZoneHandler::Lazy(Arc::new(handler))),
             );
+    }
+
+    /// Re-split the plugin-level budgets over the lazy zones now loaded and
+    /// rebuild every lazy handler with its new share. Snapshot zones take no
+    /// share, and tombstones are not lazy zones. Dropping the handlers also
+    /// drops their caches, which is the documented cost of an added lazy zone
+    /// or a mode flip.
+    fn reshard_lazy(&self) {
+        self.reshard_lazy_with(None);
+    }
+
+    /// `extra` is a lazy zone about to be installed for the first time, so it
+    /// is built once with its final share instead of being installed and then
+    /// rebuilt by the re-split.
+    fn reshard_lazy_with(&self, extra: Option<(LowerName, ZoneMetadata)>) {
+        let mut entries: Vec<(LowerName, ZoneMetadata)> = {
+            let zones = self
+                .zones
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            zones
+                .iter()
+                .filter_map(|(origin, handler)| {
+                    handler
+                        .as_lazy()
+                        .map(|lazy| (origin.clone(), lazy.metadata_clone()))
+                })
+                .collect()
+        };
+        if let Some(extra) = extra {
+            entries.push(extra);
+        }
+        let share = self.base_config.split(entries.len());
+        for (origin, metadata) in entries {
+            self.install_lazy(&origin, metadata, share.clone());
+        }
     }
 }
 
@@ -255,11 +377,15 @@ impl<DB: SqlBackend> Inner<DB> {
             );
     }
 
-    /// The configured zone that owns `name`: the longest configured suffix.
+    /// The served zone that owns `name`: the longest configured suffix.
     fn owner(&self, name: &LowerName) -> Option<LowerName> {
+        let configured = self
+            .configured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut probe = name.clone();
         loop {
-            if self.configured.contains(&probe) {
+            if configured.contains(&probe) {
                 return Some(probe);
             }
             if probe.num_labels() == 0 {
@@ -275,6 +401,12 @@ impl<DB: SqlBackend> Inner<DB> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(origin)
             .cloned()
+    }
+
+    /// The loaded handler for the longest served suffix of `name`. A tombstone
+    /// (configured but unloaded) has no handler and therefore no answer.
+    fn owner_handler(&self, name: &LowerName) -> Option<Arc<ZoneHandler>> {
+        self.owner(name).and_then(|origin| self.handler(&origin))
     }
 
     /// One point-in-time view for the metrics collector, which stores it for
@@ -301,7 +433,11 @@ impl<DB: SqlBackend> Inner<DB> {
             zones
         };
         SqlSnapshot {
-            configured: self.configured.len(),
+            configured: self
+                .configured
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
             refresh_failures: self.refresh_failures.load(Ordering::Relaxed),
             poll_age: self
                 .last_poll
@@ -326,6 +462,15 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
         options: LookupOptions,
         view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        // The zone set itself is unknown (a filterless plugin that never reached
+        // the database): neither an answer nor a skip would be truthful, and a
+        // skip could leak internal names to a later resolver.
+        if !self.set_known.load(Ordering::Relaxed) {
+            return enter_chain(
+                self.default_authoritative,
+                Err(LookupError::ResponseCode(ResponseCode::ServFail)),
+            );
+        }
         let Some(origin) = self.owner(name) else {
             return LookupControlFlow::Skip;
         };
@@ -339,7 +484,7 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
             // neither an answer nor NXDOMAIN would be truthful. The zone's own
             // mode is not known either, so the plugin-level default classifies
             // the failure.
-            None => classify(
+            None => enter_chain(
                 self.default_authoritative,
                 Err(LookupError::ResponseCode(ResponseCode::ServFail)),
             ),
@@ -357,8 +502,10 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
     /// the plugin default: `Err` carries no response class, and a plugin may
     /// hold an authoritative zone beside an overlay one.
     fn is_authoritative_for(&self, name: &LowerName) -> bool {
-        self.owner(name)
-            .and_then(|origin| self.handler(&origin))
+        if !self.set_known.load(Ordering::Relaxed) {
+            return self.default_authoritative;
+        }
+        self.owner_handler(name)
             .map(|handler| handler.authoritative())
             .unwrap_or(self.default_authoritative)
     }
@@ -377,10 +524,7 @@ impl<DB: SqlBackend> CachePurge for Inner<DB> {
 
     fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
         let lower = LowerName::from(name.clone());
-        let Some(origin) = self.owner(&lower) else {
-            return;
-        };
-        if let Some(handler) = self.handler(&origin) {
+        if let Some(handler) = self.owner_handler(&lower) {
             CachePurge::clear_name(handler.as_ref(), name, record_types);
         }
     }

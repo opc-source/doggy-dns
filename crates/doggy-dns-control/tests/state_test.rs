@@ -70,6 +70,7 @@ fn snapshots_from_applies_kind_defaults_and_order() {
 kind = "nacos"
 enabled = false
 nameservers = ["ns1.example.com."]
+zones = ["Nacos.Local."]
 authoritative = false
 
 [[plugins]]
@@ -102,12 +103,12 @@ negative_cache_ttl_secs = 30
         detail_keys(&snapshots[0].details),
         [
             "authoritative",
-            "dnsZone",
             "group",
+            "maxTtl",
             "nameservers",
             "namespace",
             "serverAddr",
-            "ttl"
+            "zones"
         ],
         "nacos details keys"
     );
@@ -115,19 +116,32 @@ negative_cache_ttl_secs = 30
     assert_eq!(snapshots[0].details["serverAddr"], "127.0.0.1:8848");
     assert_eq!(snapshots[0].details["namespace"], "public");
     assert_eq!(snapshots[0].details["group"], "DEFAULT_GROUP");
-    assert_eq!(snapshots[0].details["dnsZone"], "nacos.local");
+    assert_eq!(
+        snapshots[0].details["zones"][0], "nacos.local.",
+        "the snapshot reports canonical zones"
+    );
     assert_eq!(snapshots[0].details["nameservers"][0], "ns1.example.com.");
-    assert_eq!(snapshots[0].details["ttl"], 6);
+    assert_eq!(
+        snapshots[0].details["maxTtl"], 6,
+        "an omitted max_ttl reports the Nacos default"
+    );
 
     assert_eq!(snapshots[1].kind, "forward");
     assert_eq!(
         detail_keys(&snapshots[1].details),
-        ["authoritative", "cacheSize", "maxTtl", "minTtl", "upstream"],
+        [
+            "authoritative",
+            "cacheSize",
+            "maxTtl",
+            "minTtl",
+            "upstream",
+            "zones"
+        ],
         "forward details keys"
     );
     assert_eq!(snapshots[1].details["authoritative"], true);
     assert_eq!(snapshots[1].details["upstream"][0], "8.8.8.8:53");
-    assert_eq!(snapshots[1].details["cacheSize"], 4096);
+    assert_eq!(snapshots[1].details["cacheSize"], 65536);
     assert_eq!(snapshots[1].details["maxTtl"], 600);
     assert_eq!(snapshots[1].details["minTtl"], 10);
 
@@ -135,14 +149,14 @@ negative_cache_ttl_secs = 30
     assert_eq!(snapshots[2].kind, "native");
     assert_eq!(
         detail_keys(&snapshots[2].details),
-        ["authoritative", "cacheSize", "maxTtl", "minTtl"],
+        ["authoritative", "cacheSize", "maxTtl", "minTtl", "zones"],
         "native details keys"
     );
     assert_eq!(
         snapshots[2].details["authoritative"], false,
         "the configured resolver mode is reported"
     );
-    assert_eq!(snapshots[2].details["cacheSize"], 4096);
+    assert_eq!(snapshots[2].details["cacheSize"], 65536);
     assert_eq!(snapshots[2].details["minTtl"], 10);
     assert_eq!(snapshots[2].details["maxTtl"], 300);
 

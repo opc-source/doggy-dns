@@ -40,8 +40,9 @@ pub(crate) fn build_live_state(
     if let Some(store) = sql {
         for label in store.labels() {
             let store = Arc::clone(store);
-            // The label is the plugin's chain name, `sql[<index>][<origins>]`;
-            // it is registered as-is because it is already unique per plugin.
+            // The label is the plugin's chain name, `sql[<index>]` or
+            // `sql[<index>][<origins>]`; it is registered as-is because it is
+            // already unique per plugin.
             live.register_sql(label.clone(), move || {
                 store
                     .get(&label)

@@ -22,6 +22,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A handler that always breaks with an empty record set, which the
 /// authoritative adapter reports as NODATA.
+fn zones(names: &[&str]) -> Vec<LowerName> {
+    names
+        .iter()
+        .map(|name| LowerName::from(Name::from_str(name).expect("zone name")))
+        .collect()
+}
+
 fn break_handler() -> MockZoneHandler {
     MockZoneHandler::new(ZoneType::Primary, "break.local.", |_, _, _, _| {
         LookupControlFlow::Break(Ok(AuthLookup::answers(
@@ -145,10 +152,10 @@ async fn single_handler_hit_returns_break() {
         }],
     );
 
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority())]);
+    let authority = NacosAuthority::new(cache, zones(&["nacos.local."]), 60);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority(true))]);
 
-    let name = LowerName::from(Name::from_str("my-svc.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("my-svc.nacos.local.").unwrap());
     let result = chain
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;
@@ -165,11 +172,10 @@ async fn single_handler_miss_is_authoritative_nxdomain() {
     use doggy_dns_nacos::authority::NacosAuthority;
 
     let cache = Arc::new(DashMap::new());
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority())]);
+    let authority = NacosAuthority::new(cache, zones(&["nacos.local."]), 60);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority(true))]);
 
-    let name =
-        LowerName::from(Name::from_str("unknown.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("unknown.nacos.local.").unwrap());
     let result = chain
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;
@@ -191,7 +197,7 @@ async fn first_skips_second_resolves() {
 
     // First handler has no data → will skip
     let empty_cache = Arc::new(DashMap::new());
-    let first = NacosAuthority::new(empty_cache, "zone-a.local", "DEFAULT_GROUP", "public", 60);
+    let first = NacosAuthority::new(empty_cache, zones(&["zone-a.local."]), 60);
 
     // Second handler has data → will resolve
     let populated_cache = Arc::new(DashMap::new());
@@ -203,21 +209,15 @@ async fn first_skips_second_resolves() {
             healthy: true,
         }],
     );
-    let second = NacosAuthority::new(
-        populated_cache,
-        "zone-b.local",
-        "DEFAULT_GROUP",
-        "public",
-        30,
-    );
+    let second = NacosAuthority::new(populated_cache, zones(&["zone-b.local."]), 30);
 
     let chain = AuthorityChain::new(vec![
-        ("zone-a".to_string(), first.into_authority()),
-        ("zone-b".to_string(), second.into_authority()),
+        ("zone-a".to_string(), first.into_authority(true)),
+        ("zone-b".to_string(), second.into_authority(true)),
     ]);
 
     // Query matches zone-b, not zone-a → first skips, second resolves
-    let name = LowerName::from(Name::from_str("web.DEFAULT_GROUP.public.zone-b.local.").unwrap());
+    let name = LowerName::from(Name::from_str("web.zone-b.local.").unwrap());
     let result = chain
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;
@@ -235,12 +235,12 @@ async fn all_handlers_skip_returns_skip() {
 
     let cache1 = Arc::new(DashMap::new());
     let cache2 = Arc::new(DashMap::new());
-    let h1 = NacosAuthority::new(cache1, "zone-a.local", "DEFAULT_GROUP", "public", 60);
-    let h2 = NacosAuthority::new(cache2, "zone-b.local", "DEFAULT_GROUP", "public", 60);
+    let h1 = NacosAuthority::new(cache1, zones(&["zone-a.local."]), 60);
+    let h2 = NacosAuthority::new(cache2, zones(&["zone-b.local."]), 60);
 
     let chain = AuthorityChain::new(vec![
-        ("zone-a".to_string(), h1.into_authority()),
-        ("zone-b".to_string(), h2.into_authority()),
+        ("zone-a".to_string(), h1.into_authority(true)),
+        ("zone-b".to_string(), h2.into_authority(true)),
     ]);
 
     let name = LowerName::from(Name::from_str("svc.group.ns.zone-c.local.").unwrap());
@@ -309,15 +309,12 @@ async fn authoritative_negative_carries_apex_soa() {
 
     let authority = doggy_dns_nacos::authority::NacosAuthority::new(
         Arc::new(DashMap::new()),
-        "nacos.local",
-        "DEFAULT_GROUP",
-        "public",
+        zones(&["nacos.local."]),
         60,
     );
-    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority())]);
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority(true))]);
 
-    let name =
-        LowerName::from(Name::from_str("missing.default_group.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("missing.nacos.local.").unwrap());
     let result = chain
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;

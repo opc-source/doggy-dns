@@ -86,8 +86,8 @@ enabled = false
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "nacos.local"
-ttl = 6
+zones = ["nacos.local."]
+max_ttl = 6
 #authoritative = true  # default true. false makes this an overlay: answers the
 #                       # names it knows (AA=0, RA=1) and lets every negative fall
 #                       # through to a later native/forward plugin.
@@ -99,7 +99,8 @@ ttl = 6
 #                                     # first query confirms it with the server.
 
 # SQL zone source (optional; disabled here). The zones and their SOA live in
-# the database, so this plugin takes no nameservers, no dns_zone and no ttl.
+# the database, so this plugin takes no nameservers and no ttl. `zones` is an
+# optional pre-filter; omit it to serve every zone in the database.
 # Read-only access, the serials the writer must keep and the cache/model rules:
 # docs/sql-zones.md.
 #[[plugins]]
@@ -109,8 +110,9 @@ ttl = 6
 #database_url = "sqlite:///var/lib/doggy-dns/zones.db"
 #database_url = "postgres://doggy:doggy@127.0.0.1:5432/doggy"
 #database_url = "mysql://doggy:doggy@127.0.0.1:3306/doggy"
-# Routing picks the longest configured suffix, so this list's order does not
-# matter; every listed zone must have a `zones` row.
+# Routing picks the longest served suffix from the database, so this list is
+# only a pre-filter and its order does not matter. A listed zone with no
+# `zones` row is ignored with a warning; the database table owns the set.
 #zones = ["example.com.", "internal.example.com."]
 #authoritative = true                 # plugin-level default, used only while a zone's metadata is
 #                                     # unloaded; each zone's zones.authoritative column (0/1, default 1)
@@ -119,7 +121,7 @@ ttl = 6
 #query_timeout_secs = 3               # per-lookup bound; default 3
 #max_connections = 4                  # pool size; default 4
 #max_inflight_lookups = 256           # plugin total, split across lazy zones; default 256
-#cache_size = 65536                   # entries, plugin total, split across lazy zones; default 4096
+#cache_size = 65536                   # entries, plugin total, split across lazy zones; default 65536
 #max_cache_bytes = 268435456          # plugin total bytes, split across lazy zones; default 256 MiB
 # zones.load_mode = 'snapshot' loads the whole zone into memory (no size cap; watch
 # sql.snapshot.records/bytes); 'lazy' (default) reads the database on a cache miss.
@@ -130,7 +132,7 @@ ttl = 6
 [[plugins]]
 kind = "native"
 enabled = true
-cache_size = 4096
+cache_size = 65536
 min_ttl = 10
 max_ttl = 300
 # Let the forward plugin below own NXDOMAIN/NODATA; native supplies positives.

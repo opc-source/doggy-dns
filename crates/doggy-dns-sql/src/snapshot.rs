@@ -4,7 +4,6 @@
 //! read by the plugin-level refresh task when the zone is built or its serial
 //! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
 
-use crate::authority::classify;
 use crate::limits::MAX_RRSETS_PER_NAME;
 use crate::query::{SqlSourceConfig, ZoneStore, answer, nearest_cut, route_cut};
 use crate::zone::ZoneRow;
@@ -13,7 +12,7 @@ use anyhow::Result;
 use doggy_dns_basic::view::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
-use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use hickory_server::server::RequestInfo;
@@ -361,7 +360,7 @@ impl AuthorityHandler for SnapshotZoneHandler {
                 );
                 LookupError::ResponseCode(ResponseCode::ServFail)
             });
-        classify(authoritative, outcome)
+        enter_chain(authoritative, outcome)
     }
 
     fn is_authoritative(&self) -> bool {

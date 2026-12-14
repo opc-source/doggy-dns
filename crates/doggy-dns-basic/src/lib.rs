@@ -21,6 +21,7 @@ pub mod validate;
 pub mod view;
 pub mod walk;
 pub mod xdp;
+pub mod zone;
 
 use serde::Deserialize;
 
@@ -34,8 +35,9 @@ pub use observability::{
     validate_otlp_base_url,
 };
 pub use plugin::{
-    AnyPolicy, MINIMAL_ANY_TTL, NACOS_DEFAULT_DNS_ZONE, NACOS_DEFAULT_GROUP,
-    NACOS_DEFAULT_NAMESPACE, NACOS_DEFAULT_SERVER_ADDR, PluginConfig, PluginKind,
+    AnyPolicy, MINIMAL_ANY_TTL, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE,
+    NACOS_DEFAULT_SERVER_ADDR, PLUGIN_DEFAULT_CACHE_SIZE, PLUGIN_DEFAULT_MAX_TTL,
+    PLUGIN_DEFAULT_MIN_TTL, PLUGIN_DEFAULT_NACOS_TTL, PluginConfig, PluginKind,
     SQL_DEFAULT_MAX_CACHE_BYTES, SQL_DEFAULT_MAX_CONNECTIONS, SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS,
     SQL_DEFAULT_MAX_STALE_SECS, SQL_DEFAULT_METADATA_REFRESH_SECS, SQL_DEFAULT_MIN_CACHE_TTL_SECS,
     SQL_DEFAULT_QUERY_TIMEOUT_SECS, SqlTuning,
@@ -46,6 +48,7 @@ pub use server::{HttpsConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
 pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};
 pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
+pub use zone::normalize_zone_name;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

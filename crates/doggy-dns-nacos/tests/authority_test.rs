@@ -33,15 +33,15 @@ fn make_test_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
     cache
 }
 
+fn zones() -> Vec<LowerName> {
+    vec![LowerName::from(
+        Name::from_str("nacos.local.").expect("zone name"),
+    )]
+}
+
 #[test]
 fn nacos_has_metrics_label() {
-    let authority = NacosAuthority::new(
-        Arc::new(DashMap::new()),
-        "nacos.local",
-        "DEFAULT_GROUP",
-        "public",
-        6,
-    );
+    let authority = NacosAuthority::new(Arc::new(DashMap::new()), zones(), 6);
 
     assert_eq!(authority.metrics_label(), "nacos");
 }
@@ -49,10 +49,9 @@ fn nacos_has_metrics_label() {
 #[tokio::test]
 async fn resolves_known_service() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("user-service.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("user-service.nacos.local.").unwrap());
 
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
@@ -78,11 +77,9 @@ async fn resolves_dotted_service_name() {
             healthy: true,
         }],
     );
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name = LowerName::from(
-        Name::from_str("com.example.api.DEFAULT_GROUP.public.nacos.local.").unwrap(),
-    );
+    let name = LowerName::from(Name::from_str("com.example.api.nacos.local.").unwrap());
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
         .await;
@@ -98,10 +95,9 @@ async fn resolves_dotted_service_name() {
 #[tokio::test]
 async fn unknown_service_in_zone_returns_authoritative_nxdomain() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("unknown.default_group.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("unknown.nacos.local.").unwrap());
 
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
@@ -119,9 +115,11 @@ async fn unknown_service_in_zone_returns_authoritative_nxdomain() {
 #[tokio::test]
 async fn malformed_name_in_zone_returns_nxdomain() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name = LowerName::from(Name::from_str("user-service.nacos.local.").unwrap());
+    // A label whose text contains an escaped dot must not alias the canonical
+    // dotted service spelling, so the authority answers NXDOMAIN.
+    let name = qname("user\\.service.nacos.local.");
 
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
@@ -136,7 +134,7 @@ async fn malformed_name_in_zone_returns_nxdomain() {
 #[tokio::test]
 async fn zone_apex_returns_nodata() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
     let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
 
@@ -153,7 +151,7 @@ async fn zone_apex_returns_nodata() {
 #[tokio::test]
 async fn zone_apex_soa_query_returns_soa_record() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
     let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
     let result = authority
@@ -180,7 +178,7 @@ async fn zone_apex_soa_query_returns_soa_record() {
 #[tokio::test]
 async fn zone_apex_ns_without_nameservers_returns_nodata() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
     let name = LowerName::from(Name::from_str("nacos.local.").unwrap());
     let result = authority
@@ -198,9 +196,7 @@ async fn zone_apex_ns_query_returns_configured_nameservers() {
     let cache = make_test_cache();
     let authority = NacosAuthority::with_nameservers(
         cache,
-        "nacos.local",
-        "DEFAULT_GROUP",
-        "public",
+        zones(),
         6,
         vec![
             Name::from_str("ns1.example.com.").unwrap(),
@@ -235,9 +231,7 @@ async fn soa_mname_is_the_first_nameserver_when_configured() {
     let cache = make_test_cache();
     let authority = NacosAuthority::with_nameservers(
         cache,
-        "nacos.local",
-        "DEFAULT_GROUP",
-        "public",
+        zones(),
         6,
         vec![
             Name::from_str("ns1.example.com.").unwrap(),
@@ -268,10 +262,9 @@ async fn soa_mname_is_the_first_nameserver_when_configured() {
 #[tokio::test]
 async fn family_without_records_returns_nodata() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("user-service.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("user-service.nacos.local.").unwrap());
 
     let result = authority
         .lookup(&name, RecordType::AAAA, None, LookupOptions::default())
@@ -304,10 +297,9 @@ async fn a_query_returns_only_a_records() {
             },
         ],
     );
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("user-service.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("user-service.nacos.local.").unwrap());
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
         .await;
@@ -340,10 +332,9 @@ async fn aaaa_query_returns_only_aaaa_records() {
             },
         ],
     );
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("user-service.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("user-service.nacos.local.").unwrap());
     let result = authority
         .lookup(&name, RecordType::AAAA, None, LookupOptions::default())
         .await;
@@ -361,10 +352,9 @@ async fn aaaa_query_returns_only_aaaa_records() {
 #[tokio::test]
 async fn unsupported_query_type_on_known_service_returns_nodata() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("user-service.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("user-service.nacos.local.").unwrap());
 
     let result = authority
         .lookup(&name, RecordType::MX, None, LookupOptions::default())
@@ -379,7 +369,7 @@ async fn unsupported_query_type_on_known_service_returns_nodata() {
 #[tokio::test]
 async fn skips_wrong_zone() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
     let name = LowerName::from(Name::from_str("www.google.com.").unwrap());
 
@@ -393,11 +383,9 @@ async fn skips_wrong_zone() {
 #[tokio::test]
 async fn skips_sibling_zone_with_shared_suffix() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name = LowerName::from(
-        Name::from_str("user-service.default_group.public.evilnacos.local.").unwrap(),
-    );
+    let name = LowerName::from(Name::from_str("user-service.evilnacos.local.").unwrap());
 
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
@@ -412,7 +400,7 @@ async fn skips_sibling_zone_with_shared_suffix() {
 #[tokio::test]
 async fn apex_soa_is_identical_across_lookups() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
     let apex = LowerName::from(Name::from_str("nacos.local.").unwrap());
 
     let mut soas = Vec::new();
@@ -445,10 +433,9 @@ async fn apex_soa_is_identical_across_lookups() {
 #[tokio::test]
 async fn apex_soa_matches_the_record_a_negative_answer_carries() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
     let apex = LowerName::from(Name::from_str("nacos.local.").unwrap());
-    let missing =
-        LowerName::from(Name::from_str("unknown.default_group.public.nacos.local.").unwrap());
+    let missing = LowerName::from(Name::from_str("unknown.nacos.local.").unwrap());
 
     let published = match authority
         .lookup(&apex, RecordType::SOA, None, LookupOptions::default())
@@ -458,7 +445,7 @@ async fn apex_soa_matches_the_record_a_negative_answer_carries() {
         other => panic!("expected an apex SOA, got {other}"),
     };
 
-    let adapter = authority.into_authority();
+    let adapter = authority.into_authority(true);
     let result = adapter
         .lookup(
             &missing,
@@ -519,15 +506,13 @@ fn catalog_authority(
         None => CatalogAnswer::Unknown,
     };
     let catalog = FakeCatalog::new(answer);
-    let authority =
-        NacosAuthority::new(catalog.clone(), "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(catalog.clone(), zones(), 6);
     (authority, catalog)
 }
 
 fn unavailable_catalog_authority() -> (NacosAuthority<FakeCatalog>, Arc<FakeCatalog>) {
     let catalog = FakeCatalog::new(CatalogAnswer::Unavailable);
-    let authority =
-        NacosAuthority::new(catalog.clone(), "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(catalog.clone(), zones(), 6);
     (authority, catalog)
 }
 
@@ -541,7 +526,7 @@ async fn every_in_zone_address_query_is_answered_from_the_catalog() {
     for _ in 0..2 {
         let result = authority
             .lookup(
-                &qname("late-service.default_group.public.nacos.local."),
+                &qname("late-service.nacos.local."),
                 RecordType::A,
                 None,
                 LookupOptions::default(),
@@ -565,11 +550,10 @@ async fn every_in_zone_address_query_is_answered_from_the_catalog() {
     );
 }
 
-/// A name in the zone but outside the group and namespace this plugin serves is
-/// not this zone's to answer. The check has to live where the configured values
-/// are known, so it belongs to the authority rather than the catalog behind it.
+/// Labels above the zone are the service name; group and namespace are client
+/// configuration, not DNS labels.
 #[tokio::test]
-async fn a_name_outside_the_configured_group_is_nxdomain_without_reading_the_catalog() {
+async fn labels_above_the_zone_are_part_of_the_service_name() {
     let (authority, catalog) = catalog_authority(Some(instances(&["10.8.8.8"])));
 
     let result = authority
@@ -581,70 +565,11 @@ async fn a_name_outside_the_configured_group_is_nxdomain_without_reading_the_cat
         )
         .await;
 
-    assert!(
-        matches!(
-            result,
-            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-        ),
-        "a name in another group must stay authoritative NXDOMAIN, got {result}"
+    assert!(matches!(result, LookupControlFlow::Break(Ok(_))));
+    assert_eq!(
+        catalog.asked(),
+        vec!["late-service.other_group.public".to_string()]
     );
-    assert!(
-        catalog.asked().is_empty(),
-        "a group this zone does not serve must not reach Nacos: {:?}",
-        catalog.asked()
-    );
-}
-
-#[tokio::test]
-async fn a_name_outside_the_configured_namespace_is_nxdomain_without_reading_the_catalog() {
-    let (authority, catalog) = catalog_authority(Some(instances(&["10.8.8.8"])));
-
-    let result = authority
-        .lookup(
-            &qname("late-service.default_group.other-ns.nacos.local."),
-            RecordType::A,
-            None,
-            LookupOptions::default(),
-        )
-        .await;
-
-    assert!(
-        matches!(
-            result,
-            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-        ),
-        "a name in another namespace must stay authoritative NXDOMAIN, got {result}"
-    );
-    assert!(
-        catalog.asked().is_empty(),
-        "a namespace this zone does not serve must not reach Nacos: {:?}",
-        catalog.asked()
-    );
-}
-
-/// The configured spelling keeps its case in `[[plugins]]` (`DEFAULT_GROUP`)
-/// while DNS labels arrive lowercased, so the comparison is case-insensitive and
-/// a legitimate query must still resolve.
-#[tokio::test]
-async fn the_configured_group_matches_a_case_folded_label() {
-    let (authority, catalog) = catalog_authority(Some(instances(&["10.7.7.7"])));
-
-    let result = authority
-        .lookup(
-            &qname("late-service.default_group.public.nacos.local."),
-            RecordType::A,
-            None,
-            LookupOptions::default(),
-        )
-        .await;
-
-    match result {
-        LookupControlFlow::Break(Ok(lookup)) => {
-            assert_eq!(lookup.iter().count(), 1, "the instance must answer");
-        }
-        other => panic!("expected the configured group to resolve, got {other}"),
-    }
-    assert_eq!(catalog.asked().len(), 1);
 }
 
 #[tokio::test]
@@ -653,7 +578,7 @@ async fn a_catalog_without_the_service_answers_nxdomain() {
 
     let result = authority
         .lookup(
-            &qname("never-registered.default_group.public.nacos.local."),
+            &qname("never-registered.nacos.local."),
             RecordType::A,
             None,
             LookupOptions::default(),
@@ -679,7 +604,7 @@ async fn a_catalog_backend_failure_answers_servfail() {
 
     let result = authority
         .lookup(
-            &qname("during-outage.default_group.public.nacos.local."),
+            &qname("during-outage.nacos.local."),
             RecordType::A,
             None,
             LookupOptions::default(),
@@ -696,15 +621,17 @@ async fn a_catalog_backend_failure_answers_servfail() {
     assert_eq!(catalog.asked().len(), 1);
 }
 
-/// A service the client still knows but which has no usable address is NODATA:
-/// the name exists, it just has no record of the requested kind.
+/// A catalog that distinguishes "known service, no usable address" answers
+/// NODATA. The production client cannot: an empty cache read has no presence
+/// flag, so it stays a miss and the watcher answers NXDOMAIN. This pins the
+/// adapter branch for a catalog that does carry the distinction.
 #[tokio::test]
 async fn a_catalog_answer_with_no_usable_instance_is_nodata() {
     let (authority, _catalog) = catalog_authority(Some(Vec::new()));
 
     let result = authority
         .lookup(
-            &qname("draining.default_group.public.nacos.local."),
+            &qname("draining.nacos.local."),
             RecordType::A,
             None,
             LookupOptions::default(),
@@ -729,7 +656,7 @@ async fn non_address_queries_consult_the_catalog_and_answer_nodata() {
 
     let result = authority
         .lookup(
-            &qname("late-service.default_group.public.nacos.local."),
+            &qname("late-service.nacos.local."),
             RecordType::MX,
             None,
             LookupOptions::default(),
@@ -750,7 +677,7 @@ async fn non_address_queries_without_a_catalog_answer_are_nxdomain() {
 
         let result = authority
             .lookup(
-                &qname("never-registered.default_group.public.nacos.local."),
+                &qname("never-registered.nacos.local."),
                 rtype,
                 None,
                 LookupOptions::default(),
@@ -807,7 +734,7 @@ async fn the_zone_apex_never_consults_the_catalog() {
 }
 
 #[tokio::test]
-async fn a_name_without_group_and_namespace_labels_never_consults_the_catalog() {
+async fn a_minimal_service_name_resolves_from_the_catalog() {
     let (authority, catalog) = catalog_authority(Some(instances(&["10.9.9.9"])));
 
     let result = authority
@@ -819,11 +746,8 @@ async fn a_name_without_group_and_namespace_labels_never_consults_the_catalog() 
         )
         .await;
 
-    assert!(matches!(
-        result,
-        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-    ));
-    assert!(catalog.asked().is_empty(), "{:?}", catalog.asked());
+    assert!(matches!(result, LookupControlFlow::Break(Ok(_))));
+    assert_eq!(catalog.asked(), vec!["user-service".to_string()]);
 }
 
 /// A client sends the QNAME in whatever case it likes. The cache key is
@@ -832,10 +756,9 @@ async fn a_name_without_group_and_namespace_labels_never_consults_the_catalog() 
 #[tokio::test]
 async fn uppercase_wire_name_resolves_from_the_lowercase_cache() {
     let cache = make_test_cache();
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let authority = NacosAuthority::new(cache, zones(), 6);
 
-    let name =
-        LowerName::from(Name::from_str("USER-SERVICE.DEFAULT_GROUP.PUBLIC.NACOS.LOCAL.").unwrap());
+    let name = LowerName::from(Name::from_str("USER-SERVICE.NACOS.LOCAL.").unwrap());
     let result = authority
         .lookup(&name, RecordType::A, None, LookupOptions::default())
         .await;
@@ -846,4 +769,181 @@ async fn uppercase_wire_name_resolves_from_the_lowercase_cache() {
         }
         other => panic!("uppercase QNAME must still resolve, got {other}"),
     }
+}
+
+/// Multiple zones: the longest suffix wins, and each zone publishes its own
+/// apex SOA/NS rather than the first zone's.
+#[tokio::test]
+async fn multiple_zones_use_the_longest_match_and_their_own_apex() {
+    let parent = LowerName::from(Name::from_str("parent.test.").expect("parent"));
+    let child = LowerName::from(Name::from_str("child.parent.test.").expect("child"));
+    let nameservers = vec![Name::from_str("ns1.parent.test.").expect("nameserver")];
+    let catalog = FakeCatalog::new(CatalogAnswer::Instances(instances(&["10.7.7.7"])));
+    let authority = NacosAuthority::with_nameservers(
+        catalog.clone(),
+        vec![parent.clone(), child.clone()],
+        6,
+        nameservers,
+    );
+
+    // `svc.child.parent.` is one label under the child zone, not two under the
+    // parent: the longest match must decide which labels form the service.
+    let result = authority
+        .lookup(
+            &qname("svc.child.parent.test."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+        )
+        .await;
+    assert!(matches!(result, LookupControlFlow::Break(Ok(_))));
+    assert_eq!(catalog.asked(), vec!["svc".to_string()]);
+
+    for (apex, expected) in [
+        (
+            parent.clone(),
+            Name::from_str("parent.test.").expect("name"),
+        ),
+        (
+            child.clone(),
+            Name::from_str("child.parent.test.").expect("name"),
+        ),
+    ] {
+        let soa = match authority
+            .lookup(&apex, RecordType::SOA, None, LookupOptions::default())
+            .await
+        {
+            LookupControlFlow::Break(Ok(lookup)) => lookup
+                .iter()
+                .next()
+                .expect("apex SOA query returns one record")
+                .clone(),
+            other => panic!("expected an apex SOA for {apex}, got {other}"),
+        };
+        assert_eq!(soa.name, expected, "each zone keeps its own SOA owner");
+
+        let ns = match authority
+            .lookup(&apex, RecordType::NS, None, LookupOptions::default())
+            .await
+        {
+            LookupControlFlow::Break(Ok(lookup)) => lookup
+                .iter()
+                .map(|record| record.name.clone())
+                .collect::<Vec<_>>(),
+            other => panic!("expected apex NS for {apex}, got {other}"),
+        };
+        assert_eq!(ns, vec![expected], "each zone keeps its own apex NS owner");
+    }
+
+    // A negative under the child carries the child's SOA. A fresh catalog
+    // answers Unknown, so the name really is a miss.
+    let catalog = FakeCatalog::new(CatalogAnswer::Unknown);
+    let authority = NacosAuthority::with_nameservers(
+        catalog,
+        vec![parent, child],
+        6,
+        vec![Name::from_str("ns1.parent.test.").expect("nameserver")],
+    );
+    let adapter = authority.into_authority(true);
+    let result = adapter
+        .lookup(
+            &qname("missing.child.parent.test."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
+        .await;
+    let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) = result else {
+        panic!("a miss under the child must be an authoritative negative");
+    };
+    assert_eq!(
+        soa.name,
+        Name::from_str("child.parent.test.").expect("name")
+    );
+}
+
+/// An overlay Nacos plugin owns no negatives: positives are non-authoritative
+/// and every negative goes to a later resolver.
+#[tokio::test]
+async fn an_overlay_hands_positives_out_and_negatives_on() {
+    let (authority, _catalog) = catalog_authority(Some(instances(&["10.6.6.6"])));
+    let overlay = authority.into_authority(false);
+
+    let positive = overlay
+        .lookup(
+            &qname("user-service.nacos.local."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
+        .await;
+    assert!(
+        matches!(
+            positive,
+            LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. }))
+        ),
+        "an overlay positive is AA=0/RA=1, got {positive}"
+    );
+
+    // A different authority whose catalog answers Unknown for every name.
+    let (missing_authority, _catalog) = catalog_authority(None);
+    let overlay = missing_authority.into_authority(false);
+    let negative = overlay
+        .lookup(
+            &qname("missing.nacos.local."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
+        .await;
+    assert!(
+        matches!(negative, LookupControlFlow::Skip),
+        "an overlay negative falls through, got {negative}"
+    );
+
+    let (unavailable, _catalog) = unavailable_catalog_authority();
+    let failure = unavailable.into_authority(false);
+    let result = failure
+        .lookup(
+            &qname("during-outage.nacos.local."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+            DEFAULT_VIEW_ID,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ),
+        "an overlay failure is provisional, got {result}"
+    );
+}
+
+#[tokio::test]
+async fn a_wildcard_query_is_not_read_as_the_zone_apex() {
+    // `num_labels()` discounts a leading `*`, so a label-count comparison would
+    // treat `*.nacos.local.` as the apex and answer NODATA instead of the
+    // service miss (NXDOMAIN).
+    let (authority, _catalog) = catalog_authority(None);
+    let result = authority
+        .lookup(
+            &qname("*.nacos.local."),
+            RecordType::A,
+            None,
+            LookupOptions::default(),
+        )
+        .await;
+
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+        ),
+        "a wildcard label is a service name, not the apex: {result}"
+    );
 }

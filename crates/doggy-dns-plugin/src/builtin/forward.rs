@@ -4,7 +4,9 @@ use async_trait::async_trait;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_server::net::{DnsError, NetError, NoRecords};
 use hickory_server::server::{Request, RequestInfo};
@@ -52,6 +54,10 @@ impl ForwardAuthority {
         opts.positive_min_ttl = Some(min_ttl);
         opts.positive_max_ttl = Some(max_ttl);
         opts.negative_max_ttl = Some(max_ttl);
+        // A forwarder answers from its upstreams; letting the daemon host's
+        // /etc/hosts silently override a public name is never what the operator
+        // asked for.
+        opts.use_hosts_file = ResolveHosts::Never;
 
         let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
             .with_options(opts)

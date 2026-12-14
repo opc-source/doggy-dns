@@ -26,7 +26,7 @@ data:
     [middleware]
     logging = true
 
-    # Service discovery for `<service>.<group>.<namespace>.nacos.local`.
+    # Service discovery for `<service>.<zone>.`; group/namespace are client config.
     #
     # Shipped disabled: the watcher subscribes during startup, and a Nacos that
     # cannot be reached fails the process (the container exits 1 and crash-loops)
@@ -38,13 +38,16 @@ data:
     server_addr = "${DOGGY_NACOS_ADDR}"
     namespace = "public"
     group = "DEFAULT_GROUP"
-    dns_zone = "nacos.local"
-    ttl = 6
+    zones = ["nacos.local."]
+    max_ttl = 6
 
     # Everything else goes to the cluster's upstream DNS. `native` is left off
     # deliberately: it reads /etc/resolv.conf, which under this pod's
     # ClusterFirstWithHostNet policy is the cluster DNS config, so the upstream
     # is spelled out above instead of being inherited implicitly.
+    #
+    # Resolver caches are entry-bounded only (`max_cache_bytes` is a SQL knob),
+    # so keep this below the pod's 256Mi limit.
     [[plugins]]
     kind = "forward"
     enabled = true
@@ -91,9 +94,10 @@ data:
     server_addr = "${DOGGY_NACOS_ADDR}"
     namespace = "public"
     group = "DEFAULT_GROUP"
-    dns_zone = "nacos.local"
-    ttl = 6
+    zones = ["nacos.local."]
+    max_ttl = 6
 
+    # Same entry-only cache bound as the userspace block above.
     [[plugins]]
     kind = "forward"
     enabled = true

@@ -1,7 +1,8 @@
 # One-shot database initialisation for the centralized authoritative example:
 # applies the schema when it is missing, then loads the demo zone.
-# Run it before the Deployment: a zone listed in the config with no `zones`
-# row aborts startup. Apply this file on its own — `kubectl apply -f
+# Run it before the Deployment so the demo zone is served: the database's
+# `zones` table decides the set, and a filter entry without a row is ignored
+# with a warning. Apply this file on its own — `kubectl apply -f
 # authoritative/` would create the Deployment in the same pass.
 #
 # Both ConfigMaps are created from files (see README.md), so the schema has a

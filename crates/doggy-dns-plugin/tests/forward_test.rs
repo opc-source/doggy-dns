@@ -169,6 +169,37 @@ async fn forward_maps_upstream_nxdomain() {
 }
 
 #[tokio::test]
+async fn forward_never_consults_the_hosts_file() {
+    // `localhost.` cannot show this: hickory answers it from RFC 6761 before
+    // reading any hosts file. Pick an ordinary hosts entry instead, and let the
+    // mock upstream answer it with a different address.
+    let Some((host, hosts_ip)) = doggy_dns_testutil::hosts_a_entry() else {
+        eprintln!("skipped: /etc/hosts has no non-special IPv4 entry");
+        return;
+    };
+    let upstream_ip = Ipv4Addr::new(192, 0, 2, 99);
+    assert_ne!(hosts_ip, upstream_ip);
+    let upstream = spawn_mock_dns(ResponseCode::NoError, Some((upstream_ip, 30))).await;
+    let authority = forward_to(upstream).await;
+
+    let name = LowerName::from(Name::from_str(&host).expect("hosts name"));
+    let result = authority
+        .lookup(&name, RecordType::A, None, LookupOptions::default())
+        .await;
+
+    let LookupControlFlow::Break(Ok(lookup)) = result else {
+        panic!("the mock upstream answers `{host}`, got {result}");
+    };
+    let answers: Vec<_> = lookup.iter().collect();
+    assert!(
+        answers
+            .iter()
+            .any(|record| matches!(&record.data, RData::A(address) if address.0 == upstream_ip)),
+        "forward must answer from its upstream, not /etc/hosts ({hosts_ip}): {answers:?}"
+    );
+}
+
+#[tokio::test]
 async fn forward_maps_upstream_nodata() {
     let upstream = spawn_mock_dns(ResponseCode::NoError, None).await;
     let authority = forward_to(upstream).await;

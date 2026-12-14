@@ -34,8 +34,8 @@ enabled = true
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "nacos.local"
-ttl = 6
+zones = ["nacos.local."]
+max_ttl = 6
 
 [[plugins]]
 kind = "native"
@@ -89,13 +89,13 @@ exempt_clients = ["10.0.0.0/8"]
     assert_eq!(nacos.kind, PluginKind::Nacos);
     assert!(nacos.enabled);
     assert_eq!(nacos.server_addr.as_deref(), Some("127.0.0.1:8848"));
-    assert_eq!(nacos.ttl, 6);
+    assert_eq!(nacos.nacos_ttl(), 6);
 
     let native = &config.plugins[1];
     assert_eq!(native.kind, PluginKind::Native);
-    assert_eq!(native.cache_size, 256);
-    assert_eq!(native.min_ttl, 10);
-    assert_eq!(native.max_ttl, 300);
+    assert_eq!(native.cache_size(), 256);
+    assert_eq!(native.min_ttl(), 10);
+    assert_eq!(native.max_ttl(), 300);
 
     let forward = &config.plugins[2];
     assert_eq!(forward.kind, PluginKind::Forward);
@@ -113,6 +113,26 @@ exempt_clients = ["10.0.0.0/8"]
         config.rrl.nodata_per_second, 5,
         "an omitted RRL field keeps its default"
     );
+}
+
+#[test]
+fn nacos_record_ttl_reads_max_ttl() {
+    let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
+    assert_eq!(
+        config.plugins[0].nacos_ttl(),
+        6,
+        "an omitted max_ttl keeps the registry-friendly default"
+    );
+
+    let config: DoggyDnsConfig =
+        toml::from_str(&nacos_plugin("max_ttl = 12")).expect("parse failed");
+    assert_eq!(config.plugins[0].nacos_ttl(), 12);
+    validate_config(&config).expect("nacos accepts max_ttl");
+
+    let config: DoggyDnsConfig =
+        toml::from_str(&nacos_plugin("min_ttl = 10")).expect("parse failed");
+    let error = validate_config(&config).expect_err("a registry answer has no TTL floor");
+    assert!(error.to_string().contains("min_ttl"), "{error}");
 }
 
 #[test]
@@ -1226,7 +1246,7 @@ enabled = true
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "nacos.local"
+zones = ["nacos.local."]
 {extra}
 "#
     )
@@ -1259,15 +1279,14 @@ fn validate_nacos_rejects_blank_service_pattern() {
     assert!(err.contains("service_pattern"), "unexpected error: {err}");
 }
 
-/// An unknown key must not fail a deployment's start-up: serde ignores it.
-/// `rescan_interval_secs` never shipped, and a config that carries it - or any
-/// other stray field - still loads.
+/// Unknown keys are rejected at parse time: a typo that would otherwise be
+/// silently ignored must fail start-up.
 #[test]
-fn nacos_config_ignores_an_unknown_key() {
-    let config: DoggyDnsConfig =
-        toml::from_str(&nacos_plugin("rescan_interval_secs = 0")).expect("parse failed");
+fn nacos_config_rejects_an_unknown_key() {
+    let error = toml::from_str::<DoggyDnsConfig>(&nacos_plugin("rescan_interval_secs = 0"))
+        .expect_err("an unknown field must fail parsing");
 
-    validate_config(&config).expect("an unknown field must not fail validation");
+    assert!(error.to_string().contains("unknown field"), "{error}");
 }
 
 #[test]
@@ -1284,10 +1303,10 @@ enabled = true
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "nacos..local"
+zones = ["nacos..local."]
 "#,
     );
-    assert!(err.contains("dns_zone"), "unexpected error: {err}");
+    assert!(err.contains("zones[0]"), "unexpected error: {err}");
 }
 
 #[test]
@@ -1303,7 +1322,7 @@ enabled = true
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "nacos.local."
+zones = ["nacos.local."]
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).expect("parse failed");
     validate_config(&config).expect("trailing-dot zone should be accepted");
@@ -1323,7 +1342,7 @@ enabled = true
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
-dns_zone = "Nacos.Local"
+zones = ["Nacos.Local."]
 
 [[plugins]]
 kind = "nacos"
@@ -1331,10 +1350,10 @@ enabled = true
 server_addr = "127.0.0.1:8849"
 namespace = "public"
 group = "OTHER_GROUP"
-dns_zone = "nacos.local"
+zones = ["nacos.local."]
 "#,
     );
-    assert!(err.contains("duplicate"), "unexpected error: {err}");
+    assert!(err.contains("already owned"), "unexpected error: {err}");
 }
 
 #[test]
@@ -1509,6 +1528,48 @@ upstream = ["8.8.8.8", "1.1.1.1:5353", "2001:4860:4860::8888", "[2001:4860:4860:
 }
 
 #[test]
+fn validate_resolvers_accept_an_empty_or_root_zone_list() {
+    for (kind, extra) in [("native", ""), ("forward", "upstream = [\"8.8.8.8\"]\n")] {
+        for zones in ["zones = []\n", "zones = [\".\"]\n"] {
+            let toml_str = format!(
+                r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "{kind}"
+enabled = true
+{extra}{zones}"#
+            );
+            let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
+            validate_config(&config).unwrap_or_else(|error| panic!("{kind} `{zones}`: {error}"));
+        }
+    }
+}
+
+#[test]
+fn validate_rejects_a_zone_without_a_trailing_dot() {
+    let err = validation_error(
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "native"
+enabled = true
+zones = ["example.com"]
+"#,
+    );
+    assert!(err.contains("zones[0]"), "unexpected error: {err}");
+    assert!(
+        err.contains("must end with '.'"),
+        "the trailing dot must be named: {err}"
+    );
+}
+
+#[test]
 fn validate_resolver_rejects_min_ttl_above_max_ttl() {
     let err = validation_error(
         r#"
@@ -1570,7 +1631,7 @@ port = 53
 [[plugins]]
 kind = "nacos"
 enabled = false
-dns_zone = "not a zone"
+zones = ["not a zone"]
 
 [[plugins]]
 kind = "native"
@@ -1796,28 +1857,29 @@ upstream = ["8.8.8.8"]
 }
 
 #[test]
-fn sql_requires_a_database_url_and_zones() {
-    for toml_str in [
-        r#"
+fn sql_requires_a_database_url_but_zones_are_optional() {
+    let missing_url = r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
 kind = "sql"
 zones = ["example.com."]
-"#,
-        r#"
+"#;
+    let config: DoggyDnsConfig = toml::from_str(missing_url).unwrap();
+    assert!(validate_config(&config).is_err());
+
+    // The database owns the zone set; `zones` is only an optional pre-filter.
+    let no_filter = r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
-"#,
-    ] {
-        let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-        assert!(validate_config(&config).is_err());
-    }
+"#;
+    let config: DoggyDnsConfig = toml::from_str(no_filter).unwrap();
+    validate_config(&config).expect("a filterless sql plugin is valid");
 }
 
 /// The smallest `sql` plugin config: one zone, with `url` as its DSN.
@@ -1977,8 +2039,9 @@ database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
 dns_zone = "nacos.local"
 "#;
-    let config: DoggyDnsConfig = toml::from_str(nacos_field).unwrap();
-    assert!(validate_config(&config).is_err());
+    let error =
+        toml::from_str::<DoggyDnsConfig>(nacos_field).expect_err("dns_zone is no longer a field");
+    assert!(error.to_string().contains("unknown field"), "{error}");
 }
 
 #[test]
@@ -2054,11 +2117,91 @@ port = 53
 [[plugins]]
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
-zones = ["example.com"]
+zones = ["example.com."]
 min_cache_ttl_secs = 0
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
     validate_config(&config).unwrap();
+}
+
+/// SQL-only knobs on another kind are a config mistake, not a harmless extra:
+/// the plugin would never read them.
+#[test]
+fn non_sql_plugins_reject_sql_tuning_fields() {
+    let fields = [
+        ("database_url", "\"sqlite:///tmp/zones.db\""),
+        ("metadata_refresh_interval_secs", "5"),
+        ("query_timeout_secs", "3"),
+        ("max_connections", "4"),
+        ("max_inflight_lookups", "16"),
+        ("max_cache_bytes", "1024"),
+        ("max_stale_secs", "60"),
+        ("min_cache_ttl_secs", "0"),
+        ("negative_cache_ttl_secs", "30"),
+    ];
+    for (kind, base) in [
+        (
+            "nacos",
+            "server_addr = \"127.0.0.1:8848\"\nnamespace = \"public\"\n\
+             group = \"DEFAULT_GROUP\"\nzones = [\"nacos.local.\"]\n",
+        ),
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+    ] {
+        for (field, value) in fields {
+            let toml_str = format!(
+                r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "{kind}"
+{base}{field} = {value}
+"#
+            );
+            let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
+            let error = validate_config(&config).expect_err(field);
+            assert!(error.to_string().contains(field), "{kind}.{field}: {error}");
+        }
+    }
+}
+
+/// Nacos-only knobs on another kind are rejected for the same reason: the
+/// plugin would never read them.
+#[test]
+fn non_nacos_plugins_reject_nacos_fields() {
+    let fields = [
+        ("server_addr", "\"127.0.0.1:8848\""),
+        ("namespace", "\"public\""),
+        ("group", "\"DEFAULT_GROUP\""),
+        ("service_pattern", "\"[A-Za-z0-9_-]+\""),
+    ];
+    for (kind, base) in [
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+        (
+            "sql",
+            "database_url = \"sqlite:///tmp/zones.db\"\nzones = [\"example.com.\"]\n",
+        ),
+    ] {
+        for (field, value) in fields {
+            let toml_str = format!(
+                r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "{kind}"
+{base}{field} = {value}
+"#
+            );
+            let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
+            let error = validate_config(&config).expect_err(field);
+            assert!(error.to_string().contains(field), "{kind}.{field}: {error}");
+        }
+    }
 }
 
 #[test]
@@ -2088,10 +2231,9 @@ zones = ["example.com."]
 }
 
 #[test]
-fn two_sql_plugins_may_share_a_zone() {
-    // A SQL plugin's duplicate check is scoped to its own `zones` list; only
-    // Nacos registers into the shared cross-plugin set, so the same zone in two
-    // SQL plugins passes validation and the chain resolves them in order.
+fn two_sql_plugins_may_not_share_a_zone() {
+    // Two owners listing the same zone is ambiguous: the first would shadow the
+    // second silently.
     let toml_str = r#"
 [server]
 listen_addr = "0.0.0.0"
@@ -2108,7 +2250,8 @@ database_url = "sqlite:///tmp/b.db"
 zones = ["example.com."]
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    validate_config(&config).expect("cross-plugin duplicate zones are not rejected");
+    let error = validate_config(&config).expect_err("cross-plugin duplicate zones are rejected");
+    assert!(error.to_string().contains("already owned"), "{error}");
 }
 
 #[test]

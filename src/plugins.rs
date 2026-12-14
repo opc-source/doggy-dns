@@ -3,8 +3,8 @@
 use anyhow::{Context, Result};
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{
-    DoggyDnsConfig, NACOS_DEFAULT_DNS_ZONE, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE,
-    NACOS_DEFAULT_SERVER_ADDR, PluginKind, ViewCatalog,
+    DoggyDnsConfig, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE, NACOS_DEFAULT_SERVER_ADDR,
+    PluginConfig, PluginKind, ViewCatalog, normalize_zone_name,
 };
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::{NacosServiceWatcher, ServiceFilter};
@@ -13,6 +13,7 @@ use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
+use doggy_dns_plugin::zone_scope::{ZoneScopedAuthority, ZoneSet};
 use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
 use doggy_dns_sql::lazy::LazyZoneConfig;
@@ -34,15 +35,39 @@ fn default_forward_upstreams() -> Result<Vec<SocketAddr>> {
         .collect()
 }
 
+/// Parse a plugin's configured zone list into canonical lower names.
+fn parse_zone_list(index: usize, plugin: &PluginConfig) -> Result<Vec<LowerName>> {
+    let mut zones = Vec::with_capacity(plugin.zones.len());
+    for (zone_index, value) in plugin.zones.iter().enumerate() {
+        let canonical = normalize_zone_name(value)
+            .with_context(|| format!("plugins[{index}].zones[{zone_index}]"))?;
+        let name = Name::from_ascii(&canonical)
+            .with_context(|| format!("plugins[{index}].zones[{zone_index}] '{value}'"))?;
+        zones.push(LowerName::from(name));
+    }
+    Ok(zones)
+}
+
+/// Wrap an entry with its zone scope. An empty set claims every name, so the
+/// wrapper is unnecessary and the entry is registered directly.
+fn zone_scoped(entry: Arc<dyn AuthorityHandler>, zones: ZoneSet) -> Arc<dyn AuthorityHandler> {
+    if zones.is_empty() {
+        entry
+    } else {
+        Arc::new(ZoneScopedAuthority::new(entry, zones))
+    }
+}
+
 /// Everything `build_authority_chain` produces, kept together because three
 /// consumers need a different part of it: the handler takes `chain`, the live
 /// state keeps `watchers` alive and renders the `sql` zones' stats, and the
 /// cache admin flushes `caches`.
 pub(crate) struct AuthorityBuild {
     pub(crate) watchers: Vec<(String, Arc<NacosServiceWatcher>)>,
-    /// Each `sql` plugin's authority under its `sql[<index>][<origins>]` label,
-    /// so the control plane can read the per-zone stats under a name unique to
-    /// that plugin even when two list the same origins.
+    /// Each `sql` plugin's authority under its `sql[<index>]` (no filter) or
+    /// `sql[<index>][<origins>]` label, so the control plane can read the
+    /// per-zone stats under a name unique to that plugin even when two list the
+    /// same origins.
     pub(crate) sql: Vec<(String, Arc<SqlAuthority>)>,
     pub(crate) chain: AuthorityChain,
     pub(crate) caches: Vec<(String, Arc<dyn CachePurge>)>,
@@ -78,7 +103,6 @@ pub(crate) async fn build_authority_chain(
                     .as_deref()
                     .unwrap_or(NACOS_DEFAULT_NAMESPACE);
                 let grp = plugin.group.as_deref().unwrap_or(NACOS_DEFAULT_GROUP);
-                let zone = plugin.dns_zone.as_deref().unwrap_or(NACOS_DEFAULT_DNS_ZONE);
                 let filter = ServiceFilter::from_config(plugin.service_pattern.as_deref())
                     .context(format!("plugins[{i}].service_pattern"))?;
                 let nameservers = plugin
@@ -96,29 +120,28 @@ pub(crate) async fn build_authority_chain(
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let zones = parse_zone_list(i, plugin)?;
 
                 let watcher = Arc::new(NacosServiceWatcher::new(addr, ns, grp, filter).await?);
 
-                let name = format!("{}[{}]", PluginKind::Nacos.as_str(), zone);
+                let name = format!("nacos[{i}]");
+                // One watcher serves every zone of this plugin; the live signal
+                // is still keyed per zone, so `nacos.<zone>` keeps its shape.
+                for zone in &zones {
+                    let zone = zone.to_string();
+                    let zone = zone.strip_suffix('.').unwrap_or(&zone);
+                    watchers.push((zone.to_string(), watcher.clone()));
+                }
                 let authority = NacosAuthority::with_nameservers(
-                    watcher.clone(),
-                    zone,
-                    grp,
-                    ns,
-                    plugin.ttl,
+                    watcher,
+                    zones,
+                    plugin.nacos_ttl(),
                     nameservers,
                 );
-                // An overlay needs no apex SOA: it never emits a negative.
-                let entry: Arc<dyn AuthorityHandler> = if plugin.authoritative {
-                    authority.into_authority()
-                } else {
-                    Arc::new(ZoneAuthority::overlay(Arc::new(authority)))
-                };
-                handlers.push((name.clone(), entry));
-                watchers.push((zone.to_string(), watcher));
+                handlers.push((name.clone(), authority.into_authority(plugin.authoritative)));
                 tracing::info!(
                     plugin = %name,
-                    zone = zone,
+                    zones = plugin.zones.len(),
                     addr = addr,
                     nameservers = plugin.nameservers.len(),
                     authoritative = plugin.authoritative,
@@ -126,27 +149,28 @@ pub(crate) async fn build_authority_chain(
                 );
             }
             PluginKind::Native => {
+                let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
                 let authority = Arc::new(
                     NativeAuthority::new(
-                        plugin.cache_size as u64,
-                        Duration::from_secs(plugin.min_ttl as u64),
-                        Duration::from_secs(plugin.max_ttl as u64),
+                        plugin.cache_size() as u64,
+                        Duration::from_secs(plugin.min_ttl() as u64),
+                        Duration::from_secs(plugin.max_ttl() as u64),
                     )
                     .await?,
                 );
-                let name = PluginKind::Native.as_str().to_string();
+                let name = format!("native[{i}]");
                 tracing::info!(
                     plugin = %name,
+                    zones = plugin.zones.len(),
                     authoritative = plugin.authoritative,
                     "loaded plugin"
                 );
-                handlers.push((
-                    name.clone(),
+                let entry: Arc<dyn AuthorityHandler> =
                     Arc::new(ZoneAuthority::external_with_authoritative(
                         authority.clone(),
                         plugin.authoritative,
-                    )),
-                ));
+                    ));
+                handlers.push((name.clone(), zone_scoped(entry, zones)));
                 caches.push((name, authority));
             }
             PluginKind::Forward => {
@@ -166,28 +190,29 @@ pub(crate) async fn build_authority_chain(
                         DEFAULT_FORWARD_UPSTREAM.join(","),
                     ),
                 };
-                let name = format!("{}[{configured}]", PluginKind::Forward.as_str());
+                let name = format!("forward[{i}][{configured}]");
+                let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
                 let authority = Arc::new(
                     ForwardAuthority::new(
                         addrs,
-                        plugin.cache_size as u64,
-                        Duration::from_secs(plugin.min_ttl as u64),
-                        Duration::from_secs(plugin.max_ttl as u64),
+                        plugin.cache_size() as u64,
+                        Duration::from_secs(plugin.min_ttl() as u64),
+                        Duration::from_secs(plugin.max_ttl() as u64),
                     )
                     .await?,
                 );
                 tracing::info!(
                     plugin = %name,
+                    zones = plugin.zones.len(),
                     authoritative = plugin.authoritative,
                     "loaded plugin"
                 );
-                handlers.push((
-                    name.clone(),
+                let entry: Arc<dyn AuthorityHandler> =
                     Arc::new(ZoneAuthority::external_with_authoritative(
                         authority.clone(),
                         plugin.authoritative,
-                    )),
-                ));
+                    ));
+                handlers.push((name.clone(), zone_scoped(entry, zones)));
                 caches.push((name, authority));
             }
             PluginKind::Sql => {
@@ -207,20 +232,7 @@ pub(crate) async fn build_authority_chain(
                     .with_context(|| format!("plugins[{i}].database_url"))?,
                 );
                 let backend = source.backend();
-                let origins = plugin
-                    .zones
-                    .iter()
-                    .map(|zone| {
-                        let fqdn = if zone.ends_with('.') {
-                            zone.clone()
-                        } else {
-                            format!("{zone}.")
-                        };
-                        Name::from_ascii(&fqdn)
-                            .map(LowerName::from)
-                            .with_context(|| format!("plugins[{i}].zones '{zone}'"))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let origins = parse_zone_list(i, plugin)?;
                 let config = LazyZoneConfig {
                     cache_size: tuning.cache_size as usize,
                     max_cache_bytes: tuning.max_cache_bytes as usize,
@@ -235,14 +247,11 @@ pub(crate) async fn build_authority_chain(
                 // The plugin index is part of the label: two plugins listing the
                 // same origins would otherwise collide in `LiveState`, and the
                 // signal would render as `sql.sql[...]`.
-                let name = format!(
-                    "sql[{i}][{}]",
-                    origins
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
+                let name = if plugin.zones.is_empty() {
+                    format!("sql[{i}]")
+                } else {
+                    format!("sql[{i}][{}]", plugin.zones.join(","))
+                };
                 let authority = Arc::new(
                     SqlAuthority::build(
                         source,

@@ -546,9 +546,9 @@ impl Drop for DoggyDns {
     }
 }
 
-/// `<service>.<group>.<namespace>.<zone>.` — the format `parse_dns_name` reads.
+/// `<service>.<zone>.` — group and namespace are client config, not labels.
 fn service_qname(service: &str) -> String {
-    format!("{service}.{GROUP}.{NAMESPACE}.{ZONE}.")
+    format!("{service}.{ZONE}.")
 }
 
 fn answer_ips(message: &Message) -> HashSet<String> {

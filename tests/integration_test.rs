@@ -42,18 +42,23 @@ async fn forward_authority() -> Arc<dyn AuthorityHandler> {
     Arc::new(ZoneAuthority::external(forward))
 }
 
+fn nacos_zone() -> Vec<LowerName> {
+    vec![LowerName::from(
+        Name::from_str("nacos.local.").expect("zone name"),
+    )]
+}
+
 #[tokio::test]
 async fn chain_nacos_hit() {
     let cache = setup_nacos_cache();
-    let nacos = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let nacos = NacosAuthority::new(cache, nacos_zone(), 6);
 
     let chain = AuthorityChain::new(vec![
-        ("nacos".to_string(), nacos.into_authority()),
+        ("nacos".to_string(), nacos.into_authority(true)),
         ("forward".to_string(), forward_authority().await),
     ]);
 
-    let name =
-        LowerName::from(Name::from_str("web-app.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("web-app.nacos.local.").unwrap());
     let result = chain
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;
@@ -65,10 +70,10 @@ async fn chain_nacos_hit() {
 #[tokio::test]
 async fn chain_outside_nacos_zone_falls_to_forward() {
     let cache = Arc::new(DashMap::new()); // empty cache
-    let nacos = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let nacos = NacosAuthority::new(cache, nacos_zone(), 6);
 
     let chain = AuthorityChain::new(vec![
-        ("nacos".to_string(), nacos.into_authority()),
+        ("nacos".to_string(), nacos.into_authority(true)),
         ("forward".to_string(), forward_authority().await),
     ]);
 
@@ -84,15 +89,14 @@ async fn chain_outside_nacos_zone_falls_to_forward() {
 #[tokio::test]
 async fn chain_unknown_service_in_nacos_zone_does_not_fall_to_forward() {
     let cache = Arc::new(DashMap::new()); // empty cache
-    let nacos = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6);
+    let nacos = NacosAuthority::new(cache, nacos_zone(), 6);
 
     let chain = AuthorityChain::new(vec![
-        ("nacos".to_string(), nacos.into_authority()),
+        ("nacos".to_string(), nacos.into_authority(true)),
         ("forward".to_string(), forward_authority().await),
     ]);
 
-    let name =
-        LowerName::from(Name::from_str("missing.DEFAULT_GROUP.public.nacos.local.").unwrap());
+    let name = LowerName::from(Name::from_str("missing.nacos.local.").unwrap());
     let result = chain
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;

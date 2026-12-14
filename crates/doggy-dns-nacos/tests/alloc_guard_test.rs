@@ -66,7 +66,13 @@ fn authority() -> NacosAuthority<MapCatalog> {
             healthy: true,
         }],
     );
-    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 6)
+    NacosAuthority::new(
+        cache,
+        vec![LowerName::from(
+            Name::from_str("nacos.local.").expect("zone name"),
+        )],
+        6,
+    )
 }
 
 /// Count allocations made by one `lookup` call.
@@ -82,7 +88,13 @@ fn measure(
 ) -> usize {
     let lower = LowerName::from(Name::from_str(query).unwrap());
     ALLOCS.store(0, Ordering::Relaxed);
-    let result = runtime.block_on(authority.lookup(&lower, rtype, None, LookupOptions::default()));
+    let result = runtime.block_on(ZoneHandler::lookup(
+        authority,
+        &lower,
+        rtype,
+        None,
+        LookupOptions::default(),
+    ));
     let count = ALLOCS.load(Ordering::Relaxed);
     assert!(
         matches!(result, LookupControlFlow::Break(_)),
@@ -133,30 +145,25 @@ fn hit_and_miss_paths_allocate_within_budget() {
     // `user-service` is cached; `unknown-svc` is in the zone but not in the
     // cache, which is the NXDOMAIN path.
     let hit = measure(
-        "user-service.default_group.public.nacos.local.",
+        "user-service.nacos.local.",
         &runtime,
         &plugin,
         RecordType::A,
     );
-    let miss = measure(
-        "unknown-svc.default_group.public.nacos.local.",
-        &runtime,
-        &plugin,
-        RecordType::A,
-    );
+    let miss = measure("unknown-svc.nacos.local.", &runtime, &plugin, RecordType::A);
 
     // The same two queries through the adapter the chain actually calls. The
     // adapter is built before the window: the boxed `ZoneAuthority` and the
     // apex SOA it carries are one-time costs, not per-query ones.
-    let adapter = authority().into_authority();
+    let adapter = authority().into_authority(true);
     let adapter_hit = measure_adapter(
-        "user-service.default_group.public.nacos.local.",
+        "user-service.nacos.local.",
         &runtime,
         &adapter,
         RecordType::A,
     );
     let adapter_miss = measure_adapter(
-        "unknown-svc.default_group.public.nacos.local.",
+        "unknown-svc.nacos.local.",
         &runtime,
         &adapter,
         RecordType::A,

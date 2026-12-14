@@ -5,8 +5,39 @@
 
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::Record;
-use hickory_server::zone_handler::AuthLookup;
+use hickory_server::zone_handler::{AuthLookup, LookupControlFlow, LookupError};
 use std::sync::Arc;
+
+/// How one zone's outcome enters the authority chain, from that zone's mode.
+///
+/// An owner owns its names: an answer or an error is final. An overlay is not
+/// the zone owner: a positive becomes [`AuthorityResponse::Overlay`] (an
+/// already-classed `Overlay` is a positive and still breaks), a referral still
+/// breaks, while a negative is left to a later plugin and a failure stays
+/// provisional, so a resolver after it may answer. `External` is never the
+/// overlay's to break on, either; both registry and SQL sources emit their own
+/// classes.
+pub fn enter_chain(
+    authoritative: bool,
+    outcome: Result<AuthorityResponse, LookupError>,
+) -> LookupControlFlow<AuthorityResponse, LookupError> {
+    match outcome {
+        Ok(response) if authoritative => LookupControlFlow::Break(Ok(response)),
+        Ok(AuthorityResponse::Answer {
+            answers,
+            additionals,
+        }) => LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
+            answers,
+            additionals,
+        })),
+        Ok(response @ (AuthorityResponse::Referral { .. } | AuthorityResponse::Overlay { .. })) => {
+            LookupControlFlow::Break(Ok(response))
+        }
+        Ok(_) => LookupControlFlow::Skip,
+        Err(error) if authoritative => LookupControlFlow::Break(Err(error)),
+        Err(error) => LookupControlFlow::Continue(Err(error)),
+    }
+}
 
 /// One authority's result for a query.
 #[derive(Debug)]

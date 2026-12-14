@@ -113,6 +113,18 @@ where
         Reads::new(conn).metadata(origin, &self.views).await
     }
 
+    /// Every zone origin the database holds, read on the caller's connection so
+    /// a refresh round sees one snapshot of the zone list and its metadata.
+    pub(crate) async fn zone_names_on(&self, conn: &mut DB::Connection) -> Result<Vec<String>> {
+        Reads::new(conn).zone_names().await
+    }
+
+    /// Every zone origin the database holds, in its own read transaction.
+    pub(crate) async fn zone_names(&self) -> Result<Vec<String>> {
+        let mut conn = self.pool.acquire().await?;
+        Reads::new(&mut *conn).zone_names().await
+    }
+
     /// Load one configured zone for startup in a single transaction. The row's
     /// load mode decides whether only metadata or the whole snapshot is read, so
     /// a snapshot zone does not load its cuts twice.
@@ -330,6 +342,11 @@ impl SqlZoneSource {
 
     pub async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
         on_source!(self, inner => inner.snapshot(origin).await)
+    }
+
+    /// Every zone origin the database holds.
+    pub async fn zone_names(&self) -> Result<Vec<String>> {
+        on_source!(self, inner => inner.zone_names().await)
     }
 
     /// The SQLite connect options, for the SQLite-only contract tests. Another

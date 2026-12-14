@@ -107,6 +107,21 @@ where
     Vec<u8>: Type<DB>,
     str: Type<DB>,
 {
+    /// Every zone origin in the database, as canonical lowercase FQDN strings.
+    ///
+    /// The `zones` table is the authority for the served set; a configured
+    /// `zones` list only narrows what this returns.
+    pub(crate) async fn zone_names(&mut self) -> Result<Vec<String>> {
+        let rows = sqlx::query::<DB>("SELECT name FROM zones ORDER BY name")
+            .fetch_all(&mut *self.conn)
+            .await?;
+        let mut names = Vec::with_capacity(rows.len());
+        for row in rows {
+            names.push(row.try_get("name")?);
+        }
+        Ok(names)
+    }
+
     pub(crate) async fn load_zone(&mut self, origin: &LowerName) -> Result<Option<ZoneRow>> {
         let key = origin.to_string();
         let sql = render_sql::<DB>(&[

@@ -156,28 +156,31 @@ cache semantics: [views.md](views.md).
 | Layer | Trait | Purpose | Implementations |
 |-------|-------|---------|-----------------|
 | Middleware | `Middleware` | Cross-cutting concerns | `LoggingMiddleware`, OTel metrics in `doggy-dns-observability` |
-| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NacosAuthority`, `NativeAuthority`, `ForwardAuthority`; `SqlAuthority` (its own entry, several zones) |
+| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NativeAuthority`/`ForwardAuthority`, `ZoneScopedAuthority` over any of them, `NacosAuthority`, `SqlAuthority` (its own entry, several zones) |
 
-All three resolver/registry kinds answer through hickory's `ZoneHandler`;
-`ZoneAuthority` is the adapter that turns one into a chain entry and supplies what
-the plugin-level result needs: the apex SOA (and the negative TTL carried alongside
-it) for a zone owner, `AA=0`/`RA=1` for an external resolver.
-`NacosAuthority::into_authority()` is the zone-owning wrapper,
-`ZoneAuthority::external()` the resolver-backed one and `ZoneAuthority::overlay()`
-the non-authoritative zone owner (`authoritative = false`: no SOA, positives and
-referrals break, negatives fall through). `SqlAuthority` implements
-`AuthorityHandler` directly, because one entry serves several zones and the adapter
-is per zone; each zone handler (lazy or snapshot) takes its mode from its own
-zone's `zones.authoritative` column, and the plugin-level default only covers a
-zone whose metadata has not loaded.
+The resolver kinds answer through hickory's `ZoneHandler`; `ZoneAuthority` is the
+adapter that turns one into a chain entry and supplies what the plugin-level result
+needs: the apex SOA (and the negative TTL carried alongside it) for a zone owner,
+`AA=0`/`RA=1` for an external resolver. `ZoneAuthority::external()` is the
+resolver-backed wrapper and `ZoneAuthority::overlay()` the non-authoritative zone
+owner (`authoritative = false`: no SOA, positives and referrals break, negatives
+fall through). `NacosAuthority` implements both traits itself, because one entry
+serves several zones and each needs its own apex SOA; `into_authority(authoritative)`
+sets the owner or overlay policy and hands the type to the chain. `ZoneScopedAuthority`
+gates any of these on the plugin's `zones` list before the lookup reaches it (empty
+list = every name). `SqlAuthority`
+implements `AuthorityHandler` directly, because one entry serves several zones and
+the adapter is per zone; each zone handler (lazy or snapshot) takes its mode from
+its own zone's `zones.authoritative` column, and the plugin-level default only
+covers a zone whose metadata has not loaded.
 
 **Authority plugins:**
 
 | Kind | Description |
 |------|-------------|
-| `nacos` | Resolves service names from the Nacos client's naming cache. Format: `<service>.<group>.<namespace>.<zone>.` |
-| `native` | Resolves using the OS system resolver (`/etc/resolv.conf`) |
-| `forward` | Resolves using explicit upstream DNS servers. Accepts `IP` or `IP:port` (port defaults to 53) and uses the configured port for both UDP and TCP |
+| `nacos` | Resolves service names from the Nacos client's naming cache. Format: `<service>.<zone>.` for every configured zone suffix (longest match); `group`/`namespace` are client config, not DNS labels |
+| `native` | Resolves using the OS system resolver (`/etc/resolv.conf`), consulting `/etc/hosts` first |
+| `forward` | Resolves using explicit upstream DNS servers. Accepts `IP` or `IP:port` (port defaults to 53) and uses the configured port for both UDP and TCP; never consults `/etc/hosts` |
 | `sql` | Serves authoritative zones from a read-only SQL database (SQLite/PostgreSQL/MySQL); see [SQL zones](#sql-zones) |
 
 Plugins are evaluated in the order defined in the `[[plugins]]` config array. The first handler that returns `Break` wins; a `Continue` is kept as a fallback in case no later handler breaks.
@@ -199,13 +202,19 @@ answers `Continue(SERVFAIL)`.
 `doggy-dns-sql` serves authoritative zones from a read-only SQL database —
 SQLite, PostgreSQL 15+ or MySQL 8.4, chosen per plugin by `database_url`;
 [sql-zones.md](sql-zones.md) covers the schemas, connection rules and the writer
-contract. One `kind = "sql"` plugin is one chain entry (`SqlAuthority`) owning
-every zone it lists; each zone is its own handler — a `LazyZoneHandler` with
+contract. One `kind = "sql"` plugin is one chain entry (`SqlAuthority`) serving
+every zone found in the database's `zones` table; the plugin-level `zones` list
+is only an optional pre-filter (a listed origin with no row is ignored with one
+`warn`), and each zone is its own handler — a `LazyZoneHandler` with
 its own cache and singleflight group, or a `SnapshotZoneHandler` holding the
 zone in memory — and the plugin-level `cache_size`/`max_cache_bytes`/
 `max_inflight_lookups` are totals divided evenly across the lazy zones it
-serves at startup (`LazyZoneConfig::split`, at least one unit each); a zone
-not loaded at startup counts as lazy, and a `snapshot` zone takes no share.
+serves (`LazyZoneConfig::split`, at least one unit each). A lazy zone added at
+runtime, or a lazy/snapshot flip, re-splits the totals over the current lazy
+zones and rebuilds every lazy handler (caches, epochs and per-zone counters
+restart); a deleted zone's tombstone is not a lazy zone and its share is only
+reclaimed by a later re-split, never by the deletion itself. A `snapshot` zone
+takes no share. At startup a zone whose mode could not be read counts as lazy.
 The mode is **per zone**: the `zones.authoritative` column (`1` = owner,
 `0` = overlay) travels in the zone's metadata, so one plugin can hold an
 authoritative zone beside an overlay one. `zones.load_mode` is per zone too: a
@@ -285,22 +294,29 @@ load makes a DNSSEC-type or `ANY` lookup that reaches the source answer
 `max_stale_secs` included, keeps serving until it is evicted; a snapshot zone
 sees them only on its next rebuild).
 
-**Metadata and refresh.** Startup reads each configured zone's row (SOA) and cut
-list under a 30-second metadata budget (`query_timeout_secs` bounds one lookup).
-A missing zone row aborts startup; an unreadable database leaves the zones
-configured but unloaded (`SERVFAIL`) until the refresh task installs them.
-A snapshot zone is installed only after its whole zone has been read in one
-transaction; a failed rebuild keeps the previous snapshot. A signed zone is
-refused (startup fails; a refresh drops the handler), while another
+**Metadata and refresh.** Startup enumerates the served set from the database's
+`zones` table (a plugin-level `zones` list narrows it; an entry without a row is
+ignored with one `warn`), then reads each zone's row (SOA) and cut list under a
+30-second metadata budget (`query_timeout_secs` bounds one lookup). A zone whose
+row vanished between the two reads is skipped; a permanent data condition (a
+signed zone, an unrepresentable value) fails startup. An unreadable database
+leaves the pre-filtered zones unloaded (`SERVFAIL`), or — without a pre-filter
+— the set unknown, so every name answers `SERVFAIL` until the first successful
+enumeration. A snapshot zone is installed only after its whole zone has been
+read in one transaction; a failed rebuild keeps the previous snapshot. A signed
+zone is refused (startup fails; a refresh drops the handler), while another
 unrepresentable row keeps the previous snapshot. Snapshot size is unbounded by
 config; builds report records and estimated bytes so capacity alerts come from
 monitoring.
 
 The refresh task polls a change signal on one dedicated connection — `PRAGMA
-data_version` on SQLite (per connection), or a manifest `SELECT` of the
-configured `zones` rows (serial and mode) on PostgreSQL/MySQL, where only a
-serial bump is a change — and re-reads every zone's metadata in one transaction
-when the signal moves, so one round sees one database snapshot. A snapshot
+data_version` on SQLite (per connection), or a manifest `SELECT` of every
+`zones` row (serial and mode, narrowed by the pre-filter when there is one) on
+PostgreSQL/MySQL, where only a serial bump is a change — and re-enumerates the
+served set plus every zone's metadata in one transaction when the signal moves,
+so one round sees one database snapshot. A new row is installed after that
+round; a deleted row's handler is dropped while its origin stays a tombstone
+answering `SERVFAIL` until the row returns. A snapshot
 build then runs in its own transaction with a 300-second budget. A connection
 holds no baseline until a round completes, so a new connection refreshes
 unconditionally on its first round. A failed build backs off by serial (30 s
@@ -319,12 +335,11 @@ and a false authoritative `NXDOMAIN`/`NODATA` is worse than `SERVFAIL`. The
 metadata carries the zone's mode, so a serial bump that flips
 `zones.authoritative` takes effect on the next lookup. An unchanged serial
 changes nothing; a rollback or an exact 2^31 difference is refused with a
-`warn` and the old metadata stays. A deleted `zones` row removes the handler
-(`SERVFAIL`). Serial rules, caps, canonical names and DNSSEC are the writer
-contract in [sql-zones.md](sql-zones.md).
+`warn` and the old metadata stays. Serial rules, caps, canonical names and
+DNSSEC are the writer contract in [sql-zones.md](sql-zones.md).
 
 The refresh task marks the plugin's source down when a poll, the startup
-metadata read, a metadata timeout or a commit fails (a single zone's schema/data
+metadata read, a set enumeration, a metadata timeout or a commit fails (a single zone's schema/data
 error is not an outage). While down, current and retired entries keep serving
 without the `max_stale_secs` bound, and a current miss falls back to the retired
 generation without waiting on the database; a never-cached name still answers

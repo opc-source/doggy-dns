@@ -74,6 +74,34 @@ upstream = ["{upstream}"]
     )
 }
 
+/// A forward plugin restricted to one zone: in-zone names are forwarded, every
+/// other name is skipped and the empty rest of the chain answers REFUSED.
+fn forward_zone_config(port: u16, upstream: std::net::SocketAddr) -> String {
+    format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = {port}
+worker_threads = 1
+shutdown_timeout = 2
+
+[middleware]
+log_format = "text"
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 0
+endpoints = ["healthz"]
+
+[[plugins]]
+kind = "forward"
+upstream = ["{upstream}"]
+zones = ["corp.test."]
+"#
+    )
+}
+
 fn temp_config_path(label: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     std::env::temp_dir().join(format!(
@@ -484,7 +512,7 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
-    let forward = format!("forward[{upstream}]");
+    let forward = format!("forward[0][{upstream}]");
 
     let flushed = call_tool(
         port,
@@ -1037,6 +1065,38 @@ async fn binary_hands_a_non_authoritative_forward_negative_on() {
     assert!(
         response.metadata.recursion_available,
         "a configured resolver still advertises RA on the empty-chain REFUSED"
+    );
+}
+
+/// The configured `zones` list must reach the chain wrapper: an out-of-zone
+/// name is skipped, not forwarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_scopes_a_forward_plugin_to_its_zones() {
+    let upstream = spawn_mock_upstream().await;
+    let port = free_udp_port();
+    let (config_path, _config_guard) =
+        write_config_text("forward-zones", &forward_zone_config(port, upstream));
+
+    let (_guard, lines_rx, _readers) = start_binary(&config_path);
+    let _control_port = await_control_port(&lines_rx);
+
+    let inside = udp_query(port, "svc.corp.test.");
+    assert_eq!(
+        inside.metadata.response_code,
+        ResponseCode::NoError,
+        "an in-zone name is forwarded"
+    );
+    assert_eq!(inside.answers.len(), 1);
+
+    let outside = udp_query(port, "www.example.com.");
+    assert_eq!(
+        outside.metadata.response_code,
+        ResponseCode::Refused,
+        "an out-of-zone name must not reach the forwarder"
+    );
+    assert!(
+        outside.metadata.recursion_available,
+        "the chain still contains a resolver, so the empty-chain REFUSED advertises RA"
     );
 }
 

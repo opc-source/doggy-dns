@@ -63,13 +63,17 @@ pub(crate) enum Probe {
     Manifest(Vec<ManifestEntry>),
 }
 
-/// Read every configured zone's `zones` row in one statement. A backend whose
-/// change signal is per connection (SQLite's `PRAGMA data_version`) compares it
+/// Read the `zones` rows that define the served set. A backend whose change
+/// signal is per connection (SQLite's `PRAGMA data_version`) compares it
 /// instead; a backend with no such counter (PostgreSQL, MySQL) reads the rows it
 /// cares about and compares them.
+///
+/// `filter` is the configured `zones` pre-filter: `None` reads every row, so a
+/// zone added to the database is discovered; `Some(names)` narrows the read to
+/// those origins.
 pub(crate) async fn manifest<DB>(
     conn: &mut DB::Connection,
-    configured: &[String],
+    filter: Option<&[String]>,
 ) -> Result<Vec<ManifestEntry>>
 where
     DB: SqlBackend,
@@ -83,26 +87,38 @@ where
     String: Type<DB>,
     str: Type<DB>,
 {
-    if configured.is_empty() {
+    let rows = match filter {
         // `IN ()` is not valid SQL on either backend.
-        return Ok(Vec::new());
-    }
-    // `render_sql` writes one placeholder per gap between two segments, so
-    // `n + 1` segments hold exactly `n` placeholders. The head and tail carry
-    // the statement; the extension adds the gap after each configured name but
-    // the first, which is spelled out rather than a `resize` — a resize
-    // truncates when the list is longer than the count it is given, and the
-    // bind loop below must fill exactly these gaps in the same order.
-    let mut segments = Vec::with_capacity(configured.len() + 1);
-    segments.push("SELECT name, soa_serial, authoritative, load_mode FROM zones WHERE name IN (");
-    segments.extend(configured.iter().skip(1).map(|_| ", "));
-    segments.push(") ORDER BY name");
-    let sql = render_sql::<DB>(&segments);
-    let mut query = sqlx::query::<DB>(&sql);
-    for name in configured {
-        query = query.bind(name.as_str());
-    }
-    let rows = query.fetch_all(&mut *conn).await?;
+        Some([]) => return Ok(Vec::new()),
+        Some(configured) => {
+            // `render_sql` writes one placeholder per gap between two segments,
+            // so `n + 1` segments hold exactly `n` placeholders. The head and
+            // tail carry the statement; the extension adds the gap after each
+            // configured name but the first, which is spelled out rather than a
+            // `resize` — a resize truncates when the list is longer than the
+            // count it is given, and the bind loop below must fill exactly these
+            // gaps in the same order.
+            let mut segments = Vec::with_capacity(configured.len() + 1);
+            segments.push(
+                "SELECT name, soa_serial, authoritative, load_mode FROM zones WHERE name IN (",
+            );
+            segments.extend(configured.iter().skip(1).map(|_| ", "));
+            segments.push(") ORDER BY name");
+            let sql = render_sql::<DB>(&segments);
+            let mut query = sqlx::query::<DB>(&sql);
+            for name in configured {
+                query = query.bind(name.as_str());
+            }
+            query.fetch_all(&mut *conn).await?
+        }
+        None => {
+            sqlx::query::<DB>(
+                "SELECT name, soa_serial, authoritative, load_mode FROM zones ORDER BY name",
+            )
+            .fetch_all(&mut *conn)
+            .await?
+        }
+    };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         out.push(ManifestEntry {
@@ -162,13 +178,14 @@ pub(crate) trait SqlBackend: Database {
         }
     }
 
-    /// The change probe the refresh loop polls. `configured` is every configured
-    /// zone's name, for a backend whose change signal is the rows themselves;
-    /// a per-connection signal ignores it. Its future is `Send` because the
-    /// loop runs on the shared management runtime.
+    /// The change probe the refresh loop polls. `filter` is the configured
+    /// `zones` pre-filter (`None` means every database zone), for a backend whose
+    /// change signal is the rows themselves; a per-connection signal ignores it.
+    /// Its future is `Send` because the loop runs on the shared management
+    /// runtime.
     fn probe(
         conn: &mut Self::Connection,
-        configured: &[String],
+        filter: Option<&[String]>,
     ) -> impl std::future::Future<Output = Result<Probe>> + Send;
 }
 
@@ -226,7 +243,7 @@ impl SqlBackend for sqlx::Sqlite {
     #[allow(clippy::manual_async_fn)]
     fn probe(
         conn: &mut Self::Connection,
-        _configured: &[String],
+        _filter: Option<&[String]>,
     ) -> impl std::future::Future<Output = Result<Probe>> + Send {
         async move {
             let version = sqlx::query_scalar::<_, i64>("PRAGMA data_version")
@@ -302,9 +319,9 @@ impl SqlBackend for sqlx::Postgres {
     #[allow(clippy::manual_async_fn)]
     fn probe(
         conn: &mut Self::Connection,
-        configured: &[String],
+        filter: Option<&[String]>,
     ) -> impl std::future::Future<Output = Result<Probe>> + Send {
-        async move { Ok(Probe::Manifest(manifest::<Self>(conn, configured).await?)) }
+        async move { Ok(Probe::Manifest(manifest::<Self>(conn, filter).await?)) }
     }
 }
 
@@ -354,9 +371,9 @@ impl SqlBackend for sqlx::MySql {
     #[allow(clippy::manual_async_fn)]
     fn probe(
         conn: &mut Self::Connection,
-        configured: &[String],
+        filter: Option<&[String]>,
     ) -> impl std::future::Future<Output = Result<Probe>> + Send {
-        async move { Ok(Probe::Manifest(manifest::<Self>(conn, configured).await?)) }
+        async move { Ok(Probe::Manifest(manifest::<Self>(conn, filter).await?)) }
     }
 
     /// Read back the session setting [`SqlBackend::configure_connection`] makes
