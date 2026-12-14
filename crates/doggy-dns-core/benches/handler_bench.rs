@@ -129,7 +129,7 @@ fn bench_handler_pipeline_nacos_nxdomain(c: &mut Criterion) {
         c,
         "handler_pipeline_nacos_nxdomain",
         nacos_handler(1, false, false),
-        make_request("unknown-svc.DEFAULT_GROUP.public.nacos.local."),
+        make_request("unknown-svc.nacos.local."),
     );
 }
 
@@ -186,7 +186,7 @@ fn bench_handler_pipeline_nacos_nxdomain_xdp(c: &mut Criterion) {
         c,
         "handler_pipeline_nacos_nxdomain_xdp",
         nacos_handler(1, true, false),
-        make_request("unknown-svc.DEFAULT_GROUP.public.nacos.local."),
+        make_request("unknown-svc.nacos.local."),
     );
 }
 
