@@ -10,7 +10,7 @@ pub mod native;
 /// string through `Name::from_utf8`, which applies IDNA/STD3 validation, and
 /// STD3 rejects interior underscores — only a leading `_` (the SRV-label
 /// convention) is exempt. Handing it `name.to_string()` therefore turns a name
-/// an upstream could answer, such as Nacos' `<service>.DEFAULT_GROUP.<ns>.<zone>`,
+/// an upstream could answer, such as Nacos' `<service>.<zone>`,
 /// into a local SERVFAIL before any query leaves the process. Going through
 /// `Name` selects the blanket `impl<T: Into<Name>> IntoName for T` instead, which
 /// performs no re-derivation.

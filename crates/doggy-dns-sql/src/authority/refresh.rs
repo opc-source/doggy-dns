@@ -4,10 +4,12 @@ use super::{Inner, ZoneHandler};
 use crate::backend::SqlBackend;
 use crate::source::{is_invalid_zone, is_permanent_zone_error, is_signed_zone};
 use crate::{LoadMode, ZoneMetadata};
-use hickory_proto::rr::{LowerName, SerialNumber};
+use hickory_proto::rr::{LowerName, Name, SerialNumber};
 use sqlx::{ColumnIndex, Connection, Decode, Encode, Executor, IntoArguments, Type};
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -127,9 +129,7 @@ where
                         // The query future was dropped, but sqlx cannot interrupt
                         // the statement; the caller redials rather than reusing
                         // this connection for the remaining zones.
-                        if let Some(handler) =
-                            previous.as_deref().and_then(ZoneHandler::as_snapshot)
-                        {
+                        if let Some(handler) = previous.as_deref() {
                             handler.record_build_failure();
                         }
                         BuildOutcome::Failed {
@@ -172,8 +172,7 @@ where
                             if dropped
                                 .previous
                                 .as_deref()
-                                .and_then(ZoneHandler::as_lazy)
-                                .is_some()
+                                .is_some_and(ZoneHandler::is_lazy)
                             {
                                 self.build_retries
                                     .record_build_retry(&dropped.origin, dropped.serial);
@@ -240,7 +239,90 @@ where
             pending: Vec::new(),
             failure: None,
         };
-        for origin in self.configured.iter() {
+
+        // The database decides the set. Re-read it every round so a zone added
+        // to `zones` starts being served without a restart. A name absent from
+        // the database is never removed here: it stays a tombstone whose handler
+        // is dropped below, so its names answer SERVFAIL instead of leaking.
+        let db_names = match self.source.zone_names_on(&mut tx).await {
+            Ok(names) => names,
+            Err(error) => {
+                // The set itself is unreadable, so no name can be served from
+                // this source; unlike a zone-local data error, that is an
+                // outage for this plugin.
+                self.mark_source_down();
+                return Err(error);
+            }
+        };
+        let filter_set: Option<HashSet<&str>> = self
+            .filter
+            .as_ref()
+            .map(|names| names.iter().map(String::as_str).collect());
+        // A filter entry the database never had was only a provisional claim
+        // while the database was unreachable; the first successful enumeration
+        // replaces that set with the real one. Compare parsed names so a row
+        // that is present but not canonical still keeps its SERVFAIL claim.
+        let db_lower: HashSet<LowerName> = db_names
+            .iter()
+            .filter_map(|name| Name::from_ascii(name).ok().map(LowerName::from))
+            .collect();
+        let mut discovered = 0usize;
+        let mut pruned = Vec::new();
+        {
+            let mut configured = self
+                .configured
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.provisional.swap(false, AtomicOrdering::Relaxed) {
+                let missing: Vec<LowerName> = configured
+                    .iter()
+                    .filter(|origin| !db_lower.contains(*origin))
+                    .cloned()
+                    .collect();
+                for origin in missing {
+                    warn!(
+                        zone = %origin,
+                        "configured zones filter entry is not in the database; ignored"
+                    );
+                    configured.remove(&origin);
+                    pruned.push(origin);
+                }
+            }
+            for name in db_names {
+                if filter_set
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(name.as_str()))
+                {
+                    continue;
+                }
+                let Ok(name) = Name::from_ascii(&name) else {
+                    warn!(zone = %name, "skipping an invalid zone row");
+                    continue;
+                };
+                if configured.insert(LowerName::from(name)) {
+                    discovered += 1;
+                }
+            }
+        }
+        // A provisional claim normally has no handler (its metadata read
+        // failed), but a transient set-read error with a successful metadata
+        // read can leave one; drop it so the unclaimed origin is not listed.
+        for origin in pruned {
+            self.remove(&origin);
+        }
+        self.set_known.store(true, AtomicOrdering::Relaxed);
+        if discovered > 0 {
+            info!(zones = discovered, "zones discovered in the database");
+        }
+
+        let origins: Vec<LowerName> = self
+            .configured
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        for origin in &origins {
             match self.source.metadata_on(&mut tx, origin).await {
                 Ok(Some(metadata)) => {
                     self.refresh_zone(origin, metadata, &mut round);
@@ -269,7 +351,7 @@ where
                     // the same way; a writer's fix moves the probe and
                     // triggers the next round.
                     self.build_retries.clear_build_retry(origin);
-                    warn!(zone = %origin, error = %error, "invalid zone data; keeping the previous metadata");
+                    warn!(zone = %origin, error = %error, "invalid zone data; the zone stays unloaded or on its previous metadata");
                 }
                 Err(error) => {
                     // A zone-local read error (a missing table or column, a
@@ -301,7 +383,9 @@ where
                 LoadMode::Lazy => {
                     // A lazy handler has no snapshot build to wait for.
                     self.build_retries.clear_build_retry(origin);
-                    self.install_lazy(origin, metadata);
+                    // A new lazy zone changes every lazy share: re-split them
+                    // all and build this one directly with its final share.
+                    self.reshard_lazy_with(Some((origin.clone(), metadata)));
                     info!(zone = %origin, "zone metadata loaded");
                 }
                 LoadMode::Snapshot => {
@@ -381,7 +465,8 @@ where
         match metadata.load_mode {
             LoadMode::Lazy => {
                 self.build_retries.clear_build_retry(origin);
-                self.install_lazy(origin, metadata);
+                // The flip adds a lazy zone, so every lazy share changes.
+                self.reshard_lazy_with(Some((origin.clone(), metadata)));
                 info!(zone = %origin, "zone load mode switched to lazy");
             }
             LoadMode::Snapshot => {
@@ -472,7 +557,16 @@ where
                         "snapshot rebuilt"
                     );
                 } else {
+                    // A lazy predecessor means this is a flip out of lazy, so
+                    // the remaining lazy zones must take a larger share.
+                    let flipped_from_lazy = pending
+                        .previous
+                        .as_deref()
+                        .is_some_and(ZoneHandler::is_lazy);
                     self.install_snapshot(origin, snapshot);
+                    if flipped_from_lazy {
+                        self.reshard_lazy();
+                    }
                     info!(
                         zone = %origin,
                         serial,
@@ -524,11 +618,7 @@ where
             }
             Err(error) => {
                 warn!(zone = %origin, error = %error, "snapshot build failed");
-                if let Some(handler) = pending
-                    .previous
-                    .as_deref()
-                    .and_then(ZoneHandler::as_snapshot)
-                {
+                if let Some(handler) = pending.previous.as_deref() {
                     handler.record_build_failure();
                 }
                 BuildOutcome::Failed {

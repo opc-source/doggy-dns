@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use doggy_dns_basic::{
-    NACOS_DEFAULT_DNS_ZONE, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE,
-    NACOS_DEFAULT_SERVER_ADDR, PluginConfig, PluginKind,
+    NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE, NACOS_DEFAULT_SERVER_ADDR, PluginConfig,
+    PluginKind, normalize_zone_name,
 };
 
 pub use doggy_dns_basic::ControlConfig;
@@ -96,15 +96,16 @@ struct NacosDetails {
     server_addr: String,
     namespace: String,
     group: String,
-    dns_zone: String,
+    zones: Vec<String>,
     nameservers: Vec<String>,
-    ttl: u32,
+    max_ttl: u32,
     authoritative: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeDetails {
+    zones: Vec<String>,
     cache_size: u32,
     min_ttl: u32,
     max_ttl: u32,
@@ -115,6 +116,7 @@ struct NativeDetails {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ForwardDetails {
+    zones: Vec<String>,
     upstream: Vec<String>,
     cache_size: u32,
     min_ttl: u32,
@@ -157,6 +159,7 @@ enum PluginDetails {
 impl PluginSnapshot {
     pub fn from_config(order: usize, p: &PluginConfig) -> Self {
         let kind = p.kind.as_str().to_string();
+        let zones = canonical_zones(&p.zones);
         let details = match p.kind {
             PluginKind::Nacos => PluginDetails::Nacos(NacosDetails {
                 server_addr: p
@@ -174,32 +177,30 @@ impl PluginSnapshot {
                     .as_deref()
                     .unwrap_or(NACOS_DEFAULT_GROUP)
                     .to_string(),
-                dns_zone: p
-                    .dns_zone
-                    .as_deref()
-                    .unwrap_or(NACOS_DEFAULT_DNS_ZONE)
-                    .to_string(),
+                zones,
                 nameservers: p.nameservers.clone(),
-                ttl: p.ttl,
+                max_ttl: p.nacos_ttl(),
                 authoritative: p.authoritative,
             }),
             PluginKind::Native => PluginDetails::Native(NativeDetails {
-                cache_size: p.cache_size,
-                min_ttl: p.min_ttl,
-                max_ttl: p.max_ttl,
+                zones,
+                cache_size: p.cache_size(),
+                min_ttl: p.min_ttl(),
+                max_ttl: p.max_ttl(),
                 authoritative: p.authoritative,
             }),
             PluginKind::Forward => PluginDetails::Forward(ForwardDetails {
+                zones,
                 upstream: p.upstream.as_deref().unwrap_or(&[]).to_vec(),
-                cache_size: p.cache_size,
-                min_ttl: p.min_ttl,
-                max_ttl: p.max_ttl,
+                cache_size: p.cache_size(),
+                min_ttl: p.min_ttl(),
+                max_ttl: p.max_ttl(),
                 authoritative: p.authoritative,
             }),
             PluginKind::Sql => {
                 let tuning = p.sql_tuning();
                 PluginDetails::Sql(SqlDetails {
-                    zones: p.zones.clone(),
+                    zones,
                     metadata_refresh_interval_secs: tuning.metadata_refresh_interval_secs,
                     query_timeout_secs: tuning.query_timeout_secs,
                     max_connections: tuning.max_connections,
@@ -220,6 +221,16 @@ impl PluginSnapshot {
             details: serde_json::to_value(details).expect("plugin details are serializable"),
         }
     }
+}
+
+/// Canonical lowercase FQDN spellings for the control-plane snapshot. A
+/// disabled plugin is not validated, so an invalid entry is reported as the
+/// operator wrote it rather than panicking the snapshot.
+fn canonical_zones(zones: &[String]) -> Vec<String> {
+    zones
+        .iter()
+        .map(|zone| normalize_zone_name(zone).unwrap_or_else(|_| zone.clone()))
+        .collect()
 }
 
 /// Build an `McpState` from the individual parts.

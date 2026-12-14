@@ -18,9 +18,10 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_testutil::CapturingHandler;
 use hickory_proto::op::Message;
-use hickory_proto::rr::RecordType;
+use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::server::{Request, RequestHandler};
+use std::str::FromStr;
 use std::sync::Arc;
 
 fn make_request(domain: &str, rtype: RecordType) -> Request {
@@ -40,10 +41,16 @@ fn nacos_handler() -> (DoggyDnsHandler, CapturingHandler) {
             healthy: true,
         }],
     );
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
+    let authority = NacosAuthority::new(
+        cache,
+        vec![LowerName::from(
+            Name::from_str("nacos.local.").expect("zone name"),
+        )],
+        60,
+    );
     let chain = Arc::new(AuthorityChain::new(vec![(
         "nacos".to_string(),
-        authority.into_authority(),
+        authority.into_authority(true),
     )]));
     (
         DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false)),
@@ -64,26 +71,26 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-const NACOS_HIT: &str = "123485000001000100000000066d792d7376630d44454641554c545f47524f5550067075626c6963056e61636f73056c6f63616c0000010001066d792d7376630d64656661756c745f67726f7570067075626c6963056e61636f73056c6f63616c00000100010000003c00040a000001";
-const NACOS_NODATA: &str = "123485000001000000010000066d792d7376630d44454641554c545f47524f5550067075626c6963056e61636f73056c6f63616c00001c0001056e61636f73056c6f63616c00000600010000003c0023c0390a686f73746d6173746572c0390000000100000e1000000258000151800000003c";
-const NACOS_NXDOMAIN: &str = "12348503000100000001000007756e6b6e6f776e0d64656661756c745f67726f7570067075626c6963056e61636f73056c6f63616c0000010001056e61636f73056c6f63616c00000600010000003c0023c03a0a686f73746d6173746572c03a0000000100000e1000000258000151800000003c";
+const NACOS_HIT: &str = "123485000001000100000000066d792d737663056e61636f73056c6f63616c0000010001066d792d737663056e61636f73056c6f63616c00000100010000003c00040a000001";
+const NACOS_NODATA: &str = "123485000001000000010000066d792d737663056e61636f73056c6f63616c00001c0001056e61636f73056c6f63616c00000600010000003c0023c0240a686f73746d6173746572c0240000000100000e1000000258000151800000003c";
+const NACOS_NXDOMAIN: &str = "12348503000100000001000007756e6b6e6f776e056e61636f73056c6f63616c0000010001056e61636f73056c6f63616c00000600010000003c0023c0250a686f73746d6173746572c0250000000100000e1000000258000151800000003c";
 const NACOS_APEX_SOA: &str = "123485000001000100000000056e61636f73056c6f63616c0000060001056e61636f73056c6f63616c00000600010000003c0023c01d0a686f73746d6173746572c01d0000000100000e1000000258000151800000003c";
 
 #[tokio::test]
 async fn nacos_hit_wire_is_stable() {
-    let bytes = wire("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A).await;
+    let bytes = wire("my-svc.nacos.local.", RecordType::A).await;
     assert_eq!(hex(&bytes), NACOS_HIT, "nacos hit: wire bytes moved");
 }
 
 #[tokio::test]
 async fn nacos_nodata_wire_is_stable() {
-    let bytes = wire("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::AAAA).await;
+    let bytes = wire("my-svc.nacos.local.", RecordType::AAAA).await;
     assert_eq!(hex(&bytes), NACOS_NODATA, "nacos nodata: wire bytes moved");
 }
 
 #[tokio::test]
 async fn nacos_nxdomain_wire_is_stable() {
-    let bytes = wire("unknown.default_group.public.nacos.local.", RecordType::A).await;
+    let bytes = wire("unknown.nacos.local.", RecordType::A).await;
     assert_eq!(
         hex(&bytes),
         NACOS_NXDOMAIN,
@@ -103,7 +110,7 @@ async fn nacos_apex_soa_wire_is_stable() {
 
 #[tokio::test]
 async fn nacos_hit_answer_name_is_lowercased_on_the_wire() {
-    let bytes = wire("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A).await;
+    let bytes = wire("my-svc.nacos.local.", RecordType::A).await;
     let message = Message::from_vec(&bytes).expect("parse captured response");
     assert_eq!(
         message.answers.len(),

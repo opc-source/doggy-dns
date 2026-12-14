@@ -56,8 +56,10 @@ doggy-dns/                    # Binary entrypoint
 
 ## Features
 
-- **Service discovery**: Nacos (`<service>.<group>.<namespace>.<zone>.`), OS
-  system resolver, and explicit upstream forwarding, chained by config order.
+- **Service discovery**: Nacos (`<service>.<zone>.`; group/namespace are client
+  config), OS system resolver (hosts file first), and explicit upstream
+  forwarding, each optionally scoped to a `zones` list and chained by config
+  order.
 - **Authoritative SQL zones**: `kind = "sql"` serves zones from a read-only
   SQL database (SQLite, PostgreSQL 15+, MySQL 8.4, picked by `database_url`;
   wildcards, CNAME chasing, delegations with glue, negative TTLs),
@@ -142,7 +144,7 @@ RUST_LOG=doggy_dns=debug ./target/release/doggy-dns config/doggy-dns.toml
 
 # Query it
 dig @127.0.0.1 -p 15353 www.google.com A
-dig @127.0.0.1 -p 15353 user-service.DEFAULT_GROUP.public.nacos.local A
+dig @127.0.0.1 -p 15353 user-service.nacos.local A
 
 # Tests / benchmarks / coverage
 cargo test --workspace

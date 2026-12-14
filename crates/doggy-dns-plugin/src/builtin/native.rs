@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_resolver::Resolver;
+use hickory_resolver::config::ResolveHosts;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
@@ -24,6 +25,10 @@ impl NativeAuthority {
         opts.positive_min_ttl = Some(min_ttl);
         opts.positive_max_ttl = Some(max_ttl);
         opts.negative_max_ttl = Some(max_ttl);
+        // The native resolver is the local policy layer: its /etc/hosts entries
+        // win over DNS. Spelled explicitly so a future hickory default cannot
+        // change it silently.
+        opts.use_hosts_file = ResolveHosts::Always;
         let resolver = builder.build()?;
 
         Ok(Self::from_resolver(resolver))
@@ -31,8 +36,9 @@ impl NativeAuthority {
 
     /// Build from a caller-supplied resolver.
     ///
-    /// `new` reads the operating system's resolver configuration; this is the
-    /// seam for tests that need to point the authority at a specific server.
+    /// `new` reads the operating system's resolver configuration and forces
+    /// `/etc/hosts` consultation; this seam takes the resolver as given, so a
+    /// test can point it at a specific server with its own `ResolverOpts`.
     pub fn from_resolver(resolver: Resolver<TokioRuntimeProvider>) -> Self {
         let origin = LowerName::from(Name::root());
         Self { resolver, origin }

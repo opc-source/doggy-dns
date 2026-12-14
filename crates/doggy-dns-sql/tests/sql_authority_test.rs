@@ -336,26 +336,270 @@ async fn the_longest_configured_zone_answers_the_query() {
 }
 
 #[tokio::test]
-async fn a_configured_zone_missing_from_the_database_fails_startup() {
+async fn a_filter_entry_missing_from_the_database_is_ignored() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     insert_zone(&mut conn, "example.com.", 1).await;
 
-    let error = match try_build(
+    let authority = try_build(
         &db.url(),
         &["example.com.", "missing.com."],
         LazyZoneConfig::default(),
         true,
     )
     .await
-    {
-        Ok(_) => panic!("a configured zone without a zone row must not start"),
-        Err(error) => error,
-    };
+    .expect("a filter entry without a zone row is ignored, not fatal");
+
+    assert!(matches!(
+        query(&authority, "example.com.", RecordType::A).await,
+        LookupControlFlow::Break(_)
+    ));
+    assert!(
+        matches!(
+            query(&authority, "missing.com.", RecordType::A).await,
+            LookupControlFlow::Skip
+        ),
+        "a filter entry the database does not hold is not claimed"
+    );
+    assert_eq!(authority.snapshot().zones.len(), 1);
+}
+
+#[tokio::test]
+async fn a_filter_entry_added_later_is_served_after_the_next_refresh() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let first = insert_zone(&mut conn, "one.test.", 1).await;
+    insert_a(&mut conn, first, "www.one.test.", Ipv4Addr::new(1, 1, 1, 1)).await;
+    let authority = build(
+        &db.url(),
+        &["one.test.", "late.test."],
+        LazyZoneConfig::default(),
+    )
+    .await;
+    assert!(matches!(
+        query(&authority, "www.late.test.", RecordType::A).await,
+        LookupControlFlow::Skip
+    ));
+
+    let late = insert_zone(&mut conn, "late.test.", 1).await;
+    insert_a(&mut conn, late, "www.late.test.", Ipv4Addr::new(4, 4, 4, 4)).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh installs the filtered zone");
+
+    assert_eq!(
+        a_address(query(&authority, "www.late.test.", RecordType::A).await),
+        Ipv4Addr::new(4, 4, 4, 4),
+        "a filter entry that appears in the database is served"
+    );
+}
+
+#[tokio::test]
+async fn a_mode_flip_reshards_the_remaining_lazy_zones() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let one = insert_zone(&mut conn, "one.test.", 1).await;
+    insert_a(&mut conn, one, "www.one.test.", Ipv4Addr::new(1, 1, 1, 1)).await;
+    let two = insert_zone(&mut conn, "two.test.", 1).await;
+    insert_a(&mut conn, two, "www.two.test.", Ipv4Addr::new(2, 2, 2, 2)).await;
+    let authority = build(&db.url(), &[], LazyZoneConfig::default()).await;
+
+    query(&authority, "www.one.test.", RecordType::A).await;
+    query(&authority, "www.one.test.", RecordType::A).await;
+    assert!(stats_of(&authority, "one.test.").hits > 0);
+
+    set_load_mode(&mut conn, two, "snapshot").await;
+    set_serial(&mut conn, "two.test.", 2).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh round");
+
+    assert_eq!(
+        stats_of(&authority, "one.test.").hits,
+        0,
+        "flipping a zone out of lazy re-splits and rebuilds the remaining lazy zones"
+    );
+    assert_eq!(
+        zone_stats(&authority, "two.test.").mode(),
+        LoadMode::Snapshot
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_zone_does_not_reshard_the_remaining_lazy_zones() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let one = insert_zone(&mut conn, "one.test.", 1).await;
+    insert_a(&mut conn, one, "www.one.test.", Ipv4Addr::new(1, 1, 1, 1)).await;
+    insert_zone(&mut conn, "two.test.", 1).await;
+    let authority = build(&db.url(), &[], LazyZoneConfig::default()).await;
+
+    query(&authority, "www.one.test.", RecordType::A).await;
+    query(&authority, "www.one.test.", RecordType::A).await;
+    let hits = stats_of(&authority, "one.test.").hits;
+    assert!(hits > 0);
+
+    sqlx::query("DELETE FROM zones WHERE name = ?1")
+        .bind("two.test.")
+        .execute(&mut conn)
+        .await
+        .expect("delete zone");
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh round");
+
+    assert_eq!(
+        stats_of(&authority, "one.test.").hits,
+        hits,
+        "a deletion leaves the lazy budget and handlers alone"
+    );
+    assert!(matches!(
+        query(&authority, "www.two.test.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+#[tokio::test]
+async fn a_provisional_filter_entry_is_dropped_after_the_first_enumeration() {
+    // The database is unreachable at startup, so the filter is only a
+    // provisional claim. Once the database answers, an entry it does not hold
+    // must stop being claimed (Skip), not stay a permanent SERVFAIL tombstone.
+    let path = absent_path();
+    let authority = build(
+        &url_of(&path),
+        &["example.com.", "missing.com."],
+        LazyZoneConfig::default(),
+    )
+    .await;
+    assert_eq!(authority.snapshot().configured, 2);
+    assert!(matches!(
+        query(&authority, "www.missing.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+
+    let mut conn = create_database(&path).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_a(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        Ipv4Addr::new(1, 1, 1, 1),
+    )
+    .await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("the first enumeration succeeds");
 
     assert!(
-        error.to_string().contains("missing.com."),
-        "the error names the zone: {error}"
+        matches!(
+            query(&authority, "www.missing.com.", RecordType::A).await,
+            LookupControlFlow::Skip
+        ),
+        "a filter entry with no row is ignored, not claimed forever"
+    );
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(1, 1, 1, 1)
+    );
+    assert_eq!(authority.snapshot().configured, 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_filterless_unknown_set_answers_servfail_and_never_skips() {
+    let path = absent_path();
+    let authority = build(&url_of(&path), &[], LazyZoneConfig::default()).await;
+
+    for name in ["www.example.com.", "other.test."] {
+        assert!(
+            matches!(
+                query(&authority, name, RecordType::A).await,
+                LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+            ),
+            "{name} must not leak to a later plugin while the set is unknown"
+        );
+        assert!(
+            authority.is_authoritative_for(&lower(name)),
+            "the plugin default classifies the unknown-set SERVFAIL"
+        );
+    }
+
+    // Once the set is known, out-of-set names skip normally.
+    let mut conn = create_database(&path).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("the first enumeration succeeds");
+    assert!(matches!(
+        query(&authority, "other.test.", RecordType::A).await,
+        LookupControlFlow::Skip
+    ));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_unreadable_zone_set_marks_the_source_down() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    let authority = build(&db.url(), &[], LazyZoneConfig::default()).await;
+    assert!(!authority.snapshot().source_down);
+
+    // The per-connection `data_version` probe still answers with the table
+    // gone, so nothing else would flag the source; the enumeration must.
+    sqlx::query("DROP TABLE zones")
+        .execute(&mut conn)
+        .await
+        .expect("drop zones");
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect_err("the zone set cannot be read");
+    assert!(
+        authority.snapshot().source_down,
+        "a failed set enumeration is an outage, not a zone-local error"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_zone_added_at_runtime_is_built_on_the_next_refresh() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let one = insert_zone(&mut conn, "one.test.", 1).await;
+    insert_a(&mut conn, one, "www.one.test.", Ipv4Addr::new(1, 1, 1, 1)).await;
+    let authority = build(&db.url(), &[], LazyZoneConfig::default()).await;
+
+    let two = insert_zone(&mut conn, "two.test.", 1).await;
+    insert_a(&mut conn, two, "www.two.test.", Ipv4Addr::new(2, 2, 2, 2)).await;
+    sqlx::query("UPDATE zones SET load_mode = 'snapshot' WHERE name = 'two.test.'")
+        .execute(&mut conn)
+        .await
+        .expect("set snapshot mode");
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh builds the new snapshot zone");
+
+    assert_eq!(
+        a_address(query(&authority, "www.two.test.", RecordType::A).await),
+        Ipv4Addr::new(2, 2, 2, 2)
+    );
+    let snapshot = authority.snapshot();
+    let zone = snapshot
+        .zones
+        .iter()
+        .find(|zone| zone.origin == lower("two.test."))
+        .expect("the discovered zone is loaded");
+    assert!(
+        matches!(zone.stats, ZoneStats::Snapshot(_)),
+        "the runtime-added row is served in snapshot mode"
     );
 }
 
@@ -704,6 +948,50 @@ async fn a_mixed_plugin_applies_each_zone_mode_from_the_database() {
     ));
 }
 
+#[tokio::test]
+async fn a_zone_added_to_the_database_is_served_after_the_next_refresh() {
+    // Without a pre-filter, the database's `zones` table is the whole served
+    // set: a row added while the daemon runs joins it on the next round.
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let one = insert_zone(&mut conn, "one.test.", 1).await;
+    insert_a(&mut conn, one, "www.one.test.", Ipv4Addr::new(1, 1, 1, 1)).await;
+    let authority = build(&db.url(), &[], LazyZoneConfig::default()).await;
+    assert_eq!(authority.snapshot().zones.len(), 1);
+    assert!(matches!(
+        query(&authority, "www.two.test.", RecordType::A).await,
+        LookupControlFlow::Skip
+    ));
+    // Warm the first zone's cache so the reshard rebuild is observable.
+    query(&authority, "www.one.test.", RecordType::A).await;
+    query(&authority, "www.one.test.", RecordType::A).await;
+    assert!(stats_of(&authority, "one.test.").hits > 0);
+
+    let two = insert_zone(&mut conn, "two.test.", 1).await;
+    insert_a(&mut conn, two, "www.two.test.", Ipv4Addr::new(2, 2, 2, 2)).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh installs the new zone");
+    assert_eq!(
+        stats_of(&authority, "one.test.").hits,
+        0,
+        "a new lazy zone re-splits the budgets and rebuilds every lazy handler"
+    );
+
+    assert_eq!(
+        a_address(query(&authority, "www.two.test.", RecordType::A).await),
+        Ipv4Addr::new(2, 2, 2, 2),
+        "the new row is served after one metadata round"
+    );
+    assert_eq!(
+        a_address(query(&authority, "www.one.test.", RecordType::A).await),
+        Ipv4Addr::new(1, 1, 1, 1),
+        "the existing zone keeps answering"
+    );
+    assert_eq!(authority.snapshot().zones.len(), 2);
+}
+
 /// A configured zone whose `zones` row disappears stops answering as soon as a
 /// refresh round sees it, instead of serving a decommissioned zone.
 #[tokio::test]
@@ -732,6 +1020,26 @@ async fn a_decommissioned_zone_is_dropped_on_the_next_refresh() {
         query(&authority, "www.example.com.", RecordType::A).await,
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     ));
+
+    // The tombstone is not permanent: recreating the row re-installs a handler.
+    // The serial does not need to move: no handler exists to compare against.
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_a(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        Ipv4Addr::new(3, 3, 3, 3),
+    )
+    .await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("the round installs the recreated zone");
+    assert_eq!(
+        a_address(query(&authority, "www.example.com.", RecordType::A).await),
+        Ipv4Addr::new(3, 3, 3, 3),
+        "a recreated row ends the tombstone"
+    );
 }
 
 /// The collector's view: a loaded zone carries its age, and a zone whose row

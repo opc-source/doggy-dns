@@ -91,7 +91,14 @@ fn make_nacos_authority_with_ips(ips: &[&str]) -> Arc<dyn AuthorityHandler> {
             })
             .collect(),
     );
-    NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60).into_authority()
+    NacosAuthority::new(
+        cache,
+        vec![LowerName::from(
+            Name::from_str("nacos.local.").expect("zone name"),
+        )],
+        60,
+    )
+    .into_authority(true)
 }
 
 /// Captures the final `RequestOutcome` so tests can inspect the XDP cache payload.
@@ -135,7 +142,7 @@ async fn handler_resolves_query_returns_no_error() {
         AnswerRotation::new(false),
     );
 
-    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("my-svc.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -331,7 +338,7 @@ async fn handler_no_middlewares_resolves_normally() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
-    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("my-svc.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -359,12 +366,7 @@ async fn handler_dnssec_ok_query_echoes_opt_and_bypasses_the_cache() {
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
     edns.set_dnssec_ok(true);
-    let request = dns_request(
-        1234,
-        "my-svc.DEFAULT_GROUP.public.nacos.local.",
-        RecordType::A,
-        Some(edns),
-    );
+    let request = dns_request(1234, "my-svc.nacos.local.", RecordType::A, Some(edns));
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -403,12 +405,7 @@ async fn handler_clean_edns_query_is_cached_with_the_opt() {
 
     let mut edns = Edns::new();
     edns.set_max_payload(1232);
-    let request = dns_request(
-        1234,
-        "my-svc.DEFAULT_GROUP.public.nacos.local.",
-        RecordType::A,
-        Some(edns),
-    );
+    let request = dns_request(1234, "my-svc.nacos.local.", RecordType::A, Some(edns));
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -438,12 +435,7 @@ async fn handler_unsupported_edns_version_returns_badvers() {
     let mut edns = Edns::new();
     edns.set_version(1);
     edns.set_max_payload(1232);
-    let request = dns_request(
-        1234,
-        "my-svc.DEFAULT_GROUP.public.nacos.local.",
-        RecordType::A,
-        Some(edns),
-    );
+    let request = dns_request(1234, "my-svc.nacos.local.", RecordType::A, Some(edns));
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -482,7 +474,7 @@ async fn handler_oversized_response_is_not_cached() {
         AnswerRotation::new(false),
     );
 
-    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("my-svc.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -512,7 +504,7 @@ async fn handler_authority_nxdomain_maps_to_nxdomain() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), nxdomain_authority())]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
-    let request = make_dns_request("missing.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("missing.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -541,7 +533,7 @@ async fn handler_authority_name_exists_returns_nodata() {
         AnswerRotation::new(false),
     );
 
-    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::AAAA);
+    let request = make_dns_request("my-svc.nacos.local.", RecordType::AAAA);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -565,7 +557,7 @@ async fn handler_authoritative_nxdomain_is_cached_for_xdp() {
         AnswerRotation::new(false),
     );
 
-    let request = make_dns_request("missing.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("missing.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -634,7 +626,7 @@ async fn handler_authoritative_answer_sets_aa_and_clears_ra() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
-    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("my-svc.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -652,7 +644,7 @@ async fn handler_authoritative_nxdomain_sets_aa_and_carries_soa() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
-    let request = make_dns_request("missing.DEFAULT_GROUP.public.nacos.local.", RecordType::A);
+    let request = make_dns_request("missing.nacos.local.", RecordType::A);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -674,7 +666,7 @@ async fn handler_authoritative_nodata_sets_aa_and_carries_soa() {
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority)]);
     let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
 
-    let request = make_dns_request("my-svc.DEFAULT_GROUP.public.nacos.local.", RecordType::AAAA);
+    let request = make_dns_request("my-svc.nacos.local.", RecordType::AAAA);
     let mock = CapturingHandler::new();
     let _info = handler
         .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -702,13 +694,8 @@ async fn handler_non_query_opcode_returns_notimp_and_echoes_opcode() {
     ] {
         // A resolvable name: answering NotImp with no records proves the
         // authority chain was never consulted.
-        let request = dns_request_with_opcode(
-            1234,
-            "my-svc.DEFAULT_GROUP.public.nacos.local.",
-            RecordType::A,
-            None,
-            op_code,
-        );
+        let request =
+            dns_request_with_opcode(1234, "my-svc.nacos.local.", RecordType::A, None, op_code);
         let mock = CapturingHandler::new();
         let _info = handler
             .handle_request::<_, TokioTime>(&request, mock.clone())
@@ -742,7 +729,7 @@ async fn handler_non_in_query_class_returns_refused() {
         // chain was never consulted.
         let request = dns_request_with_class(
             1234,
-            "my-svc.DEFAULT_GROUP.public.nacos.local.",
+            "my-svc.nacos.local.",
             RecordType::A,
             None,
             query_class,
@@ -1259,7 +1246,7 @@ fn rotating_handler(
     (handler, capture)
 }
 
-const THREE_INSTANCE_SERVICE: &str = "my-svc.DEFAULT_GROUP.public.nacos.local.";
+const THREE_INSTANCE_SERVICE: &str = "my-svc.nacos.local.";
 
 #[tokio::test]
 async fn rotate_answers_cycles_the_answer_sequence() {

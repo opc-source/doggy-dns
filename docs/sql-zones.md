@@ -38,9 +38,10 @@ project supports MySQL 8.4 LTS only, while MySQL's `CHECK` enforcement itself
 begins at 8.0.16. For SQLite, back up with the backup API or checkpoint the WAL
 first (`PRAGMA wal_checkpoint(TRUNCATE)`); a copy of `zones.db` alone can miss
 pages still in `-wal`. PostgreSQL/MySQL backup is the operator's normal
-tooling. Deleting a `zones` row decommissions the zone; PostgreSQL/MySQL cascade
-the child rows, while SQLite (foreign keys off by default) needs the children
-removed with it.
+tooling. Deleting a `zones` row decommissions the zone: its handler is dropped
+while the origin stays a tombstone answering `SERVFAIL` until the row returns.
+PostgreSQL/MySQL cascade the child rows, while SQLite (foreign keys off by
+default) needs the children removed with it.
 
 A row carrying an unknown `load_mode` is invalid data: a refresh round keeps the
 zone's previous metadata and logs a warning, while startup aborts.
@@ -123,10 +124,13 @@ expires on its own deadline and then reads whatever the snapshot holds (see
 
 ## Startup
 
-A listed zone with no `zones` row aborts startup. An unreadable database does
-not: the zones start configured but unloaded, answer `SERVFAIL` (never
-`NXDOMAIN`; a provisional `Continue` for an overlay), and the refresh task
-installs them once the database answers. A lazy zone reads only metadata; a
+The served set comes from the database's `zones` table. The plugin-level `zones`
+list is only a pre-filter: it narrows the set, and a listed zone with no row is
+ignored with a warning (the database is the authority). An unreadable database
+does not fail startup: with a pre-filter, the listed zones start unloaded; with
+none, the set stays unknown, so every name answers `SERVFAIL` (never
+`NXDOMAIN`; a provisional `Continue` for an overlay). The refresh task installs
+the real set once the database answers. A lazy zone reads only metadata; a
 snapshot zone reads the whole zone.
 
 ## XDP and SQL zones

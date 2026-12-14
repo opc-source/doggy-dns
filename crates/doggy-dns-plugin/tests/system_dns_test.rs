@@ -2,7 +2,7 @@
 
 use doggy_dns_plugin::builtin::native::NativeAuthority;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::{LowerName, Name, RecordType};
+use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use hickory_resolver::Resolver;
 use hickory_resolver::config::{NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -38,6 +38,35 @@ async fn native_resolves_known_domain() {
         }
         _ => panic!("Expected successful lookup, got non-success result"),
     }
+}
+
+#[tokio::test]
+async fn native_answers_from_the_hosts_file() {
+    // Pick an ordinary entry: `.localhost.` is answered by hickory before the
+    // file is read, so it cannot prove that native consults it.
+    let Some((host, hosts_ip)) = doggy_dns_testutil::hosts_a_entry() else {
+        eprintln!("skipped: /etc/hosts has no non-special IPv4 entry");
+        return;
+    };
+    let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
+        .await
+        .expect("failed to create NativeAuthority");
+
+    let name = LowerName::from(Name::from_str(&host).expect("hosts name"));
+    let result = authority
+        .lookup(&name, RecordType::A, None, LookupOptions::default())
+        .await;
+
+    let LookupControlFlow::Break(Ok(lookup)) = result else {
+        panic!("the hosts file must answer `{host}`, got {result}");
+    };
+    let answers: Vec<_> = lookup.iter().collect();
+    assert!(
+        answers
+            .iter()
+            .any(|record| matches!(&record.data, RData::A(address) if address.0 == hosts_ip)),
+        "the hosts answer `{hosts_ip}` is missing: {answers:?}"
+    );
 }
 
 #[tokio::test]

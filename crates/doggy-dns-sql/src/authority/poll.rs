@@ -54,15 +54,12 @@ where
                     authority.mark_source_down();
                 }
             };
-            // The configured set never changes after `build`, so both halves of
-            // the poll's input are taken once, up front: the task then holds no
-            // `Arc` across the probe's wait.
-            let Some((options, configured_names)) = weak.upgrade().map(|authority| {
-                (
-                    authority.source.options().clone(),
-                    authority.configured_names.clone(),
-                )
-            }) else {
+            // The filter is immutable, so the poll's input is taken once, up
+            // front: the task then holds no `Arc` across the probe's wait.
+            let Some((options, filter)) = weak
+                .upgrade()
+                .map(|authority| (authority.source.options().clone(), authority.filter.clone()))
+            else {
                 return;
             };
             loop {
@@ -75,7 +72,7 @@ where
                         loop {
                             let read = tokio::time::timeout(
                                 POLL_TIMEOUT,
-                                DB::probe(&mut conn, &configured_names),
+                                DB::probe(&mut conn, filter.as_deref()),
                             )
                             .await;
                             let mut redial = false;

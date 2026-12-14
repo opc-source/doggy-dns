@@ -81,7 +81,8 @@ pub struct RrlLimited {
 pub struct RequestOutcome {
     /// Response code sent to the client.
     pub response_code: ResponseCode,
-    /// Authority that handled the query, e.g. `native` or `forward[8.8.8.8:53]`.
+    /// Authority that handled the query, e.g. `native[0]` or
+    /// `forward[0][8.8.8.8:53]`.
     ///
     /// Shared with the authority chain so recording it costs a refcount bump,
     /// not an allocation per query.

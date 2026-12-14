@@ -15,7 +15,7 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_testutil::{MockZoneHandler, external_authority};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Query};
-use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
+use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, rdata::A};
 use hickory_server::net::NetError;
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::resolver::lookup::Lookup;
@@ -96,15 +96,16 @@ fn nacos_handler(instance_count: u8, xdp_enabled: bool, rotate: bool) -> DoggyDn
             })
             .collect(),
     );
-    let authority = NacosAuthority::new(cache, "nacos.local", "DEFAULT_GROUP", "public", 60);
+    let zone = LowerName::from(Name::from_str("nacos.local.").expect("bench zone"));
+    let authority = NacosAuthority::new(cache, vec![zone], 60);
     let chain = Arc::new(AuthorityChain::new(vec![(
         "nacos".to_string(),
-        authority.into_authority(),
+        authority.into_authority(true),
     )]));
     DoggyDnsHandler::new(vec![], chain, xdp_enabled, AnswerRotation::new(rotate))
 }
 
-const SVC_QUERY: &str = "my-svc.DEFAULT_GROUP.public.nacos.local.";
+const SVC_QUERY: &str = "my-svc.nacos.local.";
 
 fn bench_handler_pipeline_nacos_hit(c: &mut Criterion) {
     bench_pipeline(
@@ -128,7 +129,7 @@ fn bench_handler_pipeline_nacos_nxdomain(c: &mut Criterion) {
         c,
         "handler_pipeline_nacos_nxdomain",
         nacos_handler(1, false, false),
-        make_request("unknown-svc.DEFAULT_GROUP.public.nacos.local."),
+        make_request("unknown-svc.nacos.local."),
     );
 }
 
@@ -185,7 +186,7 @@ fn bench_handler_pipeline_nacos_nxdomain_xdp(c: &mut Criterion) {
         c,
         "handler_pipeline_nacos_nxdomain_xdp",
         nacos_handler(1, true, false),
-        make_request("unknown-svc.DEFAULT_GROUP.public.nacos.local."),
+        make_request("unknown-svc.nacos.local."),
     );
 }
 
@@ -201,16 +202,11 @@ impl ServiceCatalog for UnavailableCatalog {
 }
 
 fn bench_handler_pipeline_nacos_servfail(c: &mut Criterion) {
-    let authority = NacosAuthority::new(
-        Arc::new(UnavailableCatalog),
-        "nacos.local",
-        "DEFAULT_GROUP",
-        "public",
-        60,
-    );
+    let zone = LowerName::from(Name::from_str("nacos.local.").expect("bench zone"));
+    let authority = NacosAuthority::new(Arc::new(UnavailableCatalog), vec![zone], 60);
     let chain = Arc::new(AuthorityChain::new(vec![(
         "nacos".to_string(),
-        authority.into_authority(),
+        authority.into_authority(true),
     )]));
     let handler = DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false));
     bench_pipeline(

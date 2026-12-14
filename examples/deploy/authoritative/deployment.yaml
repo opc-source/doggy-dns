@@ -1,7 +1,8 @@
 # Centralized authoritative Deployment: fixed-size replicas behind one
 # LoadBalancer, every replica reading the same read-only SQL zone database.
-# Apply db-init.yaml (and wait for it) before this: a listed zone with no
-# `zones` row aborts startup.
+# Apply db-init.yaml (and wait for it) before this so the demo zone is served;
+# the database's `zones` table decides the set, and a filter entry without a row
+# is ignored with a warning.
 #
 # Prerequisites: a LoadBalancer controller (cloud provider, MetalLB, or k3s
 # servicelb). Without one, switch the Service to NodePort and expose it

@@ -156,7 +156,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
         "at least one plugin must be enabled: configure [[plugins]] with an enabled entry"
     );
 
-    let mut zones: HashSet<String> = HashSet::with_capacity(plugins.len() * 4);
+    let mut owner_zones: HashSet<String> = HashSet::with_capacity(plugins.len() * 4);
     for (index, plugin) in plugins.iter().enumerate() {
         if !plugin.enabled {
             continue;
@@ -180,7 +180,6 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     ("server_addr", &plugin.server_addr),
                     ("namespace", &plugin.namespace),
                     ("group", &plugin.group),
-                    ("dns_zone", &plugin.dns_zone),
                 ] {
                     anyhow::ensure!(
                         value
@@ -189,14 +188,25 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                         "{label}.{field} is required for an enabled nacos plugin"
                     );
                 }
-                let configured = plugin.dns_zone.as_deref().unwrap_or_default();
-                let zone = configured.strip_suffix('.').unwrap_or(configured);
-                validate_dns_name(&format!("{label}.dns_zone"), zone)?;
-                let zone = zone.to_ascii_lowercase();
+                reject_fields(
+                    &label,
+                    &[
+                        ("upstream", plugin.upstream.is_some()),
+                        ("cache_size", plugin.cache_size.is_some()),
+                        ("min_ttl", plugin.min_ttl.is_some()),
+                    ],
+                )?;
+                reject_sql_fields(&label, plugin)?;
                 anyhow::ensure!(
-                    zones.insert(zone.clone()),
-                    "duplicate nacos dns_zone '{zone}' at {label}; each enabled nacos plugin needs its own zone"
+                    !plugin.zones.is_empty(),
+                    "{label}.zones must not be empty; list the zones this nacos plugin owns"
                 );
+                for zone in validate_zone_list(&label, &plugin.zones, false)? {
+                    anyhow::ensure!(
+                        owner_zones.insert(zone.clone()),
+                        "zone '{zone}' is already owned by another enabled plugin at {label}"
+                    );
+                }
                 // Syntax is the regex crate's to judge, and this crate does not
                 // depend on it; a pattern that will not compile surfaces when the
                 // plugin is built, before any Nacos connection.
@@ -207,10 +217,19 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     );
                 }
             }
-            PluginKind::Native => validate_resolver_ttls(&label, plugin)?,
+            PluginKind::Native => {
+                reject_fields(&label, &[("upstream", plugin.upstream.is_some())])?;
+                reject_nacos_fields(&label, plugin)?;
+                reject_sql_fields(&label, plugin)?;
+                validate_resolver_ttls(&label, plugin)?;
+                validate_zone_list(&label, &plugin.zones, true)?;
+            }
             PluginKind::Forward => {
+                reject_nacos_fields(&label, plugin)?;
+                reject_sql_fields(&label, plugin)?;
                 validate_resolver_ttls(&label, plugin)?;
                 validate_upstream(&label, plugin)?;
+                validate_zone_list(&label, &plugin.zones, true)?;
             }
             PluginKind::Sql => {
                 // `owns_zone()` is true so the shared nameserver syntax check
@@ -220,15 +239,15 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     plugin.nameservers.is_empty(),
                     "{label}.nameservers is only valid for plugins that publish apex NS from config; SQL takes them from the database"
                 );
-                for (field, present) in [
-                    ("dns_zone", plugin.dns_zone.is_some()),
-                    ("server_addr", plugin.server_addr.is_some()),
-                    ("namespace", plugin.namespace.is_some()),
-                    ("group", plugin.group.is_some()),
-                    ("service_pattern", plugin.service_pattern.is_some()),
-                ] {
-                    anyhow::ensure!(!present, "{label}.{field} is only valid for a nacos plugin");
-                }
+                reject_nacos_fields(&label, plugin)?;
+                reject_fields(
+                    &label,
+                    &[
+                        ("upstream", plugin.upstream.is_some()),
+                        ("min_ttl", plugin.min_ttl.is_some()),
+                        ("max_ttl", plugin.max_ttl.is_some()),
+                    ],
+                )?;
                 let url = plugin.database_url.as_deref().unwrap_or_default();
                 anyhow::ensure!(
                     !url.trim().is_empty(),
@@ -278,15 +297,13 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                          or a mysql:// URL"
                     );
                 }
-                anyhow::ensure!(!plugin.zones.is_empty(), "{label}.zones must not be empty");
-                let mut seen = HashSet::with_capacity(plugin.zones.len());
-                for (index, zone) in plugin.zones.iter().enumerate() {
-                    let field = format!("{label}.zones[{index}]");
-                    let trimmed = zone.strip_suffix('.').unwrap_or(zone);
-                    validate_dns_name(&field, trimmed)?;
+                // `zones` is an optional pre-filter: the database's `zones`
+                // table decides what is actually served, so an entry that is not
+                // in the database is ignored at runtime (one warn), not an error.
+                for zone in validate_zone_list(&label, &plugin.zones, false)? {
                     anyhow::ensure!(
-                        seen.insert(trimmed.to_ascii_lowercase()),
-                        "{field} duplicates an earlier zone in this plugin"
+                        owner_zones.insert(zone.clone()),
+                        "zone '{zone}' is already owned by another enabled plugin at {label}"
                     );
                 }
                 for (field, value) in [
@@ -336,13 +353,96 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 // The per-zone split floors at one entry, so a zero would
                 // silently become a one-entry cache instead of disabling it.
                 anyhow::ensure!(
-                    plugin.cache_size > 0,
+                    plugin.cache_size.is_none_or(|value| value > 0),
                     "{label}.cache_size must be greater than 0"
                 );
             }
         }
     }
     Ok(())
+}
+
+fn reject_fields(label: &str, fields: &[(&str, bool)]) -> anyhow::Result<()> {
+    for (field, present) in fields {
+        anyhow::ensure!(
+            !present,
+            "{label}.{field} is not valid for this plugin kind"
+        );
+    }
+    Ok(())
+}
+
+/// Reject the fields only a `nacos` plugin reads.
+fn reject_nacos_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
+    reject_fields(
+        label,
+        &[
+            ("server_addr", plugin.server_addr.is_some()),
+            ("namespace", plugin.namespace.is_some()),
+            ("group", plugin.group.is_some()),
+            ("service_pattern", plugin.service_pattern.is_some()),
+        ],
+    )
+}
+
+/// Reject the knobs only a `sql` plugin reads.
+///
+/// A non-SQL entry carrying them looks tuned while the value is never read, so
+/// validation names the field instead of silently ignoring it.
+fn reject_sql_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
+    reject_fields(
+        label,
+        &[
+            ("database_url", plugin.database_url.is_some()),
+            (
+                "metadata_refresh_interval_secs",
+                plugin.metadata_refresh_interval_secs.is_some(),
+            ),
+            ("query_timeout_secs", plugin.query_timeout_secs.is_some()),
+            ("max_connections", plugin.max_connections.is_some()),
+            (
+                "max_inflight_lookups",
+                plugin.max_inflight_lookups.is_some(),
+            ),
+            ("max_cache_bytes", plugin.max_cache_bytes.is_some()),
+            ("max_stale_secs", plugin.max_stale_secs.is_some()),
+            ("min_cache_ttl_secs", plugin.min_cache_ttl_secs.is_some()),
+            (
+                "negative_cache_ttl_secs",
+                plugin.negative_cache_ttl_secs.is_some(),
+            ),
+        ],
+    )
+}
+
+/// Validate a `zones` list and return the canonical spellings.
+///
+/// `allow_root` is true only for resolver plugins, whose empty set means every
+/// name and whose `.` entry spells that explicitly.
+fn validate_zone_list(
+    label: &str,
+    zones: &[String],
+    allow_root: bool,
+) -> anyhow::Result<Vec<String>> {
+    let mut seen = HashSet::with_capacity(zones.len());
+    let mut canonical = Vec::with_capacity(zones.len());
+    for (index, zone) in zones.iter().enumerate() {
+        let field = format!("{label}.zones[{index}]");
+        let name = crate::zone::normalize_zone_name(zone)
+            .map_err(|error| anyhow::anyhow!("{field} '{zone}': {error}"))?;
+        if !allow_root {
+            anyhow::ensure!(
+                name != ".",
+                "{field}: the root zone '.' is only valid for a resolver plugin"
+            );
+        }
+        anyhow::ensure!(
+            seen.insert(name.clone()),
+            "{field} duplicates an earlier zone in this plugin"
+        );
+        canonical.push(name);
+    }
+    Ok(canonical)
 }
 
 fn validate_nameservers(label: &str, nameservers: &[String]) -> anyhow::Result<()> {
@@ -453,10 +553,10 @@ fn validate_dns_name(field: &str, name: &str) -> anyhow::Result<()> {
 
 fn validate_resolver_ttls(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
     anyhow::ensure!(
-        plugin.min_ttl <= plugin.max_ttl,
+        plugin.min_ttl() <= plugin.max_ttl(),
         "{label}.min_ttl ({}) must not exceed max_ttl ({})",
-        plugin.min_ttl,
-        plugin.max_ttl
+        plugin.min_ttl(),
+        plugin.max_ttl()
     );
     Ok(())
 }

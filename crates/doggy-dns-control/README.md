@@ -90,10 +90,12 @@ Returns the instance's identity, version, uptime, and enabled protocols.
 ### `list_plugins`
 
 Returns all configured DNS authority plugins in evaluation order. Each
-`details.authoritative` is the effective mode: `nacos`'s zone mode, `sql`'s
-plugin-level default (a loaded zone's own mode is reported per zone in the
-live signal), and for `native`/`forward` whether their negative answer is
-final (both default to true).
+`details.authoritative` is the effective mode: for `nacos` one plugin-level mode
+covering every configured zone, `sql`'s plugin-level default (a loaded zone's
+own mode is reported per zone in the live signal), and for `native`/`forward`
+whether their negative answer is final (both default to true). `details.zones`
+is the configured match list; an empty array means every name for a resolver,
+no pre-filter for `sql`, and is never empty for `nacos`.
 
 **Input:** `{}` (no arguments)
 
@@ -110,9 +112,9 @@ final (both default to true).
         "serverAddr": "127.0.0.1:8848",
         "namespace": "public",
         "group": "DEFAULT_GROUP",
-        "dnsZone": "nacos.local",
+        "zones": ["nacos.local."],
         "nameservers": ["ns1.example.com."],
-        "ttl": 6,
+        "maxTtl": 6,
         "authoritative": true
       }
     },
@@ -122,6 +124,7 @@ final (both default to true).
       "enabled": true,
       "details": {
         "upstream": ["8.8.8.8:53", "1.1.1.1:53"],
+        "zones": ["corp.example."],
         "cacheSize": 1024,
         "minTtl": 30,
         "maxTtl": 600,
@@ -242,7 +245,8 @@ filters logs or refuses clients. One signal per registered source:
 `subscribedServices` counts the names doggy-dns has subscribed; instance data
 lives in the Nacos client's cache, so the control plane reports no cache size
 or push timestamp. A `sql` signal is registered by the binary per SQL plugin
-under that plugin's chain name, `sql[<index>][<origins>]`: the `[[plugins]]`
+under that plugin's chain name, `sql[<index>]` when it has no filter or
+`sql[<index>][<origins>]` when it does: the `[[plugins]]`
 index keeps two plugins listing the same origins apart, and no extra prefix is
 added. It is rendered from the collector's last snapshot (one per
 `observability.metrics.interval_secs`), which the `sql.*` metrics use too, so
@@ -359,11 +363,11 @@ request is rejected as invalid params.
 **Output:** snake_case, unlike the camelCase bodies of the other tools.
 
 ```json
-{"strategy":"clear","record_types":["A","AAAA"],"xdp":{"entries_removed":12},"resolvers":["native","forward[8.8.8.8:53]"],"refreshed":[]}
+{"strategy":"clear","record_types":["A","AAAA"],"xdp":{"entries_removed":12},"resolvers":["native[0]","forward[0][8.8.8.8:53]"],"refreshed":[]}
 ```
 
 ```json
-{"strategy":"refresh","view":"default","record_types":["A","AAAA"],"xdp":null,"resolvers":["native"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
+{"strategy":"refresh","view":"default","record_types":["A","AAAA"],"xdp":null,"resolvers":["native[0]"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
 ```
 
 `xdp` is `null` when the XDP layer did not run (fast path disabled, or
