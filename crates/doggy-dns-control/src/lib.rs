@@ -146,6 +146,24 @@ struct SqlDetails {
     authoritative: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecursiveDetails {
+    /// The IANA root hints path; `None` means the plugin carries no bootstrap.
+    roots: Option<String>,
+    zones: Vec<String>,
+    /// DNS 0x20 anti-spoofing, on by default for this kind.
+    case_randomization: bool,
+    /// A dedicated recursion pool size; `None` shares the DNS runtime.
+    worker_threads: Option<usize>,
+    max_inflight_lookups: usize,
+    cache_size: u32,
+    min_ttl: u32,
+    max_ttl: u32,
+    /// Whether this resolver's negative answer is final (default true).
+    authoritative: bool,
+}
+
 /// Untagged so `details` stays a plain object with exactly the kind's keys.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -154,6 +172,7 @@ enum PluginDetails {
     Native(NativeDetails),
     Forward(ForwardDetails),
     Sql(SqlDetails),
+    Recursive(RecursiveDetails),
 }
 
 impl PluginSnapshot {
@@ -213,6 +232,17 @@ impl PluginSnapshot {
                     authoritative: p.authoritative,
                 })
             }
+            PluginKind::Recursive => PluginDetails::Recursive(RecursiveDetails {
+                roots: p.roots.clone(),
+                zones,
+                case_randomization: p.case_randomization(),
+                worker_threads: p.worker_threads,
+                max_inflight_lookups: p.max_inflight_lookups(),
+                cache_size: p.cache_size(),
+                min_ttl: p.min_ttl(),
+                max_ttl: p.max_ttl(),
+                authoritative: p.authoritative,
+            }),
         };
         Self {
             order,

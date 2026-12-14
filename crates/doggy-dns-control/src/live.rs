@@ -107,6 +107,20 @@ pub struct SqlSignal {
     pub zones: Vec<SqlZoneSignal>,
 }
 
+/// Root-reachability signal for one `recursive` plugin. Neutral shape: the
+/// binary fills it from `PrimeState`, the control crate never depends on the
+/// plugin.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RecursiveSignal {
+    /// `shared` (DNS worker runtime) or `dedicated` (own pool).
+    pub pool: String,
+    pub worker_threads: Option<usize>,
+    pub primed: bool,
+    pub last_error: Option<String>,
+    pub last_success_age_secs: Option<u64>,
+}
+
 /// Whole-snapshot envelope. The signals are keyed by registered name, so this
 /// is the one object whose keys are not statically known; a `BTreeMap` keeps
 /// the emitted order stable (sorted by name, as the hand-built map was — that
@@ -192,6 +206,18 @@ impl LiveState {
     ) {
         self.register(name, move || {
             serde_json::to_value(probe()).expect("sql signal is serializable")
+        });
+    }
+
+    /// Signal for one `recursive` plugin, keyed by its chain label
+    /// (`recursive[<index>]`).
+    pub fn register_recursive(
+        &mut self,
+        name: impl Into<String>,
+        probe: impl Fn() -> RecursiveSignal + Send + Sync + 'static,
+    ) {
+        self.register(name, move || {
+            serde_json::to_value(probe()).expect("recursive signal is serializable")
         });
     }
 

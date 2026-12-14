@@ -1,6 +1,7 @@
 //! The cache admin the `flush_cache` tool calls: XDP purge seam, the plugins'
-//! own cache layers (forward/native resolvers, and a `sql` plugin's per-zone
-//! caches), and the in-process refresh that overwrites XDP entries.
+//! own cache layers (forward/native resolvers, a `sql` plugin's per-zone
+//! caches, and a `recursive` plugin's response cache), and the in-process
+//! refresh that overwrites XDP entries.
 
 use async_trait::async_trait;
 use doggy_dns_control::cache_control::{
@@ -39,8 +40,10 @@ struct Caches {
     /// duplicated; the other layers still flush.
     xdp: Option<Arc<dyn XdpCachePurge>>,
     /// Every plugin that keeps a response cache of its own, by label: the
-    /// `native`/`forward` resolvers' hickory cache and the per-zone caches of a
-    /// `sql` plugin are all just layers here.
+    /// `native`/`forward` resolvers' hickory cache, the per-zone caches of a
+    /// `sql` plugin and a `recursive` plugin's recursion cache are all just
+    /// layers here. The recursion cache rebuilds on a whole-cache `clear` and
+    /// declines the name-scoped one (`flushes_by_name` is `false`).
     layers: Vec<(String, Arc<dyn CachePurge>)>,
     /// Shared with the DNS runtime, so a refresh resolves through the same
     /// chain — and the same cache — queries use.
@@ -120,7 +123,7 @@ impl Caches {
         if self.xdp.is_none() && self.layers.is_empty() {
             return Err(CacheAdminError::Internal(
                 "no cache layer is configured (XDP disabled and no plugin with a response cache: \
-                 forward, native or sql)"
+                 forward, native, sql or recursive)"
                     .to_string(),
             ));
         }
@@ -134,6 +137,11 @@ impl Caches {
     fn clear_layers(&self, names: &[Name], record_types: &[RecordType]) -> Vec<String> {
         let mut labels = Vec::with_capacity(self.layers.len());
         for (label, layer) in &self.layers {
+            // A recursion cache is dropped whole: a targeted flush would
+            // cold-start it, so the layer only answers `clear all`.
+            if !layer.flushes_by_name() {
+                continue;
+            }
             for name in names {
                 layer.clear_name(name, record_types);
             }

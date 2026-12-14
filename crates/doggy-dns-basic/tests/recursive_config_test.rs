@@ -1,0 +1,110 @@
+#![allow(clippy::disallowed_methods)]
+
+use doggy_dns_basic::{PluginKind, validate_config};
+
+fn recursive_toml(extra: &str) -> String {
+    format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 15353
+
+[[plugins]]
+kind = "recursive"
+enabled = true
+roots = "/usr/share/dns/root.hints"
+{extra}
+"#
+    )
+}
+
+fn parse(extra: &str) -> anyhow::Result<doggy_dns_basic::DoggyDnsConfig> {
+    let config: doggy_dns_basic::DoggyDnsConfig = toml::from_str(&recursive_toml(extra))?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
+#[test]
+fn recursive_defaults_are_the_documented_ones() {
+    let config = parse("").expect("valid recursive config");
+    let plugin = &config.plugins[0];
+    assert_eq!(plugin.kind, PluginKind::Recursive);
+    assert!(
+        plugin.case_randomization(),
+        "0x20 defaults on for this kind"
+    );
+    assert_eq!(plugin.max_inflight_lookups(), 1024);
+    assert_eq!(plugin.cache_size(), 65_536);
+}
+
+#[test]
+fn recursive_overrides_are_read() {
+    let config = parse(
+        "cache_size = 131072\nmax_inflight_lookups = 2048\nworker_threads = 4\ncase_randomization = false",
+    )
+    .expect("valid overrides");
+    let plugin = &config.plugins[0];
+    assert_eq!(plugin.cache_size(), 131_072);
+    assert_eq!(plugin.max_inflight_lookups(), 2048);
+    assert_eq!(plugin.worker_threads, Some(4));
+    assert!(!plugin.case_randomization());
+}
+
+#[test]
+fn roots_is_required() {
+    let toml_str = recursive_toml("").replace("roots = \"/usr/share/dns/root.hints\"\n", "");
+    let config: doggy_dns_basic::DoggyDnsConfig = toml::from_str(&toml_str).expect("parse");
+    let error = validate_config(&config).expect_err("roots must be required");
+    assert!(error.to_string().contains("roots"), "{error}");
+}
+
+#[test]
+fn recursive_rejects_sql_and_forward_fields() {
+    for extra in [
+        "upstream = [\"8.8.8.8:53\"]",
+        "database_url = \"sqlite::memory:\"",
+        "max_stale_secs = 10",
+    ] {
+        let error = parse(extra).expect_err("field must be rejected");
+        assert!(error.to_string().contains("not valid"), "{error}");
+    }
+}
+
+#[test]
+fn other_kinds_reject_recursive_fields() {
+    let toml_str = r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 15353
+
+[[plugins]]
+kind = "forward"
+enabled = true
+worker_threads = 2
+"#;
+    let config: doggy_dns_basic::DoggyDnsConfig = toml::from_str(toml_str).expect("parse");
+    let error = validate_config(&config).expect_err("worker_threads belongs to recursive");
+    assert!(error.to_string().contains("worker_threads"), "{error}");
+}
+
+#[test]
+fn recursive_numeric_limits_must_be_positive() {
+    for extra in [
+        "cache_size = 0",
+        "max_inflight_lookups = 0",
+        "worker_threads = 0",
+        "min_ttl = 20\nmax_ttl = 10",
+    ] {
+        assert!(parse(extra).is_err(), "{extra} must fail");
+    }
+}
+
+#[test]
+fn recursive_zones_accept_the_root_and_reject_duplicates() {
+    assert!(parse("zones = [\".\"]").is_ok());
+    // Zone names are dot-terminated and canonicalized to lowercase, so a
+    // duplicate is a second spelling of the same canonical name. A dotless
+    // entry is a different error ("must end with '.'"), pinned in config_test.
+    let error = parse("zones = [\"example.com.\", \"Example.com.\"]").expect_err("duplicate");
+    assert!(error.to_string().contains("duplicates"), "{error}");
+}

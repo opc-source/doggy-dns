@@ -197,6 +197,8 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     ],
                 )?;
                 reject_sql_fields(&label, plugin)?;
+                reject_lookup_cap(&label, plugin)?;
+                reject_recursive_fields(&label, plugin)?;
                 anyhow::ensure!(
                     !plugin.zones.is_empty(),
                     "{label}.zones must not be empty; list the zones this nacos plugin owns"
@@ -221,12 +223,16 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 reject_fields(&label, &[("upstream", plugin.upstream.is_some())])?;
                 reject_nacos_fields(&label, plugin)?;
                 reject_sql_fields(&label, plugin)?;
+                reject_lookup_cap(&label, plugin)?;
+                reject_recursive_fields(&label, plugin)?;
                 validate_resolver_ttls(&label, plugin)?;
                 validate_zone_list(&label, &plugin.zones, true)?;
             }
             PluginKind::Forward => {
                 reject_nacos_fields(&label, plugin)?;
                 reject_sql_fields(&label, plugin)?;
+                reject_lookup_cap(&label, plugin)?;
+                reject_recursive_fields(&label, plugin)?;
                 validate_resolver_ttls(&label, plugin)?;
                 validate_upstream(&label, plugin)?;
                 validate_zone_list(&label, &plugin.zones, true)?;
@@ -240,6 +246,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     "{label}.nameservers is only valid for plugins that publish apex NS from config; SQL takes them from the database"
                 );
                 reject_nacos_fields(&label, plugin)?;
+                reject_recursive_fields(&label, plugin)?;
                 reject_fields(
                     &label,
                     &[
@@ -357,6 +364,33 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     "{label}.cache_size must be greater than 0"
                 );
             }
+            PluginKind::Recursive => {
+                reject_nacos_fields(&label, plugin)?;
+                reject_fields(&label, &[("upstream", plugin.upstream.is_some())])?;
+                reject_sql_fields(&label, plugin)?;
+                anyhow::ensure!(
+                    plugin
+                        .roots
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty()),
+                    "{label}.roots is required for an enabled recursive plugin"
+                );
+                for (field, value) in [
+                    ("cache_size", plugin.cache_size.map(u64::from)),
+                    (
+                        "max_inflight_lookups",
+                        plugin.max_inflight_lookups.map(|v| v as u64),
+                    ),
+                    ("worker_threads", plugin.worker_threads.map(|v| v as u64)),
+                ] {
+                    anyhow::ensure!(
+                        value.is_none_or(|value| value > 0),
+                        "{label}.{field} must be greater than 0"
+                    );
+                }
+                validate_resolver_ttls(&label, plugin)?;
+                validate_zone_list(&label, &plugin.zones, true)?;
+            }
         }
     }
     Ok(())
@@ -385,10 +419,9 @@ fn reject_nacos_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()>
     )
 }
 
-/// Reject the knobs only a `sql` plugin reads.
-///
-/// A non-SQL entry carrying them looks tuned while the value is never read, so
-/// validation names the field instead of silently ignoring it.
+/// Reject the knobs only a `sql` plugin reads: on another kind they look tuned
+/// but are never read. `max_inflight_lookups` is shared with recursion and is
+/// rejected by [`reject_lookup_cap`] instead.
 fn reject_sql_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
     reject_fields(
         label,
@@ -400,10 +433,6 @@ fn reject_sql_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
             ),
             ("query_timeout_secs", plugin.query_timeout_secs.is_some()),
             ("max_connections", plugin.max_connections.is_some()),
-            (
-                "max_inflight_lookups",
-                plugin.max_inflight_lookups.is_some(),
-            ),
             ("max_cache_bytes", plugin.max_cache_bytes.is_some()),
             ("max_stale_secs", plugin.max_stale_secs.is_some()),
             ("min_cache_ttl_secs", plugin.min_cache_ttl_secs.is_some()),
@@ -411,6 +440,30 @@ fn reject_sql_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
                 "negative_cache_ttl_secs",
                 plugin.negative_cache_ttl_secs.is_some(),
             ),
+        ],
+    )
+}
+
+/// Reject `max_inflight_lookups` on a kind that reads neither SQL nor
+/// recursion.
+fn reject_lookup_cap(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
+    reject_fields(
+        label,
+        &[(
+            "max_inflight_lookups",
+            plugin.max_inflight_lookups.is_some(),
+        )],
+    )
+}
+
+/// Reject the fields only a `recursive` plugin reads.
+fn reject_recursive_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
+    reject_fields(
+        label,
+        &[
+            ("roots", plugin.roots.is_some()),
+            ("case_randomization", plugin.case_randomization.is_some()),
+            ("worker_threads", plugin.worker_threads.is_some()),
         ],
     )
 }

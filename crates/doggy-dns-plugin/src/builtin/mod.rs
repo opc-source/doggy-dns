@@ -2,6 +2,9 @@ use hickory_proto::rr::{LowerName, Name};
 
 pub mod forward;
 pub mod native;
+#[cfg(feature = "recursor")]
+pub mod recursive;
+pub(crate) mod resolver_support;
 
 /// Build the query name to hand a hickory resolver from a name that was already
 /// parsed off the wire.

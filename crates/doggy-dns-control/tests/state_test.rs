@@ -4,6 +4,7 @@ mod common;
 
 use chrono::Utc;
 use doggy_dns_basic::PluginConfig;
+use doggy_dns_control::live::{LiveState, RecursiveSignal};
 use doggy_dns_control::state::McpState;
 
 /// Sorted keys of a `details` object. Comparing the whole set pins the emitted
@@ -87,6 +88,12 @@ kind = "sql"
 database_url = "sqlite://user:secret@host/db"
 zones = ["example.com."]
 negative_cache_ttl_secs = 30
+
+[[plugins]]
+kind = "recursive"
+roots = "/usr/share/dns/root.hints"
+zones = ["Recursive.Local."]
+authoritative = false
 "#;
     #[derive(serde::Deserialize)]
     struct Wrapper {
@@ -95,7 +102,7 @@ negative_cache_ttl_secs = 30
     let parsed: Wrapper = toml::from_str(toml_str).unwrap();
     let snapshots = doggy_dns_control::snapshots_from(&parsed.plugins);
 
-    assert_eq!(snapshots.len(), 4);
+    assert_eq!(snapshots.len(), 5);
     assert_eq!(snapshots[0].order, 0);
     assert_eq!(snapshots[0].kind, "nacos");
     assert!(!snapshots[0].enabled);
@@ -188,6 +195,81 @@ negative_cache_ttl_secs = 30
         snapshots[3].details.get("databaseUrl").is_none(),
         "the DSN can carry a password and is deliberately omitted: {}",
         snapshots[3].details
+    );
+
+    assert_eq!(snapshots[4].order, 4);
+    assert_eq!(snapshots[4].kind, "recursive");
+    assert_eq!(
+        detail_keys(&snapshots[4].details),
+        [
+            "authoritative",
+            "cacheSize",
+            "caseRandomization",
+            "maxInflightLookups",
+            "maxTtl",
+            "minTtl",
+            "roots",
+            "workerThreads",
+            "zones",
+        ],
+        "recursive details keys"
+    );
+    assert_eq!(snapshots[4].details["roots"], "/usr/share/dns/root.hints");
+    assert_eq!(
+        snapshots[4].details["zones"][0], "recursive.local.",
+        "the snapshot reports canonical zones"
+    );
+    assert_eq!(
+        snapshots[4].details["authoritative"], false,
+        "the configured resolver mode is reported"
+    );
+    assert_eq!(snapshots[4].details["cacheSize"], 65536);
+    assert_eq!(snapshots[4].details["minTtl"], 10);
+    assert_eq!(snapshots[4].details["maxTtl"], 300);
+    assert_eq!(snapshots[4].details["caseRandomization"], true);
+    assert_eq!(snapshots[4].details["maxInflightLookups"], 1024);
+    assert_eq!(
+        snapshots[4].details["workerThreads"],
+        serde_json::Value::Null,
+        "an unset worker_threads shares the DNS runtime"
+    );
+}
+
+#[test]
+fn a_recursive_signal_renders_under_its_name() {
+    let mut state = LiveState::new();
+    state.register_recursive("recursive[0]", || RecursiveSignal {
+        pool: "shared".to_string(),
+        worker_threads: None,
+        primed: true,
+        last_error: None,
+        last_success_age_secs: Some(3),
+    });
+    let snapshot = state.snapshot();
+    let signal = &snapshot["signals"]["recursive[0]"];
+    assert_eq!(
+        detail_keys(signal),
+        [
+            "lastError",
+            "lastSuccessAgeSecs",
+            "pool",
+            "primed",
+            "workerThreads",
+        ],
+        "recursive signal keys"
+    );
+    assert_eq!(signal["pool"], "shared");
+    assert_eq!(signal["primed"], true);
+    assert_eq!(signal["lastSuccessAgeSecs"], 3);
+    assert_eq!(
+        signal["workerThreads"],
+        serde_json::Value::Null,
+        "a shared-pool recursion has no dedicated thread count"
+    );
+    assert_eq!(
+        signal["lastError"],
+        serde_json::Value::Null,
+        "an unprimed-but-healthy recursion reports no error"
     );
 }
 

@@ -34,8 +34,9 @@ pub trait AuthorityHandler: Send + Sync {
     /// AA/RA class, while `Err` has no response variant to read it from.
     fn is_authoritative(&self) -> bool;
 
-    /// Whether this entry is a recursive resolver (`native`/`forward`). The
-    /// handler uses it for the RA bit on errors that never reach a handler.
+    /// Whether this entry is a recursive resolver (`native`/`forward`/
+    /// `recursive`). The handler uses it for the RA bit on errors that never
+    /// reach a handler.
     fn is_recursive(&self) -> bool {
         false
     }
@@ -77,7 +78,7 @@ impl ZoneAuthority {
         Self {
             handler,
             kind: Kind::Authoritative {
-                soa: Arc::new(clamp_negative_soa(&soa, negative_ttl)),
+                soa: Arc::new(clamp_soa(&soa, negative_ttl)),
                 negative_ttl,
             },
         }
@@ -294,7 +295,7 @@ fn is_referral(message: &Message) -> bool {
 /// RFC 2308 caps a negative answer at `min(SOA.TTL, SOA.MINIMUM)`; clamping
 /// both fields once at construction keeps the carried record and the reported
 /// negative TTL consistent without touching the hot path.
-fn clamp_negative_soa(soa: &Record, negative_ttl: u32) -> Record {
+fn clamp_soa(soa: &Record, negative_ttl: u32) -> Record {
     let mut clamped = soa.clone();
     clamped.ttl = clamped.ttl.min(negative_ttl);
     if let RData::SOA(inner) = &mut clamped.data {

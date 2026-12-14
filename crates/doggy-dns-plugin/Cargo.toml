@@ -7,6 +7,12 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The built-in recursive resolver: `arc-swap` holds the swappable recursor and
+# hickory supplies the recursion machinery. Off by default so the plain build
+# carries neither.
+recursor = ["dep:arc-swap", "hickory-resolver/recursor"]
+
 [dependencies]
 hickory-server = { workspace = true }
 hickory-proto = { workspace = true }
@@ -14,9 +20,10 @@ hickory-resolver = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
+tokio = { workspace = true }
+arc-swap = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 dashmap = { workspace = true }
