@@ -75,9 +75,10 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |               IPv6: bpf_tail_call(PROGS, 1)                          |
         +----------------------------------------------------------------------+
         | CACHE PROGRAMS `dns_xdp` (IPv4) / `dns_xdp_v6` (IPv6)                |
-        |  2  QR=0 and QDCOUNT=1?                      no -> XDP_PASS          |
-        |     opcode QUERY / no additionals, or one    no -> XDP_PASS          |
-        |     clean OPT (version 0, no options, DO=0)?                         |
+        |  2  QR=0, QDCOUNT=1, ANCOUNT=NSCOUNT=0?      no -> XDP_PASS          |
+        |     opcode QUERY / valid labels / no         no -> XDP_PASS          |
+        |     additionals, or one clean OPT (v0, no                            |
+        |     options, DO=0)?                                                  |
         |  3  hash the QNAME (word-wise FNV-1a), pack qtype|qclass             |
         |  3b view id = VIEW_V4/VIEW_V6 LPM lookup(source); 0 = default        |
         |  4  DNS_CACHE.get(key)      miss -> XDP_PASS (counted)               |
@@ -259,6 +260,12 @@ diagram leaves out:
   version-specific; userspace refuses to store them for the same reason.
 - Queries whose class is not `IN` are also passed to userspace, which answers
   `REFUSED`. This keeps a non-IN entry out of the replay path.
+- The QNAME is validated label by label per RFC 1035: compression pointers,
+  reserved label types, labels past the 255-byte wire bound and labels holding
+  an embedded zero byte are passed to userspace. A QUERY with ANCOUNT or
+  NSCOUNT non-zero is also passed, and userspace's `xdp_cache_shape` applies
+  the same raw QNAME and clean-OPT check to its own cache admission (hickory
+  silently accepts some malformed EDNS option bytes).
 - Only the standard `QUERY` opcode is replayed. `NOTIFY`, `UPDATE`, `STATUS`
   and reserved opcodes are passed to userspace, which answers `NOTIMP`; a hit
   must not bypass that verdict.
@@ -379,8 +386,10 @@ diagram leaves out:
   with `EBUSY`.
 - **Only a clean OPT is cacheable** — a plain query or one OPT with version 0,
   no options and DO=0 shares the cache; TSIG, extra additionals, EDNS options
-  (including ECS and COOKIE), DO=1 and version above 0, and queries whose class
-  is not `IN`, are passed to userspace before the lookup. Entries are keyed by
+  (including ECS and COOKIE), DO=1 and version above 0, non-`IN` classes,
+  non-zero ANCOUNT/NSCOUNT, `AXFR`/`IXFR` queries, invalid/compressed QNAME
+  labels and raw OPT trailers that are not the clean 11-byte RR are passed to
+  userspace before the lookup. Entries are keyed by
   name/type/class, the question's wire length, a plain/EDNS shape bit and the
   selected view, so neither the two reply shapes nor two views share a slot.
 - **Stale mode can serve past `expires_at` indefinitely** — with

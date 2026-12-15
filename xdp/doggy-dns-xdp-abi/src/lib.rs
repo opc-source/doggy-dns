@@ -14,6 +14,8 @@
 use core::mem::MaybeUninit;
 
 /// Cache-value flag: the entry holds a negative answer (NXDOMAIN or NODATA).
+pub mod admission;
+
 pub const FLAG_NEGATIVE: u16 = 0x01;
 
 /// Cache-value flag: the stored reply ends with a clean OPT RR (11 bytes, no
