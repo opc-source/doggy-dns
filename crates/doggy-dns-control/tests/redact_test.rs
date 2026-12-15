@@ -3,7 +3,7 @@
 use doggy_dns_control::redact::redact_toml;
 
 #[test]
-fn redacts_nested_secrets_but_keeps_stream_name() {
+fn redacts_nested_secrets_and_every_observability_header_value() {
     let input = r#"
 [observability.basic_auth]
 username = "root@example.com"
@@ -15,11 +15,59 @@ authorization = "Basic abc123"
 "#;
     let (out, redacted) = redact_toml(input).unwrap();
     assert!(out.contains("root@example.com"));
-    assert!(out.contains("stream-name"));
+    assert!(!out.contains("doggy-dns"), "got: {out}");
+    assert!(
+        out.contains("stream-name = \"***\""),
+        "the key stays while its value is masked: got: {out}"
+    );
     assert!(!out.contains("hunter2"));
     assert!(!out.contains("abc123"));
     assert!(redacted.iter().any(|k| k.ends_with(".password")));
-    assert!(redacted.iter().any(|k| k.ends_with(".authorization")));
+    assert!(
+        redacted
+            .iter()
+            .any(|k| k.ends_with("observability.headers.stream-name")),
+        "got: {redacted:?}"
+    );
+    assert!(
+        redacted
+            .iter()
+            .any(|k| k.ends_with("observability.headers.authorization")),
+        "got: {redacted:?}"
+    );
+}
+
+#[test]
+fn redacts_custom_observability_header_names_and_records_their_paths() {
+    let input = r#"
+[observability.headers]
+x-api-key = "custom-key-123"
+x-auth-token = "custom-token-456"
+X-Custom-Secret = "custom-secret-789"
+"#;
+    let (out, redacted) = redact_toml(input).unwrap();
+    assert!(!out.contains("custom-key-123"), "got: {out}");
+    assert!(!out.contains("custom-token-456"), "got: {out}");
+    assert!(!out.contains("custom-secret-789"), "got: {out}");
+    assert_eq!(redacted.len(), 3, "got: {redacted:?}");
+    assert!(
+        redacted
+            .iter()
+            .any(|k| k == "observability.headers.x-api-key"),
+        "got: {redacted:?}"
+    );
+    assert!(
+        redacted
+            .iter()
+            .any(|k| k == "observability.headers.x-auth-token"),
+        "got: {redacted:?}"
+    );
+    assert!(
+        redacted
+            .iter()
+            .any(|k| k == "observability.headers.X-Custom-Secret"),
+        "got: {redacted:?}"
+    );
 }
 
 #[test]

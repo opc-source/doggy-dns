@@ -6,8 +6,9 @@ use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::mapping::{service_name_from_name, to_dns_records};
 use doggy_dns_nacos::test_support::qname;
 use doggy_dns_nacos::watcher::{CachedInstance, ServiceFilter};
+use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use hickory_proto::rr::{LowerName, Name, RecordType};
-use hickory_server::zone_handler::{LookupOptions, ZoneHandler};
+use hickory_server::zone_handler::LookupOptions;
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -31,7 +32,7 @@ fn make_populated_cache(count: usize) -> Arc<DashMap<String, Vec<CachedInstance>
 fn bench_authority_lookup(c: &mut Criterion, group_name: &str, query: &str) {
     let cache = make_populated_cache(100);
     let zone = LowerName::from(Name::from_str("nacos.local.").expect("bench zone"));
-    let authority = NacosAuthority::new(cache, vec![zone], 6);
+    let authority = NacosAuthority::new(cache, vec![zone], 6).into_authority(true);
     let name = qname(query);
 
     let mut group = c.benchmark_group(group_name);
@@ -45,7 +46,13 @@ fn bench_authority_lookup(c: &mut Criterion, group_name: &str, query: &str) {
             b.to_async(&rt).iter(|| async {
                 black_box(
                     authority
-                        .lookup(&name, RecordType::A, None, LookupOptions::default())
+                        .lookup(
+                            &name,
+                            RecordType::A,
+                            None,
+                            LookupOptions::default(),
+                            DEFAULT_VIEW_ID,
+                        )
                         .await,
                 )
             });

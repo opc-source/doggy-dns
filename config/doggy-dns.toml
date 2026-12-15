@@ -39,6 +39,7 @@ worker_threads = 1    # defaults to 1 (runs as DaemonSet, one per node)
 
 [middleware]
 logging = true
+#log_format = "text"      # stdout log format: "text" (default) or "json"
 
 # OTLP observability. Disabled by default.
 # OpenObserve is the default backend; OTel Collector and Vector work by
@@ -221,11 +222,12 @@ endpoints = ["mcp", "healthz", "readyz"]
 # Response Rate Limiting for authoritative UDP answers. Off by default. It
 # charges positive/NODATA/NXDOMAIN/referral responses per masked client prefix,
 # so a spoofed-source amplification flood is bounded per /24 (IPv4) or /56
-# (IPv6). TCP/DoT/DoH, recursive answers, early errors and XDP cache hits are
-# not charged. Full semantics: docs/configuration.md#response-rate-limiting-rrl.
+# (IPv6). TCP/DoT/DoH, recursive answers and early errors are not charged; with
+# XDP on, cache hits are charged in the kernel too. Full semantics:
+# docs/configuration.md#response-rate-limiting-rrl.
 #[rrl]
 #enabled = false
-#positive_per_second = 5    # per client prefix; 0 = unlimited
+#positive_per_second = 5    # per client prefix; 0 = unlimited; max 1,000,000
 #nodata_per_second = 5
 #nxdomain_per_second = 5
 #referral_per_second = 5

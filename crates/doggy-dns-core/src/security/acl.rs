@@ -7,9 +7,10 @@
 //!
 //! `enabled` is the only per-query state read on the disabled path (and the
 //! only thing a `set`/`reset` can leave momentarily stale): the flag is armed
-//! *after* the new policy is published, so an in-flight query during a swap can
-//! only ever fall back to `Allow` under the outgoing policy — it never refuses
-//! on a half-installed table. [`CompiledAcl::decide`] re-checks the policy's own
+//! *after* the new policy is published, with a release store paired with the
+//! acquire load on the query path, so an in-flight query during a swap can only
+//! ever fall back to `Allow` under the outgoing policy — it never refuses on a
+//! half-installed table. [`CompiledAcl::decide`] re-checks the policy's own
 //! flag, so the decision itself always comes from the policy that was loaded.
 //!
 //! Writers are serialized by [`Acl::writer`]: two concurrent `set`/`reset` calls
@@ -113,7 +114,7 @@ impl Acl {
 
     /// Decides one client. A refusal or drop is counted; an allow is not.
     pub fn check(&self, ip: IpAddr) -> AclDecision {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Acquire) {
             return AclDecision::Allow;
         }
         let effective = self.effective.load();
@@ -131,14 +132,15 @@ impl Acl {
     }
 
     /// Publishes `effective` as the policy in force. The policy is stored
-    /// before the fast-path flag, so a reader that sees the armed flag always
-    /// finds the matching table; the lock keeps two writers' stores from
-    /// interleaving into a flag that describes the other writer's policy.
+    /// before the fast-path flag, whose release store pairs with the acquire
+    /// load in [`Acl::check`], so a reader that sees the armed flag always finds
+    /// the matching table; the lock keeps two writers' stores from interleaving
+    /// into a flag that describes the other writer's policy.
     fn install(&self, effective: Arc<Effective>) {
         let _writer = self.writer.lock().expect("acl writer lock is not poisoned");
         let enabled = effective.config.enabled;
         self.effective.store(Arc::clone(&effective));
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
         // In the same writer lock: two concurrent set/reset calls must not let
         // the older policy be the last one written to the kernel maps.
         if let Some(sink) = self.kernel.get()

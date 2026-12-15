@@ -106,16 +106,14 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
 
     // 8. Resize the frame to the new DNS message length.
     //
-    // The query's claimed length is deliberately not compared against
-    // `data_end`: this kernel's verifier drops the scalar bound on both
-    // `be16` and register `|`, and LLVM spills the length before the range
-    // check, so a pointer addition with it is rejected as unbounded.
-    // `bpf_xdp_adjust_tail` refuses a resize that leaves the frame invalid,
-    // and the check below proves the write range from the constant-bounded
-    // response length instead. One `COPY_CHUNK` of headroom past the question
-    // lets the tail copy use a constant-sized guard even for a short tail; the
-    // extra bytes stay past the published DNS length, so they are only
-    // Ethernet padding.
+    // `lookup` has already bounded the claimed length to the frame and
+    // rejected an overclaim, so a hit's frame carries at least `old_dns_len`
+    // bytes. `bpf_xdp_adjust_tail` refuses a resize that leaves the frame
+    // invalid, and the check below proves the write range from the
+    // constant-bounded response length instead. One `COPY_CHUNK` of headroom
+    // past the question lets the tail copy use a constant-sized guard even for
+    // a short tail; the extra bytes stay past the published DNS length, so
+    // they are only Ethernet padding.
     let frame_dns_len = replay
         .resp_len
         .max(DNS_HDR_LEN + replay.question_len + COPY_CHUNK);
@@ -140,11 +138,10 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         replay.query_flags,
     )?;
 
-    // The inbound UDP length is untrusted and may overclaim the frame, in
-    // which case adjust_tail shrinks it below resp_len. The tail guards cover
-    // a reply with a tail, but a no-tail reply writes only the header, so the
-    // whole resized frame must be proven before finalize_headers publishes its
-    // lengths.
+    // The verifier needs the whole resized frame proven from the
+    // constant-bounded response length: the tail guards cover a reply with a
+    // tail, but a no-tail reply writes only the header, so prove it before
+    // finalize_headers publishes its lengths.
     if dns + replay.resp_len > end {
         return Err(());
     }

@@ -25,21 +25,8 @@ use doggy_dns_sql::lazy::LazyZoneConfig;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_server::proto::rr::{LowerName, Name};
 use hickory_server::zone_handler::ZoneHandler;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The upstreams a forward plugin falls back to when `[[plugins]].upstream` is
-/// unset.
-const DEFAULT_FORWARD_UPSTREAM: [&str; 2] = ["8.8.8.8:53", "1.1.1.1:53"];
-
-/// [`DEFAULT_FORWARD_UPSTREAM`] in the shape `ForwardAuthority::new` takes.
-fn default_forward_upstreams() -> Result<Vec<SocketAddr>> {
-    DEFAULT_FORWARD_UPSTREAM
-        .iter()
-        .map(|upstream| parse_upstream(upstream).context("invalid built-in forward upstream"))
-        .collect()
-}
 
 /// Parse a plugin's configured zone list into canonical lower names.
 fn parse_zone_list(index: usize, plugin: &PluginConfig) -> Result<Vec<LowerName>> {
@@ -90,6 +77,9 @@ fn add_resolver_entry<T>(
 /// Everything `build_authority_chain` produces, kept together because the
 /// handler, the live state and the cache admin each take a different part.
 pub(crate) struct AuthorityBuild {
+    /// Each Nacos plugin's watcher under its chain label `nacos[<index>]`.
+    /// One watcher serves every zone of that plugin, so the live signal it
+    /// feeds is keyed once per plugin and reports plugin-wide counts.
     pub(crate) watchers: Vec<(String, Arc<NacosServiceWatcher>)>,
     /// Each `sql` plugin's authority under its `sql[<index>]` (no filter) or
     /// `sql[<index>][<origins>]` label, so the control plane can read the
@@ -221,13 +211,10 @@ pub(crate) async fn build_authority_chain(
                 let watcher = Arc::new(NacosServiceWatcher::new(addr, ns, grp, filter).await?);
 
                 let name = format!("nacos[{i}]");
-                // One watcher serves every zone of this plugin; the live signal
-                // is still keyed per zone, so `nacos.<zone>` keeps its shape.
-                for zone in &zones {
-                    let zone = zone.to_string();
-                    let zone = zone.strip_suffix('.').unwrap_or(&zone);
-                    watchers.push((zone.to_string(), watcher.clone()));
-                }
+                // One watcher serves every zone of this plugin, so it is
+                // registered once under the plugin label: the subscribed count
+                // is plugin-wide and must not be repeated under a per-zone key.
+                watchers.push((name.clone(), Arc::clone(&watcher)));
                 let authority = NacosAuthority::with_nameservers(
                     watcher,
                     zones,
@@ -271,22 +258,23 @@ pub(crate) async fn build_authority_chain(
                 );
             }
             PluginKind::Forward => {
-                let (addrs, configured) = match &plugin.upstream {
-                    Some(values) => (
-                        values
-                            .iter()
-                            .map(|value| {
-                                parse_upstream(value)
-                                    .with_context(|| format!("plugins[{i}].upstream"))
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        values.join(","),
-                    ),
-                    None => (
-                        default_forward_upstreams()?,
-                        DEFAULT_FORWARD_UPSTREAM.join(","),
-                    ),
+                // Config validation rejects a missing or empty `upstream`, so
+                // reaching here without one is a builder/validation mismatch
+                // rather than a cue to pick a public resolver on the operator's
+                // behalf.
+                let Some(values) = &plugin.upstream else {
+                    anyhow::bail!(
+                        "plugins[{i}].upstream is required for a forward plugin; list one or \
+                         more IP or IP:port servers"
+                    );
                 };
+                let addrs = values
+                    .iter()
+                    .map(|value| {
+                        parse_upstream(value).with_context(|| format!("plugins[{i}].upstream"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let configured = values.join(",");
                 let name = format!("forward[{i}][{configured}]");
                 let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
                 let authority = Arc::new(

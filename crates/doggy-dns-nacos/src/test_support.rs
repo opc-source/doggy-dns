@@ -9,9 +9,10 @@
 //! API.
 
 use crate::authority::{CatalogAnswer, ServiceCatalog};
-use crate::watcher::CachedInstance;
+use crate::watcher::{CachedInstance, SubscriptionLedger};
 use dashmap::DashMap;
 use hickory_proto::rr::{LowerName, Name};
+use std::future::Future;
 use std::str::FromStr;
 
 /// A plain map is a catalog as well: the authority tests and benchmarks fill one
@@ -41,4 +42,49 @@ pub fn instances(ips: &[&str]) -> Vec<CachedInstance> {
             healthy: true,
         })
         .collect()
+}
+
+/// The watcher's subscription ledger without a Nacos client behind it.
+///
+/// The production query path arms a subscription by handing the ledger a
+/// future to spawn; this probe drives that same code with a test future, so the
+/// non-blocking and de-duplication rules can be checked without a registry.
+pub struct SubscriptionProbe {
+    ledger: SubscriptionLedger,
+}
+
+impl SubscriptionProbe {
+    pub fn new() -> Self {
+        Self {
+            ledger: SubscriptionLedger::default(),
+        }
+    }
+
+    /// Arm `service` exactly as the watcher does. Returns whether a new
+    /// attempt was spawned.
+    pub fn arm<F, E>(&self, service: &str, call: F) -> bool
+    where
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        self.ledger.arm(service, || call)
+    }
+
+    pub fn is_subscribed(&self, service: &str) -> bool {
+        self.ledger.contains(service)
+    }
+
+    pub fn is_in_flight(&self, service: &str) -> bool {
+        self.ledger.is_in_flight(service)
+    }
+
+    pub fn subscribed_count(&self) -> usize {
+        self.ledger.count()
+    }
+}
+
+impl Default for SubscriptionProbe {
+    fn default() -> Self {
+        Self::new()
+    }
 }

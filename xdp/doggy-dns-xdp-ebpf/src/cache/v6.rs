@@ -121,9 +121,8 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     )?;
 
     // Publish no lengths until the whole rewritten message is in the frame:
-    // a query whose claimed length overclaimed the frame resizes shorter than
-    // `resp_len`, and a no-tail reply would otherwise expose a length past
-    // the data.
+    // the verifier needs `resp_len` proven from the resized frame, and a
+    // no-tail reply would otherwise expose a length past the data.
     if dns + replay.resp_len > end {
         return Err(());
     }

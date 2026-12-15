@@ -184,6 +184,22 @@ mod linux_tests {
         message.to_vec().expect("serialize EDNS query")
     }
 
+    /// Append root-owned, empty-RDATA additional records to a serialized query
+    /// and publish them in ARCOUNT. Only the RR type matters to the kernel
+    /// admission gates; the bytes pass through unchanged when it passes.
+    fn append_additionals(query: &mut Vec<u8>, records: &[(u16, u16)]) {
+        let added = u16::try_from(records.len()).expect("small fixture list");
+        let arcount = u16::from_be_bytes([query[10], query[11]]) + added;
+        query[10..12].copy_from_slice(&arcount.to_be_bytes());
+        for &(rr_type, class) in records {
+            query.push(0); // root owner name
+            query.extend_from_slice(&rr_type.to_be_bytes());
+            query.extend_from_slice(&class.to_be_bytes());
+            query.extend_from_slice(&0u32.to_be_bytes()); // TTL
+            query.extend_from_slice(&0u16.to_be_bytes()); // empty RDATA
+        }
+    }
+
     /// A cached reply shaped like userspace stores one for a clean EDNS request:
     /// the answer carries the echoed OPT (11 bytes, no options) last.
     fn response_bytes_with_opt(name: &str, payload: u16) -> Vec<u8> {
@@ -1559,6 +1575,195 @@ mod linux_tests {
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
 
+    /// TSIG and an extra additional record are not a plain query or one clean
+    /// OPT: the cache must pass them to userspace without touching an entry.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn tsig_and_extra_additional_bypass_the_cache() {
+        let port: u16 = 5571;
+        let pin = pin_path("admission-extra", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "admission.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = fixture_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            ResponseCode::NoError,
+            &cached,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
+        listener
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+
+        // Control: the same name as a plain QUERY hits the cache.
+        socket
+            .send_to(&query_bytes(name), ("127.0.0.1", port))
+            .expect("send plain query");
+        assert_eq!(
+            recv_datagram(&socket).expect("plain query must hit the cache"),
+            cached,
+            "plain control must be served from the cache"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
+        assert_eq!(snapshot.hit, 1, "plain control hit: {snapshot:?}");
+
+        // TSIG (type 250) as the only additional record, and one clean OPT plus
+        // an extra A record (ARCOUNT=2).
+        let mut tsig = query_bytes(name);
+        append_additionals(&mut tsig, &[(250, 255)]);
+        let mut extra = query_bytes_with_edns(name, 0x9999);
+        append_additionals(&mut extra, &[(1, 1)]);
+
+        for (label, query) in [("TSIG", tsig), ("extra additional", extra)] {
+            socket
+                .send_to(&query, ("127.0.0.1", port))
+                .expect("send bypassing query");
+            let mut buf = [0u8; 2048];
+            let (len, _) = listener
+                .recv_from(&mut buf)
+                .unwrap_or_else(|error| panic!("{label} query must reach userspace: {error}"));
+            assert_eq!(&buf[..len], query.as_slice(), "{label}");
+        }
+
+        let snapshot = stats.snapshot().expect("read stats map");
+        assert_eq!(
+            snapshot.hit, 1,
+            "only the plain control may hit the cache: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.negative_hit + snapshot.miss + snapshot.expired + snapshot.drop,
+            0,
+            "TSIG and an extra additional must not touch the cache: {snapshot:?}"
+        );
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// Cache admission uses the UDP header's claimed DNS length. A claim that
+    /// excludes the header, question or clean OPT, or one that extends past the
+    /// frame, is malformed and must pass to userspace without a cache hit.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn cache_admission_honors_the_claimed_udp_length() {
+        let port: u16 = 5572;
+        let pin = pin_path("admission-len", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "length.example.";
+        let plain_reply = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = fixture_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            ResponseCode::NoError,
+            &plain_reply,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert plain entry");
+        let edns_reply = response_bytes_with_opt(name, 1232);
+        let (edns_key, edns_value) = fixture_entry_shaped(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            CACHE_SHAPE_EDNS,
+            ResponseCode::NoError,
+            &edns_reply,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache
+            .insert(&edns_key, &edns_value)
+            .expect("insert EDNS entry");
+
+        // Control: normal sockets hit the cache for both shapes.
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let plain_query = query_bytes(name);
+        socket
+            .send_to(&plain_query, ("127.0.0.1", port))
+            .expect("send plain query");
+        assert_eq!(
+            recv_datagram(&socket).expect("plain query must hit the cache"),
+            plain_reply,
+            "plain control must be served from the cache"
+        );
+        let edns_query = query_bytes_with_edns(name, 0x9999);
+        socket
+            .send_to(&edns_query, ("127.0.0.1", port))
+            .expect("send EDNS query");
+        let edns_live = recv_datagram(&socket).expect("EDNS query must hit the cache");
+        assert_eq!(&edns_live[..2], &0x9999u16.to_be_bytes());
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 2);
+        assert_eq!(snapshot.hit, 2, "both controls hit: {snapshot:?}");
+        let baseline = snapshot;
+
+        let src_port = socket.local_addr().expect("sender addr").port();
+        // Header + question length of the plain query; the EDNS query adds the
+        // 11-byte OPT past it.
+        let plain_len = plain_query.len() as u16;
+        let cases = [
+            (
+                "claim shorter than the header",
+                udp_frame_with_claimed_len(src_port, port, &plain_query, 8 + 8),
+            ),
+            (
+                "claim excludes the question",
+                udp_frame_with_claimed_len(src_port, port, &plain_query, 8 + 12),
+            ),
+            (
+                "claim excludes the clean OPT",
+                udp_frame_with_claimed_len(src_port, port, &edns_query, 8 + plain_len),
+            ),
+            (
+                "claim extends past the frame",
+                udp_frame_with_claimed_len(src_port, port, &plain_query, 8 + plain_len + 64),
+            ),
+        ];
+        for (label, frame) in cases {
+            send_frame_on_lo(&frame, libc::ETH_P_IP as u16);
+            // Give the injected frame time to traverse XDP before checking.
+            std::thread::sleep(Duration::from_millis(100));
+            let snapshot = stats.snapshot().expect("read stats map");
+            assert_eq!(
+                snapshot.hit, baseline.hit,
+                "{label} must not hit the cache: {snapshot:?}"
+            );
+            assert_eq!(
+                snapshot.negative_hit, baseline.negative_hit,
+                "{label} must not count a negative hit: {snapshot:?}"
+            );
+            assert_eq!(
+                snapshot.miss, baseline.miss,
+                "{label} must not count a miss: {snapshot:?}"
+            );
+        }
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
     /// Run one negative-hit replay case. `authoritative`/`recursion_available`
     /// are the cached verdict's flags; the live query always asks for RD.
     fn negative_replay_case(port: u16, tag: &str, authoritative: bool, recursion_available: bool) {
@@ -2862,6 +3067,19 @@ mod linux_tests {
         frame
     }
 
+    /// An Ethernet + IPv4 + UDP frame carrying `payload` whose UDP header
+    /// publishes `claimed_udp_len` instead of the truthful datagram length.
+    fn udp_frame_with_claimed_len(
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+        claimed_udp_len: u16,
+    ) -> Vec<u8> {
+        let mut frame = fragmented_udp_frame(src_port, dst_port, 0, 0, payload);
+        frame[34 + 4..34 + 6].copy_from_slice(&claimed_udp_len.to_be_bytes());
+        frame
+    }
+
     /// Inject one raw Ethernet frame on `lo` via AF_PACKET, so the IPv4
     /// fragment field reaches XDP exactly as built (a UDP socket cannot set
     /// it). The frame takes the same loopback receive path as ordinary
@@ -3181,6 +3399,110 @@ mod linux_tests {
             "kernel RRL must truncate some hits: {snapshot:?}"
         );
         assert_eq!(snapshot.rrl_logged, 0, "log_only is off: {snapshot:?}");
+
+        drop(cache);
+        drop(rrl);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
+    /// A low per-CPU rate must still refill under a stream of hits closer than
+    /// the old millisecond granularity. The old refill computed
+    /// `elapsed_ms * rate / 1000` and advanced `last_ns` by whole
+    /// milliseconds, so a sub-1/s per-CPU rate truncated to zero on every hit
+    /// and starved; the carried fractional token lets elapsed time earn the
+    /// next response.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_rrl_low_rate_refills_under_a_hit_stream() {
+        let cpus = {
+            // Safety: `sysconf` has no preconditions for `_SC_NPROCESSORS_CONF`.
+            let configured = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+            if configured > 0 {
+                configured as u64
+            } else {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() as u64)
+                    .unwrap_or(1)
+                    .max(1)
+            }
+        };
+        // `rate` is split by CPU count, so `cpus - 1` responses/s gives just
+        // under one per CPU; a single CPU cannot produce a sub-1/s per-CPU
+        // rate because the configured rate is an integer.
+        if cpus < 2 {
+            eprintln!("skipping: a single CPU cannot configure a sub-1/s per-CPU rate");
+            return;
+        }
+        let _cpu = OneCpu::pin();
+        let rate = (cpus - 1) as u32;
+        let rate_milli = (u64::from(rate) * 1000 / cpus).max(1);
+        let token_ns = 1_000_000_000u64.saturating_mul(1000) / rate_milli;
+        // Run comfortably past one token's earning time so the refill is
+        // observed even if a few sends stall.
+        let run_for = Duration::from_nanos(token_ns) + Duration::from_millis(800);
+
+        let port: u16 = 5573;
+        let pin = pin_path("rrl-low", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let stats = attach.manager.take_stats();
+        let mut rrl = attach.manager.take_rrl();
+        let compiled = RrlConfig {
+            enabled: true,
+            positive_per_second: rate,
+            window_secs: 1,
+            slip: 0,
+            ..RrlConfig::default()
+        }
+        .compile()
+        .expect("rrl config compiles");
+        rrl.apply(&compiled).expect("apply kernel rrl");
+
+        let mut cache = attach.manager.take_cache();
+        let name = "rrl-low.example.";
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = build_cache_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            0,
+            0,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &cached,
+            Some(60),
+            u64::MAX,
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let query = query_for(&Name::from_str(name).expect("name"), CACHED_ID);
+        let deadline = tokio::time::Instant::now() + run_for;
+        while tokio::time::Instant::now() < deadline {
+            for _ in 0..32 {
+                socket
+                    .send_to(&query, ("127.0.0.1", port))
+                    .expect("send query");
+            }
+        }
+
+        let mut replies = 0usize;
+        while recv_datagram_with_timeout(&socket, Duration::from_millis(300)).is_some() {
+            replies += 1;
+        }
+        assert!(
+            replies >= 2,
+            "the initial response and at least one refilled response must arrive, got {replies}"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.rrl_dropped > 0);
+        assert!(
+            snapshot.rrl_dropped > 0,
+            "the hit stream must reach the rate limit: {snapshot:?}"
+        );
 
         drop(cache);
         drop(rrl);

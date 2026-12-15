@@ -14,7 +14,7 @@ use crate::dns::{
     DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, MIN_CACHED_LEN, parse_clean_opt,
     parse_dns_question,
 };
-use crate::protocol::{mapped_v4, read_u16_be};
+use crate::protocol::{MAX_UDP_DNS_LEN, UDP_HDR_LEN, mapped_v4, read_u16_be};
 use crate::{DNS_CACHE, Outcome, VIEW_KEY_SCRATCH, VIEW_V4, VIEW_V6};
 use aya_ebpf::{helpers::bpf_ktime_get_ns, maps::lpm_trie::Key, programs::XdpContext};
 use aya_log_ebpf::warn;
@@ -150,6 +150,19 @@ pub(crate) fn lookup(
     let data = ctx.data();
     let data_end = ctx.data_end();
 
+    // The UDP header's claimed DNS length is the boundary of the message the
+    // fast path parses. A claim shorter than the header or a claim past the
+    // frame is malformed, and the question/OPT fit check below rejects a claim
+    // that omits part of the query. All of them go to userspace, which applies
+    // the same policy. The upper bound is what lets the verifier accept the
+    // variable addend in the containment check.
+    if old_dns_len < DNS_HDR_LEN {
+        return Ok(Decision::Pass(None));
+    }
+    if old_dns_len > MAX_UDP_DNS_LEN - UDP_HDR_LEN {
+        return Ok(Decision::Pass(None));
+    }
+
     // Query must have QR=0 and QDCOUNT=1.
     if data + dns_offset + DNS_HDR_LEN > data_end {
         return Ok(Decision::Pass(None));
@@ -180,6 +193,9 @@ pub(crate) fn lookup(
     let Some((name_hash, qtype, qclass, question_len)) = parse_dns_question(ctx, dns_offset) else {
         return Ok(Decision::Pass(None));
     };
+    if DNS_HDR_LEN + question_len > old_dns_len {
+        return Ok(Decision::Pass(None));
+    }
 
     // Only IN data exists here: pass other classes to userspace so it can
     // answer REFUSED. A pinned map may hold a non-IN entry from an older
@@ -195,12 +211,22 @@ pub(crate) fn lookup(
     let (shape, client_payload) = if arcount == 0 {
         (0u32, 0u16)
     } else {
+        if DNS_HDR_LEN + question_len + OPT_RR_LEN > old_dns_len {
+            return Ok(Decision::Pass(None));
+        }
         let opt_offset = dns_offset + DNS_HDR_LEN + question_len;
         let Some(payload) = parse_clean_opt(ctx, opt_offset) else {
             return Ok(Decision::Pass(None));
         };
         (CACHE_SHAPE_EDNS, payload)
     };
+
+    // Checked after the self-bounded parsers: an earlier check lets LLVM prove
+    // their internal packet bounds redundant and delete them, while the
+    // verifier cannot replay that scalar inequality chain.
+    if data + dns_offset + old_dns_len > data_end {
+        return Ok(Decision::Pass(None));
+    }
 
     // The view keys the cache, so it is selected only for a query the fast
     // path could answer: a packet headed for userspace pays no LPM lookup.
@@ -239,12 +265,16 @@ pub(crate) fn lookup(
         // lease instead of the query rate.
         let now_secs = (now / 1_000_000_000) as u32;
         if now_secs >= entry.refresh_until_secs {
-            if let Some(slot) = DNS_CACHE.get_ptr_mut(&key) {
-                // Safety: the pointer belongs to this CPU's map lookup result
-                // and stays valid for the duration of the program.
-                unsafe {
-                    (*slot).refresh_until_secs = now_secs.saturating_add(config.refresh_lease_secs);
-                }
+            // Only a query that actually wrote the lease claims leadership.
+            // A failed second lookup passes the query instead, without
+            // counting `expired` or taking the lease.
+            let Some(slot) = DNS_CACHE.get_ptr_mut(&key) else {
+                return Ok(Decision::Pass(None));
+            };
+            // Safety: the pointer belongs to this CPU's map lookup result and
+            // stays valid for the duration of the program.
+            unsafe {
+                (*slot).refresh_until_secs = now_secs.saturating_add(config.refresh_lease_secs);
             }
             return Ok(Decision::Pass(Some(Outcome::Expired)));
         }

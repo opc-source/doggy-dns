@@ -111,34 +111,86 @@ fn main() -> Result<()> {
     // Runtime gauges are registered in `async_main`, once the authority chain
     // has revealed any dedicated recursive pools.
 
-    let drained = management.block_on(async_main(
+    let result = management.block_on(async_main(
         config,
         &config_content,
         &mut telemetry,
         dns_handle,
-    ))?;
+    ));
 
-    // A clean drain ends with every DNS task finished; a forced exit cancels
-    // whatever is still running instead of waiting for it.
-    if drained {
+    // A clean drain ends with every DNS task finished; a forced exit or an
+    // error cancels whatever is still running instead of waiting for it.
+    if matches!(result, Ok(true)) {
         dns_runtime.shutdown_timeout(BACKGROUND_TASK_SHUTDOWN_GRACE);
     } else {
         dns_runtime.shutdown_background();
     }
 
+    // Flush telemetry while the management runtime is still alive, including
+    // when `async_main` returned an error (its `?` used to skip this shutdown).
     telemetry.shutdown();
-    Ok(())
+    result.map(|_| ())
 }
 
-/// Aborts the root probes on every exit from `async_main`, including the
-/// server-stopped-on-its-own path and the early `?` arms.
+/// Root probes started after the DNS port is bound; aborted on every exit.
+#[derive(Default)]
 struct PrimeTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl PrimeTasks {
+    fn abort(&mut self) {
+        for task in self.0.drain(..) {
+            task.abort();
+        }
+    }
+}
 
 impl Drop for PrimeTasks {
     fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
+        self.abort();
+    }
+}
+
+/// Background work `async_main` starts that must be stopped on every exit path,
+/// including a server that stops on its own and any early `?` arm. It lives
+/// outside the fallible body so [`async_main`] runs one cleanup sequence before
+/// returning whatever the body produced.
+#[derive(Default)]
+struct BackgroundTasks {
+    xdp_task: Option<(
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    )>,
+    mcp_handle: Option<doggy_dns_control::ControlPlaneHandle>,
+    sql_task: Option<(
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    )>,
+    prime_tasks: PrimeTasks,
+}
+
+impl BackgroundTasks {
+    async fn finish(&mut self) {
+        // Stop the stats poller and let it perform its final map read before the
+        // telemetry providers are flushed in main().
+        if let Some((stop, handle)) = self.xdp_task.take() {
+            let _ = stop.send(true);
+            await_shutdown("xdp stats poller", handle).await;
         }
+
+        // Shut down the control plane listener.
+        if let Some(handle) = self.mcp_handle.take() {
+            handle.cancel.cancel();
+            await_shutdown("mcp server", handle.wait()).await;
+        }
+
+        // Stop the SQL snapshot collector after the control plane no longer
+        // reads it.
+        if let Some((stop, handle)) = self.sql_task.take() {
+            let _ = stop.send(true);
+            await_shutdown("sql metrics poller", handle).await;
+        }
+
+        self.prime_tasks.abort();
     }
 }
 
@@ -150,11 +202,24 @@ async fn async_main(
     telemetry: &mut Observability,
     dns_handle: &tokio::runtime::Handle,
 ) -> Result<bool> {
+    let mut tasks = BackgroundTasks::default();
+    let result = async_main_inner(config, config_content, telemetry, dns_handle, &mut tasks).await;
+    tasks.finish().await;
+    result
+}
+
+async fn async_main_inner(
+    config: DoggyDnsConfig,
+    config_content: &str,
+    telemetry: &mut Observability,
+    dns_handle: &tokio::runtime::Handle,
+    tasks: &mut BackgroundTasks,
+) -> Result<bool> {
     // Profiles need a Tokio runtime for their HTTP exporter.
     telemetry.spawn_profiles();
 
-    // Build middleware chain. Four with XDP on (logging, metrics, the XDP cache
-    // writer and its RRL-aware sibling), three without.
+    // Build the middleware chain. At most three with XDP on (logging, metrics,
+    // the XDP cache writer), at most two without.
     let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::with_capacity(4);
     if config.middleware.logging {
         middlewares.push(Arc::new(LoggingMiddleware));
@@ -173,7 +238,7 @@ async fn async_main(
     // lifetime — dropping it detaches the XDP program from the interface.
     let mut xdp = xdp::init(&config, &mut middlewares, &views);
 
-    let xdp_task = xdp::start_stats(
+    tasks.xdp_task = xdp::start_stats(
         &mut xdp,
         telemetry.xdp_metrics(),
         Duration::from_secs(config.observability.metrics.interval_secs.max(1)),
@@ -214,6 +279,7 @@ async fn async_main(
     } else {
         (None, None)
     };
+    tasks.sql_task = sql_task;
 
     // The runtime ACL is built once and shared: the handler reads it on every
     // query, and the control plane's `set_acl` tool swaps the policy inside
@@ -293,9 +359,9 @@ async fn async_main(
         plugin.register(&mut live);
         probes.push(plugin.start());
     }
-    // Bound to the end of this function, so the guard's drop stops probing
-    // before the recursor instances (and their pools) drop, on every exit path.
-    let _prime_tasks = PrimeTasks(probes);
+    // Owned by the cleanup guard so every exit path aborts the probes before
+    // the recursor instances (and their pools) drop.
+    tasks.prime_tasks = PrimeTasks(probes);
     let live = Arc::new(live);
 
     // Start the control plane if enabled, keeping its port if the previous
@@ -304,7 +370,7 @@ async fn async_main(
     // function and dropping it detaches the program.
     let cache_admin =
         cache_admin::build_cache_admin(xdp.take_cache_purge(), caches, handler.clone());
-    let mcp_handle = control_plane::start_control_plane(
+    tasks.mcp_handle = control_plane::start_control_plane(
         &config,
         config_content,
         live,
@@ -352,25 +418,6 @@ async fn async_main(
             false
         }
     };
-
-    // Stop the stats poller and let it perform its final map read before the
-    // telemetry providers are flushed in main().
-    if let Some((stop, handle)) = xdp_task {
-        let _ = stop.send(true);
-        await_shutdown("xdp stats poller", handle).await;
-    }
-
-    // Shut down the control plane listener
-    if let Some(handle) = mcp_handle {
-        handle.cancel.cancel();
-        await_shutdown("mcp server", handle.wait()).await;
-    }
-
-    // Stop the SQL snapshot collector after the control plane no longer reads it.
-    if let Some((stop, handle)) = sql_task {
-        let _ = stop.send(true);
-        await_shutdown("sql metrics poller", handle).await;
-    }
 
     Ok(drained)
 }

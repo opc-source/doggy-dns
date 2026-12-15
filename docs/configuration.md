@@ -36,6 +36,7 @@ rotate_answers = true     # default true: cycle the trailing A/AAAA records per 
 
 [middleware]
 logging = true
+#log_format = "text"      # stdout log format: "text" (default) or "json"
 
 # Optional OTLP export (disabled by default). Per-signal fields, backend
 # presets and endpoint precedence: docs/observability.md
@@ -183,7 +184,7 @@ action = "refuse"         # refuse | drop
 # default; semantics and limits: "Response Rate Limiting (RRL)" below.
 [rrl]
 enabled = false
-positive_per_second = 5   # per client prefix; 0 = unlimited
+positive_per_second = 5   # per client prefix; 0 = unlimited; max 1,000,000
 nodata_per_second = 5
 nxdomain_per_second = 5
 referral_per_second = 5
@@ -381,7 +382,8 @@ use — positive, NODATA, `NXDOMAIN` and referral — by the masked client prefi
 and category, so every client in one `/24` (or `/56`) shares a bucket.
 
 Each bucket holds `rate * window_secs` responses and refills at `rate` per
-second. `0` per second means unlimited for that category. Over the limit, `slip = 0`
+second. `0` per second means unlimited for that category, and a configured rate
+above 1,000,000 responses per second fails validation. Over the limit, `slip = 0`
 drops every response; `slip = N` sends a truncated (`TC=1`) response with the
 original RCODE and AA/RA flags, empty sections and the request's echoed OPT
 for every Nth over-limit response, and drops the rest. A legitimate client
@@ -393,9 +395,10 @@ tuned against real traffic first.
 `exempt_clients` is a CIDR list (same syntax and IPv4-mapped rule as `[acl]`);
 a client inside one is never charged. `max_table_size` caps the number of
 `(prefix, category)` buckets: at the cap one arbitrary bucket is evicted, so a
-flood of new spoofed prefixes cannot grow memory without bound. Prefixes,
-`window_secs`, `max_table_size` and every exempt CIDR are validated at startup
-even when `enabled = false`, and unknown keys are a parse error.
+flood of new spoofed prefixes cannot grow memory without bound. Configured
+rates, prefixes, `window_secs`, `max_table_size` and every exempt CIDR are
+validated at startup even when `enabled = false`, and unknown keys are a parse
+error.
 
 Not covered: TCP, DoT and DoH; recursive (`native`/`forward`/`recursive`) and
 overlay answers; early errors (`FORMERR`, `NOTIMP`, `BADVERS`, ACL
@@ -440,10 +443,10 @@ serial bump like any other zone change.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path or one that asks for TLS. Opened read-only |
+| `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path, a SQLite URL with no database path before `?`/`#` (a query-only DSN), or one that asks for TLS. Opened read-only |
 | `zones` | optional | Pre-filter: only database zones whose origin is listed are served. Omit (or `[]`) to serve every zone in the database. The database's `zones` table remains the authority; a listed origin with no row is ignored with one `warn` |
 | `authoritative` | `true` | Plugin-level default, used only for a configured zone whose metadata is not loaded (database unavailable at startup). Once loaded, each zone's own `zones.authoritative` column decides; see "Non-authoritative overlay zones" |
-| `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of every served zone's serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA and cut list, and rebuilds a snapshot zone whose serial moved |
+| `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of every served zone's serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA, cut list and DNSSEC state; a signed zone's handler is dropped, and a snapshot zone whose serial moved is rebuilt |
 | `query_timeout_secs` | 3 | Bound on one lookup source read, including the retry after a serial change. A metadata round gets 30 s and a snapshot build 300 s; both are internal, not configurable |
 | `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for the change probe |
 | `max_inflight_lookups` | 256 | Plugin total, split across the lazy zones (see below). A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
@@ -550,8 +553,8 @@ Zone-owning plugins (`nacos`, `sql`) are authoritative by default. An **overlay*
 answers the names it knows and leaves everything else to the plugins listed after
 it. For `sql` the switch is **per zone**, so one plugin can hold an authoritative
 zone beside an overlay one; the plugin-level `authoritative` is only the default
-for a configured zone whose metadata is not loaded yet. Nacos keeps the
-plugin-level flag because one plugin serves one zone.
+for a configured zone whose metadata is not loaded yet. Nacos keeps a single
+plugin-level flag because one plugin serves several zones through one client.
 
 | Result | Authoritative (default) | Overlay |
 |--------|-------------------------|-----------------------------------|
@@ -608,16 +611,18 @@ subscribed or fetched, and since the authority owns its zone, querying it
 answers `NXDOMAIN` rather than falling through to
 `native`/`forward`/`recursive`.
 
-The query that first answers a name also subscribes it; later pushes and the
-periodic refresh keep the cache current, so a service registered after start
-needs no scan. Instance lookups that reach Nacos are bounded at three seconds;
-a cache read taken *instead of* a lookup is bounded at 50 milliseconds. A
-disconnected initial subscribe fails fast inside the SDK, and the 50 ms bound
-still covers a ready connection whose request hangs. Three failures in a row
-open a 30-second backoff window: while it is open, an unledgered name is served
-from the cache or refused with `SERVFAIL` without waiting on the registry, and
-cached names keep serving. These bounds, the threshold and the window are
-constants, not config.
+The first answer for a name arms its subscription in a background task, so the
+query path does not wait for registry registration; the ledger records the name
+only after `subscribe` succeeds. Later pushes and the periodic refresh keep the
+cache current, so a service registered after start needs no scan. Instance
+lookups that reach Nacos are bounded at three seconds; a cache read taken
+*instead of* a lookup is bounded at 50 milliseconds. A disconnected initial
+subscribe fails fast inside the SDK, and the 50 ms bound still covers a ready
+connection whose request hangs. Three failures in a row open a 30-second
+backoff window: while it is open, an unledgered name is served from the cache
+or refused with `SERVFAIL` without waiting on the registry, and cached names
+keep serving. These bounds, the threshold and the window are constants, not
+config.
 
 Empty-push protection is disabled, so a service losing its last instance
 empties the client's cache instead of continuing to answer the old address. A
@@ -641,53 +646,22 @@ for Collector/Vector; doggy-dns appends `/v1/<signal>`.
 Every string value may reference the environment as `${NAME}`. References are
 resolved when the config is loaded; a missing variable aborts startup and the
 error names the offending key (e.g. `observability.basic_auth.password`).
-Expansion happens before deserialisation, so numeric fields cannot be sourced
-from the environment (`port = "${PORT}"` fails to parse). The MCP `get_config`
-tool returns the file as written, so expanded secrets never leave the process.
+Expansion happens before deserialisation, including inside sections whose
+feature is disabled (`enabled = false`), so a `${...}` reference there must
+still resolve; numeric fields cannot be sourced from the environment
+(`port = "${PORT}"` fails to parse). The MCP `get_config` tool returns a
+normalized TOML rendering of the raw, unexpanded file after parsing through
+`toml::Value`: expanded secrets never leave the process, but comments and
+ordering are not preserved.
 
 ## Validation
 
-Startup validation (`validate_config()`) checks: `worker_threads > 0`;
-`reuseport_listen_num >= 1`, and only above 1 on Linux; `cpu_affinity` non-empty
-when given, its length equal to `worker_threads`, its core ids unique (one outside
-the available set aborts startup when the runtime is built); TLS and HTTPS cert
-files exist when enabled; `remote_config` fields non-empty when
-enabled; plugin rules — at least one enabled plugin (a config with no
-`[[plugins]]` at all is rejected, and so is one whose entries are all disabled),
-Nacos `server_addr`/`namespace`/`group` present with a
-non-empty `zones` list (each a trailing-dot FQDN), optional `nameservers`
-syntactically valid,
-unique and only on zone-owning plugins, `service_pattern` non-blank when given (its
-regex syntax is judged when the plugin is built, which aborts startup before any
-Nacos connection), optional `zones` on native/forward/recursive (a root `.` is
-allowed there only), exact zone duplicates across enabled owners rejected,
-`min_ttl <= max_ttl` for native/forward/recursive, forward
-`upstream` entries parse as IP or IP:port, `recursive` `roots` present and
-non-blank with `cache_size`, `max_inflight_lookups` and `worker_threads` above
-zero when given, a field of another kind rejected on every entry (`upstream`
-on a `recursive` entry, `roots`/`case_randomization`/`worker_threads` on
-another kind; `max_inflight_lookups` is shared by `sql` and `recursive`, so
-both accept it), SQL `database_url` present with an
-optional `zones` pre-filter (each a valid name) and no field of another kind,
-`cache_size > 0` when given, and every other SQL limit above zero when given
-(`min_cache_ttl_secs` defaults to 0 and is allowed; the scheme and the
-PostgreSQL/MySQL database path and TLS stance are checked here, and sqlx opens
-the database when the plugin is built); observability signal
-ranges, profile duration/frequency, log level and endpoint format;
-`xdp.cache_size > 0`, `xdp.positive_ttl > 0`, `xdp.negative_ttl > 0`, and
-`xdp.refresh_lease_secs` is between 1 and 3600 when the mode is `stale`, when
-the fast path is enabled; `xdp.refresh_mode` and `xdp.attach_mode` are serde
-enums, so an unknown value fails at parse time rather than here;
-`control.listen_addr` is a valid IP literal, `control.endpoints` is non-empty
-and contains only `mcp`, `healthz` and `readyz` (no duplicates) when the
-control plane is enabled; every `[acl]`
-`allow`/`deny` entry parses as an address or CIDR, compiled even when
-`enabled = false`; every `[rrl]` prefix length is in range, `window_secs` and
-`max_table_size` are above zero, and each `exempt_clients` entry parses as an
-address or CIDR, also compiled even when `enabled = false`; every `[[views]]`
-entry compiles — name shape and uniqueness, at least one address or CIDR, no
-block claimed twice, no reserved or colliding id — and a non-empty `views` needs an enabled
-`sql` plugin.
+Startup validation (`validate_config()`) enforces the rules summarized in
+[AGENTS.md](../AGENTS.md#configuration) and the field tables above (plus
+[xdp.md](xdp.md#xdp-configuration)), including that `remote_config` fields are
+non-empty when enabled. In particular, `[acl]` and `[rrl]` are compiled even
+when `enabled = false`, so a malformed CIDR, prefix, rate or table cap aborts
+startup before the feature is switched on.
 
 Parse-time strictness: unknown top-level keys and unknown keys inside `[acl]`,
 `[rrl]`, `[[plugins]]` and `[[views]]` entries are rejected, so a misspelled
@@ -715,14 +689,17 @@ removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
 `names`) re-resolves each (name, type) in process to overwrite the entries, and
 its optional `view` selects the view to resolve through (see
 [views.md#control-plane](views.md#control-plane); omitted is `default`).
-Both reach a `sql` plugin's lazy per-zone caches as well as the resolver
+Both strategies reject a call as invalid params when it covers more than 1024
+names or more than 1024 `(name, type)` pairs (`names` × `record_types`, after
+de-duplication). Both reach a `sql` plugin's lazy per-zone caches as well as the resolver
 caches; a snapshot zone holds immutable data, so `flush_cache` is a no-op
 there — bump its serial to replace it. A `recursive` cache is rebuilt only by
 `all = true`; see [resolvers.md](resolvers.md#operational-notes). Nacos'
 naming cache is not a response cache and is not touched. The Bearer
 token guards this endpoint only. `healthz` is a
-trivial liveness probe and `readyz` reports live runtime signals (per-zone Nacos
-subscribed-name count, each `sql` plugin's per-zone stats — origin, serial,
+trivial liveness probe and `readyz` reports live runtime signals (each Nacos
+plugin's subscribed-name count under `nacos[<index>]` (the same index as its
+chain label); each `sql` plugin's per-zone stats — origin, serial,
 mode (`lazy`/`snapshot`), epoch, the mode's nested block (cache/retired
 counters or snapshot footprint/build/lookup counters) and the `sourceDown`
 flag — each recursive plugin's `recursive[<index>]` block (see

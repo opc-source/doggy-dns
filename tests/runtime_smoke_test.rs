@@ -744,6 +744,27 @@ async fn flush_cache_enforces_the_refresh_cap_and_empty_names() {
         .expect("cap error message");
     assert!(message.contains("1024"), "{over_cap}");
 
+    let over_clear = tools_call(
+        port,
+        session,
+        "flush_cache",
+        serde_json::json!({
+            "names": names.clone(),
+            "record_types": ["A"],
+            "strategy": "clear",
+        }),
+    )
+    .await;
+    assert_eq!(
+        over_clear["error"]["code"],
+        serde_json::json!(-32602),
+        "1025 clear names must exceed the same cap: {over_clear}"
+    );
+    let message = over_clear["error"]["message"]
+        .as_str()
+        .expect("clear cap error message");
+    assert!(message.contains("1024"), "{over_clear}");
+
     // De-duplication runs before the cap: 1025 copies of one name are one pair.
     let dupes = vec!["a.example.com".to_string(); 1025];
     let deduped = call_tool(

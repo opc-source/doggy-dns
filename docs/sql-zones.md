@@ -61,8 +61,11 @@ moved up.
   DNSSEC/`ANY` lookup reaches the source, so a cache miss answers `SERVFAIL`
   while the rows exist; a cached answer keeps serving until it is evicted (a
   failed refresh may serve it as stale for up to `max_stale_secs`). A
-  snapshot zone reads only memory: it sees the new rows only when a serial bump
-  rebuilds it, and that build then refuses the signed zone (`SERVFAIL`).
+  snapshot zone reads only memory, but every metadata round checks DNSSEC and
+  drops a signed zone's handler even without a serial bump (a signature commit
+  moves SQLite's `data_version`; PostgreSQL/MySQL still need the polled manifest
+  to change); a later build also refuses the signed zone (`SERVFAIL`). Old
+  snapshot data is not retroactively signed.
 - *Store canonical names.* `zones.name`, `names.name` and `rrsets.name` must be
   lowercase and dot-terminated (the schema `CHECK` enforces it; lookups bind
   `LowerName`).
@@ -116,9 +119,11 @@ fails startup for that zone. Builds run serially before DNS starts (300 s each),
 there is no size cap, and `sql.snapshot.records`/`bytes` plus `/readyz` report
 the footprint; a rebuild peaks near twice the reported size (plus
 intermediates). A rebuild — and only a serial bump triggers one — is also the
-only way the zone sees rows committed after its load, DNSSEC included; until
-then it keeps answering its previous data, and `flush_cache` has nothing to
-purge. The XDP fast path adds no invalidation of its own either: a kernel entry
+only way the zone sees ordinary rows committed after its load; until then it
+keeps answering its previous data, and `flush_cache` has nothing to purge. A
+metadata round checks DNSSEC and drops a signed handler without a serial bump,
+and old snapshot data is not retroactively signed. The XDP fast path adds no
+invalidation of its own either: a kernel entry
 expires on its own deadline and then reads whatever the snapshot holds (see
 [XDP and SQL zones](#xdp-and-sql-zones)).
 
@@ -160,5 +165,6 @@ commits — but every kernel entry carries its own deadline, so the two converge
 
 So the fast path costs at most one entry lifetime of staleness on top of what
 the zone already does: a lazy zone's own cache and serve-stale window, or a
-snapshot zone's wait for the next serial bump. `[server] rotate_answers` does
-apply (see [Answer rotation](configuration.md#answer-rotation)).
+snapshot zone's wait for the next serial bump (DNSSEC rows are checked
+separately by metadata rounds). `[server] rotate_answers` does apply (see
+[Answer rotation](configuration.md#answer-rotation)).

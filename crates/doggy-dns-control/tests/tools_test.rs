@@ -171,10 +171,7 @@ async fn get_runtime_status_returns_registered_signals() {
     );
     let result = server.get_runtime_status().await.unwrap();
     let json = first_text_json(&result);
-    assert_eq!(
-        json["signals"]["nacos.nacos.local"]["subscribedServices"],
-        3
-    );
+    assert_eq!(json["signals"]["nacos[0]"]["subscribedServices"], 3);
 }
 
 fn server_with_logs(logs: Arc<dyn LogLevelAdmin>) -> DoggyMcpServer {

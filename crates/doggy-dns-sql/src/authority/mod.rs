@@ -1,9 +1,9 @@
 //! Plugin-level handler over one or more SQL zones.
 //!
-//! Every configured zone is either a lazy [`LazyZoneHandler`] with its own cache
+//! Every served zone is either a lazy [`LazyZoneHandler`] with its own cache
 //! and singleflight group, or a [`SnapshotZoneHandler`] holding the whole zone
 //! in memory. This handler only routes a query to the owner of the longest
-//! configured suffix, refreshes the zones together and fans cache purges out.
+//! served suffix, refreshes the zones together and fans cache purges out.
 //! The backend behind the source is one of SQLite, PostgreSQL or MySQL; nothing
 //! here depends on which, beyond the [`SqlBackend`] seam.
 
@@ -83,6 +83,13 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// The unsplit plugin-level budgets, used to re-split every lazy zone when
     /// the database adds one at runtime.
     base_config: LazyZoneConfig,
+    /// Configured origins that startup counted as lazy but left unloaded, so the
+    /// initial budget split is diluted over them. The first time one loads, it
+    /// leaves this set: a lazy load already resplits, while a snapshot load
+    /// must call `reshard_lazy` so the remaining lazy zones take the share back.
+    /// Origins the database discovers at runtime were never counted lazy and
+    /// stay out of it.
+    startup_unloaded: RwLock<HashSet<LowerName>>,
     /// The process-wide view policy, shared with every lazy handler so a
     /// lookup's view id names the rows its answer merges.
     views: Arc<ViewCatalog>,
@@ -90,7 +97,7 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// and `mark_source_up` are its only writers; `SqlSnapshot::source_down` is
     /// a point-in-time read of this flag, not a second mutable field.
     source_health: Arc<SourceHealth>,
-    /// The mode a configured origin answers with while its metadata is not
+    /// The mode a served origin answers with while its metadata is not
     /// loaded. Once a zone loads, its own `zones.authoritative` column decides;
     /// this is only the pre-metadata default (`[[plugins]].authoritative`).
     default_authoritative: bool,
@@ -242,12 +249,23 @@ where
         }
         // The plugin-level cache budgets belong to the lazy zones. A zone
         // whose mode startup could not read (the database is down) counts as
-        // lazy, so the per-zone share stays a true slice of the total.
+        // lazy, so the per-zone share stays a true slice of the total. Keep
+        // explicit track of those unloaded origins: they are the only ones
+        // whose later snapshot install must resplit the lazy shares.
+        let unloaded: HashSet<LowerName> = {
+            let loaded_origins: HashSet<&LowerName> =
+                loaded.iter().map(|(origin, _)| origin).collect();
+            configured
+                .iter()
+                .filter(|origin| !loaded_origins.contains(*origin))
+                .cloned()
+                .collect()
+        };
         let lazy_zones = loaded
             .iter()
             .filter(|(_, zone)| matches!(zone, LoadedZone::Lazy(_)))
             .count()
-            + (configured.len() - loaded.len());
+            + unloaded.len();
         let authority = Self {
             source,
             configured: RwLock::new(configured),
@@ -257,6 +275,7 @@ where
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
             zone_config: config.split(lazy_zones),
             base_config: config,
+            startup_unloaded: RwLock::new(unloaded),
             views,
             source_health,
             default_authoritative,
@@ -329,6 +348,15 @@ where
         self.reshard_lazy_with(None);
     }
 
+    /// Whether `origin` was counted as a lazy-but-unloaded startup zone and is
+    /// now loading for the first time. The entry is consumed either way.
+    fn take_startup_unloaded(&self, origin: &LowerName) -> bool {
+        self.startup_unloaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(origin)
+    }
+
     /// `extra` is a lazy zone about to be installed for the first time, so it
     /// is built once with its final share instead of being installed and then
     /// rebuilt by the re-split.
@@ -377,7 +405,7 @@ impl<DB: SqlBackend> Inner<DB> {
             );
     }
 
-    /// The served zone that owns `name`: the longest configured suffix.
+    /// The served zone that owns `name`: the longest served suffix.
     fn owner(&self, name: &LowerName) -> Option<LowerName> {
         let configured = self
             .configured

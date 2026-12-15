@@ -36,10 +36,14 @@ pub(crate) trait ZoneStore: Send {
         owner: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<Vec<Record>>>;
+    /// Every RRset at `lookup` for a full `ANY`, owned by `owner`. `record_cap`
+    /// is enforced cumulatively while the records load, so an oversized answer
+    /// stops before the remaining RRsets are read.
     async fn all_rrsets(
         &mut self,
         lookup: &LowerName,
         owner: &LowerName,
+        record_cap: usize,
     ) -> Result<Vec<(RecordType, Vec<Record>)>>;
     async fn has_dnssec(&mut self) -> Result<bool>;
 }
@@ -276,8 +280,8 @@ async fn wildcard_synthesis<S: ZoneStore>(
                 cname_target: None,
             }));
         }
-        let rrsets = store.all_rrsets(&wildcard, qname).await?;
-        let answers = collect_any(rrsets, qname)?;
+        let rrsets = store.all_rrsets(&wildcard, qname, MAX_ANY_RECORDS).await?;
+        let answers = collect_any(rrsets);
         return Ok(Some(WildcardMatch {
             answers,
             cname_target: None,
@@ -444,7 +448,9 @@ async fn all_rrsets_at<S: ZoneStore>(
     lookup_name: &LowerName,
     owner: &LowerName,
 ) -> Result<AuthorityResponse> {
-    let rrsets = store.all_rrsets(lookup_name, owner).await?;
+    let rrsets = store
+        .all_rrsets(lookup_name, owner, MAX_ANY_RECORDS)
+        .await?;
     let at_apex = lookup_name == &zone.origin_lower;
     if rrsets.is_empty() && !at_apex {
         return Ok(negative(config, zone, ResponseCode::NoError));
@@ -454,7 +460,7 @@ async fn all_rrsets_at<S: ZoneStore>(
     } else {
         Vec::new()
     };
-    answers.extend(collect_any(rrsets, lookup_name)?);
+    answers.extend(collect_any(rrsets));
     positive_answer(store, zone, answers).await
 }
 
@@ -490,17 +496,28 @@ fn minimal_any_record(qname: &LowerName) -> Record {
     )
 }
 
-/// Apply the `ANY` record cap to the records every RRset at one name holds.
-fn collect_any(rrsets: Vec<(RecordType, Vec<Record>)>, label: &LowerName) -> Result<Vec<Record>> {
+/// Reject a full-`ANY` answer that crossed the record cap while its RRsets were
+/// loaded. Both stores check every RRset as they load it, so an oversized name
+/// stops before the remaining rows are read.
+pub(crate) fn ensure_any_record_cap(
+    label: &LowerName,
+    loaded: usize,
+    record_cap: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        loaded <= record_cap,
+        "ANY answer at {label} exceeds {record_cap} records"
+    );
+    Ok(())
+}
+
+/// Flatten every RRset at one name into the answer records.
+fn collect_any(rrsets: Vec<(RecordType, Vec<Record>)>) -> Vec<Record> {
     let mut answers = Vec::with_capacity(16);
     for (_, records) in rrsets {
         answers.extend(records);
-        anyhow::ensure!(
-            answers.len() <= MAX_ANY_RECORDS,
-            "ANY answer at {label} exceeds {MAX_ANY_RECORDS} records"
-        );
     }
-    Ok(answers)
+    answers
 }
 
 /// The apex SOA the `zones` row holds, at the row's own TTL.
@@ -613,8 +630,7 @@ fn targets_of(data: &RData) -> Option<&Name> {
     }
 }
 
-/// Whether `name` is a delegation cut in this zone. The parent keeps the NS
-/// RRset at the cut and is not authoritative for anything at or below it.
+/// Build a negative answer with the zone's SOA clamped to the negative TTL.
 fn negative(
     config: &SqlSourceConfig,
     zone: &ZoneRow,
@@ -632,6 +648,5 @@ fn negative(
     AuthorityResponse::Negative {
         response_code,
         soa: Arc::new(soa),
-        negative_ttl,
     }
 }

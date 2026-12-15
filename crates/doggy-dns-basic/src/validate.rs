@@ -271,9 +271,15 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     .strip_prefix("sqlite://")
                     .or_else(|| url.strip_prefix("sqlite:"))
                 {
+                    // sqlx takes the part before the query/fragment as the
+                    // database filename, so a query-only DSN like
+                    // `sqlite://?mode=ro` names no file at all and would leave
+                    // every zone unloaded. `:memory:` is the supported
+                    // in-memory spelling (`sqlite::memory:`).
+                    let path = rest.split(['?', '#']).next().unwrap_or_default();
                     anyhow::ensure!(
-                        !rest.trim().is_empty(),
-                        "{label}.database_url has no path after the sqlite: scheme"
+                        !path.trim().is_empty(),
+                        "{label}.database_url has no database path after the sqlite: scheme"
                     );
                 } else if let Some(rest) = url
                     .strip_prefix("postgres://")
@@ -616,11 +622,14 @@ fn validate_resolver_ttls(label: &str, plugin: &PluginConfig) -> anyhow::Result<
 
 fn validate_upstream(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
     let Some(upstream) = &plugin.upstream else {
-        return Ok(());
+        anyhow::bail!(
+            "{label}.upstream is required for an enabled forward plugin; list one or more \
+             IP or IP:port servers"
+        );
     };
     anyhow::ensure!(
         !upstream.is_empty(),
-        "{label}.upstream must not be empty; omit it to use the default servers"
+        "{label}.upstream must not be empty; list one or more IP or IP:port servers"
     );
     for address in upstream {
         anyhow::ensure!(

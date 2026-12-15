@@ -12,6 +12,13 @@
 use crate::acl::Cidr;
 use serde::{Deserialize, Serialize};
 
+/// The largest configured rate per category, in responses per second.
+///
+/// The kernel path silently clamps rates it cannot represent, so a higher
+/// value would limit less than the operator asked for. Validation rejects
+/// anything above it; `0` still means unlimited.
+pub const MAX_RATE_PER_SECOND: u32 = 1_000_000;
+
 /// The `[rrl]` table.
 ///
 /// Unknown keys are rejected, like `[acl]`: a misspelled `nxdomian_per_second`
@@ -24,16 +31,17 @@ pub struct RrlConfig {
     /// in after deciding the authoritative zones are an amplification surface.
     pub enabled: bool,
     /// Responses per second per client prefix for a positive answer. `0`
-    /// means unlimited (the category is never limited).
+    /// means unlimited (the category is never limited); at most
+    /// [`MAX_RATE_PER_SECOND`].
     pub positive_per_second: u32,
     /// Responses per second per client prefix for a NODATA (`NOERROR` with no
-    /// answer). `0` means unlimited.
+    /// answer). `0` means unlimited; at most [`MAX_RATE_PER_SECOND`].
     pub nodata_per_second: u32,
     /// Responses per second per client prefix for `NXDOMAIN`. `0` means
-    /// unlimited.
+    /// unlimited; at most [`MAX_RATE_PER_SECOND`].
     pub nxdomain_per_second: u32,
     /// Responses per second per client prefix for a delegation referral. `0`
-    /// means unlimited.
+    /// means unlimited; at most [`MAX_RATE_PER_SECOND`].
     pub referral_per_second: u32,
     /// Bucket capacity in seconds: a prefix may burst `rate * window_secs`
     /// responses, then refills at `rate` per second. Must be greater than 0.
@@ -93,6 +101,18 @@ impl RrlConfig {
     /// a bad prefix or CIDR fails at startup instead of the day it is switched
     /// on.
     pub fn compile(&self) -> Result<CompiledRrl, String> {
+        for (field, rate) in [
+            ("positive_per_second", self.positive_per_second),
+            ("nodata_per_second", self.nodata_per_second),
+            ("nxdomain_per_second", self.nxdomain_per_second),
+            ("referral_per_second", self.referral_per_second),
+        ] {
+            if rate > MAX_RATE_PER_SECOND {
+                return Err(format!(
+                    "rrl.{field} must be at most {MAX_RATE_PER_SECOND}, got {rate}"
+                ));
+            }
+        }
         if self.ipv4_prefix_len > 32 {
             return Err(format!(
                 "rrl.ipv4_prefix_len must be at most 32, got {}",

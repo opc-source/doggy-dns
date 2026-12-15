@@ -22,7 +22,6 @@ fn negative() -> AuthorityResponse {
     AuthorityResponse::Negative {
         response_code: ResponseCode::NXDomain,
         soa: Arc::new(test_soa("example.com.", 60)),
-        negative_ttl: 60,
     }
 }
 

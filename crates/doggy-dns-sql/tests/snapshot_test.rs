@@ -612,12 +612,10 @@ async fn a_snapshot_clamps_a_negative_ttl() {
         .expect("snapshot answer")
     {
         AuthorityResponse::Negative {
-            response_code,
-            negative_ttl,
-            ..
+            response_code, soa, ..
         } => {
             assert_eq!(response_code, ResponseCode::NXDomain);
-            assert_eq!(negative_ttl, 5);
+            assert_eq!(soa.ttl, 5);
         }
         other => panic!("expected a capped negative, got {other:?}"),
     }

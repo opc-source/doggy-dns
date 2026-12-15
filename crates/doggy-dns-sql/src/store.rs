@@ -3,7 +3,7 @@
 use crate::backend::{SqlBackend, render_sql};
 use crate::error::invalid_zone;
 use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
-use crate::query::ZoneStore;
+use crate::query::{ZoneStore, ensure_any_record_cap};
 use crate::rdata;
 use anyhow::Result;
 use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
@@ -259,6 +259,60 @@ where
         }
         Ok(records)
     }
+
+    /// `default`'s records for one type when the selected view's rrset came
+    /// back empty. `None` for the `default` view and for a type that is empty
+    /// on both sides.
+    async fn load_default_records(
+        &mut self,
+        lookup: &LowerName,
+        owner: &LowerName,
+        record_type: RecordType,
+    ) -> Result<Option<Vec<Record>>> {
+        if self.view == DEFAULT_VIEW_NAME {
+            return Ok(None);
+        }
+        let Some((rrset_id, ttl)) = self
+            .load_rrset_in(lookup, record_type, DEFAULT_VIEW_NAME)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let records = self.load_records(rrset_id, owner, ttl, record_type).await?;
+        Ok((!records.is_empty()).then_some(records))
+    }
+
+    /// Load every RRset of one full-`ANY` answer, enforcing the cumulative
+    /// record cap as each RRset is read so an oversized name stops before the
+    /// rest of the rows are loaded. A view rrset that a concurrent replace
+    /// emptied falls back to `default`'s same type, and a type empty on both
+    /// sides is omitted rather than emitted as an empty entry.
+    async fn load_any_rrsets(
+        &mut self,
+        lookup: &LowerName,
+        owner: &LowerName,
+        rrsets: Vec<(RecordType, u32, i64)>,
+        record_cap: usize,
+    ) -> Result<Vec<(RecordType, Vec<Record>)>> {
+        let mut out = Vec::with_capacity(rrsets.len());
+        let mut loaded = 0usize;
+        for (record_type, ttl, rrset_id) in rrsets {
+            let mut records = self.load_records(rrset_id, owner, ttl, record_type).await?;
+            if records.is_empty() {
+                records = self
+                    .load_default_records(lookup, owner, record_type)
+                    .await?
+                    .unwrap_or_default();
+            }
+            if records.is_empty() {
+                continue;
+            }
+            loaded += records.len();
+            ensure_any_record_cap(owner, loaded, record_cap)?;
+            out.push((record_type, records));
+        }
+        Ok(out)
+    }
 }
 
 impl<DB> ZoneStore for SqlStore<'_, DB>
@@ -304,37 +358,18 @@ where
         // The probe treats a record-less row as absent and answers from
         // `default`, so this read must fall back to it as well instead of
         // hiding default's records behind a NODATA.
-        if self.view == DEFAULT_VIEW_NAME {
-            return Ok(None);
-        }
-        let Some((rrset_id, ttl)) = self
-            .load_rrset_in(lookup, record_type, DEFAULT_VIEW_NAME)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let records = self.load_records(rrset_id, owner, ttl, record_type).await?;
-        Ok(if records.is_empty() {
-            None
-        } else {
-            Some(records)
-        })
+        self.load_default_records(lookup, owner, record_type).await
     }
 
     async fn all_rrsets(
         &mut self,
         lookup: &LowerName,
         owner: &LowerName,
+        record_cap: usize,
     ) -> Result<Vec<(RecordType, Vec<Record>)>> {
         let rrsets = self.load_all_rrsets(lookup).await?;
-        let mut out = Vec::with_capacity(rrsets.len());
-        for (record_type, ttl, rrset_id) in rrsets {
-            out.push((
-                record_type,
-                self.load_records(rrset_id, owner, ttl, record_type).await?,
-            ));
-        }
-        Ok(out)
+        self.load_any_rrsets(lookup, owner, rrsets, record_cap)
+            .await
     }
 
     async fn has_dnssec(&mut self) -> Result<bool> {
@@ -343,3 +378,6 @@ where
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;

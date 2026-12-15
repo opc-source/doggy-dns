@@ -45,7 +45,7 @@ Part of [README](../README.md).
    class gate.
 3. **Authority chain** iterates plugin-level handlers sequentially. Each entry is
    one `AuthorityHandler` -- a whole plugin, which may own several zones (a SQL
-   plugin does, one zone handler per configured origin, lazy or snapshot).
+   plugin does, one zone handler per served origin, lazy or snapshot).
    Only `IN` class
    queries reach it: CHAOS,
    HESIOD, ANY and other classes are answered `REFUSED` once the request has been
@@ -162,19 +162,19 @@ merging and cache semantics: [views.md](views.md).
 
 The resolver kinds answer through hickory's `ZoneHandler`; `ZoneAuthority` is the
 adapter that turns one into a chain entry and supplies what the plugin-level result
-needs: the apex SOA (and the negative TTL carried alongside it) for a zone owner,
-`AA=0`/`RA=1` for an external resolver. `ZoneAuthority::external()` is the
-resolver-backed wrapper and `ZoneAuthority::overlay()` the non-authoritative zone
-owner (`authoritative = false`: no SOA, positives and referrals break, negatives
-fall through). `NacosAuthority` implements both traits itself, because one entry
-serves several zones and each needs its own apex SOA; `into_authority(authoritative)`
+needs: the apex SOA for a zone owner (a negative answer carries only the SOA, whose
+own TTL is the negative TTL), `AA=0`/`RA=1` for an external resolver.
+`ZoneAuthority::external()` is the resolver-backed wrapper and
+`ZoneAuthority::overlay()` the non-authoritative zone owner (`authoritative =
+false`: no SOA, positives and referrals break, negatives fall through).
+`NacosAuthority` implements `AuthorityHandler` directly, because one entry serves
+several zones and each needs its own apex SOA; `into_authority(authoritative)`
 sets the owner or overlay policy and hands the type to the chain. `ZoneScopedAuthority`
 gates any of these on the plugin's `zones` list before the lookup reaches it (empty
-list = every name). `SqlAuthority`
-implements `AuthorityHandler` directly, because one entry serves several zones and
-the adapter is per zone; each zone handler (lazy or snapshot) takes its mode from
-its own zone's `zones.authoritative` column, and the plugin-level default only
-covers a zone whose metadata has not loaded.
+list = every name). `SqlAuthority` implements `AuthorityHandler` directly, because
+one entry serves several zones and the adapter is per zone; each zone handler (lazy
+or snapshot) takes its mode from its own zone's `zones.authoritative` column, and
+the plugin-level default only covers a zone whose metadata has not loaded.
 
 **Authority plugins:**
 
@@ -234,7 +234,7 @@ and this default only while it is not; answers follow the per-zone column.
 
 ```text
 query ──▶ SqlAuthority::lookup
-          │  longest configured suffix decides the owner (config order is irrelevant)
+          │  longest served suffix decides the owner (config order is irrelevant)
           ├─ zone not loaded yet ─────────────────────────────▶ SERVFAIL
           └─ zone handler (one per zone: lazy or snapshot)
                ├─ at/below a delegation cut (from metadata) ──▶ referral: cached per cut,
@@ -292,10 +292,12 @@ metadata without a source read, since the parent owns that name but this phase
 serves no DNSSEC RRsets: a zone containing `DS`, `RRSIG`, `NSEC`, `DNSKEY`,
 `NSEC3` or `NSEC3PARAM` RRsets is refused at load, so the process does not start
 for it, and the refresh task logs and skips it. A signature row committed after
-load makes a DNSSEC-type or `ANY` lookup that reaches the source answer
-`SERVFAIL` while the rows exist (a cached answer, stale ones within
-`max_stale_secs` included, keeps serving until it is evicted; a snapshot zone
-sees them only on its next rebuild).
+load makes a lazy zone's DNSSEC-type or `ANY` lookup that reaches the source
+answer `SERVFAIL` while the rows exist (a cached answer, stale ones within
+`max_stale_secs` included, keeps serving until it is evicted). A metadata round
+checks DNSSEC for every zone it refreshes and drops a signed zone's handler even
+when its serial did not move; a snapshot build also refuses signed rows. Old
+snapshot data is not retroactively signed.
 
 **Metadata and refresh.** Startup enumerates the served set from the database's
 `zones` table (a plugin-level `zones` list narrows it; an entry without a row is
@@ -307,7 +309,7 @@ leaves the pre-filtered zones unloaded (`SERVFAIL`), or — without a pre-filter
 — the set unknown, so every name answers `SERVFAIL` until the first successful
 enumeration. A snapshot zone is installed only after its whole zone has been
 read in one transaction; a failed rebuild keeps the previous snapshot. A signed
-zone is refused (startup fails; a refresh drops the handler), while another
+zone is refused (startup fails; a metadata round drops the handler), while another
 unrepresentable row keeps the previous snapshot. Snapshot size is unbounded by
 config; builds report records and estimated bytes so capacity alerts come from
 monitoring.
@@ -372,8 +374,11 @@ applies as it does to every other authority. See
   selects get this far. Every answer needs instances: an empty cache read is a miss,
   not a `NODATA`, so no query is served from absence. A cache-miss fetch that fails
   without a usable snapshot returns `SERVFAIL`; `hosts: None` is not a snapshot.
-  The ledger entry appears only once `subscribe` returns, so concurrent first
-  queries for one name may each take the unledgered path until the entry lands.
+  The subscription is armed in a spawned background task after a server or cache
+  answer, so the query path does not await it; the ledger entry appears only
+  once `subscribe` succeeds. Concurrent first queries for one name may each take
+  the unledgered path until the entry lands, while the in-flight set keeps them
+  from spawning duplicate registrations.
 - Keeps no instance table of its own: every answer is the Nacos client's naming cache
   (`subscribe = true`), which each push replaces wholesale. `CachedInstance.ip` is an
   `IpAddr`, so a query does its address parsing once per read list.
@@ -385,11 +390,13 @@ applies as it does to every other authority. See
   a call is bounded at 50 milliseconds, while the subscribed path keeps the three seconds
   because the SDK turns a cache miss into its own fetch. The SDK's initial subscribe fails
   fast while disconnected and falls back to cache; the bound still protects against a
-  ready connection that accepts a cache-miss request but never answers. The separate
-  `subscribe()` registration call is awaited without a timeout.
-- The catalog is keyed by the bare service name. One plugin serves one
-  group/namespace pair and the authority checks those two labels against its own
-  config before asking for it, so the key never has to carry them.
+  ready connection that accepts a cache-miss request but never answers. The
+  separate `subscribe()` registration is armed in the background after an answer,
+  so it never blocks a query.
+- The catalog is keyed by the bare service name. `group`/`namespace` are client
+  configuration, not DNS labels: every label above the matched zone is the service
+  name, and the client only ever asks the one group/namespace pair it was built
+  with, so the key never has to carry them.
 - The apex `SOA` and `NS` records are built once at authority construction.
   A negative answer costs no extra lookup after the first.
 - Known SDK limit: the naming cache is written only by a push or the

@@ -44,7 +44,7 @@ pub use plugin::{
     SQL_DEFAULT_QUERY_TIMEOUT_SECS, SqlTuning,
 };
 pub use remote::RemoteConfig;
-pub use rrl::{CompiledRrl, RrlConfig};
+pub use rrl::{CompiledRrl, MAX_RATE_PER_SECOND, RrlConfig};
 pub use server::{HttpsConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
 pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};

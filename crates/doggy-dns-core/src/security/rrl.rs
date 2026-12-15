@@ -36,7 +36,8 @@ struct Bucket {
     tokens: f64,
     /// When the bucket was last refilled.
     last: Instant,
-    /// Over-limit responses since the bucket last allowed one, for `slip`.
+    /// Over-limit responses since the bucket last allowed one or slipped, for
+    /// `slip`; a `log_only` verdict increments it without resetting.
     over_limit: u64,
 }
 
@@ -131,13 +132,14 @@ impl Rrl {
     /// returned verdict may still be `log_only`, in which case the caller sends
     /// the normal response and only records the verdict.
     pub fn limit(&self, ip: IpAddr, category: RrlCategory) -> Option<RrlLimited> {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
         let compiled = self.effective.load();
         let config = compiled.config();
-        // The fast-path flag is stored after the policy, so a reader can see
-        // the old flag over a disabled replacement; re-check the policy itself.
+        // The fast-path flag is stored with release ordering after the policy,
+        // so a reader can see the old flag over a disabled replacement;
+        // re-check the policy itself.
         if !config.enabled {
             return None;
         }
@@ -184,8 +186,13 @@ impl Rrl {
         }
 
         bucket.over_limit = bucket.over_limit.saturating_add(1);
-        let action = if config.slip > 0 && bucket.over_limit.is_multiple_of(u64::from(config.slip))
-        {
+        // Match the kernel limiter: log_only returns before the slip check and
+        // never resets the run; otherwise the Nth over-limit response (at or
+        // past `slip`) splits the run and resets the counter, and the rest drop.
+        let action = if config.log_only {
+            RrlAction::Drop
+        } else if config.slip > 0 && bucket.over_limit >= u64::from(config.slip) {
+            bucket.over_limit = 0;
             RrlAction::Truncate
         } else {
             RrlAction::Drop
@@ -251,7 +258,9 @@ impl Rrl {
         let _writer = self.writer.lock().expect("rrl writer lock is not poisoned");
         let enabled = compiled.config().enabled;
         self.effective.store(Arc::clone(&compiled));
-        self.enabled.store(enabled, Ordering::Relaxed);
+        // Release pairs with the acquire load in `limit`, matching the ACL
+        // install order: the policy is visible before the flag that arms it.
+        self.enabled.store(enabled, Ordering::Release);
         // In the same writer lock so an older policy cannot be the last one
         // written to the kernel maps.
         if let Some(sink) = self.kernel.get()

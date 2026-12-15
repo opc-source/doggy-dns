@@ -27,7 +27,7 @@ and other AI-powered management tools, and as a Kubernetes probe target.
   not survive a restart). The other four tools are read-only, and the current
   filters, ACL and RRL policies ride along in `get_runtime_status`.
 - **Non-fatal** — if the control plane port is already in use, the DNS server continues running and the bind is retried every 10s until the port frees (see `BIND_RETRY_INTERVAL`). The control port is deliberately *not* in the `SO_REUSEPORT` group the DNS sockets join: two processes answering `/readyz` for one node would look like two instances.
-- **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`, `database_url`) with `"***"`. A SQL plugin's `database_url` is a DSN that can carry a user and password, so the whole value is masked rather than its parts.
+- **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`, `database_url`) with `"***"`, and masks every value under `observability.headers` because header names are operator-chosen. A SQL plugin's `database_url` is a DSN that can carry a user and password, so the whole value is masked rather than its parts.
 - **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it. A listener that serves `mcp` with no token logs one startup `warn`: every mutating tool is then open to any client that can reach the port. `/mcp` also accepts only the `Host` values in `[control].allowed_hosts`, which default to the loopback names (`localhost`, `127.0.0.1`, `::1`); an explicit empty list accepts any `Host`.
 - **Discovery** — the node publishes `doggy_dns.ip_addr` and `doggy_dns.control.port` OTel resource attributes so doggy-dns-console can join `http://{ip_addr}:{control_port}/mcp` and discover instances without static configuration. The join still has to pass the `Host` check: `[control].allowed_hosts` defaults to the loopback names, so a wildcard bind reached through its egress IP must list that IP (or set an explicit empty list to disable the check).
 
@@ -138,11 +138,11 @@ no pre-filter for `sql`, and is never empty for `nacos`.
 
 ### `get_config`
 
-Returns the doggy-dns TOML configuration with sensitive values redacted.
-The raw file content is captured once by `load_config` at startup and
-redacted when the MCP state is built; the tool never touches the
-filesystem per call, so comments, ordering and unknown keys are
-preserved exactly as written.
+Returns the doggy-dns configuration as a normalized TOML rendering with
+sensitive values redacted. The raw, unexpanded file content is captured once by
+`load_config` at startup and parsed through `toml::Value` when the MCP state is
+built; the tool never touches the filesystem per call. Comments and ordering
+are not preserved, and expanded secrets never leave the process.
 
 **Input:** `{}` (no arguments)
 
@@ -152,7 +152,7 @@ preserved exactly as written.
 {
   "format": "toml",
   "content": "[server]\nlisten_addr = \"0.0.0.0\"\nport = 15353\n...",
-  "redactedKeys": ["observability.basic_auth.password"]
+  "redactedKeys": ["observability.basic_auth.password", "observability.headers.stream-name"]
 }
 ```
 
@@ -185,7 +185,7 @@ filters logs or refuses clients. One signal per registered source:
 ```json
 {
   "signals": {
-    "nacos.nacos.local": {
+    "nacos[0]": {
       "subscribedServices": 42
     },
     "sql[0][example.com.]": {
@@ -243,9 +243,12 @@ filters logs or refuses clients. One signal per registered source:
 }
 ```
 
-`subscribedServices` counts the names doggy-dns has subscribed; instance data
-lives in the Nacos client's cache, so the control plane reports no cache size
-or push timestamp. A `sql` signal is registered by the binary per SQL plugin
+One Nacos signal is registered per plugin under its chain label
+`nacos[<index>]`; the watcher is shared by every configured zone, so
+`subscribedServices` counts the names doggy-dns has subscribed across all of
+that plugin's zones. Instance data lives in the Nacos client's cache, so the
+control plane reports no cache size or push timestamp. A `sql` signal is
+registered by the binary per SQL plugin
 under that plugin's chain name, `sql[<index>]` when it has no filter or
 `sql[<index>][<origins>]` when it does: the `[[plugins]]`
 index keeps two plugins listing the same origins apart, and no extra prefix is
@@ -361,9 +364,10 @@ it bypasses the listener ACL — a deny-by-default `[acl]` refuses clients, not
 the server's own cache refresh, and a refresh never increments `denied` or
 `dropped`. The bypass also means the ACL does not gate what the call returns:
 the resolved answers are handed back to the MCP caller in `refreshed`, even on
-a listener whose policy allows no clients at all. One call may schedule at most
-1024 resolutions (`names` × `record_types`, after de-duplication); a larger
-request is rejected as invalid params.
+a listener whose policy allows no clients at all. Both `clear` and `refresh`
+reject a call as invalid params when it covers more than 1024 names or more
+than 1024 `(name, type)` pairs (`names` × `record_types`, after
+de-duplication).
 
 **Output:** snake_case, unlike the camelCase bodies of the other tools.
 

@@ -95,8 +95,8 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 
 ## Coding standards
 
-- **Clippy**: `cargo clippy -- -D warnings` (all warnings are errors in CI)
-- **Format**: `cargo fmt --check` enforced in CI; `rustfmt.toml`: edition 2024, max width 100
+- **Clippy**: `cargo clippy --all-features --all-targets -- -D warnings` (all warnings are errors in CI)
+- **Format**: `cargo fmt --all -- --check` enforced in CI; `rustfmt.toml`: edition 2024, max width 100
 - **Edition**: Rust 2024, stable toolchain
 
 ### Disallowed APIs (`.clippy.toml`)
@@ -126,7 +126,7 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 
 | Job | What it does |
 |-----|-------------|
-| **Lint** | `cargo fmt --check` + `cargo clippy -- -D warnings` |
+| **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
 | **Build & Test** | `cargo build` + `cargo test` |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |

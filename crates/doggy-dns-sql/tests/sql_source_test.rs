@@ -116,13 +116,8 @@ async fn a_missing_name_is_nxdomain_with_a_clamped_soa() {
         .expect("connect");
     let result = lookup(&source, "missing.example.com.", RecordType::A).await;
     match result.response {
-        AuthorityResponse::Negative {
-            response_code,
-            soa,
-            negative_ttl,
-        } => {
+        AuthorityResponse::Negative { response_code, soa } => {
             assert_eq!(response_code, ResponseCode::NXDomain);
-            assert_eq!(negative_ttl, 30);
             assert_eq!(soa.ttl, 30);
         }
         other => panic!("expected NXDOMAIN, got {other:?}"),
@@ -1296,13 +1291,9 @@ async fn a_negative_ttl_cap_above_the_soa_minimum_keeps_the_minimum() {
         .expect("connect");
     let result = lookup(&source, "missing.example.com.", RecordType::A).await;
     match result.response {
-        AuthorityResponse::Negative {
-            response_code,
-            soa,
-            negative_ttl,
-        } => {
+        AuthorityResponse::Negative { response_code, soa } => {
             assert_eq!(response_code, ResponseCode::NXDomain);
-            assert_eq!(negative_ttl, 60, "the SOA minimum is below the cap");
+            assert_eq!(soa.ttl, 60, "the SOA minimum is below the cap");
             assert_eq!(soa.ttl, 60);
         }
         other => panic!("expected NXDOMAIN, got {other:?}"),

@@ -367,6 +367,89 @@ async fn slip_sends_a_truncated_response_every_nth_over_limit() {
     assert!(opt.flags().dnssec_ok);
 }
 
+/// Slip counts up to the threshold and resets on the truncation, matching the
+/// kernel limiter. A runtime policy change therefore starts a fresh run from
+/// zero instead of inheriting the old modulo phase.
+#[test]
+fn slip_counts_up_to_the_threshold_and_resets_on_truncate() {
+    let rrl = limiter(1, 3);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    assert!(
+        rrl.limit(ip, RrlCategory::Positive).is_none(),
+        "the first answer is served"
+    );
+
+    let action = |rrl: &Rrl| {
+        rrl.limit(ip, RrlCategory::Positive)
+            .expect("over the limit")
+            .action
+    };
+    assert_eq!(action(&rrl), RrlAction::Drop, "over_limit = 1");
+    assert_eq!(action(&rrl), RrlAction::Drop, "over_limit = 2");
+    assert_eq!(
+        action(&rrl),
+        RrlAction::Truncate,
+        "over_limit = slip resets"
+    );
+
+    rrl.set(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        nodata_per_second: 1,
+        nxdomain_per_second: 1,
+        referral_per_second: 1,
+        window_secs: 1,
+        slip: 2,
+        ..RrlConfig::default()
+    })
+    .expect("replacement slip config compiles");
+
+    assert_eq!(
+        action(&rrl),
+        RrlAction::Drop,
+        "a fresh run after the reset starts at one"
+    );
+    assert_eq!(
+        action(&rrl),
+        RrlAction::Truncate,
+        "the second over-limit response reaches the new slip threshold"
+    );
+}
+
+/// `log_only` returns before the slip check in the kernel, so it never
+/// truncates and never resets the run: every verdict is a logged drop.
+#[test]
+fn log_only_with_slip_never_truncates_or_resets() {
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        window_secs: 1,
+        slip: 1,
+        log_only: true,
+        ..RrlConfig::default()
+    })
+    .expect("log-only slip config compiles");
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_none());
+
+    for run in 1..=3 {
+        let limited = rrl
+            .limit(ip, RrlCategory::Positive)
+            .expect("over the limit");
+        assert!(limited.log_only);
+        assert_eq!(
+            limited.action,
+            RrlAction::Drop,
+            "log_only never reports a truncation (run {run})"
+        );
+    }
+    let status = rrl.status();
+    assert_eq!(status.over_limit, 3);
+    assert_eq!(status.logged, 3);
+    assert_eq!(status.dropped, 0, "log_only does not enforce drops");
+    assert_eq!(status.truncated, 0);
+}
+
 #[tokio::test]
 async fn exempt_clients_are_never_limited() {
     let rrl = Rrl::new(RrlConfig {

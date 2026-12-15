@@ -409,10 +409,7 @@ async fn health_endpoints_bypass_the_mcp_token() {
     let resp = get_path(handle.addr, "/readyz").await;
     assert_eq!(resp.status(), 200);
     let json: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
-    assert_eq!(
-        json["signals"]["nacos.nacos.local"]["subscribedServices"],
-        3
-    );
+    assert_eq!(json["signals"]["nacos[0]"]["subscribedServices"], 3);
     // The probe answers "is this instance serving?", not what it refuses.
     assert!(json.get("acl").is_none(), "/readyz carries no acl block");
 
