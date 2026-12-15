@@ -100,12 +100,11 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
 
     let name_bytes = &wire[name_start..name_start + name_len];
     let mut hash = FNV_OFFSET_BASIS;
-    let mut chunks = name_bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+    let (chunks, tail) = name_bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = fnv1a_word(hash, lower_word(word));
     }
-    let tail = chunks.remainder();
     if !tail.is_empty() {
         let mut padded = [0u8; 8];
         padded[..tail.len()].copy_from_slice(tail);

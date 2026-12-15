@@ -140,28 +140,30 @@ pub(crate) fn parse_dns_question(
     // scanned name. A label carrying an embedded zero was cut short by the
     // scan and fails `off + label_len > name_len`, so such binary names bypass
     // the cache too (userspace applies the same check before caching).
-    let name_start = dns_offset + DNS_HDR_LEN;
-    let mut off = 0usize;
+    let mut check_pos = dns_offset + DNS_HDR_LEN;
+    let mut checked = 0usize;
     loop {
-        if off >= MAX_QNAME_LEN || off >= name_len {
+        if checked >= MAX_QNAME_LEN || checked >= name_len {
             return None;
         }
-        let p = data + name_start + off;
-        if p + 1 > end {
+        let p = data + check_pos;
+        if p + 2 > end {
             return None;
         }
         let label_len = unsafe { *(p as *const u8) } as usize;
-        off += 1;
+        check_pos += 1;
+        checked += 1;
         if label_len == 0 {
-            if off != name_len {
+            if checked != name_len {
                 return None;
             }
             break;
         }
-        if label_len > 63 || off + label_len > name_len {
+        if label_len > 63 || checked + label_len > name_len {
             return None;
         }
-        off += label_len;
+        check_pos += label_len;
+        checked += label_len;
     }
 
     // QTYPE follows the QNAME (pos is already past the root label). Read both
