@@ -301,7 +301,6 @@ impl LazyZoneHandler {
         AuthorityResponse::Negative {
             response_code: ResponseCode::NoError,
             soa: Arc::new(soa),
-            negative_ttl,
         }
     }
 }
@@ -335,11 +334,7 @@ fn cached_form(
                 .chain(min_ttl(additionals))
                 .min(),
         )),
-        AuthorityResponse::Negative {
-            response_code,
-            soa,
-            negative_ttl,
-        } => {
+        AuthorityResponse::Negative { response_code, soa } => {
             let key = if *response_code == ResponseCode::NXDomain {
                 CacheKey::NxDomain {
                     view,
@@ -357,9 +352,8 @@ fn cached_form(
                 CachedValue::Negative {
                     response_code: *response_code,
                     soa: Arc::clone(soa),
-                    negative_ttl: *negative_ttl,
                 },
-                Some(*negative_ttl),
+                Some(soa.ttl),
             ))
         }
         AuthorityResponse::Referral {

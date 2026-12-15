@@ -22,10 +22,7 @@ pub struct XdpRrl {
 
 impl XdpRrl {
     pub fn from_ebpf(ebpf: &mut aya::Ebpf) -> Result<Self> {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get() as u64)
-            .unwrap_or(1)
-            .max(1);
+        let cpus = cpu_count();
         Ok(Self {
             config: Array::try_from(take(ebpf, "RRL_CONFIG")?)
                 .context("RRL_CONFIG has an unexpected value type")?,
@@ -61,6 +58,7 @@ impl XdpRrl {
             log_only: u8::from(config.log_only),
             ipv4_prefix_len: config.ipv4_prefix_len,
             ipv6_prefix_len: config.ipv6_prefix_len,
+            _pad: 0,
         })
     }
 
@@ -76,6 +74,7 @@ impl XdpRrl {
             log_only: 0,
             ipv4_prefix_len: 32,
             ipv6_prefix_len: 128,
+            _pad: 0,
         }
     }
 
@@ -103,10 +102,31 @@ impl XdpRrl {
     }
 }
 
+/// CPUs backing the per-CPU maps. `available_parallelism` reports this
+/// process's affinity/cgroup limit, which can be lower than the machine's
+/// configured CPU count; the kernel allocates per-CPU map slots for the
+/// configured CPUs, so Linux reads that count instead.
+fn cpu_count() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // Safety: `sysconf` has no preconditions for `_SC_NPROCESSORS_CONF`.
+        let configured = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+        if configured > 0 {
+            return configured as u64;
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Kernel rates above this are clamped: the eBPF refill multiplies the rate by
-/// elapsed milliseconds, and this bound keeps every product inside `u64`.
-/// It is far above any realistic RRL rate per prefix.
-const MAX_MILLI_PER_SECOND: u64 = 1_000_000;
+/// idle seconds, and this bound keeps every product inside `u64` with a `u32`
+/// window. Configuration validation rejects rates above 1_000_000
+/// responses/s, whose per-CPU milli rate is at most this value, so valid
+/// configs never hit the clamp.
+const MAX_MILLI_PER_SECOND: u64 = 1_000_000_000;
 
 /// A configured rate in milli-tokens per second, split across the per-CPU
 /// bucket tables. `rate * 1000 / cpus` rounds down, and a non-zero rate keeps

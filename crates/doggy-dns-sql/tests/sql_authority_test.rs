@@ -1498,10 +1498,7 @@ async fn the_negative_ttl_cap_reaches_the_ds_at_a_cut() {
     let authority = build(&db.url(), &["example.com."], config).await;
 
     match query(&authority, "sub.example.com.", RecordType::DS).await {
-        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
-            negative_ttl, soa, ..
-        })) => {
-            assert_eq!(negative_ttl, 5);
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) => {
             assert_eq!(soa.ttl, 5, "the wire SOA TTL matches the cached entry");
         }
         other => panic!("expected NODATA, got {other}"),
@@ -1740,6 +1737,69 @@ async fn snapshot_zones_do_not_take_a_share_of_the_lazy_cache_budget() {
         stats_of(&authority, "lazy.test.").entries,
         2,
         "the lazy zone keeps both entries"
+    );
+    conn.close().await.expect("close writer");
+}
+
+/// A configured zone that startup could not load is counted as lazy in the
+/// initial split. When it later first loads as a snapshot it must hand that
+/// diluted share back to the lazy zones, even though it installs with no lazy
+/// predecessor to flip from.
+#[tokio::test]
+async fn a_startup_unloaded_snapshot_hands_its_lazy_share_back() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let lazy = insert_zone(&mut conn, "lazy.test.", 1).await;
+    insert_a(&mut conn, lazy, "a.lazy.test.", Ipv4Addr::new(192, 0, 2, 1)).await;
+    insert_a(&mut conn, lazy, "b.lazy.test.", Ipv4Addr::new(192, 0, 2, 2)).await;
+    let late = insert_zone(&mut conn, "zzz.test.", 1).await;
+    insert_a(&mut conn, late, "a.zzz.test.", Ipv4Addr::new(192, 0, 2, 3)).await;
+    set_load_mode(&mut conn, late, "snapshot").await;
+    // The corrupt serial makes only this zone's startup load fail; the lazy
+    // zone before it in sorted order already loaded. Startup still counts the
+    // unloaded zone as lazy, so the loaded lazy zone gets half the budget.
+    corrupt_serial(&mut conn, "zzz.test.").await;
+
+    let config = LazyZoneConfig {
+        cache_size: 2,
+        ..LazyZoneConfig::default()
+    };
+    let authority = build(&db.url(), &[], config).await;
+    // A zone-local metadata error keeps the round retryable, but the committed
+    // round still proves the source answered and lifts the startup outage flag.
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect_err("the corrupt zone fails its metadata read");
+    query(&authority, "a.lazy.test.", RecordType::A).await;
+    query(&authority, "b.lazy.test.", RecordType::A).await;
+    assert_eq!(
+        stats_of(&authority, "lazy.test.").entries,
+        1,
+        "the unloaded zone dilutes the lazy zone's startup share"
+    );
+
+    set_serial(&mut conn, "zzz.test.", 2).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh round");
+    assert_eq!(
+        zone_stats(&authority, "zzz.test.").mode(),
+        LoadMode::Snapshot,
+        "the zone now loads as a snapshot"
+    );
+    assert_eq!(
+        stats_of(&authority, "lazy.test.").entries,
+        0,
+        "the lazy zone was rebuilt with its restored share"
+    );
+    query(&authority, "a.lazy.test.", RecordType::A).await;
+    query(&authority, "b.lazy.test.", RecordType::A).await;
+    assert_eq!(
+        stats_of(&authority, "lazy.test.").entries,
+        2,
+        "the lazy zone takes the full budget once the snapshot loads"
     );
     conn.close().await.expect("close writer");
 }

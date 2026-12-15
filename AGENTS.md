@@ -140,6 +140,10 @@ command reference; the subset here covers most tasks.
   without the requested family/type answers `NODATA`.
 - An empty cache read is a miss, not `NODATA`. A failed or timed-out lookup
   answers `SERVFAIL`, never `NXDOMAIN`, so an outage is not negative-cached.
+- The first answer for a name arms its subscription in the background; the
+  query path never waits for registration, and the name enters the ledger only
+  after `subscribe` succeeds. A name already subscribed or in flight is not
+  registered twice.
 - A start-up outage answers from the disk-loaded naming cache. After a failure
   streak opens the backoff window, an unledgered name is served from that cache
   or refused with `SERVFAIL` without waiting on the registry. Instance lookups
@@ -177,6 +181,9 @@ command reference; the subset here covers most tasks.
   their caches, epochs and per-zone counters restart. A deleted zone's
   tombstone takes no share and the deletion itself does not re-split.
 - Names must be canonical (lowercase, dot-terminated). DNSSEC rows fail closed.
+  A metadata round checks DNSSEC for every zone it refreshes and drops a signed
+  zone's handler even when its serial did not move; a snapshot build refuses
+  signed rows, and old snapshot data is not retroactively signed.
   `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
   RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
   per name, 1024 records per RRset, 4096 records for a full `ANY` and 32
@@ -258,9 +265,11 @@ command reference; the subset here covers most tasks.
   `native`/`forward`/`recursive` resolver caches, but a recursive cache answers
   only `all = true` (a name-scoped call skips it and omits it from
   `resolvers_flushed`); snapshot zones and the Nacos naming cache are
-  untouched. Refresh bypasses the ACL. `refresh` takes an optional `view`
-  (refresh only; omitted means `default`; an unknown name is invalid params);
-  `clear` has no view dimension and purges every view.
+  untouched. Refresh bypasses the ACL. `clear` and `refresh` reject a call
+  covering more than 1024 names or more than 1024 `(name, type)` pairs
+  (`names` × `record_types`, after de-duplication). `refresh` takes an optional
+  `view` (refresh only; omitted means `default`; an unknown name is invalid
+  params); `clear` has no view dimension and purges every view.
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
@@ -340,15 +349,15 @@ xdp/
 | `recursive` | `RecursiveAuthority` | doggy-dns-plugin (`recursor` feature) | Resolves iteratively from the root servers; its own response cache, no OS resolver |
 | `sql` | `SqlAuthority` | doggy-dns-sql | Serves every zone in the database's `zones` table (an optional plugin `zones` list pre-filters); SOA/NS are rows |
 
-The resolver/registry kinds implement hickory's `ZoneHandler`;
+The resolver kinds implement hickory's `ZoneHandler`;
 `NativeAuthority`/`ForwardAuthority`/`RecursiveAuthority` reach the chain
 through `ZoneAuthority`
 (`external()` supplies `AA=0`/`RA=1`, `overlay()` the non-authoritative zone
-owner's policy), `NacosAuthority` implements `AuthorityHandler` too
-(`into_authority(authoritative)` supplies each zone's SOA), and
-`ZoneScopedAuthority` gates any of them on the plugin's `zones` list.
-`SqlAuthority` implements `AuthorityHandler` directly because it
-serves several zones.
+owner's policy), and `ZoneScopedAuthority` gates any of them on the plugin's
+`zones` list. The multi-zone plugins implement `AuthorityHandler` directly
+because one entry serves several zones: `NacosAuthority`
+(`into_authority(authoritative)` supplies each zone's SOA) and `SqlAuthority`
+(each served zone's handler is lazy or snapshot).
 
 ### Runtimes
 
@@ -384,21 +393,26 @@ kind, `PluginKind`, `AclConfig`, `ViewConfig`/`ViewCatalog`); `doggy-dns-core`
 re-exports the module as `config`.
 
 `validate_config()` enforces: `worker_threads` and TLS/HTTPS file rules;
-remote-config fields; every `[acl]` entry as a CIDR (even when disabled); plugin
-rules (at least one enabled plugin — a config with no `[[plugins]]` at all is
-rejected, and so is one whose entries are all disabled — Nacos fields and
-zone, `nameservers` only on zone owners, `service_pattern` non-blank,
-`min_ttl <= max_ttl`, forward upstream as IP or IP:port, recursive `roots` and
-its above-zero limits, SQL `database_url` and
-unique zones, Nacos-only fields rejected on SQL, another kind's fields rejected
+remote-config fields; every `[acl]` entry as a CIDR and every `[rrl]` prefix
+length, rate, window, table cap and exempt CIDR (both even when disabled; each
+RRL rate is at most 1,000,000 responses/second, and `0` is still unlimited);
+plugin rules (at least one enabled plugin — a config with no `[[plugins]]` at
+all is rejected, and so is one whose entries are all disabled — Nacos fields
+and zone, `nameservers` only on zone owners, `service_pattern` non-blank,
+`min_ttl <= max_ttl`, forward `upstream` present and each entry an IP or
+IP:port, recursive `roots` and its above-zero limits, SQL `database_url` (a
+SQLite URL needs a non-empty database path before `?`/`#`) and unique zones,
+Nacos-only fields rejected on SQL, another kind's fields rejected
 (`max_inflight_lookups` is shared by `sql` and `recursive`), limits above
 zero); every
 `[[views]]` entry (name shape/uniqueness, at least one address or CIDR, no
 block claimed twice, no reserved or colliding id, at most 4096 rules in total),
 with a non-empty list needing an enabled `sql` plugin; observability
 ranges/URLs; control-plane `listen_addr`/`endpoints`; XDP config. Every config
-string may use `${ENV_VAR}`; expansion happens before deserialisation and a
-missing variable is fatal. The MCP `get_config` tool sees the raw file.
+string may use `${ENV_VAR}`; expansion happens before deserialisation, including
+inside disabled sections, and a missing variable is fatal. The MCP `get_config`
+tool returns a normalized TOML rendering of the raw, unexpanded file parsed
+through `toml::Value`, so comments and ordering are not preserved.
 
 Full field reference: [configuration.md](docs/configuration.md).
 

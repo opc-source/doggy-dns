@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 type Probe = dyn Fn() -> Value + Send + Sync;
 
-/// Standard signal shape for one Nacos zone.
+/// Standard signal shape for one Nacos plugin. One watcher is shared by all
+/// zones of that plugin, so the count is plugin-wide and the signal is keyed
+/// once per plugin (`nacos[<index>]`), not once per zone.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct NacosZoneSignal {
+struct NacosSignal {
     subscribed_services: u64,
 }
 
@@ -157,8 +159,8 @@ impl LiveState {
         Self::default()
     }
 
-    /// Register a named live signal. Names should be stable and namespaced
-    /// (e.g. `nacos.<zone>`, `xdp`).
+    /// Register a named live signal. Names should be stable and unique per
+    /// plugin or subsystem (e.g. `nacos[<index>]`, `sql[<index>]`, `xdp`).
     pub fn register(
         &mut self,
         name: impl Into<String>,
@@ -167,20 +169,23 @@ impl LiveState {
         self.probes.push((name.into(), Arc::new(probe)));
     }
 
-    /// Standard signal shape for one Nacos zone: `{"subscribedServices": n}`.
+    /// Signal for one Nacos plugin, keyed by its chain label
+    /// (`nacos[<index>]`): `{"subscribedServices": n}`.
     ///
     /// The instance data lives in the Nacos client's cache, so this is the only
-    /// thing doggy-dns knows about a zone: how many names it subscribed.
-    pub fn register_nacos_zone(
+    /// thing doggy-dns knows about a plugin: how many names it subscribed. The
+    /// watcher is shared by every configured zone, so the name is the plugin's
+    /// label rather than a zone suffix.
+    pub fn register_nacos(
         &mut self,
-        zone: &str,
+        name: impl Into<String>,
         subscribed_services: impl Fn() -> u64 + Send + Sync + 'static,
     ) {
-        self.register(format!("nacos.{zone}"), move || {
-            serde_json::to_value(NacosZoneSignal {
+        self.register(name, move || {
+            serde_json::to_value(NacosSignal {
                 subscribed_services: subscribed_services(),
             })
-            .expect("zone signal is serializable")
+            .expect("nacos signal is serializable")
         });
     }
 

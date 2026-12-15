@@ -138,11 +138,14 @@ fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) 
 mod tests {
     use super::{ResponseClass, XDP_CACHE_MAX_SIZE, serialize_for_xdp, xdp_error_payload};
     use doggy_dns_testutil::dns_request;
-    use hickory_proto::op::{Edns, ResponseCode};
-    use hickory_proto::rr::rdata::{A, opt::EdnsOption};
+    use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
+    use hickory_proto::rr::rdata::{A, TSIG, opt::EdnsOption};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_server::net::xfer::Protocol;
+    use hickory_server::server::Request;
     use hickory_server::zone_handler::MessageResponseBuilder;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::str::FromStr;
 
     /// The probe cap is a local constant so a default build stays free of the
@@ -214,6 +217,77 @@ mod tests {
         edns.set_max_payload(1232);
         edns.set_version(1);
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
+
+        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+    }
+
+    fn query_message(id: u16) -> Message {
+        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+        let mut query = Query::new();
+        query.set_name(Name::from_str("my-svc.example.").expect("valid name"));
+        query.set_query_type(RecordType::A);
+        message.add_query(query);
+        message
+    }
+
+    fn request_from_message(message: &Message) -> Request {
+        let bytes = message.to_vec().expect("message encodes");
+        Request::from_bytes(
+            bytes,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+            Protocol::Udp,
+        )
+        .expect("request parses")
+    }
+
+    /// A TSIG-signed query carries a key-specific reply, so it must stay on the
+    /// userspace path even though the rest of the query looks plain.
+    #[test]
+    fn tsig_queries_are_not_serialized_for_the_cache() {
+        let mut message = query_message(1234);
+        let tsig = TSIG::new(
+            TsigAlgorithm::HmacSha256,
+            0,
+            300,
+            vec![0u8; 32],
+            1234,
+            None,
+            Vec::new(),
+        );
+        // `Message::set_signature` is behind hickory-proto's internal
+        // `__dnssec` feature, so put the same TSIG RR in the additional section
+        // (wire-identical; the parser moves it to `signature` when that feature
+        // is on and leaves it in `additionals` otherwise).
+        message.add_additional(Record::from_rdata(
+            Name::from_str("key.example.").expect("valid name"),
+            0,
+            RData::TSIG(tsig),
+        ));
+        let request = request_from_message(&message);
+        assert!(
+            request.signature.is_some()
+                || request
+                    .additionals
+                    .iter()
+                    .any(|record| record.record_type() == RecordType::TSIG),
+            "the TSIG record must survive request parsing"
+        );
+
+        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+    }
+
+    /// Any additional record besides one clean OPT makes the reply
+    /// client-specific, so the request must not be admitted.
+    #[test]
+    fn extra_additional_records_are_not_serialized_for_the_cache() {
+        let mut message = query_message(1234);
+        message.add_additional(Record::from_rdata(
+            Name::from_str("extra.example.").expect("valid name"),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+        ));
+        let request = request_from_message(&message);
+        assert_eq!(request.additionals.len(), 1);
 
         assert!(serialize_for_xdp(&request, |_, _| true).is_none());
     }

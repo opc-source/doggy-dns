@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use doggy_dns_basic::{MetricsTemporality, ObservabilityConfig};
 use doggy_dns_plugin::naming::{protocol_name, record_type_name, response_code_name};
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
+use hickory_proto::op::ResponseCode;
+use hickory_proto::rr::RecordType;
 use hickory_server::server::Request;
 use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, UpDownCounter};
 use opentelemetry::{KeyValue, Value};
@@ -228,11 +230,14 @@ impl Middleware for DnsMetricsMiddleware {
 /// The four low-cardinality dimensions every query outcome is recorded under.
 ///
 /// The common path hands OTel borrowed and ref-counted strings, so the attribute
-/// set itself allocates nothing.
+/// set itself allocates nothing. Numeric-only `Unknown(n)` variants collapse to
+/// one constant label: a client can pick any number, so keeping the number in a
+/// metric attribute would make the series cardinality unbounded. Logs and spans
+/// still carry the detailed spelling.
 fn outcome_attributes(request: &Request, outcome: &RequestOutcome) -> [KeyValue; 4] {
     let (question_type, protocol) = match request.request_info() {
         Ok(info) => (
-            record_type_name(info.query.query_type()),
+            metric_record_type_name(info.query.query_type()),
             protocol_name(info.protocol),
         ),
         Err(_) => (Cow::Borrowed("unknown"), Cow::Borrowed("unknown")),
@@ -243,7 +248,7 @@ fn outcome_attributes(request: &Request, outcome: &RequestOutcome) -> [KeyValue;
         KeyValue::new("network.protocol.name", protocol),
         KeyValue::new(
             "dns.response.code",
-            response_code_name(outcome.response_code),
+            metric_response_code_name(outcome.response_code),
         ),
         KeyValue::new(
             "dns.authority",
@@ -253,6 +258,22 @@ fn outcome_attributes(request: &Request, outcome: &RequestOutcome) -> [KeyValue;
                 .map_or(Value::from("none"), Value::from),
         ),
     ]
+}
+
+/// `dns.question.type` spelling: keep named variants, collapse numeric unknowns.
+fn metric_record_type_name(record_type: RecordType) -> Cow<'static, str> {
+    match record_type {
+        RecordType::Unknown(_) => Cow::Borrowed("UNKNOWN"),
+        _ => record_type_name(record_type),
+    }
+}
+
+/// `dns.response.code` spelling: keep named variants, collapse numeric unknowns.
+fn metric_response_code_name(code: ResponseCode) -> Cow<'static, str> {
+    match code {
+        ResponseCode::Unknown(_) => Cow::Borrowed("UNKNOWN"),
+        _ => response_code_name(code),
+    }
 }
 
 #[cfg(test)]
@@ -392,14 +413,15 @@ mod tests {
         }
     }
 
-    /// Rare question types keep the derived `Debug` spelling, never a
-    /// hand-written one.
+    /// Rare named question types keep the derived spelling; numeric-only
+    /// `Unknown(n)` variants collapse to one bounded metric label.
     #[test]
     fn rare_question_types_keep_the_debug_spelling() {
         let cases = [
             (RecordType::ANY, "ANY"),
             (RecordType::OPT, "OPT"),
-            (RecordType::Unknown(65000), "Unknown(65000)"),
+            (RecordType::Unknown(65000), "UNKNOWN"),
+            (RecordType::Unknown(1234), "UNKNOWN"),
             (RecordType::ZERO, "ZERO"),
         ];
 
@@ -411,7 +433,8 @@ mod tests {
         }
     }
 
-    /// Rare response codes fall back to the upper-cased `Debug` spelling.
+    /// Rare named response codes keep the upper-case spelling; numeric-only
+    /// `Unknown(n)` variants collapse to one bounded metric label.
     #[test]
     fn rare_response_codes_keep_the_upper_case_debug_spelling() {
         let request = make_request();
@@ -419,7 +442,8 @@ mod tests {
             // `ResponseCode` has an inherent `from(high, low)`, so name the
             // trait conversion for the numeric spelling.
             (<ResponseCode as From<u16>>::from(23), "BADCOOKIE"),
-            (ResponseCode::Unknown(99), "UNKNOWN(99)"),
+            (ResponseCode::Unknown(99), "UNKNOWN"),
+            (ResponseCode::Unknown(1234), "UNKNOWN"),
         ];
 
         for (response_code, expected) in cases {

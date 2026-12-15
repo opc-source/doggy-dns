@@ -71,6 +71,17 @@ mod linux_tests {
         message.to_vec().expect("serialize query")
     }
 
+    /// The same question under another opcode. The kernel ACL applies before
+    /// the opcode gate, so a denied client gets `REFUSED` with the opcode
+    /// echoed, exactly as userspace refuses it before its own opcode check.
+    fn query_with_opcode(name: &str, id: u16, opcode: OpCode) -> Vec<u8> {
+        let mut message = Message::new(id, MessageType::Query, opcode);
+        let mut question = Query::new();
+        question.set_name(Name::from_str(name).expect("name"));
+        message.add_query(question);
+        message.to_vec().expect("serialize query")
+    }
+
     fn cached_reply(name: &str) -> Vec<u8> {
         let mut message = Message::error_msg(0x1234, OpCode::Query, ResponseCode::NoError);
         let mut question = Query::new();
@@ -475,6 +486,47 @@ mod linux_tests {
         assert_refused(&reply);
         let snapshot = wait_for_stats(&stats, |s| s.acl_refused >= 1);
         assert!(snapshot.acl_refused >= 1);
+
+        drop(cache);
+        drop(manager);
+        cleanup(&pin);
+    }
+
+    #[test]
+    #[ignore]
+    fn acl_refuses_a_non_query_opcode_from_a_denied_client() {
+        let port: u16 = 5732;
+        let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-opcode-{port}");
+        cleanup(&pin);
+        let lock = LO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
+        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let stats = manager.take_stats();
+        let mut cache = manager.take_cache();
+        // The name is cached so only the ACL gate can keep a non-QUERY opcode
+        // from being served by the cache.
+        insert_cached(&mut cache, "notify.example.");
+
+        let notify = query_with_opcode("notify.example.", 0x5571, OpCode::Notify);
+        let reply = send_from("127.0.0.2:0", &format!("127.0.0.1:{port}"), &notify)
+            .expect("denied non-QUERY opcode must be refused in kernel");
+        assert_refused(&reply);
+        assert_eq!(&reply[..2], &0x5571u16.to_be_bytes(), "the id is kept");
+        let flags = u16::from_be_bytes([reply[2], reply[3]]);
+        assert_eq!(
+            (flags >> 11) & 0x0F,
+            4,
+            "the refusal echoes the NOTIFY opcode"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.acl_refused >= 1);
+        assert!(snapshot.acl_refused >= 1);
+        assert_eq!(
+            snapshot.hit, 0,
+            "the ACL must refuse before the cache is consulted: {snapshot:?}"
+        );
 
         drop(cache);
         drop(manager);

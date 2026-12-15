@@ -176,8 +176,9 @@ cargo tarpaulin --config tarpaulin.toml
 - [ ] Redis backend (`redis-rs`)
 - [x] SQL zone sources via SQLite, PostgreSQL and MySQL (`sqlx`; `kind = "sql"`, read-only)
 - [ ] Config hot-reload via Nacos config service (watcher implemented, wiring pending)
-- [x] OTLP/gRPC export (HTTP/protobuf is supported today)
-- [x] Multi-target OTLP fan-out (use a Collector/Vector today)
+- [x] OTLP/HTTP protobuf export
+- [ ] OTLP/gRPC export
+- [ ] Multi-target OTLP fan-out (use a Collector/Vector today)
 
 ## License
 

@@ -439,9 +439,9 @@ diagram leaves out:
   without consulting userspace. Multi-instance services therefore spread only
   across misses, not across hits. Startup logs one `warn` for this combination.
 - Kernel logs are deliberately sparse (`warn`/`error` only, no per-packet
-  logging). The missing-`XDP_CONFIG` warning fires per packet, so a
-  manual-mode loader that forgets to write the config map can flood the ring
-  buffer; full records are dropped, never blocking the fast path.
+  logging). The missing-config and ACL branches pass silently; the only
+  remaining kernel `warn` is for a poisoned cached reply, and full records are
+  dropped, never blocking the fast path.
 
 ## Development
 

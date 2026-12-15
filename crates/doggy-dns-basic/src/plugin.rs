@@ -148,7 +148,8 @@ pub struct PluginConfig {
     /// synthesized record (and the negative TTL) carries this value instead,
     /// because the registry supplies no TTL to clamp.
     pub max_ttl: Option<u32>,
-    // Forward-specific
+    /// Forward: explicit upstream servers. Required on an enabled `forward`
+    /// plugin; each entry is an IP or IP:port.
     pub upstream: Option<Vec<String>>,
     // Recursive-specific
     /// Recursive: IANA root hints file; the bootstrap address list.

@@ -71,20 +71,57 @@ fn recursive_rejects_sql_and_forward_fields() {
 }
 
 #[test]
+fn recursive_rejects_zone_owner_fields() {
+    for (extra, field) in [
+        ("nameservers = [\"ns1.example.com.\"]", "nameservers"),
+        ("any = \"full\"", "any"),
+    ] {
+        let error = parse(extra).expect_err("zone-owner field must be rejected");
+        assert!(error.to_string().contains(field), "{extra}: {error}");
+    }
+}
+
+#[test]
 fn other_kinds_reject_recursive_fields() {
-    let toml_str = r#"
+    for (kind, base) in [
+        (
+            "nacos",
+            "server_addr = \"127.0.0.1:8848\"\nnamespace = \"public\"\n\
+             group = \"DEFAULT_GROUP\"\nzones = [\"nacos.local.\"]\n",
+        ),
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+        (
+            "sql",
+            "database_url = \"sqlite:///tmp/zones.db\"\nzones = [\"example.com.\"]\n",
+        ),
+    ] {
+        for (field, value) in [
+            ("roots", "\"/usr/share/dns/root.hints\""),
+            ("case_randomization", "false"),
+            ("worker_threads", "2"),
+        ] {
+            let toml_str = format!(
+                r#"
 [server]
 listen_addr = "127.0.0.1"
 port = 15353
 
 [[plugins]]
-kind = "forward"
+kind = "{kind}"
 enabled = true
-worker_threads = 2
-"#;
-    let config: doggy_dns_basic::DoggyDnsConfig = toml::from_str(toml_str).expect("parse");
-    let error = validate_config(&config).expect_err("worker_threads belongs to recursive");
-    assert!(error.to_string().contains("worker_threads"), "{error}");
+{base}{field} = {value}
+"#
+            );
+            let config: doggy_dns_basic::DoggyDnsConfig = toml::from_str(&toml_str).expect("parse");
+            let error = validate_config(&config).expect_err("field belongs to the recursive kind");
+            assert!(error.to_string().contains(field), "{kind}.{field}: {error}");
+            assert!(
+                error.to_string().contains("not valid"),
+                "{kind}.{field}: {error}"
+            );
+        }
+    }
 }
 
 #[test]

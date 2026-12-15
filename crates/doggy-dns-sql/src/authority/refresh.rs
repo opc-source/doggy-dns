@@ -163,6 +163,9 @@ where
                     );
                     failure.get_or_insert(error);
                     if lost {
+                        // The connection cannot serve the remaining builds; the
+                        // source is not healthy until a later round succeeds.
+                        self.mark_source_down();
                         // A dropped flip already advanced its lazy predecessor,
                         // so record its retry too; without an entry the next
                         // round cannot tell it from a no-move mode change. An
@@ -186,7 +189,8 @@ where
         }
         // A committed metadata round proves the source answered, even when a
         // zone's own data errored: a zone-local error is not an outage. Only a
-        // failed begin/commit or a timed-out build says otherwise.
+        // failed begin/commit, a timed-out build or a lost connection during
+        // one build says otherwise.
         if !connection_lost {
             self.mark_source_up();
         }
@@ -383,6 +387,9 @@ where
                 LoadMode::Lazy => {
                     // A lazy handler has no snapshot build to wait for.
                     self.build_retries.clear_build_retry(origin);
+                    // It was counted as lazy at startup, and this resplit
+                    // already gives it its share.
+                    self.take_startup_unloaded(origin);
                     // A new lazy zone changes every lazy share: re-split them
                     // all and build this one directly with its final share.
                     self.reshard_lazy_with(Some((origin.clone(), metadata)));
@@ -563,8 +570,13 @@ where
                         .previous
                         .as_deref()
                         .is_some_and(ZoneHandler::is_lazy);
+                    // A startup-unloaded zone was counted as lazy in the
+                    // initial split, so its first load as a snapshot must hand
+                    // that diluted share back. A runtime-discovered snapshot
+                    // was never counted and leaves the lazy handlers alone.
+                    let was_startup_unloaded = self.take_startup_unloaded(origin);
                     self.install_snapshot(origin, snapshot);
-                    if flipped_from_lazy {
+                    if flipped_from_lazy || was_startup_unloaded {
                         self.reshard_lazy();
                     }
                     info!(
@@ -621,9 +633,10 @@ where
                 if let Some(handler) = pending.previous.as_deref() {
                     handler.record_build_failure();
                 }
+                let connection_lost = is_connection_error(&error);
                 BuildOutcome::Failed {
                     error: error.context(format!("loading zone {origin}")),
-                    connection_lost: false,
+                    connection_lost,
                 }
             }
         }
@@ -642,3 +655,31 @@ where
 fn serial_advanced(old: u32, new: u32) -> bool {
     SerialNumber::new(new).partial_cmp(&SerialNumber::new(old)) == Some(CmpOrdering::Greater)
 }
+
+/// Whether a failed read lost the database connection rather than tripping on
+/// one zone's data. A zone-local error (a missing table, a corrupt value) stays
+/// local: the other zones still read the connection, and the round retries the
+/// same one. Only the connection-level sqlx failures end the round and mark the
+/// source down.
+fn is_connection_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        .is_some_and(is_connection_sqlx_error)
+}
+
+fn is_connection_sqlx_error(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Io(_)
+            | sqlx::Error::Protocol(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::WorkerCrashed
+            | sqlx::Error::BeginFailed
+    )
+}
+
+#[cfg(test)]
+mod tests;

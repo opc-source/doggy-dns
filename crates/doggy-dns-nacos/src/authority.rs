@@ -8,12 +8,9 @@ use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use doggy_dns_plugin::zone_scope::ZoneSet;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{NS, SOA};
-use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, TSigResponseContext};
-use hickory_server::server::{Request, RequestInfo};
-use hickory_server::zone_handler::{
-    AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, LookupRecords,
-    ZoneHandler, ZoneType,
-};
+use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
+use hickory_server::server::RequestInfo;
+use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -68,9 +65,6 @@ pub struct NacosAuthority<C: ServiceCatalog + 'static> {
     /// The plugin-level mode: an owner answers its negatives with the matched
     /// zone's SOA, an overlay hands every negative to a later resolver.
     authoritative: bool,
-    /// A multi-zone handler has no single origin; the hickory trait requires
-    /// one, and the root is the conservative "no specific zone" answer.
-    origin: LowerName,
 }
 
 impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
@@ -106,7 +100,6 @@ impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
             zones: ZoneSet::new(zones),
             apexes,
             authoritative: true,
-            origin: LowerName::from(Name::root()),
         }
     }
 
@@ -190,7 +183,6 @@ impl<C: ServiceCatalog + 'static> AuthorityHandler for NacosAuthority<C> {
                 Ok(AuthorityResponse::Negative {
                     response_code: code,
                     soa,
-                    negative_ttl: self.ttl,
                 }),
             ),
             Decision::Failure => enter_chain(
@@ -219,64 +211,4 @@ fn build_soa_record(zone: &Name, ttl: u32, mname: &Name) -> Record {
     let admin = Name::from_ascii(format!("hostmaster.{zone}")).unwrap_or_default();
     let soa = SOA::new(mname.clone(), admin, 1, 3600, 600, 86400, ttl);
     Record::from_rdata(zone.clone(), ttl, RData::SOA(soa))
-}
-
-#[async_trait]
-impl<C: ServiceCatalog + 'static> ZoneHandler for NacosAuthority<C> {
-    fn zone_type(&self) -> ZoneType {
-        ZoneType::Primary
-    }
-
-    fn metrics_label(&self) -> &'static str {
-        doggy_dns_basic::PluginKind::Nacos.as_str()
-    }
-
-    fn axfr_policy(&self) -> AxfrPolicy {
-        AxfrPolicy::Deny
-    }
-
-    fn origin(&self) -> &LowerName {
-        &self.origin
-    }
-
-    async fn lookup(
-        &self,
-        name: &LowerName,
-        rtype: RecordType,
-        _request_info: Option<&RequestInfo<'_>>,
-        _lookup_options: LookupOptions,
-    ) -> LookupControlFlow<AuthLookup> {
-        match self.decide(name, rtype).await {
-            Decision::Skip => LookupControlFlow::Skip,
-            Decision::Positive(records) => LookupControlFlow::Break(Ok(AuthLookup::answers(
-                LookupRecords::Section(records),
-                None,
-            ))),
-            Decision::Negative(code, _) => LookupControlFlow::Break(Err(match code {
-                ResponseCode::NoError => LookupError::NameExists,
-                other => LookupError::ResponseCode(other),
-            })),
-            Decision::Failure => {
-                // Inside the zone we are authoritative: never fall through to
-                // native/forward, or internal names could leak upstream.
-                LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
-            }
-        }
-    }
-
-    async fn search(
-        &self,
-        request: &Request,
-        lookup_options: LookupOptions,
-    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        doggy_dns_plugin::zone_handler::search_via_lookup(self, request, lookup_options).await
-    }
-
-    async fn nsec_records(
-        &self,
-        _name: &LowerName,
-        _lookup_options: LookupOptions,
-    ) -> LookupControlFlow<AuthLookup> {
-        LookupControlFlow::Skip
-    }
 }

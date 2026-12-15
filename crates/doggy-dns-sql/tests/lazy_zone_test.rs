@@ -184,7 +184,6 @@ fn answer(name: &LowerName, record_type: RecordType) -> AuthorityResponse {
         AuthorityResponse::Negative {
             response_code: ResponseCode::NoError,
             soa: Arc::new(soa("example.com.", 60)),
-            negative_ttl: 60,
         }
     }
 }
@@ -417,7 +416,6 @@ async fn nxdomain_is_shared_across_qtypes() {
     let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
         response_code: ResponseCode::NXDomain,
         soa: Arc::new(soa("example.com.", 60)),
-        negative_ttl: 60,
     });
     let handler = default_handler(&source);
     lookup(&handler, "missing.example.com.", RecordType::A).await;
@@ -549,10 +547,7 @@ async fn ds_nodata_at_a_cut_clamps_the_soa_ttl() {
     let handler = handler_with(source, zone_metadata, LazyZoneConfig::default());
 
     match lookup(&handler, "sub.example.com.", RecordType::DS).await {
-        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
-            negative_ttl, soa, ..
-        })) => {
-            assert_eq!(negative_ttl, 30);
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) => {
             assert_eq!(soa.ttl, 30);
         }
         other => panic!("expected NODATA, got {other}"),
@@ -564,7 +559,6 @@ async fn an_error_negative_is_not_cached() {
     let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
         response_code: ResponseCode::ServFail,
         soa: Arc::new(soa("example.com.", 60)),
-        negative_ttl: 60,
     });
     let handler = default_handler(&source);
 
@@ -744,7 +738,6 @@ async fn a_down_source_does_not_serve_a_retired_nxdomain() {
     let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
         response_code: ResponseCode::NXDomain,
         soa: Arc::new(soa("example.com.", 60)),
-        negative_ttl: 60,
     });
     let health = Arc::new(SourceHealth::default());
     let handler = handler_with_health(

@@ -216,10 +216,7 @@ pub fn forward_plugins() -> Vec<PluginSnapshot> {
 /// One registered signal, so the ready-time report has something to show.
 pub fn test_live() -> Arc<LiveState> {
     let mut live = LiveState::new();
-    live.register(
-        "nacos.nacos.local",
-        || serde_json::json!({"subscribedServices": 3}),
-    );
+    live.register("nacos[0]", || serde_json::json!({"subscribedServices": 3}));
     Arc::new(live)
 }
 

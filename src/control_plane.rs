@@ -23,7 +23,8 @@ use doggy_dns_sql::{SqlSnapshot, ZoneStats};
 use std::sync::Arc;
 
 /// Register the live runtime signals the control plane reports: one per
-/// Nacos zone (subscription count), one per `sql` plugin (its collector-held
+/// Nacos plugin (its watcher's plugin-wide subscription count, keyed by the
+/// plugin label `nacos[<index>]`), one per `sql` plugin (its collector-held
 /// snapshot), plus the XDP attach state. Forward/native upstream health is
 /// deliberately not probed here — active upstream checks are a separate
 /// concern.
@@ -37,9 +38,9 @@ pub(crate) fn build_live_state(
     xdp_attached: bool,
 ) -> LiveState {
     let mut live = LiveState::new();
-    for (zone, watcher) in watchers {
+    for (label, watcher) in watchers {
         let watcher = Arc::clone(watcher);
-        live.register_nacos_zone(zone, move || watcher.subscribed_count() as u64);
+        live.register_nacos(label.clone(), move || watcher.subscribed_count() as u64);
     }
     if let Some(store) = sql {
         for label in store.labels() {

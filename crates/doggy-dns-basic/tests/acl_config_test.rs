@@ -73,6 +73,22 @@ allow = ["not-a-cidr"]
     assert!(error.to_string().contains("invalid ACL address"));
 }
 
+/// A dormant `[acl]` table is still validated, like `[rrl]`: a bad CIDR must
+/// not wait for the day the policy is switched on to fail.
+#[test]
+fn invalid_cidr_fails_validation_even_when_disabled() {
+    let raw = format!(
+        r#"{SERVER}
+[acl]
+enabled = false
+allow = ["not-a-cidr"]
+"#
+    );
+    let config: DoggyDnsConfig = toml::from_str(&raw).expect("parse config");
+    let error = validate_config(&config).expect_err("a dormant bad CIDR still fails");
+    assert!(error.to_string().contains("invalid ACL address"), "{error}");
+}
+
 /// A misspelled key must be a parse error: silently ignoring `denny` would
 /// apply a weaker policy than the operator wrote.
 #[test]

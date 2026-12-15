@@ -40,7 +40,6 @@ pub(crate) enum CachedValue {
     Negative {
         response_code: ResponseCode,
         soa: Arc<Record>,
-        negative_ttl: u32,
     },
     Referral {
         authorities: Arc<[Record]>,
@@ -58,14 +57,9 @@ impl CachedValue {
                 answers: Arc::clone(answers),
                 additionals: Arc::clone(additionals),
             },
-            Self::Negative {
-                response_code,
-                soa,
-                negative_ttl,
-            } => AuthorityResponse::Negative {
+            Self::Negative { response_code, soa } => AuthorityResponse::Negative {
                 response_code: *response_code,
                 soa: Arc::clone(soa),
-                negative_ttl: *negative_ttl,
             },
             Self::Referral {
                 authorities,

@@ -17,8 +17,8 @@ use core::mem::MaybeUninit;
 pub const FLAG_NEGATIVE: u16 = 0x01;
 
 /// Cache-value flag: the stored reply ends with a clean OPT RR (11 bytes, no
-/// options). The kernel patches its CLASS and flags from the live query before
-/// replaying, because the requestor's payload size is client-specific.
+/// options). The kernel patches its CLASS from the live query before replaying,
+/// because the requestor's payload size is client-specific.
 pub const FLAG_HAS_OPT: u16 = 0x10;
 
 /// Cache-key `shape` bit: the question came with one clean EDNS OPT RR
@@ -293,6 +293,10 @@ pub struct RrlRuntimeConfig {
     pub log_only: u8,
     pub ipv4_prefix_len: u8,
     pub ipv6_prefix_len: u8,
+    /// Explicit tail padding so the whole 48-byte layout is initialised: the
+    /// struct is written as an `aya::Pod` map value, which requires no
+    /// implicit padding bytes.
+    pub _pad: u32,
 }
 
 /// One kernel RRL bucket key: the masked client address plus the family and
@@ -318,6 +322,50 @@ pub struct RrlBucket {
     pub last_ns: u64,
     /// Over-limit hits since the bucket last served one, for `slip`.
     pub over_limit: u64,
+    /// Fractional refill remainder in billionths of a milli-token. Consecutive
+    /// hits keep the remainder instead of truncating it, so a rate below one
+    /// response per millisecond still refills over time.
+    pub carry: u64,
+}
+
+/// Nanoseconds in one second; refill splits idle time into whole seconds and
+/// this-scale remainders.
+const RRL_NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+/// Refill one kernel RRL bucket after `idle_ns` nanoseconds.
+///
+/// A full window (`idle_ns >= window_ns`) refills to `capacity` and drops the
+/// carried remainder. Otherwise the whole seconds and the sub-second remainder
+/// are converted separately, and the numerator's remainder is carried in
+/// billionths of a milli-token. A carried billionth overflows into one
+/// milli-token, so no fractional refill is lost between hits.
+///
+/// Userspace caps a configured rate at 1_000_000 responses/s and the per-CPU
+/// milli rate at 1_000_000_000; `window_ns` is at most `u32::MAX` seconds, so
+/// every product below stays inside `u64`.
+#[inline(always)]
+pub fn rrl_refill(
+    tokens: u64,
+    carry: u64,
+    idle_ns: u64,
+    rate: u64,
+    window_ns: u64,
+    capacity: u64,
+) -> (u64, u64) {
+    if idle_ns >= window_ns {
+        return (capacity, 0);
+    }
+    let idle_secs = idle_ns / RRL_NANOS_PER_SECOND;
+    let rem_ns = idle_ns - idle_secs * RRL_NANOS_PER_SECOND;
+    let rem_scaled = rem_ns * rate;
+    let rem_tokens = rem_scaled / RRL_NANOS_PER_SECOND;
+    let mut added = idle_secs * rate + rem_tokens;
+    let mut carry = carry + (rem_scaled - rem_tokens * RRL_NANOS_PER_SECOND);
+    if carry >= RRL_NANOS_PER_SECOND {
+        carry -= RRL_NANOS_PER_SECOND;
+        added += 1;
+    }
+    (tokens.saturating_add(added).min(capacity), carry)
 }
 
 /// Per-CPU fast-path counters written by the XDP program.
@@ -381,7 +429,7 @@ const _: () = {
     assert!(core::mem::size_of::<RrlRuntimeConfig>() == 48);
     assert!(core::mem::size_of::<RrlKey>() == 24);
     assert!(core::mem::align_of::<RrlKey>() == 4);
-    assert!(core::mem::size_of::<RrlBucket>() == 24);
+    assert!(core::mem::size_of::<RrlBucket>() == 32);
     assert!(core::mem::align_of::<CacheKey>() == 8);
     // Pinned `dns_cache_v3` entries are read back field by field, so the field
     // order is part of the on-disk layout: a transposed pair keeps the size
@@ -391,6 +439,21 @@ const _: () = {
     assert!(core::mem::offset_of!(CacheKey, question_len) == 12);
     assert!(core::mem::offset_of!(CacheKey, shape) == 16);
     assert!(core::mem::offset_of!(CacheKey, view_id) == 20);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, positive_milli_per_second) == 0);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, nodata_milli_per_second) == 8);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, nxdomain_milli_per_second) == 16);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, referral_milli_per_second) == 24);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, window_secs) == 32);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, slip) == 36);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, enabled) == 40);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, log_only) == 41);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv4_prefix_len) == 42);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv6_prefix_len) == 43);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, _pad) == 44);
+    assert!(core::mem::offset_of!(RrlBucket, tokens) == 0);
+    assert!(core::mem::offset_of!(RrlBucket, last_ns) == 8);
+    assert!(core::mem::offset_of!(RrlBucket, over_limit) == 16);
+    assert!(core::mem::offset_of!(RrlBucket, carry) == 24);
     assert!(core::mem::align_of::<CacheValue>() == 8);
     assert!(core::mem::align_of::<XdpRuntimeConfig>() == 4);
     assert!(core::mem::align_of::<XdpStats>() == 8);
@@ -416,7 +479,7 @@ mod tests {
     use super::{
         FLAG_NEGATIVE, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
         RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL, fold16, rrl_category_flag_bits,
-        rrl_category_from_cache_flags,
+        rrl_category_from_cache_flags, rrl_refill,
     };
 
     #[test]
@@ -440,5 +503,76 @@ mod tests {
         // all ones, which UDP transmits as 0xFFFF rather than 0.
         assert_eq!(fold16(0), 0xFFFF);
         assert_eq!(fold16(0xFFFF), 0xFFFF);
+    }
+
+    #[test]
+    fn low_rate_refills_one_millisecond_hits_without_starving() {
+        // 0.625 responses/s: one 1 ms interval carries 625 million billionths
+        // of a milli-token, which cannot be truncated away on every hit.
+        let rate = 625u64;
+        let window_ns = 15 * 1_000_000_000;
+        let capacity = (rate * 15).max(1000);
+
+        let (tokens, carry) = rrl_refill(0, 0, 1_000_000, rate, window_ns, capacity);
+        assert_eq!((tokens, carry), (0, 625_000_000));
+        let (tokens, carry) = rrl_refill(tokens, carry, 1_000_000, rate, window_ns, capacity);
+        assert_eq!((tokens, carry), (1, 250_000_000));
+
+        // 1600 hits one millisecond apart span 1.6 s and must produce exactly
+        // the 1000 milli-tokens (one response) that elapsed time earned.
+        let mut tokens = 0;
+        let mut carry = 0;
+        for _ in 0..1600 {
+            (tokens, carry) = rrl_refill(tokens, carry, 1_000_000, rate, window_ns, capacity);
+        }
+        assert_eq!((tokens, carry), (1000, 0));
+    }
+
+    #[test]
+    fn refill_keeps_fractional_tokens_across_seconds_and_remainders() {
+        let rate = 625u64;
+        let window_ns = 15 * 1_000_000_000;
+        let capacity = (rate * 15).max(1000);
+
+        // 1.5 s earns 937.5 milli-tokens: 937 whole, with the half carried.
+        let (tokens, carry) = rrl_refill(0, 0, 1_500_000_000, rate, window_ns, capacity);
+        assert_eq!((tokens, carry), (937, 500_000_000));
+        // The next 0.5 s earns another 312.5: the carried half completes a
+        // token, leaving no remainder.
+        let (tokens, carry) = rrl_refill(tokens, carry, 500_000_000, rate, window_ns, capacity);
+        assert_eq!((tokens, carry), (1250, 0));
+    }
+
+    #[test]
+    fn full_window_refill_resets_carry() {
+        let rate = 625u64;
+        let window_ns = 15 * 1_000_000_000;
+        let capacity = (rate * 15).max(1000);
+
+        assert_eq!(
+            rrl_refill(123, 999_999_999, window_ns, rate, window_ns, capacity),
+            (capacity, 0)
+        );
+        assert_eq!(
+            rrl_refill(0, 1, window_ns * 2, rate, window_ns, capacity),
+            (capacity, 0)
+        );
+    }
+
+    #[test]
+    fn refill_at_the_configured_caps_fits_in_u64() {
+        // The largest rate and window allowed by the configuration and ABI.
+        let rate = 1_000_000_000u64;
+        let window_secs = u64::from(u32::MAX);
+        let window_ns = window_secs * 1_000_000_000;
+        let capacity = rate * window_secs;
+
+        let (tokens, carry) = rrl_refill(0, 0, window_ns - 1, rate, window_ns, capacity);
+        assert_eq!(tokens, window_secs.saturating_sub(1) * rate + 999_999_999);
+        assert_eq!(carry, 0);
+
+        // A full bucket stays clamped to capacity even after another second.
+        let (tokens, carry) = rrl_refill(capacity, 0, 1_000_000_000, rate, window_ns, capacity);
+        assert_eq!((tokens, carry), (capacity, 0));
     }
 }

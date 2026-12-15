@@ -81,17 +81,13 @@ async fn authoritative_name_exists_becomes_nodata_with_apex_soa() {
         ZoneAuthority::authoritative(Arc::new(mock), Arc::new(test_soa("example.com.", 30)), 30);
 
     match lookup(&authority).await {
-        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
-            response_code,
-            soa,
-            negative_ttl,
-        })) => {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, soa })) => {
             assert_eq!(response_code, ResponseCode::NoError);
             assert_eq!(
                 soa.name,
                 Name::from_str("example.com.").expect("valid zone")
             );
-            assert_eq!(negative_ttl, 30);
+            assert_eq!(soa.ttl, 30);
         }
         other => panic!("expected a NODATA negative, got {other}"),
     }
@@ -252,16 +248,49 @@ async fn skip_passes_through_either_adapter() {
 }
 
 #[tokio::test]
-async fn continue_variant_is_preserved_through_conversion() {
+async fn authoritative_continue_nodata_is_final() {
     let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
         LookupControlFlow::Continue(Err(LookupError::NameExists))
     });
     let authority =
         ZoneAuthority::authoritative(Arc::new(mock), Arc::new(test_soa("example.com.", 60)), 60);
 
+    match lookup(&authority).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
+            assert_eq!(response_code, ResponseCode::NoError);
+        }
+        other => panic!("an owner's provisional NODATA must break, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn authoritative_continue_servfail_is_final() {
+    let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    });
+    let authority =
+        ZoneAuthority::authoritative(Arc::new(mock), Arc::new(test_soa("example.com.", 60)), 60);
+
     assert!(matches!(
         lookup(&authority).await,
-        LookupControlFlow::Continue(Ok(AuthorityResponse::Negative { .. }))
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+#[tokio::test]
+async fn authoritative_continue_positive_is_final() {
+    let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Continue(Ok(AuthLookup::answers(
+            LookupRecords::Section(vec![a_record("www.example.com.")]),
+            None,
+        )))
+    });
+    let authority =
+        ZoneAuthority::authoritative(Arc::new(mock), Arc::new(test_soa("example.com.", 60)), 60);
+
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
     ));
 }
 
@@ -358,10 +387,7 @@ async fn a_negative_soa_is_clamped_to_the_negative_ttl() {
     let authority = ZoneAuthority::authoritative(Arc::new(mock), Arc::new(soa), 60);
 
     match lookup(&authority).await {
-        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
-            soa, negative_ttl, ..
-        })) => {
-            assert_eq!(negative_ttl, 60);
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) => {
             assert_eq!(soa.ttl, 60);
             match &soa.data {
                 RData::SOA(inner) => assert_eq!(inner.minimum, 60),

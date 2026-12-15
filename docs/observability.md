@@ -282,7 +282,10 @@ fields) to catch a zone growing past its host's memory budget.
 
 Buckets: `0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500,
 5000` ms. Query names and client IPs are intentionally **not** metric
-attributes (cardinality); use logs/traces for those.
+attributes (cardinality); use logs/traces for those. Numeric-only unknown
+QTYPE/RCODE labels (`RecordType::Unknown(_)`, `ResponseCode::Unknown(_)`) are
+collapsed to `UNKNOWN` in metrics for bounded cardinality; named variants keep
+their spelling, and logs/spans still carry the detailed value.
 
 The `tokio.runtime.*` gauges come from Tokio's stable `RuntimeMetrics` API and
 are read by the metric reader at each export, so a point is a snapshot taken at

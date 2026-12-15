@@ -5,7 +5,9 @@
 //! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
 
 use crate::limits::MAX_RRSETS_PER_NAME;
-use crate::query::{SqlSourceConfig, ZoneStore, answer, nearest_cut, route_cut};
+use crate::query::{
+    SqlSourceConfig, ZoneStore, answer, ensure_any_record_cap, nearest_cut, route_cut,
+};
 use crate::zone::ZoneRow;
 use crate::{LoadMode, SnapshotZoneStats};
 use anyhow::Result;
@@ -65,7 +67,7 @@ fn rrset_at<'a>(
     data.rrsets
         .get(lookup)?
         .iter()
-        .find(|rrset| rrset.record_type == record_type)
+        .find(|rrset| rrset.record_type == record_type && !rrset.records.is_empty())
 }
 
 impl ZoneStore for MergedSnapshotStore<'_> {
@@ -96,13 +98,17 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         &mut self,
         lookup: &LowerName,
         owner: &LowerName,
+        record_cap: usize,
     ) -> Result<Vec<(RecordType, Vec<Record>)>> {
         let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
         let mut seen = HashSet::with_capacity(8);
-        let mut out = Vec::with_capacity(8);
+        let mut chosen = Vec::with_capacity(8);
         for rrset in self.view.rrsets.get(lookup).map_or(&[][..], Vec::as_slice) {
+            if rrset.records.is_empty() {
+                continue;
+            }
             seen.insert(rrset.record_type);
-            out.push((rrset.record_type, copied_records(rrset, rewritten.as_ref())));
+            chosen.push((rrset.record_type, rrset));
         }
         for rrset in self
             .default
@@ -110,8 +116,11 @@ impl ZoneStore for MergedSnapshotStore<'_> {
             .get(lookup)
             .map_or(&[][..], Vec::as_slice)
         {
+            if rrset.records.is_empty() {
+                continue;
+            }
             if seen.insert(rrset.record_type) {
-                out.push((rrset.record_type, copied_records(rrset, rewritten.as_ref())));
+                chosen.push((rrset.record_type, rrset));
             }
         }
         // The merged set is the name's real RRset count. It can exceed what one
@@ -119,9 +128,16 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         // per-name cap is applied here, exactly where the lazy source applies it
         // after its own merge.
         anyhow::ensure!(
-            out.len() <= MAX_RRSETS_PER_NAME,
+            chosen.len() <= MAX_RRSETS_PER_NAME,
             "{lookup} holds more than {MAX_RRSETS_PER_NAME} RRsets in the merged view"
         );
+        let mut out = Vec::with_capacity(chosen.len());
+        let mut loaded = 0usize;
+        for (record_type, rrset) in chosen {
+            loaded += rrset.records.len();
+            ensure_any_record_cap(owner, loaded, record_cap)?;
+            out.push((record_type, copied_records(rrset, rewritten.as_ref())));
+        }
         out.sort_by_key(|(record_type, _)| u16::from(*record_type));
         Ok(out)
     }

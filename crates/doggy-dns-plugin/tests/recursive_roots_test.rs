@@ -52,6 +52,8 @@ fn rejects_a_missing_roots_file() {
 fn recursor_options_pin_the_documented_values() {
     use doggy_dns_plugin::builtin::recursive::{RECURSIVE_LOOKUP_DEADLINE, recursor_options};
     use hickory_proto::rr::RecordType;
+    use hickory_resolver::config::OpportunisticEncryption;
+    use hickory_resolver::recursor::RecursorOptions;
     use std::time::Duration;
 
     let options = recursor_options(
@@ -69,9 +71,43 @@ fn recursor_options_pin_the_documented_values() {
             .end(),
         Duration::from_secs(300)
     );
+    assert_eq!(
+        *options
+            .cache_policy
+            .positive_response_ttl_bounds(RecordType::A)
+            .start(),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        *options
+            .cache_policy
+            .positive_response_ttl_bounds(RecordType::A)
+            .end(),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        *options
+            .cache_policy
+            .negative_response_ttl_bounds(RecordType::A)
+            .start(),
+        Duration::from_secs(0)
+    );
     assert_eq!(RECURSIVE_LOOKUP_DEADLINE, Duration::from_secs(20));
     // Hickory's non-configurable defaults are the amplification ceiling the
     // docs quote: pin them so an upstream default change fails here.
+    assert_eq!(options.ns_cache_size, 1_024);
+    assert_eq!(options.recursion_limit, 24);
+    assert_eq!(options.ns_recursion_limit, 24);
+    assert!(options.allow_answers.is_empty());
+    assert!(options.deny_answers.is_empty());
+    assert!(options.allow_server.is_empty());
+    assert_eq!(options.deny_server, RecursorOptions::default().deny_server);
+    assert!(options.avoid_local_udp_ports.is_empty());
+    assert_eq!(options.edns_payload_len, 1232);
+    assert_eq!(
+        options.opportunistic_encryption,
+        OpportunisticEncryption::Disabled
+    );
     assert_eq!(
         options.qname_minimization,
         hickory_resolver::recursor::QNameMinimization::Strict

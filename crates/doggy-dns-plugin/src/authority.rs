@@ -51,7 +51,7 @@ pub trait AuthorityHandler: Send + Sync {
 
 enum Kind {
     /// The adapter owns its zone; every negative carries this SOA.
-    Authoritative { soa: Arc<Record>, negative_ttl: u32 },
+    Authoritative { soa: Arc<Record> },
     /// Resolver-backed (native/forward): AA=0, RA=1. `owns_negatives` is the
     /// configured mode: `false` hands an upstream negative to the next plugin.
     External { owns_negatives: bool },
@@ -79,7 +79,6 @@ impl ZoneAuthority {
             handler,
             kind: Kind::Authoritative {
                 soa: Arc::new(clamp_soa(&soa, negative_ttl)),
-                negative_ttl,
             },
         }
     }
@@ -117,15 +116,15 @@ impl ZoneAuthority {
         &self,
         result: Result<AuthLookup, LookupError>,
     ) -> Result<AuthorityResponse, LookupError> {
-        let Kind::Authoritative { soa, negative_ttl } = &self.kind else {
+        let Kind::Authoritative { soa } = &self.kind else {
             return result.map(AuthorityResponse::External);
         };
         match result {
-            Ok(AuthLookup::Response(message)) => authoritative_message(soa, *negative_ttl, message),
+            Ok(AuthLookup::Response(message)) => authoritative_message(soa, message),
             Ok(lookup) => {
                 let (answers, additionals) = split_lookup(lookup);
                 if answers.is_empty() {
-                    return Ok(negative(soa, *negative_ttl, ResponseCode::NoError));
+                    return Ok(negative(soa, ResponseCode::NoError));
                 }
                 Ok(AuthorityResponse::Answer {
                     answers: answers.into(),
@@ -136,7 +135,7 @@ impl ZoneAuthority {
             // `LookupError` (including a nested `NetError`) is a failure and
             // must not be turned into a negative with this zone's SOA.
             Err(error) => match zone_negative(&error) {
-                Some(code) => Ok(negative(soa, *negative_ttl, code)),
+                Some(code) => Ok(negative(soa, code)),
                 None => Err(error),
             },
         }
@@ -154,6 +153,20 @@ impl ZoneAuthority {
                 LookupControlFlow::Continue(self.convert(result))
             }
             LookupControlFlow::Break(result) => LookupControlFlow::Break(self.convert(result)),
+        }
+    }
+
+    /// A zone owner's verdict is final: a `Continue` from the wrapped handler
+    /// would let a later plugin override the owner's negative or failure.
+    fn authoritative_flow(
+        &self,
+        result: LookupControlFlow<AuthLookup>,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        match result {
+            LookupControlFlow::Skip => LookupControlFlow::Skip,
+            LookupControlFlow::Continue(result) | LookupControlFlow::Break(result) => {
+                LookupControlFlow::Break(self.convert(result))
+            }
         }
     }
 
@@ -199,15 +212,10 @@ impl ZoneAuthority {
     }
 }
 
-fn negative(
-    soa: &Arc<Record>,
-    negative_ttl: u32,
-    response_code: ResponseCode,
-) -> AuthorityResponse {
+fn negative(soa: &Arc<Record>, response_code: ResponseCode) -> AuthorityResponse {
     AuthorityResponse::Negative {
         response_code,
         soa: Arc::clone(soa),
-        negative_ttl,
     }
 }
 
@@ -255,7 +263,6 @@ fn hand_negative_on(result: LookupControlFlow<AuthLookup>) -> LookupControlFlow<
 /// and an empty NoError/NXDomain message is the zone's negative.
 fn authoritative_message(
     soa: &Arc<Record>,
-    negative_ttl: u32,
     message: Message,
 ) -> Result<AuthorityResponse, LookupError> {
     if !message.answers.is_empty() {
@@ -271,9 +278,7 @@ fn authoritative_message(
         });
     }
     match message.metadata.response_code {
-        code @ (ResponseCode::NoError | ResponseCode::NXDomain) => {
-            Ok(negative(soa, negative_ttl, code))
-        }
+        code @ (ResponseCode::NoError | ResponseCode::NXDomain) => Ok(negative(soa, code)),
         code => Err(LookupError::ResponseCode(code)),
     }
 }
@@ -355,8 +360,8 @@ impl AuthorityHandler for ZoneAuthority {
             Kind::External {
                 owns_negatives: false,
             } => self.convert_flow(hand_negative_on(result)),
-            Kind::Authoritative { .. }
-            | Kind::External {
+            Kind::Authoritative { .. } => self.authoritative_flow(result),
+            Kind::External {
                 owns_negatives: true,
             } => self.convert_flow(result),
         }

@@ -1388,21 +1388,30 @@ fn validate_nacos_rejects_duplicate_nameservers() {
 
 #[test]
 fn validate_rejects_nameservers_on_a_forward_plugin() {
-    let err = validation_error(
-        r#"
+    for (kind, extra) in [
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+        ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
+    ] {
+        let err = validation_error(&format!(
+            r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
-kind = "forward"
+kind = "{kind}"
 enabled = true
-upstream = ["8.8.8.8:53"]
+{extra}
 nameservers = ["ns1.example.com."]
-"#,
-    );
+"#
+        ));
 
-    assert!(err.contains("owns a DNS zone"), "unexpected error: {err}");
+        assert!(
+            err.contains("owns a DNS zone"),
+            "{kind}: unexpected error: {err}"
+        );
+    }
 }
 
 #[test]
@@ -1452,7 +1461,11 @@ authoritative = false
 
 #[test]
 fn validate_accepts_authoritative_on_resolvers() {
-    for (kind, extra) in [("native", ""), ("forward", "upstream = [\"8.8.8.8:53\"]\n")] {
+    for (kind, extra) in [
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+        ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
+    ] {
         for value in [true, false] {
             let config: DoggyDnsConfig = toml::from_str(&format!(
                 r#"
@@ -1475,6 +1488,23 @@ enabled = true
                 .expect("a resolver may choose whether its negatives are final");
         }
     }
+}
+
+#[test]
+fn validate_forward_requires_upstream() {
+    let err = validation_error(
+        r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[[plugins]]
+kind = "forward"
+enabled = true
+"#,
+    );
+    assert!(err.contains("upstream"), "unexpected error: {err}");
+    assert!(err.contains("required"), "unexpected error: {err}");
 }
 
 #[test]
@@ -1529,7 +1559,11 @@ upstream = ["8.8.8.8", "1.1.1.1:5353", "2001:4860:4860::8888", "[2001:4860:4860:
 
 #[test]
 fn validate_resolvers_accept_an_empty_or_root_zone_list() {
-    for (kind, extra) in [("native", ""), ("forward", "upstream = [\"8.8.8.8\"]\n")] {
+    for (kind, extra) in [
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8\"]\n"),
+        ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
+    ] {
         for zones in ["zones = []\n", "zones = [\".\"]\n"] {
             let toml_str = format!(
                 r#"
@@ -1772,7 +1806,7 @@ fn centralized_authoritative_example_config_validates() {
 
 #[test]
 fn plugin_kind_as_str_matches_the_config_spelling() {
-    for spelled in ["nacos", "native", "forward", "sql"] {
+    for spelled in ["nacos", "native", "forward", "sql", "recursive"] {
         let config: doggy_dns_basic::PluginConfig =
             toml::from_str(&format!("kind = '{spelled}'")).expect("kind parses");
         assert_eq!(config.kind.as_str(), spelled);
@@ -1838,22 +1872,36 @@ any = "sometimes"
 
 #[test]
 fn any_is_rejected_on_a_non_sql_plugin() {
-    let toml_str = r#"
+    for (kind, extra) in [
+        (
+            "nacos",
+            "server_addr = \"127.0.0.1:8848\"\nnamespace = \"public\"\n\
+             group = \"DEFAULT_GROUP\"\nzones = [\"nacos.local.\"]\n",
+        ),
+        ("native", ""),
+        ("forward", "upstream = [\"8.8.8.8\"]\n"),
+        ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
+    ] {
+        let toml_str = format!(
+            r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
-kind = "forward"
+kind = "{kind}"
+enabled = true
+{extra}
 any = "full"
-upstream = ["8.8.8.8"]
-"#;
-    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    let error = validate_config(&config).unwrap_err().to_string();
-    assert!(
-        error.contains(".any is not supported by this plugin kind"),
-        "unexpected error: {error}"
-    );
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).unwrap();
+        let error = validate_config(&config).unwrap_err().to_string();
+        assert!(
+            error.contains(".any is not supported by this plugin kind"),
+            "{kind}: unexpected error: {error}"
+        );
+    }
 }
 
 #[test]
@@ -1902,12 +1950,18 @@ zones = ["example.com."]
 /// silently become a missing file and leave every zone unloaded at runtime.
 /// The recognised schemes are `sqlite:`/`sqlite://`,
 /// `postgres://`/`postgresql://` and `mysql://`; anything else carrying `://`
-/// is rejected.
+/// is rejected. A SQLite URL must name its database path before any
+/// query/fragment: `sqlite://?mode=ro` has no file to open, while
+/// `sqlite::memory:` is the supported in-memory database.
 #[test]
 fn sql_database_url_must_be_a_supported_scheme_or_a_path() {
     for bad in [
         "sqlite://",
         "sqlite:",
+        "sqlite://?mode=ro",
+        "sqlite:?mode=ro",
+        "sqlite://#fragment",
+        "sqlite:#fragment",
         "mysql://",
         "mongodb://host/db",
         "postgres:db",
@@ -1921,7 +1975,10 @@ fn sql_database_url_must_be_a_supported_scheme_or_a_path() {
     }
     for good in [
         "sqlite:///tmp/zones.db",
+        "sqlite:///tmp/zones.db?mode=ro",
         "sqlite:/tmp/zones.db",
+        "sqlite::memory:",
+        "sqlite::memory:?cache=shared",
         "/tmp/zones.db",
         "zones.db",
         "postgres://user:pw@host/db",
@@ -2147,8 +2204,14 @@ fn non_sql_plugins_reject_sql_tuning_fields() {
         ),
         ("native", ""),
         ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+        ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
     ] {
         for (field, value) in fields {
+            // `max_inflight_lookups` is shared with recursion, so it is the
+            // one SQL knob a recursive plugin legitimately reads.
+            if kind == "recursive" && field == "max_inflight_lookups" {
+                continue;
+            }
             let toml_str = format!(
                 r#"
 [server]
@@ -2180,6 +2243,7 @@ fn non_nacos_plugins_reject_nacos_fields() {
     for (kind, base) in [
         ("native", ""),
         ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
+        ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
         (
             "sql",
             "database_url = \"sqlite:///tmp/zones.db\"\nzones = [\"example.com.\"]\n",
@@ -2276,10 +2340,12 @@ fn sql_kind_owns_its_zone() {
     let sql: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'sql'").unwrap();
     let native: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'native'").unwrap();
     let forward: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'forward'").unwrap();
+    let recursive: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'recursive'").unwrap();
     assert!(nacos.kind.owns_zone());
     assert!(sql.kind.owns_zone());
     assert!(!native.kind.owns_zone());
     assert!(!forward.kind.owns_zone());
+    assert!(!recursive.kind.owns_zone());
 }
 
 #[test]
@@ -2347,26 +2413,91 @@ fn rrl_rejects_an_invalid_exempt_cidr() {
     assert!(error.contains("exempt_clients"), "{error}");
 }
 
+#[test]
+fn rrl_rejects_rates_above_the_upper_bound() {
+    use doggy_dns_basic::{MAX_RATE_PER_SECOND, RrlConfig};
+
+    let at_bound = RrlConfig {
+        enabled: true,
+        positive_per_second: MAX_RATE_PER_SECOND,
+        nodata_per_second: MAX_RATE_PER_SECOND,
+        nxdomain_per_second: MAX_RATE_PER_SECOND,
+        referral_per_second: MAX_RATE_PER_SECOND,
+        ..Default::default()
+    };
+    at_bound
+        .compile()
+        .expect("the upper bound is inclusive for every category");
+
+    let above = MAX_RATE_PER_SECOND + 1;
+    for (field, config) in [
+        (
+            "positive_per_second",
+            RrlConfig {
+                positive_per_second: above,
+                ..at_bound.clone()
+            },
+        ),
+        (
+            "nodata_per_second",
+            RrlConfig {
+                nodata_per_second: above,
+                ..at_bound.clone()
+            },
+        ),
+        (
+            "nxdomain_per_second",
+            RrlConfig {
+                nxdomain_per_second: above,
+                ..at_bound.clone()
+            },
+        ),
+        (
+            "referral_per_second",
+            RrlConfig {
+                referral_per_second: above,
+                ..at_bound.clone()
+            },
+        ),
+    ] {
+        let error = config.compile().expect_err(field);
+        assert!(error.contains(field), "{field}: {error}");
+    }
+}
+
 /// A dormant `[rrl]` table is still validated, like `[acl]`: a typo must not
 /// surface only the day the operator turns the limiter on.
 #[test]
 fn rrl_is_validated_even_when_disabled() {
-    let toml_str = r#"
+    for (field, line) in [
+        ("ipv4_prefix_len", "ipv4_prefix_len = 33".to_string()),
+        (
+            "positive_per_second",
+            format!(
+                "positive_per_second = {}",
+                doggy_dns_basic::MAX_RATE_PER_SECOND + 1
+            ),
+        ),
+    ] {
+        let toml_str = format!(
+            r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
 
 [rrl]
 enabled = false
-ipv4_prefix_len = 33
+{line}
 
 [[plugins]]
 kind = "native"
 enabled = true
-"#;
-    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    let error = validate_config(&config).expect_err("a dormant bad prefix still fails");
-    assert!(error.to_string().contains("ipv4_prefix_len"), "{error}");
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).unwrap();
+        let error = validate_config(&config).expect_err("a dormant bad RRL value still fails");
+        assert!(error.to_string().contains(field), "{field}: {error}");
+    }
 }
 
 #[test]
@@ -2374,6 +2505,9 @@ fn rrl_accepts_ipv6_exemptions_and_zero_rates() {
     let config = doggy_dns_basic::RrlConfig {
         enabled: true,
         positive_per_second: 0,
+        nodata_per_second: 0,
+        nxdomain_per_second: 0,
+        referral_per_second: 0,
         exempt_clients: vec!["2001:db8::/32".to_string()],
         ..Default::default()
     };

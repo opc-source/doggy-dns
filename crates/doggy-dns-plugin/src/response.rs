@@ -52,7 +52,6 @@ pub enum AuthorityResponse {
     Negative {
         response_code: ResponseCode,
         soa: Arc<Record>,
-        negative_ttl: u32,
     },
     /// Delegation referral (AA=0, RA=0).
     Referral {

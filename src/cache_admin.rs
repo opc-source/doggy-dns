@@ -17,12 +17,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-/// Upper bound on the resolutions one refresh may schedule (names × types).
-///
-/// The control plane may run without a bearer token, so an unbounded fan-out
-/// would let any reachable caller trigger an upstream burst and a same-sized
-/// result buffer on the management runtime.
-const REFRESH_TASK_LIMIT: usize = 1024;
+/// Upper bound on the names and `(name, type)` pairs one `flush_cache` call
+/// may touch. Clear runs every plugin layer for each name and refresh schedules
+/// one resolution per pair, so the cap bounds both the work handed to the
+/// management runtime and a refresh's upstream burst; the control plane may run
+/// without a bearer token.
+const FLUSH_LIMIT: usize = 1024;
 
 /// Purge seam over the XDP cache handle, implemented by `src/xdp/linux.rs`.
 ///
@@ -130,24 +130,75 @@ impl Caches {
         Ok(())
     }
 
-    /// Run the plugin cache layers for every name, returning their labels.
+    /// Apply `clear_all` to every plugin cache layer off the management
+    /// runtime, returning their labels in registration order.
+    ///
+    /// The layers hold resolver/zone caches whose clears take locks and walk
+    /// entries; an untokened caller could otherwise stall the single-threaded
+    /// management runtime that also drives the control plane, XDP polling and
+    /// shutdown. A panicked task becomes a layer error like any other failure.
+    async fn clear_all_layers(&self) -> Result<Vec<String>, CacheAdminError> {
+        let layers: Vec<(String, Arc<dyn CachePurge>)> = self
+            .layers
+            .iter()
+            .map(|(label, layer)| (label.clone(), Arc::clone(layer)))
+            .collect();
+        match tokio::task::spawn_blocking(move || {
+            let mut labels = Vec::with_capacity(layers.len());
+            for (label, layer) in &layers {
+                layer.clear_all();
+                labels.push(label.clone());
+            }
+            labels
+        })
+        .await
+        {
+            Ok(labels) => Ok(labels),
+            Err(error) => Err(CacheAdminError::Internal(format!(
+                "cache layer clear task failed: {error}"
+            ))),
+        }
+    }
+
+    /// Run the plugin cache layers for every name off the management runtime,
+    /// returning their labels.
     ///
     /// Layers first: a miss in the window must not refill XDP from a cache
     /// this purge was meant to clear.
-    fn clear_layers(&self, names: &[Name], record_types: &[RecordType]) -> Vec<String> {
-        let mut labels = Vec::with_capacity(self.layers.len());
-        for (label, layer) in &self.layers {
-            // A recursion cache is dropped whole: a targeted flush would
-            // cold-start it, so the layer only answers `clear all`.
-            if !layer.flushes_by_name() {
-                continue;
+    async fn clear_layers(
+        &self,
+        names: &[Name],
+        record_types: &[RecordType],
+    ) -> Result<Vec<String>, CacheAdminError> {
+        let layers: Vec<(String, Arc<dyn CachePurge>)> = self
+            .layers
+            .iter()
+            .map(|(label, layer)| (label.clone(), Arc::clone(layer)))
+            .collect();
+        let names = names.to_vec();
+        let record_types = record_types.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            let mut labels = Vec::with_capacity(layers.len());
+            for (label, layer) in &layers {
+                // A recursion cache is dropped whole: a targeted flush would
+                // cold-start it, so the layer only answers `clear all`.
+                if !layer.flushes_by_name() {
+                    continue;
+                }
+                for name in &names {
+                    layer.clear_name(name, &record_types);
+                }
+                labels.push(label.clone());
             }
-            for name in names {
-                layer.clear_name(name, record_types);
-            }
-            labels.push(label.clone());
+            labels
+        })
+        .await
+        {
+            Ok(labels) => Ok(labels),
+            Err(error) => Err(CacheAdminError::Internal(format!(
+                "cache layer clear task failed: {error}"
+            ))),
         }
-        labels
     }
 
     /// Resolve every `(name, type)` concurrently, one task each, and return the
@@ -211,15 +262,40 @@ impl Caches {
     }
 }
 
+/// Bound one `flush_cache` call's names and `(name, type)` pairs before any
+/// layer work starts. De-duplication has already run by the time this is called.
+fn check_flush_limit(
+    strategy: FlushStrategy,
+    name_count: usize,
+    record_type_count: usize,
+) -> Result<(), CacheAdminError> {
+    let pairs = name_count.saturating_mul(record_type_count);
+    if pairs > FLUSH_LIMIT {
+        let subject = match strategy {
+            FlushStrategy::Refresh => format!("refresh would schedule {pairs} resolutions"),
+            FlushStrategy::Clear => format!("clear would touch {pairs} name/type pairs"),
+        };
+        return Err(CacheAdminError::Invalid(format!(
+            "{subject} (names × record_types); at most {FLUSH_LIMIT} are allowed"
+        )));
+    }
+    if name_count > FLUSH_LIMIT {
+        let action = match strategy {
+            FlushStrategy::Refresh => "refresh",
+            FlushStrategy::Clear => "clear",
+        };
+        return Err(CacheAdminError::Invalid(format!(
+            "{action} would cover {name_count} names; at most {FLUSH_LIMIT} are allowed"
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl CacheAdmin for Caches {
     async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError> {
         self.ensure_layers()?;
-        let mut resolvers_flushed = Vec::with_capacity(self.layers.len());
-        for (label, layer) in &self.layers {
-            layer.clear_all();
-            resolvers_flushed.push(label.clone());
-        }
+        let resolvers_flushed = self.clear_all_layers().await?;
         let xdp_entries_removed = match &self.xdp {
             Some(xdp) => Some(
                 purge_off_thread(Arc::clone(xdp), |xdp: &dyn XdpCachePurge| xdp.purge_all())
@@ -277,17 +353,9 @@ impl CacheAdmin for Caches {
                 .view_id(refresh_view)
                 .expect("the view name was validated above")
         };
-        if strategy == FlushStrategy::Refresh {
-            let pairs = names.len().saturating_mul(record_types.len());
-            if pairs > REFRESH_TASK_LIMIT {
-                return Err(CacheAdminError::Invalid(format!(
-                    "refresh would schedule {pairs} resolutions (names × record_types); \
-                     at most {REFRESH_TASK_LIMIT} are allowed"
-                )));
-            }
-        }
+        check_flush_limit(strategy, names.len(), record_types.len())?;
         let mut errors = Vec::new();
-        let resolvers_flushed = self.clear_layers(&names, &record_types);
+        let resolvers_flushed = self.clear_layers(&names, &record_types).await?;
         let (xdp_entries_removed, refreshed) = match strategy {
             FlushStrategy::Clear => {
                 let removed = match &self.xdp {
@@ -305,8 +373,10 @@ impl CacheAdmin for Caches {
                 };
                 (removed, Vec::new())
             }
-            // Refresh re-resolves through the handler, which repopulates the
-            // caches it needs; the XDP entries are left to expire.
+            // Refresh re-resolves through the handler pipeline, which
+            // repopulates the plugin caches and overwrites the plain XDP entry;
+            // an EDNS entry (whose synthetic query has no OPT) lives out its
+            // own deadline.
             FlushStrategy::Refresh => {
                 let refreshed = self
                     .refresh(&names, &record_types, refresh_view_id, &mut errors)

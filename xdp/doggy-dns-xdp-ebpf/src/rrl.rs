@@ -3,8 +3,9 @@
 //! The table is per-CPU (`LruPerCpuHashMap`), so no lock is needed and a lost
 //! update cannot weaken the limit. Userspace divides each configured rate by
 //! the CPU count and stores it in milli-tokens per second, so the per-CPU
-//! buckets together approximate the configured aggregate rate at millisecond
-//! resolution.
+//! buckets together approximate the configured aggregate rate. Refill keeps
+//! nanosecond precision and carries the fractional milli-token forward between
+//! hits, so a per-CPU rate below one response per millisecond still refills.
 
 use crate::{
     RRL_BUCKET_SCRATCH, RRL_BUCKETS, RRL_CONFIG, RRL_EXEMPT_V4, RRL_EXEMPT_V6, RRL_KEY_SCRATCH,
@@ -12,7 +13,7 @@ use crate::{
 use aya_ebpf::{helpers::bpf_ktime_get_ns, maps::lpm_trie::Key};
 use doggy_dns_xdp_abi::{
     RRL_CATEGORY_NODATA, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL,
-    RRL_TOKEN_SCALE,
+    RRL_TOKEN_SCALE, rrl_refill,
 };
 
 use crate::protocol::mapped_v4;
@@ -55,7 +56,7 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
     }
 
     // Build the key in the per-CPU scratch, not on the BPF stack: the cache
-    // programs run with a tight stack budget, and a 24-byte key plus a 24-byte
+    // programs run with a tight stack budget, and a 24-byte key plus a 32-byte
     // bucket on the stack left too little headroom for the parse and replay
     // frames.
     let Some(key_ptr) = RRL_KEY_SCRATCH.get_ptr_mut(0) else {
@@ -127,9 +128,10 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
     let key = unsafe { &*key_ptr };
 
     // At least one response of burst per CPU, even when the configured window
-    // holds fewer than one response across the whole machine. Userspace clamps
-    // `rate` to 1_000_000 milli/s and `window_secs` is u32, so this product
-    // stays inside u64 — a plain multiply avoids the `__multi3` libcall.
+    // holds fewer than one response across the whole machine. Userspace caps
+    // a configured rate at 1_000_000 responses/s, so the per-CPU milli rate is
+    // at most 1_000_000_000; with `window_secs` u32 this product stays inside
+    // u64 — a plain multiply avoids the `__multi3` libcall.
     let capacity = (rate * u64::from(config.window_secs)).max(RRL_TOKEN_SCALE);
     let now = unsafe { bpf_ktime_get_ns() };
 
@@ -146,6 +148,7 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
                 .write(capacity.saturating_sub(RRL_TOKEN_SCALE));
             core::ptr::addr_of_mut!((*new_ptr).last_ns).write(now);
             core::ptr::addr_of_mut!((*new_ptr).over_limit).write(0);
+            core::ptr::addr_of_mut!((*new_ptr).carry).write(0);
         }
         let _ = RRL_BUCKETS.insert(key, unsafe { &*new_ptr }, 0);
         return Verdict::Pass;
@@ -156,22 +159,17 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
 
     let window_ns = u64::from(config.window_secs) * 1_000_000_000;
     let idle_ns = now.saturating_sub(bucket.last_ns);
-    if idle_ns >= window_ns {
-        // A full window refills to capacity; the excess is irrelevant, and
-        // skipping the multiplication keeps every product inside u64.
-        bucket.tokens = capacity;
-        bucket.last_ns = now;
-    } else {
-        let elapsed_ms = idle_ns / 1_000_000;
-        if elapsed_ms > 0 {
-            let refill = elapsed_ms * rate / RRL_TOKEN_SCALE;
-            bucket.tokens = (bucket.tokens + refill).min(capacity);
-            // Advance by the consumed whole milliseconds only. Setting
-            // `last_ns = now` would discard the sub-millisecond remainder on
-            // every hit and starve refill above 1 kHz.
-            bucket.last_ns += elapsed_ms * 1_000_000;
-        }
-    }
+    let (tokens, carry) = rrl_refill(
+        bucket.tokens,
+        bucket.carry,
+        idle_ns,
+        rate,
+        window_ns,
+        capacity,
+    );
+    bucket.tokens = tokens;
+    bucket.carry = carry;
+    bucket.last_ns = now;
 
     if bucket.tokens >= RRL_TOKEN_SCALE {
         bucket.tokens -= RRL_TOKEN_SCALE;

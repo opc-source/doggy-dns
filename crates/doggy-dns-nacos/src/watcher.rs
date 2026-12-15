@@ -5,6 +5,8 @@ use nacos_sdk::api::naming::{
     NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder, ServiceInstance,
 };
 use nacos_sdk::api::props::ClientProps;
+use std::fmt::Display;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,9 +32,9 @@ pub const NACOS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// subscribe now fails fast and falls back to its cache. A ready connection can
 /// still accept the request and never answer, so this bound cuts off that round
 /// trip. The SDK's cache-miss subscribe path registers its retry task, so the cache
-/// can be filled after reconnect. This watcher registers its own listener only
-/// after a cache hit or server confirmation; a timed-out first read can therefore
-/// remain outside the ledger.
+/// can be filled after reconnect. This watcher arms its subscription only after
+/// a cache hit or server confirmation, in a spawned task; a timed-out first read
+/// can therefore remain outside the ledger.
 pub const NACOS_CACHE_READ_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Which source a query reads first, and what it may fall back to.
@@ -112,22 +114,116 @@ impl NamingEventListener for NoopListener {
 /// counted by [`FailureBackoff`]; the window it opens leaves the client's cache as
 /// the only source for names not yet subscribed.
 ///
-/// One namespace, one group: the namespace is baked into the client's
-/// configuration, and the group travels with every call, so a service name is
-/// the only thing a query has to add.
+/// A query maps to a service name under one of the configured zones: every
+/// label above `<service>.<zone>` is part of the service name. The namespace
+/// and group are client configuration, not DNS labels, and are never matched
+/// against the query name.
 pub struct NacosServiceWatcher {
     naming_service: Arc<NamingService>,
     group: String,
     filter: ServiceFilter,
     listener: Arc<dyn NamingEventListener>,
-    /// Names whose subscription this process has registered.
-    ///
-    /// The SDK offers no way to ask whether a name is subscribed and keeps every
-    /// listener it is handed, so this set is what makes the first query for a
-    /// name the only one that subscribes it. It holds no instance data.
-    subscribed: DashSet<String>,
+    subscriptions: SubscriptionLedger,
     /// Consecutive failures of the calls that actually reach Nacos.
     backoff: FailureBackoff,
+}
+
+/// Names whose subscription this process has registered and names with an
+/// attempt currently in flight.
+///
+/// The SDK offers no way to ask whether a name is subscribed and keeps every
+/// listener it is handed, so this ledger is what makes the first answer for a
+/// name the only one that subscribes it. It holds no instance data. The two
+/// sets are separate because a name is entered in `subscribed` only once an
+/// attempt succeeded, while `in_flight` keeps a concurrent query from spawning
+/// a duplicate attempt in the meantime.
+#[derive(Default)]
+pub(crate) struct SubscriptionLedger {
+    subscribed: Arc<DashSet<String>>,
+    in_flight: Arc<DashSet<String>>,
+}
+
+/// Removes a name from the in-flight set when its task ends for any reason,
+/// including a panic or an aborted task, so a failed attempt can be retried.
+struct InFlightGuard {
+    in_flight: Arc<DashSet<String>>,
+    service: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.remove(&self.service);
+    }
+}
+
+impl SubscriptionLedger {
+    pub(crate) fn contains(&self, service: &str) -> bool {
+        self.subscribed.contains(service)
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.subscribed.len()
+    }
+
+    pub(crate) fn is_in_flight(&self, service: &str) -> bool {
+        self.in_flight.contains(service)
+    }
+
+    /// Start `call` on the current Tokio runtime and record `service` in the
+    /// ledger only after it succeeds.
+    ///
+    /// The DNS query path calls this without awaiting the SDK: `subscribe`
+    /// reaches the registry, so waiting for it would put the SDK's timeout on
+    /// the query path. A name already subscribed or already in flight is
+    /// ignored, which keeps one query's background work from multiplying
+    /// under load. The returned flag says whether a new attempt was spawned.
+    pub(crate) fn arm<F, E>(&self, service: &str, call: impl FnOnce() -> F) -> bool
+    where
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: Display + Send + 'static,
+    {
+        // Check with the borrowed `&str` first: in steady state the name is
+        // already subscribed, and this avoids allocating a `String` per query.
+        if self.subscribed.contains(service) || !self.in_flight.insert(service.to_string()) {
+            return false;
+        }
+        let name = service.to_string();
+        let guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            service: name.clone(),
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                "could not arm the nacos subscription for service '{}': no Tokio runtime is active",
+                name
+            );
+            return false;
+        };
+        let subscribed = Arc::clone(&self.subscribed);
+        let call = call();
+        handle.spawn(async move {
+            let _guard = guard;
+            match call.await {
+                Ok(()) => {
+                    subscribed.insert(name.clone());
+                    tracing::info!("asked the nacos client to subscribe service '{}'", name);
+                }
+                // Defensive. The SDK's `subscribe` registers the listener and
+                // its own retry task, then swallows the request error and returns
+                // `Ok(())`. Its initial request now fails fast while disconnected, but
+                // the retry task remains armed. If a version does hand a failure back,
+                // the name stays out of the ledger and the next query asks again.
+                Err(e) => {
+                    tracing::warn!(
+                        "nacos subscribe of service '{}' failed: {}; the next query asks again",
+                        name,
+                        e
+                    );
+                }
+            }
+        });
+        true
+    }
 }
 
 impl NacosServiceWatcher {
@@ -159,15 +255,15 @@ impl NacosServiceWatcher {
             group: group.to_string(),
             filter,
             listener: Arc::new(NoopListener),
-            subscribed: DashSet::new(),
+            subscriptions: SubscriptionLedger::default(),
             backoff: FailureBackoff::new(),
         })
     }
 
     /// How many names this process has subscribed to, for the control plane's
-    /// per-zone live signal.
+    /// plugin-level live signal.
     pub fn subscribed_count(&self) -> usize {
-        self.subscribed.len()
+        self.subscriptions.count()
     }
 }
 
@@ -179,9 +275,9 @@ impl ServiceCatalog for NacosServiceWatcher {
     /// reaches Nacos is capped at [`NACOS_LOOKUP_TIMEOUT`] and every cache read
     /// taken instead of a call at [`NACOS_CACHE_READ_TIMEOUT`], and while the
     /// [`FailureBackoff`] window is open a name the client cache does not hold is
-    /// refused outright. The group and namespace are not checked here: this client
-    /// only ever asks the one pair it was built with, and the authority has already
-    /// matched the name's labels against it.
+    /// refused outright. The group and namespace are client configuration, not
+    /// DNS labels: every label above the matched zone is the service name, and
+    /// this client only ever asks the one pair it was built with.
     async fn instances(&self, service: &str) -> CatalogAnswer {
         if !self.filter.is_selected(service) {
             tracing::debug!(
@@ -193,7 +289,7 @@ impl ServiceCatalog for NacosServiceWatcher {
 
         let now = doggy_dns_basic::time::unix_now_secs();
         let entry = entry_of(
-            self.subscribed.contains(service),
+            self.subscriptions.contains(service),
             self.backoff.ever_confirmed(),
             self.backoff.is_open(now),
         );
@@ -277,8 +373,8 @@ impl NacosServiceWatcher {
         self.backoff.record_success();
 
         // The answer is the server's own list, so it stands whether or not the
-        // subscribe below armed.
-        self.subscribe_name(service).await;
+        // background subscribe below eventually succeeds.
+        self.subscribe_name(service);
 
         cache_hit_of(service, &confirmed).unwrap_or(CatalogAnswer::Unknown)
     }
@@ -296,6 +392,8 @@ impl NacosServiceWatcher {
     /// entry before a new subscribe request is sent, so without the call below a
     /// disk-loaded entry would never be refreshed by a push or the polling updater,
     /// and the name would stay out of the ledger to be probed again on every query.
+    /// The subscribe itself runs in the background: a cache answer never waits
+    /// for a registry round trip.
     async fn answer_from_cache(&self, service: &str) -> Option<CatalogAnswer> {
         let instances = match bounded_call(
             NACOS_CACHE_READ_TIMEOUT,
@@ -317,7 +415,7 @@ impl NacosServiceWatcher {
 
         let hit = cache_hit_of(service, &instances);
         if hit.is_some() {
-            self.subscribe_name(service).await;
+            self.subscribe_name(service);
         }
         hit
     }
@@ -388,50 +486,28 @@ impl NacosServiceWatcher {
         cache_hit_of(service, &instances).unwrap_or(CatalogAnswer::Unknown)
     }
 
-    /// Subscribe `service`, then put it in the ledger.
+    /// Arm the subscription for `service` without waiting on it.
     ///
-    /// The order is the contract: a ledgered name is one the next query reads
-    /// straight out of the client's cache without asking the server, so publishing
-    /// the entry before the await would let a concurrent first query take that
-    /// shortcut for a name the client was not yet able to answer from. A cold race
-    /// can now send two subscribes; the SDK replaces an identical listener rather
-    /// than adding it twice, and a query that races ahead of the entry takes
-    /// whichever path [`entry_of`] gives an unledgered name.
-    async fn subscribe_name(&self, service: &str) {
-        // `contains` reads the `&str` this already has. Going straight to
-        // `insert` would allocate a `String` on every query just to find out the
-        // name is already subscribed - which, in steady state, it always is.
-        if self.subscribed.contains(service) {
-            return;
-        }
-
-        let subscribed = self
-            .naming_service
-            .subscribe(
-                service,
-                Some(self.group.clone()),
-                vec![],
-                Arc::clone(&self.listener),
-            )
-            .await;
-        match subscribed {
-            Ok(()) => {
-                self.subscribed.insert(service.to_string());
-                tracing::info!("asked the nacos client to subscribe service '{}'", service);
+    /// `NamingService::subscribe` can issue a registry request through the
+    /// SDK's `ensure_subscribed`, so the query path only spawns the work on
+    /// the current runtime. The ledger is updated inside that task only after
+    /// the subscribe succeeds, which means the next query reads the client's
+    /// cache only once the subscription really exists; a query that races
+    /// ahead takes whichever path [`entry_of`] gives an unledgered name. The
+    /// in-flight set keeps concurrent answers for the same name from spawning
+    /// duplicate attempts.
+    fn subscribe_name(&self, service: &str) {
+        self.subscriptions.arm(service, || {
+            let naming_service = Arc::clone(&self.naming_service);
+            let group = self.group.clone();
+            let listener = Arc::clone(&self.listener);
+            let name = service.to_string();
+            async move {
+                naming_service
+                    .subscribe(name, Some(group), vec![], listener)
+                    .await
             }
-            // Defensive. The SDK's `subscribe` registers the listener and
-            // its own retry task, then swallows the request error and returns
-            // `Ok(())`. Its initial request now fails fast while disconnected, but
-            // the retry task remains armed. If a version does hand a failure back,
-            // the name stays out of the ledger and the next query asks again.
-            Err(e) => {
-                tracing::warn!(
-                    "nacos subscribe of service '{}' failed: {}; the next query asks again",
-                    service,
-                    e
-                );
-            }
-        }
+        });
     }
 
     /// Count one failure of a call that reached Nacos, and say so when that

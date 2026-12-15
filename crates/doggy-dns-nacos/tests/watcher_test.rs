@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_nacos::authority::CatalogAnswer;
+use doggy_dns_nacos::test_support::SubscriptionProbe;
 use doggy_dns_nacos::watcher::{
     CachedInstance, FailureBackoff, NACOS_CACHE_READ_TIMEOUT, NACOS_FAILURE_BACKOFF,
     NACOS_FAILURE_THRESHOLD, NACOS_LOOKUP_TIMEOUT, QueryEntry, ServiceFilter, cache_hit_of,
@@ -10,6 +11,8 @@ use nacos_sdk::api::naming::ServiceInstance;
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn make_service_instance(ip: &str, port: i32, healthy: bool, enabled: bool) -> ServiceInstance {
@@ -318,6 +321,14 @@ fn the_failure_threshold_is_three() {
     assert_eq!(NACOS_FAILURE_BACKOFF, Duration::from_secs(30));
 }
 
+/// The two lookup budgets are constants, not tuning knobs: the instance call
+/// gets three seconds and a cache read taken instead of a call gets 50 ms.
+#[test]
+fn the_lookup_bounds_are_the_documented_constants() {
+    assert_eq!(NACOS_LOOKUP_TIMEOUT, Duration::from_secs(3));
+    assert_eq!(NACOS_CACHE_READ_TIMEOUT, Duration::from_millis(50));
+}
+
 /// A confirmation that got through proves the remote is answering, so the
 /// window it was opened under is no longer true. Without this, a query that was
 /// already in flight when the window opened would leave the window holding for
@@ -506,4 +517,90 @@ fn the_cache_read_bound_is_far_shorter_than_a_round_trip() {
         "a read taken instead of a call must not cost the call's budget: \
          {NACOS_CACHE_READ_TIMEOUT:?} against {NACOS_LOOKUP_TIMEOUT:?}"
     );
+}
+
+/// Arming a subscription only spawns the SDK call: the cache or server answer
+/// that triggered it returns while the registry request is still pending. A
+/// concurrent answer for the same name must not spawn a second attempt, and the
+/// ledger entry appears only once the subscribe succeeds.
+#[tokio::test]
+async fn arming_a_subscription_is_non_blocking_and_deduplicated() {
+    let probe = SubscriptionProbe::new();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let task_polls = Arc::clone(&polls);
+
+    assert!(
+        probe.arm("order", async move {
+            task_polls.fetch_add(1, Ordering::SeqCst);
+            let _ = release_rx.await;
+            Ok::<(), &'static str>(())
+        }),
+        "the first attempt must be spawned"
+    );
+    assert!(probe.is_in_flight("order"));
+    assert!(!probe.is_subscribed("order"));
+    assert_eq!(probe.subscribed_count(), 0);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while polls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the spawned subscription must start while the caller returns");
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert!(
+        !probe.is_subscribed("order"),
+        "the ledger must wait for the subscribe to succeed"
+    );
+    assert_eq!(probe.subscribed_count(), 0);
+
+    assert!(
+        !probe.arm("order", async { Ok::<(), &'static str>(()) }),
+        "an in-flight attempt must not spawn a duplicate"
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+    release_tx.send(()).expect("release the pending subscribe");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !probe.is_subscribed("order") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a successful subscribe enters the ledger");
+    assert_eq!(probe.subscribed_count(), 1);
+    assert!(!probe.is_in_flight("order"));
+    assert!(!probe.arm("order", async { Ok::<(), &'static str>(()) }));
+}
+
+/// A subscribe that reports an error stays out of the ledger, so the next
+/// answer for the name can arm another attempt once the first one ends.
+#[tokio::test]
+async fn a_failed_subscription_is_removed_from_the_in_flight_set() {
+    let probe = SubscriptionProbe::new();
+    assert!(probe.arm("broken", async { Err::<(), &'static str>("registry down") }));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while probe.is_in_flight("broken") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failed attempt must finish");
+
+    assert!(!probe.is_subscribed("broken"));
+    assert_eq!(probe.subscribed_count(), 0);
+    assert!(
+        probe.arm("broken", async { Ok::<(), &'static str>(()) }),
+        "a failed attempt must be retryable"
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !probe.is_subscribed("broken") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the retried subscribe enters the ledger");
+    assert_eq!(probe.subscribed_count(), 1);
 }
