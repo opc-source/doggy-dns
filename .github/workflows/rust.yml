@@ -40,6 +40,18 @@ jobs:
           cargo test -p doggy-dns-plugin --features recursor
           cargo test --features recursor --test recursive_binary_test
 
+  recursive-hermetic:
+    name: Recursive Hermetic E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The recursor assumes port 53 for roots and learned servers, so the
+      # hermetic mock hierarchy needs CAP_NET_BIND_SERVICE.
+      - name: Run hermetic recursive e2e
+        run: sudo env "PATH=$PATH" cargo test -p doggy-dns-plugin --features recursor --test recursive_hermetic_test -- --ignored --nocapture
+
   bench:
     name: Benchmarks
     runs-on: ubuntu-latest

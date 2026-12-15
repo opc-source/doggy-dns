@@ -9,6 +9,7 @@ on:
       - 'crates/doggy-dns-xdp/**'
       - 'xdp/**'
       - 'crates/doggy-dns-plugin/**'
+      - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
       # This workflow's jobs now install their toolchain through a local
       # composite action and post through another: an edit there must rerun
@@ -22,6 +23,7 @@ on:
       - 'crates/doggy-dns-xdp/**'
       - 'xdp/**'
       - 'crates/doggy-dns-plugin/**'
+      - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
       - '.github/actions/**'
       - '.github/workflows/xdp-ci.yml'

@@ -9,6 +9,8 @@ on:
     branches: [main]
     paths:
       - 'crates/doggy-dns-sql/**'
+      - 'crates/doggy-dns-core/**'
+      - 'src/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-plugin/**'
       - 'Cargo.toml'
@@ -18,6 +20,8 @@ on:
     branches: [main]
     paths:
       - 'crates/doggy-dns-sql/**'
+      - 'crates/doggy-dns-core/**'
+      - 'src/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-plugin/**'
       - 'Cargo.toml'

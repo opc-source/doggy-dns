@@ -128,6 +128,7 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 |-----|-------------|
 | **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
 | **Build & Test** | `cargo build` + `cargo test` |
+| **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
 | **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`), plus the stress-report renderer suite |
@@ -135,6 +136,8 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
 | **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
+| **SQL backends** | PostgreSQL 15 + MySQL 8.4 service containers + `--ignored` contract suites |
+| **Recursive Live Roots** | scheduled/non-blocking live-root e2e against IANA root hints |
 | **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io |
 
 Every job that compiles Rust caches the dependency build
@@ -161,7 +164,18 @@ python3 -m unittest scripts.test_image_smoke                          # the scri
 ### Running the Nacos end-to-end tests locally
 
 The cases in `tests/nacos_e2e_test.rs` drive a real `doggy-dns` process against
-a live Nacos server, so they are `#[ignore]`d and only run when asked for:
+a live Nacos server, so they are `#[ignore]`d and only run when asked for.
+`scripts/e2e-local.sh` wraps the container lifecycle for the whole e2e set
+(SQL backends, Nacos, and the hermetic recursive case when run as root on
+Linux); it uses `CONTAINER_RUNTIME` or the first of `podman`/`docker` on PATH:
+
+```bash
+scripts/e2e-local.sh sql
+scripts/e2e-local.sh nacos
+scripts/e2e-local.sh all
+```
+
+The underlying command is still:
 
 ```bash
 podman run -d --name doggy-nacos \
@@ -170,6 +184,18 @@ podman run -d --name doggy-nacos \
   docker.m.daocloud.io/nacos/nacos-server:v2.5.4
 DOGGY_NACOS_ADDR=127.0.0.1:8848 \
   cargo test --test nacos_e2e_test -- --ignored --nocapture
+```
+
+The hermetic recursive case (`crates/doggy-dns-plugin/tests/recursive_hermetic_test.rs`)
+uses a loopback mock root hierarchy; the recursor hardcodes port 53, so it
+needs root or `CAP_NET_BIND_SERVICE` on Linux. The live-root case stays
+`#[ignore]`d and runs on the scheduled workflow:
+
+```bash
+sudo env "PATH=$PATH" cargo test -p doggy-dns-plugin --features recursor \
+  --test recursive_hermetic_test -- --ignored --nocapture
+DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
+  cargo test --features recursor --test recursive_e2e_test -- --ignored --nocapture
 ```
 
 Points worth knowing before reading a failure:
@@ -205,7 +231,7 @@ Points worth knowing before reading a failure:
 | Nacos | `doggy-dns-nacos`: `authority_test`, `watcher_test`, `mapping_test`, `alloc_guard_test` |
 | Plugin | `doggy-dns-plugin`: `authority_chain_test`, `zone_authority_test`, `forward_test`, `system_dns_test` |
 | SQL | `doggy-dns-sql`: `lazy_zone_test`, `sql_source_test`, `sql_authority_test`, `snapshot_test`, `sqlite_contract_test`, `backend_test`; live backends in `sql_multi_backend_test` / `sql_backend_lifecycle_test` |
-| XDP / control | `crates/doggy-dns-xdp/tests/*`, `crates/doggy-dns-control/tests/*` |
+| XDP / control | `crates/doggy-dns-xdp/tests/*` (incl. `cache_matrix_test` and the host differential fuzzer `admission_diff_test`), `crates/doggy-dns-control/tests/*` |
 | Binary / e2e | `tests/integration_test.rs`, `tests/runtime_smoke_test.rs`, `tests/nacos_e2e_test.rs` |
 
 Run `cargo test --workspace -- --list` for the current inventory; per-file test
