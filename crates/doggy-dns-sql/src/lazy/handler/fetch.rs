@@ -225,7 +225,10 @@ impl LazyZoneHandler {
             return;
         };
         let ttl = Duration::from_secs(u64::from(ttl));
-        let ttl = if matches!(&value, CachedValue::Negative { .. }) {
+        let ttl = if matches!(
+            &value,
+            CachedValue::Negative { .. } | CachedValue::ChainedNegative { .. }
+        ) {
             // The source already clamps the negative TTL it hands back; clamping
             // here too keeps the entry's lifetime bounded for any `ZoneSource`.
             match self.inner.config.negative_ttl_cap {
@@ -317,7 +320,8 @@ impl LazyZoneHandler {
                 // Only NXDOMAIN and NODATA are negative answers; anything else
                 // on the negative channel is an error, and an error must never
                 // be cached as NODATA.
-                if let AuthorityResponse::Negative { response_code, .. } = &result.response
+                if let AuthorityResponse::Negative { response_code, .. }
+                | AuthorityResponse::ChainedNegative { response_code, .. } = &result.response
                     && !matches!(
                         response_code,
                         ResponseCode::NoError | ResponseCode::NXDomain

@@ -356,6 +356,23 @@ fn cached_form(
                 Some(soa.ttl),
             ))
         }
+        AuthorityResponse::ChainedNegative {
+            response_code,
+            answers,
+            soa,
+        } => Some((
+            CacheKey::NoData {
+                view,
+                name: name.clone(),
+                qtype: record_type,
+            },
+            CachedValue::ChainedNegative {
+                response_code: *response_code,
+                answers: Arc::clone(answers),
+                soa: Arc::clone(soa),
+            },
+            Some(min_ttl(answers).unwrap_or(soa.ttl).min(soa.ttl)),
+        )),
         AuthorityResponse::Referral {
             authorities,
             additionals,

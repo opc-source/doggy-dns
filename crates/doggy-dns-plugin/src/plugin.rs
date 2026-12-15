@@ -19,9 +19,9 @@ pub enum MiddlewareAction {
 /// charged at all, so no variant exists for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RrlCategory {
-    /// `NOERROR` with at least one answer record.
+    /// `NOERROR` with a positive answer.
     Positive,
-    /// `NOERROR` with no answer records (a NODATA verdict).
+    /// `NOERROR` with no requested data, possibly after a CNAME chain.
     Nodata,
     /// `NXDOMAIN`.
     NxDomain,
@@ -97,8 +97,8 @@ pub struct RequestOutcome {
     /// records but still expires.
     pub min_answer_ttl: Option<u32>,
     /// True when the authority returned a negative verdict (NXDOMAIN or
-    /// NODATA). A NODATA is structurally a `NoError` with no answers, so the
-    /// XDP cache needs this bit to flag the entry as negative.
+    /// NODATA). A CNAME chain may still appear in the answer section,
+    /// so the XDP cache cannot infer this from the answer count.
     pub negative: bool,
     /// Set when the response was over a Response Rate Limiting bucket. `None`
     /// when RRL did not charge it (disabled, exempt, TCP, recursive, early

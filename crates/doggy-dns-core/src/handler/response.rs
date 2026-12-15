@@ -54,6 +54,21 @@ impl DoggyDnsHandler {
                 };
                 self.emit(request, response_handle, &sections, ctx).await
             }
+            AuthorityResponse::ChainedNegative {
+                response_code,
+                answers,
+                soa,
+            } => {
+                let sections = Sections {
+                    class: ResponseClass::Authoritative,
+                    response_code,
+                    answers: &answers,
+                    authorities: &[],
+                    additionals: &[],
+                    soa: Some(&soa),
+                };
+                self.emit(request, response_handle, &sections, ctx).await
+            }
             AuthorityResponse::Referral {
                 authorities,
                 additionals,
@@ -141,41 +156,23 @@ impl DoggyDnsHandler {
         let edns = response_edns(request);
         let metadata = response_metadata(request, sections.response_code, sections.class);
 
-        let resp_bytes = if self.xdp_enabled {
-            if negative {
-                // Only NXDOMAIN/NODATA are cacheable negatives; a negative
-                // variant carrying any other code must stay out of the cache.
-                if matches!(
-                    sections.response_code,
-                    ResponseCode::NoError | ResponseCode::NXDomain
-                ) {
-                    xdp_error_payload(
-                        request,
-                        sections.response_code,
-                        sections.class,
+        let resp_bytes = if self.xdp_enabled
+            && matches!(
+                sections.response_code,
+                ResponseCode::NoError | ResponseCode::NXDomain
+            ) {
+            serialize_for_xdp(request, |probe, edns| {
+                response_builder(request, edns)
+                    .build(
+                        metadata,
+                        rotated(sections.answers, tail_start, offset),
+                        sections.authorities,
                         sections.soa,
+                        sections.additionals,
                     )
-                } else {
-                    None
-                }
-            } else {
-                serialize_for_xdp(request, |probe, edns| {
-                    let mut builder = MessageResponseBuilder::from_message_request(request);
-                    if let Some(edns) = edns {
-                        builder.edns(edns);
-                    }
-                    builder
-                        .build(
-                            metadata,
-                            rotated(sections.answers, tail_start, offset),
-                            sections.authorities,
-                            sections.soa,
-                            sections.additionals,
-                        )
-                        .destructive_emit(probe)
-                        .is_ok()
-                })
-            }
+                    .destructive_emit(probe)
+                    .is_ok()
+            })
         } else {
             None
         };
@@ -218,6 +215,7 @@ impl DoggyDnsHandler {
                         sections.response_code,
                         ctx.authority_owned(),
                     );
+                    outcome.answers = answer_count;
                     outcome.negative = true;
                     outcome.response_bytes = resp_bytes;
                     outcome

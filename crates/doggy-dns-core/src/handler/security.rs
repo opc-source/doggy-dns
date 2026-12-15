@@ -213,12 +213,11 @@ fn limited_outcome(
     ctx: &QueryContext<'_>,
     limited: RrlLimited,
 ) -> RequestOutcome {
-    // An authoritative response with an NXDOMAIN code, or a NoError with no
-    // answers, is a negative even when a custom backend delivered it without
-    // the zone SOA that `emit` normally keys on.
-    let negative = matches!(sections.class, ResponseClass::Authoritative)
-        && (sections.response_code == ResponseCode::NXDomain
-            || (sections.response_code == ResponseCode::NoError && sections.answers.is_empty()));
+    // A NODATA target can still have CNAMEs in the original answer section.
+    let negative = matches!(
+        limited.category,
+        RrlCategory::NxDomain | RrlCategory::Nodata
+    );
     let mut outcome = if negative {
         let mut outcome =
             RequestOutcome::authority_error(sections.response_code, ctx.authority_owned());

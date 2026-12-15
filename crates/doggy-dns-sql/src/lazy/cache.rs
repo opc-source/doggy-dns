@@ -41,6 +41,11 @@ pub(crate) enum CachedValue {
         response_code: ResponseCode,
         soa: Arc<Record>,
     },
+    ChainedNegative {
+        response_code: ResponseCode,
+        answers: Arc<[Record]>,
+        soa: Arc<Record>,
+    },
     Referral {
         authorities: Arc<[Record]>,
         additionals: Arc<[Record]>,
@@ -59,6 +64,15 @@ impl CachedValue {
             },
             Self::Negative { response_code, soa } => AuthorityResponse::Negative {
                 response_code: *response_code,
+                soa: Arc::clone(soa),
+            },
+            Self::ChainedNegative {
+                response_code,
+                answers,
+                soa,
+            } => AuthorityResponse::ChainedNegative {
+                response_code: *response_code,
+                answers: Arc::clone(answers),
                 soa: Arc::clone(soa),
             },
             Self::Referral {
@@ -82,6 +96,9 @@ impl CachedValue {
                 additionals,
             } => section_bytes(answers) + section_bytes(additionals),
             Self::Negative { soa, .. } => record_bytes(soa),
+            Self::ChainedNegative { answers, soa, .. } => {
+                section_bytes(answers) + record_bytes(soa)
+            }
         };
         sections + std::mem::size_of::<Self>()
     }

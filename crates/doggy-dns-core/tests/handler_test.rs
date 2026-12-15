@@ -1912,3 +1912,102 @@ async fn repeated_responses_match_byte_for_byte() {
     assert_eq!(first.bytes(), second.bytes());
     assert!(!first.bytes().is_empty());
 }
+
+struct ChainedNegativeHandler(ResponseCode);
+
+#[async_trait::async_trait]
+impl AuthorityHandler for ChainedNegativeHandler {
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        _record_type: RecordType,
+        _request_info: Option<&RequestInfo<'_>>,
+        _options: LookupOptions,
+        _view: u32,
+    ) -> LookupControlFlow<AuthorityResponse> {
+        LookupControlFlow::Break(Ok(AuthorityResponse::ChainedNegative {
+            response_code: self.0,
+            answers: vec![Record::from_rdata(
+                Name::from(name.clone()),
+                60,
+                RData::CNAME(CNAME(Name::from_str("missing.example.com.").unwrap())),
+            )]
+            .into(),
+            soa: Arc::new(test_soa("example.com.", 60)),
+        }))
+    }
+
+    fn is_authoritative(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn chained_negative_preserves_wire_and_xdp_sections() {
+    let chain = AuthorityChain::new(vec![(
+        "sql".to_string(),
+        Arc::new(ChainedNegativeHandler(ResponseCode::NXDomain)) as Arc<dyn AuthorityHandler>,
+    )]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    );
+    let request = make_dns_request("alias.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+    let wire = mock.message().expect("wire response");
+    let outcome = capture.outcome().expect("outcome");
+    let cached = Message::from_vec(&outcome.response_bytes.expect("XDP payload")).expect("decode");
+    assert!(outcome.negative);
+    assert_eq!(outcome.answers, wire.answers.len());
+    for message in [wire, cached] {
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+        assert!(message.metadata.authoritative);
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(message.answers[0].record_type(), RecordType::CNAME);
+        assert_eq!(message.authorities.len(), 1);
+        assert_eq!(message.authorities[0].record_type(), RecordType::SOA);
+    }
+}
+
+#[tokio::test]
+async fn chained_nodata_keeps_its_negative_verdict_on_rrl_slip() {
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let chain = AuthorityChain::new(vec![(
+        "sql".into(),
+        Arc::new(ChainedNegativeHandler(ResponseCode::NoError)),
+    )]);
+    let rrl = doggy_dns_core::security::Rrl::new(doggy_dns_basic::RrlConfig {
+        enabled: true,
+        nodata_per_second: 1,
+        window_secs: 1,
+        slip: 1,
+        ..Default::default()
+    })
+    .expect("rrl");
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone()],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    )
+    .with_rrl(rrl);
+    let request = make_dns_request("alias.example.com.", RecordType::A);
+    handler
+        .handle_request::<_, TokioTime>(&request, CapturingHandler::new())
+        .await;
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+    assert!(mock.message().expect("wire").metadata.truncation);
+    let outcome = capture.outcome().expect("outcome");
+    assert!(outcome.negative);
+    assert_eq!(outcome.answers, 0);
+    assert!(outcome.response_bytes.is_none());
+}

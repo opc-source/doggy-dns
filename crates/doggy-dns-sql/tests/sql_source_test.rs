@@ -717,7 +717,7 @@ async fn a_cname_loop_is_an_error() {
 }
 
 #[tokio::test]
-async fn a_cname_to_a_target_without_the_type_returns_the_chain() {
+async fn a_cname_to_a_target_without_the_type_returns_nodata() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
@@ -757,11 +757,16 @@ async fn a_cname_to_a_target_without_the_type_returns_the_chain() {
     .expect("connect");
     let result = lookup(&source, "alias.example.com.", RecordType::A).await;
     match result.response {
-        AuthorityResponse::Answer { answers, .. } => {
-            assert_eq!(answers.len(), 1, "the chain is the whole answer");
+        AuthorityResponse::ChainedNegative {
+            response_code,
+            answers,
+            ..
+        } => {
+            assert_eq!(response_code, ResponseCode::NoError);
+            assert_eq!(answers.len(), 1);
             assert_eq!(answers[0].record_type(), RecordType::CNAME);
         }
-        other => panic!("expected the chain head, got {other:?}"),
+        other => panic!("expected CNAME with NODATA, got {other:?}"),
     }
 }
 
@@ -1320,6 +1325,14 @@ async fn an_eight_link_cname_chain_resolves() {
         Ipv4Addr::new(192, 0, 2, 9),
     )
     .await;
+    // A synthesized first link consumes the same budget as an exact one.
+    for (branch, target) in [("eight", "n1.example.com."), ("nine", "n0.example.com.")] {
+        let parent = format!("{branch}.example.com.");
+        let wildcard = format!("*.{parent}");
+        insert_name(&mut conn, zone_id, &parent, false).await;
+        insert_name(&mut conn, zone_id, &wildcard, false).await;
+        insert_cname(&mut conn, zone_id, &wildcard, target).await;
+    }
     conn.close().await.expect("close");
 
     let source = SqlZoneSource::connect(
@@ -1329,21 +1342,32 @@ async fn an_eight_link_cname_chain_resolves() {
         Arc::new(ViewCatalog::empty()),
     )
     .expect("connect");
-    let result = lookup(&source, "n0.example.com.", RecordType::A).await;
-    match result.response {
-        AuthorityResponse::Answer { answers, .. } => {
-            assert_eq!(answers.len(), 9, "eight CNAMEs and the A at the end");
-            let cnames = answers
-                .iter()
-                .filter(|record| record.record_type() == RecordType::CNAME)
-                .count();
-            assert_eq!(cnames, 8, "all eight links are resolved");
-            assert_eq!(
-                answers.last().map(|record| record.record_type()),
-                Some(RecordType::A)
-            );
+    let too_long = source
+        .lookup(
+            &lower("example.com."),
+            DEFAULT_VIEW_ID,
+            &lower("alias.nine.example.com."),
+            RecordType::A,
+        )
+        .await;
+    assert!(matches!(too_long, Err(err) if err.to_string().contains("exceeds 8 links")));
+    for qname in ["n0.example.com.", "alias.eight.example.com."] {
+        let result = lookup(&source, qname, RecordType::A).await;
+        match result.response {
+            AuthorityResponse::Answer { answers, .. } => {
+                assert_eq!(answers.len(), 9, "eight CNAMEs and the A at the end");
+                let cnames = answers
+                    .iter()
+                    .filter(|record| record.record_type() == RecordType::CNAME)
+                    .count();
+                assert_eq!(cnames, 8, "all eight links are resolved");
+                assert_eq!(
+                    answers.last().map(|record| record.record_type()),
+                    Some(RecordType::A)
+                );
+            }
+            other => panic!("expected the eight-link chain to resolve, got {other:?}"),
         }
-        other => panic!("expected the eight-link chain to resolve, got {other:?}"),
     }
 }
 

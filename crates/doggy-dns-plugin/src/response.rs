@@ -53,6 +53,12 @@ pub enum AuthorityResponse {
         response_code: ResponseCode,
         soa: Arc<Record>,
     },
+    /// A negative target reached through a CNAME chain.
+    ChainedNegative {
+        response_code: ResponseCode,
+        answers: Arc<[Record]>,
+        soa: Arc<Record>,
+    },
     /// Delegation referral (AA=0, RA=0).
     Referral {
         authorities: Arc<[Record]>,

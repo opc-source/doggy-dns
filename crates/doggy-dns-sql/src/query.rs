@@ -169,7 +169,7 @@ pub(crate) async fn answer<S: ZoneStore>(
         });
     }
     // An exact RRset is the common answer, and trying it first removes two
-    // reads (`names_has` and the CNAME probe `chase_cname` starts with) from
+    // reads (`names_has` and the CNAME probe) from
     // every positive hit; a chase or a miss pays one probe more instead. A node
     // holding a CNAME must not hold anything else (RFC 1034 §3.6.2), so a
     // compliant zone gets the same answer either way; only a non-canonical node
@@ -192,31 +192,22 @@ pub(crate) async fn answer<S: ZoneStore>(
         // A CNAME query is answered with the CNAME alone: following the chain
         // would answer a question the client did not ask.
         if record_type != RecordType::CNAME
-            && let Some(response) = chase_cname(config, store, zone, name, record_type).await?
+            && let Some(chain) = store.rrset(name, name, RecordType::CNAME).await?
         {
-            return Ok(response);
+            let target = cname_target_of(&chain)?;
+            return chase_chain(config, store, zone, name, chain, target, record_type).await;
         }
         return Ok(negative(config, zone, ResponseCode::NoError));
     }
     let Some(WildcardMatch {
-        mut answers,
+        answers,
         cname_target,
     }) = wildcard_synthesis(config, store, zone, name, record_type).await?
     else {
         return Ok(negative(config, zone, ResponseCode::NXDomain));
     };
     match cname_target {
-        // A synthesized CNAME is chased like an exact one, so the query is
-        // answered at the end of the chain. The `*` label never reaches the wire.
-        Some(target) if record_type != RecordType::CNAME => {
-            if !zone.origin.zone_of(&Name::from(target.clone())) {
-                // Out-of-zone target: this authority can only hand back the
-                // link it owns.
-                return positive_answer(store, zone, answers).await;
-            }
-            chase_chain(config, store, zone, &mut answers, target, record_type).await?;
-            positive_answer(store, zone, answers).await
-        }
+        Some(target) => chase_chain(config, store, zone, name, answers, target, record_type).await,
         // A wildcard without the queried type is NODATA, not NXDOMAIN: the name
         // was syntactically answered, so it is not "not found".
         _ if answers.is_empty() => Ok(negative(config, zone, ResponseCode::NoError)),
@@ -324,115 +315,71 @@ fn cname_target_of(records: &[Record]) -> Result<LowerName> {
     Ok(LowerName::from(target))
 }
 
-/// Follows an in-zone CNAME chain for a non-CNAME qtype. Returns `None` when
-/// the start name has no CNAME, so the caller can answer the question directly.
-async fn chase_cname<S: ZoneStore>(
-    config: &SqlSourceConfig,
-    store: &mut S,
-    zone: &ZoneRow,
-    start: &LowerName,
-    qtype: RecordType,
-) -> Result<Option<AuthorityResponse>> {
-    let mut answers = Vec::with_capacity(MAX_CNAME_LINKS + 1);
-    if !chase_chain(config, store, zone, &mut answers, start.clone(), qtype).await? {
-        return Ok(None);
-    }
-    Ok(Some(positive_answer(store, zone, answers).await?))
-}
-
-/// Extends `answers` (the chain so far, possibly seeded by a wildcard-synthesized
-/// CNAME) from `current` to the queried type. Returns `false` only when the start
-/// name has no CNAME and nothing was added, so the caller answers `NODATA`.
+/// Both exact and wildcard lookups supply the first link. Only targets inside
+/// this zone and above delegation cuts can produce an authoritative negative.
 async fn chase_chain<S: ZoneStore>(
     config: &SqlSourceConfig,
     store: &mut S,
     zone: &ZoneRow,
-    answers: &mut Vec<Record>,
+    start: &LowerName,
+    mut answers: Vec<Record>,
     mut current: LowerName,
     qtype: RecordType,
-) -> Result<bool> {
-    let start = current.clone();
-    // A seeded start already owns the chain head: an absent CNAME at `current`
-    // then ends the chain instead of leaving it unanswered.
-    let mut head_answered = !answers.is_empty();
-    // The cap counts links, not iterations: `answers` may already hold the chain
-    // head a wildcard synthesized, and resolving the final target takes a turn of
-    // its own, so an iteration bound would let the seeded path through with one
-    // link more than the exact-name one. Both paths allow exactly
-    // `MAX_CNAME_LINKS` links and reject the next one.
-    let mut links = answers
-        .iter()
-        .filter(|record| record.record_type() == RecordType::CNAME)
-        .count();
-    let mut seen = HashSet::with_capacity(MAX_CNAME_LINKS + 2);
-    loop {
+) -> Result<AuthorityResponse> {
+    let mut seen = HashSet::with_capacity(MAX_CNAME_LINKS + 1);
+    seen.insert(start.clone());
+    let mut links = 1;
+    let response_code = loop {
         if !seen.insert(current.clone()) {
-            warn!(
-                zone = %zone.origin_lower,
-                "CNAME loop while chasing {start}"
-            );
+            warn!(zone = %zone.origin_lower, "CNAME loop while chasing {start}");
             anyhow::bail!("CNAME loop at {current}");
         }
-        if head_answered {
-            // `current` is a chain target, not the original question: it may
-            // hold the queried type directly, be synthesized by a wildcard
-            // (RFC 4592 applies to a chain target as to the qname), or carry
-            // the next CNAME. A target outside the zone ends the chain.
-            if !zone.origin.zone_of(&Name::from(current.clone())) {
-                return Ok(true);
-            }
-            // Data at or below a delegation is glue only (spec §8.1): the
-            // parent must not answer from it, so the chain it owns ends here.
-            if at_or_below_cut(store, &zone.origin_lower, &current).await? {
-                return Ok(true);
-            }
-            let exists = store.names_has(&current).await?;
-            if exists && let Some(records) = store.rrset(&current, &current, qtype).await? {
-                answers.extend(records);
-                return Ok(true);
-            }
-            if !exists {
-                let Some(WildcardMatch {
-                    answers: synthesized,
-                    cname_target,
-                }) = wildcard_synthesis(config, store, zone, &current, qtype).await?
-                else {
-                    return Ok(true);
-                };
-                answers.extend(synthesized);
-                let Some(next) = cname_target else {
-                    return Ok(true);
-                };
-                current = next;
-                links += 1;
-                check_chain_len(&zone.origin_lower, &start, links)?;
-                continue;
-            }
+        if !zone.origin_lower.zone_of(&current)
+            || at_or_below_cut(store, &zone.origin_lower, &current).await?
+        {
+            return positive_answer(store, zone, answers).await;
         }
-        let Some(chain) = store.rrset(&current, &current, RecordType::CNAME).await? else {
-            // The target exists without a CNAME of its own and without the
-            // queried type: the chain is the answer, there is nothing to add.
-            return Ok(head_answered);
-        };
-        current = cname_target_of(&chain)?;
-        answers.extend(chain);
-        head_answered = true;
+        let at_apex = current == zone.origin_lower;
+        if at_apex && qtype == RecordType::SOA {
+            answers.push(apex_soa(zone));
+            return positive_answer(store, zone, answers).await;
+        }
+        if at_apex || store.names_has(&current).await? {
+            if let Some(records) = store.rrset(&current, &current, qtype).await? {
+                answers.extend(records);
+                return positive_answer(store, zone, answers).await;
+            }
+            let Some(chain) = store.rrset(&current, &current, RecordType::CNAME).await? else {
+                break ResponseCode::NoError;
+            };
+            current = cname_target_of(&chain)?;
+            answers.extend(chain);
+        } else {
+            let Some(synthesized) =
+                wildcard_synthesis(config, store, zone, &current, qtype).await?
+            else {
+                break ResponseCode::NXDomain;
+            };
+            if synthesized.answers.is_empty() {
+                break ResponseCode::NoError;
+            }
+            answers.extend(synthesized.answers);
+            let Some(next) = synthesized.cname_target else {
+                return positive_answer(store, zone, answers).await;
+            };
+            current = next;
+        }
         links += 1;
-        check_chain_len(&zone.origin_lower, &start, links)?;
-    }
-}
-
-/// Rejects the link past [`MAX_CNAME_LINKS`], for both the exact-name path and
-/// the wildcard-seeded one.
-fn check_chain_len(origin: &LowerName, start: &LowerName, links: usize) -> Result<()> {
-    if links > MAX_CNAME_LINKS {
-        warn!(
-            zone = %origin,
-            "CNAME chain from {start} exceeds {MAX_CNAME_LINKS} links"
-        );
-        anyhow::bail!("CNAME chain exceeds {MAX_CNAME_LINKS} links");
-    }
-    Ok(())
+        if links > MAX_CNAME_LINKS {
+            warn!(zone = %zone.origin_lower, "CNAME chain from {start} exceeds {MAX_CNAME_LINKS} links");
+            anyhow::bail!("CNAME chain exceeds {MAX_CNAME_LINKS} links");
+        }
+    };
+    Ok(AuthorityResponse::ChainedNegative {
+        response_code,
+        answers: answers.into(),
+        soa: negative_soa(config, zone),
+    })
 }
 
 /// Every RRset at `lookup_name` (a `ANY` query), owned by `owner` so a wildcard
@@ -636,17 +583,20 @@ fn negative(
     zone: &ZoneRow,
     response_code: ResponseCode,
 ) -> AuthorityResponse {
+    AuthorityResponse::Negative {
+        response_code,
+        soa: negative_soa(config, zone),
+    }
+}
+
+fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
     let mut negative_ttl = zone.minimum.min(zone.soa_ttl);
     if let Some(cap) = config.negative_ttl_cap {
         negative_ttl = negative_ttl.min(cap);
     }
-    let soa = Record::from_rdata(
+    Arc::new(Record::from_rdata(
         zone.origin.clone(),
         negative_ttl,
         RData::SOA(zone.soa.clone()),
-    );
-    AuthorityResponse::Negative {
-        response_code,
-        soa: Arc::new(soa),
-    }
+    ))
 }
