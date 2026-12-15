@@ -162,9 +162,6 @@ pub(crate) fn lookup(
     if old_dns_len > MAX_UDP_DNS_LEN - UDP_HDR_LEN {
         return Ok(Decision::Pass(None));
     }
-    if data + dns_offset + old_dns_len > data_end {
-        return Ok(Decision::Pass(None));
-    }
 
     // Query must have QR=0 and QDCOUNT=1.
     if data + dns_offset + DNS_HDR_LEN > data_end {
@@ -223,6 +220,13 @@ pub(crate) fn lookup(
         };
         (CACHE_SHAPE_EDNS, payload)
     };
+
+    // Checked after the self-bounded parsers: an earlier check lets LLVM prove
+    // their internal packet bounds redundant and delete them, while the
+    // verifier cannot replay that scalar inequality chain.
+    if data + dns_offset + old_dns_len > data_end {
+        return Ok(Decision::Pass(None));
+    }
 
     // The view keys the cache, so it is selected only for a query the fast
     // path could answer: a packet headed for userspace pays no LPM lookup.
