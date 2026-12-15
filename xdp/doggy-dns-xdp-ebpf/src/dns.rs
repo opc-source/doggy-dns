@@ -18,6 +18,9 @@ pub(crate) const DNS_HDR_LEN: usize = 12;
 // The only class this server owns data for; other classes are passed to
 // userspace, which answers REFUSED.
 pub(crate) const DNS_CLASS_IN: u16 = 1;
+// Zone transfers are refused before the authority chain in userspace.
+pub(crate) const DNS_TYPE_IXFR: u16 = 251;
+pub(crate) const DNS_TYPE_AXFR: u16 = 252;
 // The shortest possible cached reply: header, a one-byte QNAME (the root) and
 // QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
 // resize; the tail copy guards its whole-chunk writes on its own.
@@ -130,6 +133,37 @@ pub(crate) fn parse_dns_question(
         }
         hash = fnv1a_word(hash, word);
         break;
+    }
+
+    // Validate the label structure the zero scan deliberately skipped: reject
+    // compression pointers/reserved label types and labels that overrun the
+    // scanned name. A label carrying an embedded zero was cut short by the
+    // scan and fails `off + label_len > name_len`, so such binary names bypass
+    // the cache too (userspace applies the same check before caching).
+    let mut check_pos = dns_offset + DNS_HDR_LEN;
+    let mut checked = 0usize;
+    loop {
+        if checked >= MAX_QNAME_LEN || checked >= name_len {
+            return None;
+        }
+        let p = data + check_pos;
+        if p + 2 > end {
+            return None;
+        }
+        let label_len = unsafe { *(p as *const u8) } as usize;
+        check_pos += 1;
+        checked += 1;
+        if label_len == 0 {
+            if checked != name_len {
+                return None;
+            }
+            break;
+        }
+        if label_len > 63 || checked + label_len > name_len {
+            return None;
+        }
+        check_pos += label_len;
+        checked += label_len;
     }
 
     // QTYPE follows the QNAME (pos is already past the root label). Read both

@@ -46,12 +46,18 @@ command reference; the subset here covers most tasks.
   request echoes OPT (version 0, the requestor's payload size and DO bit).
   The XDP cache admits a plain query or one clean OPT (version 0, no options,
   DO=0); TSIG, extra additionals, EDNS options, DO=1 and version above 0 bypass
-  it. A cached EDNS reply carries the OPT and its CLASS is patched to the live
-  client's advertised payload on every hit.
+  it. The question must carry structurally valid RFC 1035 labels (no
+  compression pointers, reserved label types or embedded zero bytes), a QUERY
+  must have ANCOUNT=NSCOUNT=0, and userspace checks the raw QNAME and OPT
+  trailer so malformed labels or option bytes its parser would silently accept
+  still bypass the cache. A cached
+  EDNS reply carries the OPT and its CLASS is patched to the live client's
+  advertised payload on every hit.
 - Opcode: only `QUERY` is served. `NOTIFY`, `UPDATE`, `STATUS` and reserved
   opcodes answer `NOTIMP` and the response echoes the request's opcode.
 - Class/transfers: only `IN` reaches the chain. Other classes and `AXFR`/`IXFR`
-  answer `REFUSED` after middleware and before any authority.
+  answer `REFUSED` after middleware and before any authority; the XDP cache
+  bypasses both.
 - Requests that never reach a handler (middleware short-circuit, `NOTIMP`,
   `BADVERS`, `FORMERR`, the empty-chain `REFUSED`) set `RA=1` only when the chain
   contains a `native`/`forward`/`recursive` resolver. ACL refusals are always
@@ -70,9 +76,10 @@ command reference; the subset here covers most tasks.
   if the disable write itself fails, the kernel keeps its previous header and
   policy until a later sync succeeds. With no `[acl]` configured, the steady
   state still serves both families from the cache.
-- XDP applies the same gates (QR=0, QDCOUNT=1, `QUERY`, `IN`, and ARCOUNT=0 or
-  one clean OPT); IPv6 also requires a bare UDP next header (extension headers
-  and fragments go to userspace). A hit replays the stored reply, including a
+- XDP applies the same gates (QR=0, QDCOUNT=1, ANCOUNT=NSCOUNT=0, `QUERY`,
+  `IN`, valid RFC 1035 labels, and ARCOUNT=0 or one clean OPT); IPv6 also
+  requires a bare UDP next header (extension headers and fragments go to
+  userspace). A hit replays the stored reply, including a
   negative reply's AA/RA and SOA. The live query's ID, question, RD and CD are
   kept; an EDNS entry's trailing OPT CLASS is rewritten from the live query. A
   NoError positive reply (answer or referral) is capped by `xdp.positive_ttl`

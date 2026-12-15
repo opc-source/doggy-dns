@@ -11,8 +11,8 @@
 
 use super::rrl::{RrlStage, apply_rrl};
 use crate::dns::{
-    DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, MIN_CACHED_LEN, parse_clean_opt,
-    parse_dns_question,
+    DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, DNS_TYPE_AXFR, DNS_TYPE_IXFR,
+    MIN_CACHED_LEN, parse_clean_opt, parse_dns_question,
 };
 use crate::protocol::{MAX_UDP_DNS_LEN, UDP_HDR_LEN, mapped_v4, read_u16_be};
 use crate::{DNS_CACHE, Outcome, VIEW_KEY_SCRATCH, VIEW_V4, VIEW_V6};
@@ -180,6 +180,14 @@ pub(crate) fn lookup(
         return Ok(Decision::Pass(None));
     }
 
+    // A QUERY carries no answer or authority records. A non-zero ANCOUNT or
+    // NSCOUNT is either malformed (userspace FORMERRs) or a non-standard
+    // query; both sides must bypass it so a kernel hit cannot answer a packet
+    // userspace would not have cached.
+    if read_u16_be(dns_ptr, 6) != 0 || read_u16_be(dns_ptr, 8) != 0 {
+        return Ok(Decision::Pass(None));
+    }
+
     // A plain query has no additional section; one clean OPT RR (version 0, no
     // options, DO=0) is cacheable too. TSIG, extra additionals, EDNS options,
     // DO=1 and non-zero versions stay on the userspace path, because their
@@ -199,8 +207,9 @@ pub(crate) fn lookup(
 
     // Only IN data exists here: pass other classes to userspace so it can
     // answer REFUSED. A pinned map may hold a non-IN entry from an older
-    // build, which this keeps out of the replay path.
-    if qclass != DNS_CLASS_IN {
+    // build, which this keeps out of the replay path. Zone transfers are
+    // refused before the authority chain, so they must bypass too.
+    if qclass != DNS_CLASS_IN || qtype == DNS_TYPE_IXFR || qtype == DNS_TYPE_AXFR {
         return Ok(Decision::Pass(None));
     }
 

@@ -4152,4 +4152,206 @@ mod linux_tests {
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
+    /// Differential check between the kernel parser/verdict and the host model
+    /// (`doggy_dns_xdp_abi::admission`) over the boundary corpus: both must
+    /// admit the same packets with the same key (hits), or bypass the same
+    /// malformed/unsupported packets. Userspace and the host model are diffed
+    /// by `admission_diff_test.rs`; together the two cover wire -> key parity.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_admission_matches_the_host_model() {
+        let port: u16 = 5596;
+        let pin = pin_path("admission-diff", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let mut cache = attach.manager.take_cache();
+        let stats = attach.manager.take_stats();
+
+        let name = "admit.example.";
+        let plain_reply = positive_response(
+            &Name::from_str(name).expect("name"),
+            Ipv4Addr::new(192, 0, 2, 50),
+        );
+        let edns_reply = response_bytes_with_opt(name, 1232);
+        let now = now_ktime_ns();
+        let name_parsed = Name::from_str(name).expect("name");
+        let (plain_key, plain_value) = fixture_entry(
+            &name_parsed,
+            1,
+            1,
+            ResponseCode::NoError,
+            &plain_reply,
+            Some(60),
+            30,
+            now,
+        );
+        let (edns_key, edns_value) = fixture_entry_shaped(
+            &name_parsed,
+            1,
+            1,
+            CACHE_SHAPE_EDNS,
+            ResponseCode::NoError,
+            &edns_reply,
+            Some(60),
+            30,
+            now,
+        );
+        cache
+            .insert(&plain_key, &plain_value)
+            .expect("insert plain");
+        cache.insert(&edns_key, &edns_value).expect("insert edns");
+
+        let make_query = |qtype: RecordType, qclass: DNSClass, id: u16| -> Vec<u8> {
+            let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+            let mut query = Query::new();
+            query.set_name(Name::from_str(name).expect("name"));
+            query.set_query_type(qtype);
+            query.set_query_class(qclass);
+            message.add_query(query);
+            message.to_vec().expect("serialize query")
+        };
+
+        let plain_query = query_bytes(name);
+        let mut malformed_label = plain_query.clone();
+        malformed_label[12] = 0x0f; // first label claims 15 bytes
+        let mut pointer = plain_query.clone();
+        pointer[12] = 0xC0;
+        pointer[13] = 0x0C;
+        let mut ancount = plain_query.clone();
+        ancount[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let mut nscount = plain_query.clone();
+        nscount[8..10].copy_from_slice(&1u16.to_be_bytes());
+        let mut arcount = plain_query.clone();
+        arcount[10..12].copy_from_slice(&2u16.to_be_bytes());
+        let mut qr = plain_query.clone();
+        qr[2] |= 0x80;
+        let mut notify = plain_query.clone();
+        notify[2] = (notify[2] & 0x87) | (2 << 3);
+        let mut qd_zero = plain_query.clone();
+        qd_zero[4..6].copy_from_slice(&0u16.to_be_bytes());
+        let mut qd_two = plain_query.clone();
+        qd_two[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let mut do_query = Message::new(0x1005, MessageType::Query, OpCode::Query);
+        let mut do_q = Query::new();
+        do_q.set_name(name_parsed.clone());
+        do_q.set_query_type(RecordType::A);
+        do_query.add_query(do_q);
+        let mut do_edns = Edns::new();
+        do_edns.set_max_payload(1232);
+        do_edns.set_dnssec_ok(true);
+        do_query.set_edns(do_edns);
+        let do_query = do_query.to_vec().expect("serialize DO query");
+        let mut option_query = Message::new(0x1006, MessageType::Query, OpCode::Query);
+        let mut option_q = Query::new();
+        option_q.set_name(name_parsed.clone());
+        option_q.set_query_type(RecordType::A);
+        option_query.add_query(option_q);
+        let mut option_edns = Edns::new();
+        option_edns.set_max_payload(1232);
+        option_edns
+            .options_mut()
+            .insert(EdnsOption::Unknown(65001, vec![1, 2, 3]));
+        option_query.set_edns(option_edns);
+        let option_query = option_query.to_vec().expect("serialize option query");
+        let mut malformed_opt = query_bytes_with_edns(name, 0x1007);
+        let opt_len = malformed_opt.len();
+        malformed_opt[opt_len - 2] = 0;
+        malformed_opt[opt_len - 1] = 6;
+        malformed_opt.extend_from_slice(&[0xfd, 0xe9, 0, 0, 0, 0]);
+        let mut trailing = plain_query.clone();
+        trailing.push(0);
+        let mut edns_trailing = query_bytes_with_edns(name, 0x1008);
+        edns_trailing.push(0);
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("plain hit", plain_query.clone()),
+            ("clean edns hit", query_bytes_with_edns(name, 0x1001)),
+            (
+                "widened edns hit",
+                query_bytes_with_edns_payload(name, 0x1002, 1400),
+            ),
+            ("trailing plain hit", trailing),
+            ("trailing edns hit", edns_trailing),
+            (
+                "aaaa miss",
+                make_query(RecordType::AAAA, DNSClass::IN, 0x1003),
+            ),
+            (
+                "ch class bypass",
+                make_query(RecordType::A, DNSClass::CH, 0x1004),
+            ),
+            (
+                "ixfr bypass",
+                make_query(RecordType::IXFR, DNSClass::IN, 0x1009),
+            ),
+            (
+                "axfr bypass",
+                make_query(RecordType::AXFR, DNSClass::IN, 0x100a),
+            ),
+            ("do=1 bypass", do_query),
+            ("edns option bypass", option_query),
+            ("malformed opt bypass", malformed_opt),
+            ("malformed label bypass", malformed_label),
+            ("compression pointer bypass", pointer),
+            ("ancount bypass", ancount),
+            ("nscount bypass", nscount),
+            ("arcount 2 bypass", arcount),
+            ("qr=1 bypass", qr),
+            ("notify opcode bypass", notify),
+            ("qdcount=0 bypass", qd_zero),
+            ("qdcount=2 bypass", qd_two),
+            ("truncated bypass", plain_query[..10].to_vec()),
+        ];
+
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        let mut expected_hits = 0u64;
+        let mut expected_misses = 0u64;
+        for (label, wire) in &cases {
+            use doggy_dns_xdp_abi::admission::{cache_key, classify};
+
+            let admission = classify(wire);
+            let expected_hit = admission.is_some_and(|admission| {
+                let key = cache_key(&admission, 0);
+                if key == plain_key || key == edns_key {
+                    expected_hits += 1;
+                    true
+                } else {
+                    expected_misses += 1;
+                    false
+                }
+            });
+
+            socket
+                .send_to(wire, ("127.0.0.1", port))
+                .unwrap_or_else(|error| panic!("{label}: send failed: {error}"));
+            if expected_hit {
+                let reply = recv_datagram_with_timeout(&socket, Duration::from_millis(500))
+                    .unwrap_or_else(|| panic!("{label}: expected a kernel cache hit"));
+                assert_eq!(
+                    &reply[..2],
+                    &wire[..2],
+                    "{label}: a hit keeps the live transaction id"
+                );
+            } else {
+                assert!(
+                    recv_datagram_with_timeout(&socket, Duration::from_millis(100)).is_none(),
+                    "{label}: expected the kernel to pass the packet to userspace"
+                );
+            }
+        }
+
+        let snapshot = wait_for_stats(&stats, |snapshot| {
+            u64::from(snapshot.hit) >= expected_hits && u64::from(snapshot.miss) >= expected_misses
+        });
+        assert_eq!(u64::from(snapshot.hit), expected_hits, "{snapshot:?}");
+        assert_eq!(u64::from(snapshot.miss), expected_misses, "{snapshot:?}");
+        assert_eq!(snapshot.expired, 0, "{snapshot:?}");
+        assert_eq!(snapshot.acl_refused, 0, "{snapshot:?}");
+        assert_eq!(snapshot.acl_dropped, 0, "{snapshot:?}");
+
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
 }

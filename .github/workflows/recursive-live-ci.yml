@@ -1,0 +1,30 @@
+name: Recursive Live Roots
+
+# The live-root case leaves the host (egress to the root servers on UDP/TCP 53)
+# and depends on public DNS, so it never gates a PR. The hermetic case in
+# rust.yml covers the same wiring on loopback; this workflow catches drift in
+# the real public hierarchy on a schedule.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  recursive-live:
+    name: Recursive Live Roots E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install root hints
+        run: sudo apt-get update && sudo apt-get install -y dns-root-data
+      - name: Run live-root recursive e2e
+        run: |
+          DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
+            cargo test --features recursor --test recursive_e2e_test -- --ignored --nocapture
