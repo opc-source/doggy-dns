@@ -117,6 +117,8 @@ command reference; the subset here covers most tasks.
   - `Answer`: `AA=1`, `RA=0`; answers plus additionals.
   - `Negative`: `AA=1`, `RA=0`; a response code plus the zone SOA fixed when the
     adapter was built.
+  - `ChainedNegative`: the same flags and SOA as `Negative`, with the CNAMEs
+    in the answer section counted by middleware.
   - `Referral`: `AA=0`, `RA=0`; NS in the authority section and glue in the
     additional one.
   - `Overlay`: `AA=0`, `RA=1`; a non-authoritative zone owner's positive answer.
@@ -191,6 +193,9 @@ command reference; the subset here covers most tasks.
   A metadata round checks DNSSEC for every zone it refreshes and drops a signed
   zone's handler even when its serial did not move; a snapshot build refuses
   signed rows, and old snapshot data is not retroactively signed.
+  CNAME chains synthesize the apex SOA when queried for SOA; an absent in-zone
+  target returns NXDOMAIN and an existing target without the type returns NODATA,
+  both carrying the CNAME chain and zone SOA.
   `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
   RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
   per name, 1024 records per RRset, 4096 records for a full `ANY` and 32

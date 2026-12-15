@@ -677,3 +677,65 @@ async fn a_snapshot_handler_skips_a_name_outside_the_zone() {
         LookupControlFlow::Skip
     ));
 }
+
+#[tokio::test]
+async fn cname_targets_preserve_soa_and_negative_results_in_both_modes() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 7).await;
+    for (alias, target) in [
+        ("apex-alias.example.com.", "example.com."),
+        ("missing-alias.example.com.", "missing.example.com."),
+    ] {
+        insert_name(&mut conn, zone, alias, false).await;
+        insert_cname(&mut conn, zone, alias, target).await;
+    }
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    conn.close().await.expect("close writer");
+    let source = source(&db.url());
+    let origin = lower("example.com.");
+    let snapshot = source
+        .snapshot(&origin)
+        .await
+        .expect("snapshot")
+        .expect("zone");
+    for (alias, qtype) in [
+        ("apex-alias.example.com.", RecordType::SOA),
+        ("missing-alias.example.com.", RecordType::A),
+    ] {
+        let lazy = source
+            .lookup(&origin, DEFAULT_VIEW_ID, &lower(alias), qtype)
+            .await
+            .expect("lookup")
+            .response;
+        let fast = snapshot
+            .answer(
+                &SqlSourceConfig::default(),
+                DEFAULT_VIEW_ID,
+                &lower(alias),
+                qtype,
+            )
+            .await
+            .expect("snapshot answer");
+        assert_eq!(format!("{lazy:?}"), format!("{fast:?}"));
+        match lazy {
+            AuthorityResponse::Answer { answers, .. } if qtype == RecordType::SOA => {
+                assert_eq!(answers.len(), 2);
+                assert_eq!(answers[0].record_type(), RecordType::CNAME);
+                assert_eq!(answers[1].name, Name::from(origin.clone()));
+                assert!(matches!(&answers[1].data, RData::SOA(soa) if soa.serial == 7));
+            }
+            AuthorityResponse::ChainedNegative {
+                response_code,
+                answers,
+                soa,
+            } => {
+                assert_eq!(qtype, RecordType::A);
+                assert_eq!(response_code, ResponseCode::NXDomain);
+                assert_eq!(answers[0].record_type(), RecordType::CNAME);
+                assert_eq!(soa.record_type(), RecordType::SOA);
+            }
+            other => panic!("unexpected response {other:?}"),
+        }
+    }
+}

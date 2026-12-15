@@ -1590,3 +1590,56 @@ async fn a_purge_is_not_undone_by_an_in_flight_lookup() {
         "the purged key must not have been re-inserted"
     );
 }
+
+fn chained_source(code: ResponseCode) -> Arc<FakeSource> {
+    FakeSource::new(1, move |name, _| AuthorityResponse::ChainedNegative {
+        response_code: code,
+        answers: vec![Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                Name::from_str("missing.example.com.").expect("target"),
+            )),
+        )]
+        .into(),
+        soa: Arc::new(soa("example.com.", 60)),
+    })
+}
+
+#[tokio::test]
+async fn chained_negatives_are_cached_per_query_type() {
+    let source = chained_source(ResponseCode::NXDomain);
+    let handler = default_handler(&source);
+    for qtype in [
+        RecordType::A,
+        RecordType::A,
+        RecordType::AAAA,
+        RecordType::AAAA,
+    ] {
+        match lookup(&handler, "alias.example.com.", qtype).await {
+            LookupControlFlow::Break(Ok(AuthorityResponse::ChainedNegative {
+                response_code,
+                answers,
+                ..
+            })) => {
+                assert_eq!(response_code, ResponseCode::NXDomain);
+                assert_eq!(answers[0].record_type(), RecordType::CNAME);
+            }
+            _ => panic!("expected chained negative"),
+        }
+    }
+    assert_eq!(source.lookups(), 2);
+}
+
+#[tokio::test]
+async fn chained_error_is_not_cached() {
+    let source = chained_source(ResponseCode::ServFail);
+    let handler = default_handler(&source);
+    for expected in [1, 2] {
+        assert!(matches!(
+            lookup(&handler, "alias.example.com.", RecordType::A).await,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+        assert_eq!(source.lookups(), expected);
+    }
+}

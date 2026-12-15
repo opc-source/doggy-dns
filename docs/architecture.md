@@ -80,6 +80,9 @@ Part of [README](../README.md).
      so a negative costs no second lookup and cannot be assembled from a newer
      zone serial (RFC 2308). For `nacos` that is the zone apex SOA; for `sql` it
      is the zone's row, re-read with the metadata.
+   - `ChainedNegative` carries the same flags and SOA as `Negative`. Middleware
+     counts the CNAMEs in the answer section. RRL uses the target verdict even
+     when it suppresses the chain.
    - `Referral { authorities, additionals }` -- `AA=0`, `RA=0`: a delegation is
      neither an answer nor an authoritative negative, so the `NS` set lands in
      the authority section and its glue in the additional section.
@@ -275,8 +278,10 @@ also returns the serial the answer was derived from:
    row also answers here — the writer contract requires the row, and `ANY`,
    CNAME targets and NODATA still key on it);
 5. an in-zone `CNAME` chain is chased to the queried type (at most 8 links; a
-   loop or the ninth link is an error → `SERVFAIL`). A target that exists without
-   the type ends the chain with the CNAMEs alone, and a target outside the zone
+   loop or the ninth link is an error → `SERVFAIL`). The apex SOA is synthesized
+   from the zone row when reached through a chain. An absent in-zone target
+   returns `NXDOMAIN` with the CNAMEs and zone SOA; an existing target without
+   the type returns `NODATA` with the same sections. A target outside the zone
    ends it with the link this zone owns; a `CNAME` query itself answers the link
    alone, because following it would answer something the client did not ask;
 6. the name exists but none of the above applied → `NODATA`;
@@ -285,9 +290,10 @@ also returns the serial the answer was derived from:
    `NXDOMAIN`.
 
 `NXDOMAIN`/`NODATA` carry the zone's SOA, whose TTL is
-`min(negative_cache_ttl_secs, SOA TTL, SOA MINIMUM)` — with the cap unset (the
-default) that is `min(SOA TTL, SOA MINIMUM)` — so the wire TTL and the cache
-entry expire together. Requests for `DS` at a cut are answered `NODATA` from
+`min(negative_cache_ttl_secs, SOA TTL, SOA MINIMUM)`. With the cap unset (the
+default), this is `min(SOA TTL, SOA MINIMUM)`. Lazy cache entries for a chain
+are scoped to the query type and expire at the shortest CNAME or negative TTL.
+Requests for `DS` at a cut are answered `NODATA` from
 metadata without a source read, since the parent owns that name but this phase
 serves no DNSSEC RRsets: a zone containing `DS`, `RRSIG`, `NSEC`, `DNSKEY`,
 `NSEC3` or `NSEC3PARAM` RRsets is refused at load, so the process does not start
