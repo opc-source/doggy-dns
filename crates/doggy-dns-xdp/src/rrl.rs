@@ -34,11 +34,12 @@ impl XdpRrl {
         })
     }
 
-    /// Replace the kernel policy. Disable first so a hit that arrives while the
-    /// exempt tries are being rebuilt is answered normally instead of being
-    /// charged, then write the new rates and re-enable.
+    /// Route to userspace until both exemption tries and all rates are installed.
     pub fn apply(&mut self, compiled: &CompiledRrl) -> Result<(), String> {
-        self.write_config(&Self::disabled())?;
+        self.write_config(&RrlRuntimeConfig {
+            enabled: doggy_dns_xdp_abi::RRL_BYPASS,
+            ..Self::disabled()
+        })?;
 
         clear_lpm(&mut self.exempt_v4, "RRL exempt v4")?;
         clear_lpm(&mut self.exempt_v6, "RRL exempt v6")?;
@@ -52,13 +53,19 @@ impl XdpRrl {
             nodata_milli_per_second: milli_per_second(config.nodata_per_second, self.cpus),
             nxdomain_milli_per_second: milli_per_second(config.nxdomain_per_second, self.cpus),
             referral_milli_per_second: milli_per_second(config.referral_per_second, self.cpus),
+            errors_milli_per_second: milli_per_second(config.errors_per_second, self.cpus),
+            response_interval_ns: match milli_per_second(config.all_per_second, self.cpus) {
+                0 => 0,
+                rate => 1_000_000_000_000u64.div_ceil(rate),
+            },
+            bytes_per_second: u64::from(config.bytes_per_second).div_ceil(self.cpus),
             window_secs: config.window_secs,
             slip: config.slip,
             enabled: u8::from(config.enabled),
             log_only: u8::from(config.log_only),
             ipv4_prefix_len: config.ipv4_prefix_len,
             ipv6_prefix_len: config.ipv6_prefix_len,
-            _pad: 0,
+            has_exemptions: u32::from(!compiled.exempt().is_empty()),
         })
     }
 
@@ -68,13 +75,16 @@ impl XdpRrl {
             nodata_milli_per_second: 0,
             nxdomain_milli_per_second: 0,
             referral_milli_per_second: 0,
+            errors_milli_per_second: 0,
+            response_interval_ns: 0,
+            bytes_per_second: 0,
             window_secs: 1,
             slip: 0,
             enabled: 0,
             log_only: 0,
             ipv4_prefix_len: 32,
             ipv6_prefix_len: 128,
-            _pad: 0,
+            has_exemptions: 0,
         }
     }
 

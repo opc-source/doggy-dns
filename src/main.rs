@@ -293,7 +293,7 @@ async fn async_main_inner(
     }
 
     // RRL is process state: the config is validated once here, the handler reads
-    // the shared limiter on every authoritative UDP response, and the kernel
+    // the shared limiter on every client UDP response, and the kernel
     // sync sink below covers XDP cache hits.
     let rrl = doggy_dns_core::security::Rrl::new(config.rrl.clone())
         .map_err(|error| anyhow::anyhow!("invalid rrl config: {error}"))?;

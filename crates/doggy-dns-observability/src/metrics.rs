@@ -54,7 +54,7 @@ impl DnsMetrics {
 
         let rrl_limited = meter
             .u64_counter("dns.rrl.limited")
-            .with_description("Authoritative responses over a Response Rate Limiting bucket")
+            .with_description("Client UDP responses over a Response Rate Limiting bucket")
             .with_unit("1")
             .build();
 

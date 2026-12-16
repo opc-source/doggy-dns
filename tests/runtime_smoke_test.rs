@@ -280,6 +280,12 @@ fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label:
 /// (SERVFAIL) and `missing.example.com` (NXDOMAIN) with a single A record, so
 /// the smoke test can assert a populated `records[]` and a forwarded negative.
 async fn spawn_mock_upstream() -> std::net::SocketAddr {
+    counted_mock_upstream().await.0
+}
+
+async fn counted_mock_upstream() -> (std::net::SocketAddr, std::sync::Arc<AtomicUsize>) {
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let served = calls.clone();
     let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind mock upstream");
@@ -293,6 +299,7 @@ async fn spawn_mock_upstream() -> std::net::SocketAddr {
             let Some(query) = request.queries.first().cloned() else {
                 continue;
             };
+            served.fetch_add(1, Ordering::Relaxed);
             let name = query.name().to_string();
             let broken = name.eq_ignore_ascii_case("broken.example.com.");
             let missing = name.eq_ignore_ascii_case("missing.example.com.");
@@ -319,7 +326,7 @@ async fn spawn_mock_upstream() -> std::net::SocketAddr {
                 .await;
         }
     });
-    addr
+    (addr, calls)
 }
 
 struct KillOnDrop(Child);
@@ -1141,4 +1148,52 @@ async fn binary_answers_a_forward_negative_by_default() {
         "forward does not own the name"
     );
     assert!(response.metadata.recursion_available);
+}
+
+/// Only the loopback mock and the temporary DNS process are contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_cache_udp_accounting() {
+    let (upstream, calls) = counted_mock_upstream().await;
+    let port = free_udp_port();
+    let mut fixture = forward_mode_config(port, upstream, None)
+        .replace("endpoints = [\"healthz\"]", "endpoints = [\"mcp\"]");
+    fixture.push_str(
+        r#"
+[rrl]
+enabled = true
+positive_per_second = 1
+window_secs = 1
+slip = 1
+"#,
+    );
+    let (path, _file) = write_config_text("forward-rrl", &fixture);
+    let (_guard, lines, _readers) = start_binary(&path);
+    let control = await_control_port(&lines);
+    let session = initialize_session(control).await;
+    let start = tokio::time::Instant::now();
+    let first = udp_query(port, "www.example.com.");
+    let second = udp_query(port, "www.example.com.");
+    let elapsed = start.elapsed();
+    let status = call_tool(
+        control,
+        session.as_deref(),
+        "get_runtime_status",
+        serde_json::json!({}),
+    )
+    .await;
+    let rrl = &status["rrl"];
+    assert!(second.metadata.truncation);
+    assert!(second.answers.is_empty());
+    assert_eq!(rrl["candidates"], 2);
+    assert_eq!(rrl["overLimit"], 1);
+    assert_eq!(rrl["truncated"], 1);
+    assert_eq!(rrl["policy"]["enabled"], true);
+    assert_eq!(rrl["policy"]["positive_per_second"], 1);
+    assert_eq!(rrl["policy"]["slip"], 1);
+    assert_eq!(rrl["policy"]["window_secs"], 1);
+    assert_eq!(rrl["policy"]["log_only"], false);
+    assert!(elapsed < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(first.answers.len(), 1);
+    assert_eq!(second.metadata.response_code, ResponseCode::NoError);
 }

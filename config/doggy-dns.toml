@@ -1,5 +1,6 @@
 [server]
-listen_addr = "0.0.0.0"
+# This sample enables recursion. Restrict clients before exposing a network listener.
+listen_addr = "127.0.0.1"
 port = 15353
 tcp_timeout = 10
 shutdown_timeout = 5
@@ -183,8 +184,8 @@ data_id = "doggy-dns.toml"
 # refresh_lease_secs = 2      # One refresh leader per entry per lease, seconds
 # attach_mode = "auto"        # "auto" or "manual"
 # pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
-#                             # bpffs file is <pin_path>_v3; a restart reuses
-#                             # that map, so no '.' in the path
+#                             # The loader adds _vN (cache format version).
+#                             # bpffs paths must not contain a dot.
 
 # Node-side service control plane. Disabled by default.
 # One HTTP listener; `endpoints` chooses what it exposes:
@@ -219,11 +220,8 @@ endpoints = ["mcp", "healthz", "readyz"]
 #deny = []
 #action = "refuse"           # refuse | drop (drop sends nothing at all)
 
-# Response Rate Limiting for authoritative UDP answers. Off by default. It
-# charges positive/NODATA/NXDOMAIN/referral responses per masked client prefix,
-# so a spoofed-source amplification flood is bounded per /24 (IPv4) or /56
-# (IPv6). TCP/DoT/DoH, recursive answers and early errors are not charged; with
-# XDP on, cache hits are charged in the kernel too. Full semantics:
+# Client UDP response limits apply to authoritative, overlay and resolver
+# replies, including errors. XDP cache hits and plain ACL refusals pay in kernel.
 # docs/configuration.md#response-rate-limiting-rrl.
 #[rrl]
 #enabled = false
@@ -231,6 +229,9 @@ endpoints = ["mcp", "healthz", "readyz"]
 #nodata_per_second = 5
 #nxdomain_per_second = 5
 #referral_per_second = 5
+#errors_per_second = 5      # excess errors always drop
+#all_per_second = 0         # optional aggregate response limit per prefix
+#bytes_per_second = 0       # optional DNS payload budget per prefix
 #window_secs = 15           # burst capacity is rate * window_secs
 #slip = 2                   # 0 = drop every over-limit response; N = send
 #                           # every Nth as TC=1 and drop the rest
@@ -238,7 +239,7 @@ endpoints = ["mcp", "healthz", "readyz"]
 #ipv6_prefix_len = 56
 #log_only = false           # count over-limit responses without suppressing
 #exempt_clients = []        # CIDRs never limited
-#max_table_size = 200000    # userspace cap on (prefix, category) buckets;
+#max_table_size = 200000    # userspace cap on prefix rows
 #                           # the XDP kernel map has its own fixed capacity
 # With [xdp] on, cache hits are charged by the kernel from this policy too;
 # the two tables keep separate budgets and the kernel rate is per-CPU.

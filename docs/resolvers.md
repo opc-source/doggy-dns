@@ -67,8 +67,8 @@ contract:
   rules (plain query or one clean OPT) and the 512-byte cap. A positive entry
   lives `min(smallest answer TTL, xdp.positive_ttl)`; a negative one lives
   `xdp.negative_ttl`. See [xdp.md](xdp.md).
-- **RRL.** Recursive answers are never RRL-charged, in userspace or in the
-  kernel; RRL covers the authoritative UDP surface only.
+- **RRL.** Resolver UDP answers share the same category and aggregate budgets
+  as authoritative answers. XDP cache hits are charged in kernel.
 - **Views.** `native`, `forward` and `recursive` ignore the selected view;
   views apply to `sql` zones ([views.md](views.md)).
 - **DNSSEC.** DO is not forwarded in this phase: the chain hands every
@@ -163,11 +163,10 @@ mounted. Fields and defaults:
   could still answer; at the end of the chain the client sees `SERVFAIL`).
   Load is shed instead of waiting, so a recursion storm cannot grow memory or
   latency for callers that are already served.
-- **A 20-second deadline covers one lookup.** The deadline, not the fixed
-  upstream bounds
-  ([configuration.md](configuration.md#recursive-resolver-bounds)), caps how
-  long one permit can be held; a timeout is a provisional `SERVFAIL` and
-  releases the permit.
+- **A 20-second deadline covers one lookup.** On timeout the caller requests
+  cancellation and returns a provisional `SERVFAIL` immediately. The child
+  holds its permit through cleanup, so a slow cancellation still counts
+  toward the concurrency cap. See the [upstream bounds](configuration.md#recursive-resolver-bounds).
 - **`worker_threads` picks the execution mode.** Unset (the default) runs
   recursion on the DNS worker runtime next to the authoritative path: no extra
   threads, but a recursion storm competes with SQL/Nacos/zone answers. Set to

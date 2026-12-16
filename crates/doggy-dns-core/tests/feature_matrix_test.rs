@@ -198,12 +198,12 @@ fn ends_with_clean_opt(bytes: &[u8], payload: u16, dnssec_ok: bool) -> bool {
     let opt = &bytes[bytes.len() - 11..];
     let flags = u16::from_be_bytes([opt[7], opt[8]]);
     opt[0] == 0
-        && &opt[1..3] == &41u16.to_be_bytes()
-        && &opt[3..5] == &payload.to_be_bytes()
+        && opt[1..3] == 41u16.to_be_bytes()
+        && opt[3..5] == payload.to_be_bytes()
         && opt[5] == 0
         && opt[6] == 0
         && flags == if dnssec_ok { 0x8000 } else { 0 }
-        && &opt[9..11] == &[0, 0]
+        && opt[9..11] == [0, 0]
 }
 
 #[derive(Clone, Copy)]

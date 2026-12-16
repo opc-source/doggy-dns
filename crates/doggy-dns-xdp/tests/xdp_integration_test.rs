@@ -3400,6 +3400,31 @@ mod linux_tests {
         );
         assert_eq!(snapshot.rrl_logged, 0, "log_only is off: {snapshot:?}");
 
+        // Disable the positive bucket so only the aggregate limits can drop.
+        // A fallback to userspace would produce no kernel drop counter.
+        for (all_per_second, bytes_per_second) in [(1, 0), (0, 1)] {
+            let policy = RrlConfig {
+                enabled: true,
+                positive_per_second: 0,
+                window_secs: 1,
+                all_per_second,
+                bytes_per_second,
+                slip: 1,
+                ..RrlConfig::default()
+            };
+            rrl.apply(&policy.compile().expect("valid policy"))
+                .expect("apply aggregate policy");
+            let prior = wait_for_stats(&stats, |_| true);
+            for id in 0..256 {
+                socket
+                    .send_to(&query_for(&qname, id), ("127.0.0.1", port))
+                    .expect("send query");
+            }
+            let after = wait_for_stats(&stats, |s| s.rrl_dropped > prior.rrl_dropped);
+            assert!(after.rrl_dropped > prior.rrl_dropped);
+            assert_eq!(after.rrl_truncated, prior.rrl_truncated);
+        }
+
         drop(cache);
         drop(rrl);
         drop(attach);
@@ -4351,6 +4376,52 @@ mod linux_tests {
         assert_eq!(snapshot.acl_dropped, 0, "{snapshot:?}");
 
         drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+    #[test]
+    #[ignore] // Linux, bpffs and CAP_BPF.
+    fn xdp_uncacheable_refresh_retires_only_its_expired_view() {
+        use doggy_dns_plugin::{Middleware, RequestOutcome, RrlCategory};
+        use doggy_dns_testutil::dns_request;
+        use doggy_dns_xdp::middleware::XdpCacheMiddleware;
+
+        let port = 5788;
+        let pin = pin_path("retire", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+        let config = XdpConfig {
+            refresh_mode: XdpRefreshMode::Stale,
+            ..config_for(&pin)
+        };
+        let mut attach = attach_lo(&config, port);
+        let mut cache = attach.manager.take_cache();
+        let writer = XdpCacheMiddleware::new(cache.try_clone().expect("cache handle"), &config);
+        let name = "retire.example.";
+        let request = dns_request(1, name, RecordType::A, None);
+        let (key, mut value) = fixture_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            ResponseCode::NoError,
+            &response_bytes(name, ResponseCode::NoError),
+            Some(1),
+            30,
+            0,
+        );
+        let other = CacheKey { view_id: 9, ..key };
+        cache.insert(&key, &value).expect("expired answer");
+        cache.insert(&other, &value).expect("other view");
+        writer.after_request(&request, 0, &RequestOutcome::error(ResponseCode::ServFail));
+        assert!(cache.get(&key).expect("read").is_some());
+        let mut outcome = RequestOutcome::success("test".into(), 100, None, Some(30));
+        outcome.xdp_rrl_category = Some(RrlCategory::Positive);
+        writer.after_request(&request, 0, &outcome);
+        assert!(cache.get(&key).expect("read").is_none());
+        assert!(cache.get(&other).expect("read").is_some());
+        value.expires_at = now_ktime_ns() + 60_000_000_000;
+        cache.insert(&key, &value).expect("fresh answer");
+        writer.after_request(&request, 0, &outcome);
+        assert!(cache.get(&key).expect("read").is_some());
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }

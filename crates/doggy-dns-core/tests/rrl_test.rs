@@ -1,10 +1,10 @@
 #![allow(clippy::disallowed_methods)]
 
-//! Response Rate Limiting (RRL) on the authoritative UDP path.
+//! Response Rate Limiting (RRL) on client UDP paths.
 //!
 //! The limiter keys on the masked client address and the response category, so
 //! a spoofed-source amplification burst is bounded per /24 (IPv4) or /56 (IPv6)
-//! without touching recursive answers, TCP, or the in-process refresh path.
+//! without touching TCP or the in-process refresh path.
 
 use doggy_dns_basic::rrl::{CompiledRrl, RrlConfig};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, resolve_in_process};
@@ -207,6 +207,7 @@ fn limiter(rate: u32, slip: u32) -> Arc<Rrl> {
         nodata_per_second: rate,
         nxdomain_per_second: rate,
         referral_per_second: rate,
+        errors_per_second: rate,
         window_secs: 1,
         slip,
         ..RrlConfig::default()
@@ -494,25 +495,6 @@ async fn tcp_is_not_limited() {
 }
 
 #[tokio::test]
-async fn recursive_answers_are_not_limited() {
-    let handler = handler(recursive_chain(), limiter(1, 0));
-
-    for _ in 0..3 {
-        let mock = CapturingHandler::new();
-        handler
-            .handle_request::<_, TokioTime>(
-                &request_from(NAME, client([10, 0, 0, 1]), Protocol::Udp),
-                mock.clone(),
-            )
-            .await;
-        assert!(
-            mock.message().is_some(),
-            "a native/forward answer is not an authoritative amplification surface"
-        );
-    }
-}
-
-#[tokio::test]
 async fn nxdomain_and_nodata_have_separate_buckets() {
     // One limiter for both chains: the buckets key on category, not on the
     // handler that produced the answer.
@@ -726,10 +708,10 @@ async fn an_authoritative_negative_on_the_error_channel_is_limited() {
 }
 
 #[tokio::test]
-async fn early_errors_are_not_charged() {
+async fn early_errors_have_a_separate_budget() {
     let handler = handler(positive_chain(), limiter(1, 0));
 
-    for _ in 0..3 {
+    for i in 0..3 {
         let mut message = Message::new(1, MessageType::Query, OpCode::Notify);
         message.metadata.recursion_desired = true;
         let mut query = Query::new();
@@ -746,7 +728,10 @@ async fn early_errors_are_not_charged() {
         handler
             .handle_request::<_, TokioTime>(&request, mock.clone())
             .await;
-        assert_eq!(mock.response_code(), Some(ResponseCode::NotImp));
+        assert_eq!(
+            mock.response_code(),
+            (i == 0).then_some(ResponseCode::NotImp)
+        );
     }
 
     let served = CapturingHandler::new();
@@ -989,4 +974,444 @@ fn set_and_reset_sync_the_kernel_sink() {
     rrl.reset();
 
     assert_eq!(*sink.0.lock().unwrap(), vec![true, false]);
+}
+
+#[test]
+fn runtime_shrink() {
+    let mut cfg = RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        window_secs: 1,
+        slip: 0,
+        max_table_size: 4,
+        ..RrlConfig::default()
+    };
+    let rrl = Rrl::new(cfg.clone()).expect("valid policy");
+    let limit = |i| {
+        rrl.limit(
+            IpAddr::V4(Ipv4Addr::new(10, 0, i, 1)),
+            RrlCategory::Positive,
+        )
+        .is_some()
+    };
+    for i in 0..4 {
+        assert!(!limit(i));
+    }
+    cfg.max_table_size = 1;
+    rrl.set(cfg).expect("smaller cap");
+    let retained = (0..4).filter(|&i| limit(i)).count();
+    assert!(retained <= 1);
+}
+
+#[test]
+fn fractional_cpu_rate_is_preserved_after_one_window() {
+    use doggy_dns_xdp_abi::{RRL_TOKEN_SCALE, rrl_refill};
+    // One response/s split across eight CPUs. The minimum burst size is one reply.
+    let rate = RRL_TOKEN_SCALE / 8;
+    let window_ns = 1_000_000_000;
+    let (tokens, _) = rrl_refill(0, 0, window_ns, rate, window_ns, RRL_TOKEN_SCALE);
+    assert_eq!(
+        tokens, rate,
+        "one second must add only one eighth of a token"
+    );
+}
+
+#[tokio::test]
+async fn udp_accounting() {
+    use doggy_dns_plugin::authority::ZoneAuthority;
+    use doggy_dns_testutil::external_negative_soa;
+    let overlay = MockZoneHandler::new(ZoneType::External, ".", |name, _, _, _| {
+        let record = Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+        );
+        LookupControlFlow::Break(Ok(AuthLookup::answers(
+            LookupRecords::Section(vec![record]),
+            None,
+        )))
+    });
+    let chain = |plugin: Arc<dyn AuthorityHandler>| {
+        Arc::new(AuthorityChain::new(vec![("test".to_owned(), plugin)]))
+    };
+    let failed = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    });
+    for (label, authority) in [
+        ("authoritative", positive_chain()),
+        ("NXDOMAIN", nxdomain_chain()),
+        ("NODATA", nodata_chain()),
+        ("referral", referral_chain()),
+        ("resolver", recursive_chain()),
+        (
+            "overlay",
+            chain(Arc::new(ZoneAuthority::overlay(Arc::new(overlay)))),
+        ),
+        (
+            "resolver NXDOMAIN",
+            chain(external_authority(external_negative_soa(
+                ResponseCode::NXDomain,
+            ))),
+        ),
+        (
+            "resolver NODATA",
+            chain(external_authority(external_negative_soa(
+                ResponseCode::NoError,
+            ))),
+        ),
+        ("SERVFAIL", chain(external_authority(failed))),
+        ("REFUSED", Arc::new(AuthorityChain::new(vec![]))),
+    ] {
+        let rrl = limiter(1, 0);
+        let capture = Arc::new(OutcomeCapture::default());
+        let handler = DoggyDnsHandler::new(
+            vec![capture.clone()],
+            authority,
+            true,
+            AnswerRotation::new(false),
+        )
+        .with_rrl(rrl.clone());
+        let req = request_from(NAME, client([10, 0, 0, 1]), Protocol::Udp);
+        let first = CapturingHandler::new();
+        handler
+            .handle_request::<_, TokioTime>(&req, first.clone())
+            .await;
+        let outcome = capture.take().expect("first outcome");
+        let second = CapturingHandler::new();
+        handler
+            .handle_request::<_, TokioTime>(&req, second.clone())
+            .await;
+        if outcome.response_bytes.is_some() {
+            assert!(outcome.xdp_rrl_category.is_some(), "{label}");
+        }
+        assert!(second.message().is_none(), "{label}");
+        assert_eq!(rrl.status().over_limit, 1, "{label}");
+        assert!(first.message().is_some());
+    }
+}
+
+#[tokio::test]
+async fn early_udp_accounting() {
+    use doggy_dns_basic::acl::{AclAction, AclConfig};
+    use doggy_dns_core::security::Acl;
+    use doggy_dns_testutil::{dns_request, dns_request_with_opcode};
+    let mut version_one = Edns::new();
+    version_one.set_version(1);
+    let empty = Message::new(1, MessageType::Query, OpCode::Query);
+    let no_question = Request::from_bytes(
+        empty.to_vec().expect("encode"),
+        client([10, 0, 0, 1]),
+        Protocol::Udp,
+    )
+    .expect("header");
+    for (label, request, action) in [
+        (
+            "ACL refuse",
+            dns_request(1, NAME, RecordType::A, None),
+            Some(AclAction::Refuse),
+        ),
+        (
+            "ACL drop",
+            dns_request(1, NAME, RecordType::A, None),
+            Some(AclAction::Drop),
+        ),
+        (
+            "BADVERS",
+            dns_request(1, NAME, RecordType::A, Some(version_one)),
+            None,
+        ),
+        (
+            "NOTIMP",
+            dns_request_with_opcode(1, NAME, RecordType::A, None, OpCode::Notify),
+            None,
+        ),
+        ("FORMERR", no_question, None),
+        (
+            "transfer",
+            dns_request(1, NAME, RecordType::AXFR, None),
+            None,
+        ),
+    ] {
+        let acl = Acl::new(AclConfig {
+            enabled: action.is_some(),
+            action: action.unwrap_or_default(),
+            ..AclConfig::default()
+        })
+        .expect("valid ACL");
+        let rrl = limiter(1, 0);
+        let handler = DoggyDnsHandler::with_acl(
+            vec![],
+            positive_chain(),
+            true,
+            acl.clone(),
+            AnswerRotation::new(false),
+        )
+        .with_rrl(rrl.clone());
+        let mut sent = 0;
+
+        for _ in 0..2 {
+            let sink = CapturingHandler::new();
+            handler
+                .handle_request::<_, TokioTime>(&request, sink.clone())
+                .await;
+            if sink.response_code().is_some() {
+                sent += 1;
+            }
+        }
+        assert_eq!(
+            rrl.status().over_limit,
+            u64::from(action != Some(AclAction::Drop)),
+            "{label}"
+        );
+        if action == Some(AclAction::Drop) {
+            assert_eq!(sent, 0);
+        } else {
+            assert_eq!(sent, 1, "{label}");
+        }
+    }
+}
+
+#[test]
+fn aggregate_budget_includes_slips_and_categories_with_zero_rate() {
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        all_per_second: 2,
+        errors_per_second: 0,
+        window_secs: 1,
+        slip: 1,
+        max_table_size: 1,
+        ..RrlConfig::default()
+    })
+    .expect("aggregate policy");
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_none());
+    assert_eq!(
+        rrl.limit(ip, RrlCategory::Positive).expect("slip").action,
+        RrlAction::Truncate
+    );
+    assert_eq!(
+        rrl.limit(ip, RrlCategory::Error).expect("total").action,
+        RrlAction::Drop
+    );
+    assert_eq!(rrl.status().candidates, 3);
+}
+
+#[tokio::test]
+async fn byte_budget_checks_candidate_before_emission() {
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        positive_per_second: 0,
+        bytes_per_second: 1,
+        window_secs: 1,
+        slip: 1,
+        ..RrlConfig::default()
+    })
+    .expect("byte policy");
+    let handler = handler(recursive_chain(), rrl.clone());
+    let sink = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(
+            &request_from(NAME, client([10, 0, 0, 1]), Protocol::Udp),
+            sink.clone(),
+        )
+        .await;
+    assert!(sink.message().is_none());
+    assert_eq!(rrl.status().dropped, 1);
+    assert_eq!(rrl.status().truncated, 0);
+}
+
+#[test]
+fn enabling_budgets_starts_full_and_preserves_other_debt() {
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    for field in ["total", "bytes", "positive"] {
+        let mut config = RrlConfig {
+            enabled: true,
+            window_secs: 1,
+            positive_per_second: 10,
+            all_per_second: 10,
+            errors_per_second: 1,
+            slip: 0,
+            ..RrlConfig::default()
+        };
+        match field {
+            "total" => config.all_per_second = 1,
+            "bytes" => config.bytes_per_second = u32::from(u16::MAX),
+            _ => config.positive_per_second = 1,
+        }
+        let rrl = Rrl::new(config.clone()).expect("policy");
+        let charge = || rrl.limit(ip, RrlCategory::Positive);
+        assert!(charge().is_none());
+        assert!(charge().is_some());
+        match field {
+            "total" => config.all_per_second = 0,
+            "bytes" => config.bytes_per_second = 0,
+            _ => config.positive_per_second = 0,
+        }
+        rrl.set(config).expect("turn one budget off");
+        assert!(charge().is_none());
+        assert!(rrl.limit(ip, RrlCategory::Error).is_none());
+        rrl.reset();
+        assert!(charge().is_none(), "{field} should restart full");
+        assert!(charge().is_some());
+        if field == "positive" {
+            assert!(
+                rrl.limit(ip, RrlCategory::Error).is_some(),
+                "existing error debt survives"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn byte_budget_matches_emitted_wire_length() {
+    let addresses = |count| {
+        let mock = MockZoneHandler::new(ZoneType::External, ".", move |name, _, _, _| {
+            let record = Record::from_rdata(
+                Name::from(name.clone()),
+                60,
+                RData::AAAA(hickory_proto::rr::rdata::AAAA(Ipv6Addr::LOCALHOST)),
+            );
+            LookupControlFlow::Break(Ok(AuthLookup::answers(
+                LookupRecords::Section(vec![record; count]),
+                None,
+            )))
+        });
+        Arc::new(AuthorityChain::new(vec![(
+            "external".to_string(),
+            external_authority(mock),
+        )]))
+    };
+    for chain in [
+        recursive_chain(),
+        addresses(1),
+        addresses(2),
+        nxdomain_chain(),
+        Arc::new(AuthorityChain::new(vec![])),
+    ] {
+        for edns in [None, Some(Edns::new())] {
+            let request = request_from_with_edns(NAME, client([10, 0, 0, 1]), Protocol::Udp, edns);
+            let sink = CapturingHandler::new();
+            handler(chain.clone(), Rrl::disabled())
+                .handle_request::<_, TokioTime>(&request, sink.clone())
+                .await;
+            let size = sink.bytes().len() as u32;
+            assert!(size > 12);
+            for budget in [size - 1, size] {
+                let rrl = Rrl::new(RrlConfig {
+                    enabled: true,
+                    bytes_per_second: budget,
+                    window_secs: 1,
+                    ..RrlConfig::default()
+                })
+                .expect("byte policy");
+                let sink = CapturingHandler::new();
+                handler(chain.clone(), rrl)
+                    .handle_request::<_, TokioTime>(&request, sink.clone())
+                    .await;
+                assert_eq!(
+                    sink.message().is_some(),
+                    budget == size,
+                    "size {size}, budget {budget}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_eviction_is_fifo_even_when_the_oldest_is_hot() {
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        window_secs: 1,
+        max_table_size: 2,
+        ..RrlConfig::default()
+    })
+    .expect("two prefixes");
+    let limited = |n| {
+        rrl.limit(client([10, 0, n, 1]).ip(), RrlCategory::Positive)
+            .is_some()
+    };
+    assert!(!limited(1));
+    assert!(!limited(2));
+    assert!(limited(1));
+    assert!(!limited(3));
+    assert!(limited(2));
+    assert!(!limited(1));
+}
+
+#[test]
+fn concurrent_admission_shares_one_budget_and_counts_every_candidate() {
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        window_secs: 1,
+        max_table_size: 1,
+        slip: 0,
+        ..RrlConfig::default()
+    })
+    .expect("one prefix");
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for host in 1..=8 {
+            let rrl = &rrl;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..100 {
+                    rrl.limit(client([10, 0, 0, host]).ip(), RrlCategory::Positive);
+                }
+            });
+        }
+    });
+    let status = rrl.status();
+    assert_eq!(status.candidates, 800);
+    assert_eq!(status.dropped, 799);
+}
+
+#[derive(Clone, Default)]
+struct FailFirst(CapturingHandler, bool);
+
+#[async_trait::async_trait]
+impl hickory_server::server::ResponseHandler for FailFirst {
+    async fn send_response<'a>(
+        &mut self,
+        response: hickory_server::zone_handler::MessageResponse<
+            '_,
+            'a,
+            impl Iterator<Item = &'a Record> + Send + 'a,
+            impl Iterator<Item = &'a Record> + Send + 'a,
+            impl Iterator<Item = &'a Record> + Send + 'a,
+            impl Iterator<Item = &'a Record> + Send + 'a,
+        >,
+    ) -> Result<hickory_server::server::ResponseInfo, NetError> {
+        if !std::mem::replace(&mut self.1, true) {
+            return Err(NetError::Busy);
+        }
+        self.0.send_response(response).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_udp_answers_and_slips_never_send_an_unmetered_servfail() {
+    let rrl = limiter(1, 1);
+    let src = client([10, 0, 0, 1]);
+    assert!(rrl.limit(src.ip(), RrlCategory::Error).is_none());
+    let handler = handler(positive_chain(), rrl.clone());
+    for protocol in [Protocol::Udp, Protocol::Udp, Protocol::Tcp] {
+        let req = request_from(NAME, src, protocol);
+        let sender = FailFirst::default();
+        let info = handler
+            .handle_request::<_, TokioTime>(&req, sender.clone())
+            .await;
+        assert_eq!(info.response_code, ResponseCode::ServFail);
+        assert_eq!(
+            sender.0.response_code(),
+            (protocol == Protocol::Tcp).then_some(ResponseCode::ServFail)
+        );
+    }
+    let status = rrl.status();
+    assert_eq!(status.truncated, 1);
+    assert_eq!(status.candidates, 3);
 }

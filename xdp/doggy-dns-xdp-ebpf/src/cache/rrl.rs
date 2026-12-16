@@ -12,6 +12,7 @@ use doggy_dns_xdp_abi::{CacheValue, cache_flags_have_opt, rrl_category_from_cach
 
 /// What the caller should do after the RRL stage.
 pub(crate) enum RrlStage {
+    Fallback,
     /// The hit may be replayed (possibly counted as `log_only`).
     Continue,
     /// Drop the packet and count it as `rrl_dropped`.
@@ -37,10 +38,8 @@ pub(crate) fn apply_rrl(
     query_flags: u16,
 ) -> Result<RrlStage, ()> {
     let category = rrl_category_from_cache_flags(entry.flags);
-    if category == 0 {
-        return Ok(RrlStage::Continue);
-    }
-    match rrl::charge(family, src, end, category) {
+    match rrl::charge(family, src, end, category, entry.resp_len as u16) {
+        Verdict::Fallback => Ok(RrlStage::Fallback),
         Verdict::Pass => Ok(RrlStage::Continue),
         Verdict::Logged => {
             record(Outcome::RrlLogged);

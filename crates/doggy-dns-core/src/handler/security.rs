@@ -5,7 +5,7 @@
 //! leaves [`super::DoggyDnsHandler`] to the pipeline itself: admission, the
 //! middleware chain and the authority call.
 
-use super::response::{response_builder, response_edns, response_metadata, send_error};
+use super::response::{response_builder, response_edns, response_metadata};
 use super::{
     DoggyDnsHandler, QueryContext, ResponseClass, ResponseInfo, Sections, record_client_fields,
     record_query_fields,
@@ -41,6 +41,7 @@ impl DoggyDnsHandler {
                         response_handle,
                         ResponseCode::Refused,
                         ResponseClass::NoFlags,
+                        true,
                         0,
                         start,
                         span,
@@ -137,17 +138,7 @@ impl DoggyDnsHandler {
                     error = %e,
                     "failed to send truncated response"
                 );
-                (
-                    send_error(
-                        request,
-                        response_handle,
-                        ResponseCode::ServFail,
-                        self.error_class(),
-                        None,
-                    )
-                    .await,
-                    RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority_owned()),
-                )
+                self.send_failed(request, response_handle, ctx).await
             }
         }
     }
@@ -181,28 +172,18 @@ impl DoggyDnsHandler {
     }
 }
 
-/// The RRL bucket a response charges, or `None` when RRL does not cover it.
-///
-/// Only an authoritative positive/negative and a referral are charged. A
-/// recursive answer (native/forward, or an overlay positive), a `NoFlags` early
-/// error and a response that never reached a handler are left alone.
-pub(super) fn rrl_category(sections: &Sections<'_>) -> Option<RrlCategory> {
-    match sections.class {
-        ResponseClass::Authoritative => {
-            if sections.soa.is_some() {
-                match sections.response_code {
-                    ResponseCode::NXDomain => Some(RrlCategory::NxDomain),
-                    ResponseCode::NoError => Some(RrlCategory::Nodata),
-                    _ => None,
-                }
-            } else if sections.answers.is_empty() {
-                None
-            } else {
-                Some(RrlCategory::Positive)
-            }
+/// Classify by response shape independently of authority and transport.
+pub(super) fn rrl_category(sections: &Sections<'_>) -> RrlCategory {
+    match sections.response_code {
+        ResponseCode::NXDomain => RrlCategory::NxDomain,
+        ResponseCode::NoError if matches!(sections.class, ResponseClass::Referral) => {
+            RrlCategory::Referral
         }
-        ResponseClass::Referral => Some(RrlCategory::Referral),
-        ResponseClass::Recursive | ResponseClass::NoFlags => None,
+        ResponseCode::NoError if sections.soa.is_some() || sections.answers.is_empty() => {
+            RrlCategory::Nodata
+        }
+        ResponseCode::NoError => RrlCategory::Positive,
+        _ => RrlCategory::Error,
     }
 }
 
@@ -218,10 +199,10 @@ fn limited_outcome(
         limited.category,
         RrlCategory::NxDomain | RrlCategory::Nodata
     );
-    let mut outcome = if negative {
+    let mut outcome = if negative || limited.category == RrlCategory::Error {
         let mut outcome =
             RequestOutcome::authority_error(sections.response_code, ctx.authority_owned());
-        outcome.negative = true;
+        outcome.negative = negative;
         outcome
     } else {
         RequestOutcome::success(ctx.authority_owned(), 0, None, None)

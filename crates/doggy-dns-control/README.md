@@ -476,6 +476,9 @@ defaults (including `enabled = false`), so send the whole policy you mean.
     "nodata_per_second": 5,
     "nxdomain_per_second": 5,
     "referral_per_second": 5,
+    "errors_per_second": 5,
+    "all_per_second": 0,
+    "bytes_per_second": 0,
     "window_secs": 15,
     "slip": 2,
     "ipv4_prefix_len": 24,
@@ -494,10 +497,10 @@ defaults (including `enabled = false`), so send the whole policy you mean.
 - With `[xdp]` enabled, the same call also rewrites the kernel RRL config and
   exempt LPM tries. The kernel bucket map has a fixed capacity, so
   `max_table_size` bounds the userspace table only. A failed kernel write is
-  logged and usually leaves the kernel side disabled until a later call;
-  userspace keeps enforcing.
+  logged. Until a later success the kernel sends queries to userspace, unless
+  the first bypass write failed and left the previous policy active.
 
-**Output:** the effective policy and userspace counters (`overLimit`,
+**Output:** the effective policy and userspace counters (`candidates`, `exempt`, `overLimit`,
 `dropped`, `truncated`, `logged`). Kernel-side limits are exported as
 `dns.xdp.queries{result=rrl_dropped|rrl_truncated|rrl_logged}` instead of riding
 in this reply.
@@ -537,13 +540,13 @@ The following JSON field names are part of the stable contract and must not be r
 - `list_plugins` → `plugins[].order`, `kind`, `enabled`, `details`
 - `get_config` → `format`, `content`, `redactedKeys`
 - `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`, `acl.policy`,
-  `acl.denied`, `acl.dropped`, `rrl.policy`, `rrl.overLimit`, `rrl.dropped`,
+  `acl.denied`, `acl.dropped`, `rrl.policy`, `rrl.candidates`, `rrl.exempt`, `rrl.overLimit`, `rrl.dropped`,
   `rrl.truncated`, `rrl.logged`
 - `GET /readyz` → `signals`
 - `set_log_level` → `stdout`, `otlp`
 - `set_acl` → `policy.enabled`, `policy.default`, `policy.allow`, `policy.deny`,
   `policy.action`, `denied`, `dropped`
-- `set_rrl` → `policy.*`, `overLimit`, `dropped`, `truncated`, `logged`
+- `set_rrl` → `policy.*`, `candidates`, `exempt`, `overLimit`, `dropped`, `truncated`, `logged`
 - `flush_cache` → `strategy`, `record_types`, `view`, `xdp.entries_removed`,
   `resolvers`, `refreshed[].name`, `refreshed[].record_type`,
   `refreshed[].status`, `refreshed[].answers`, `refreshed[].records[].name`,

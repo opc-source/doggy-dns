@@ -13,10 +13,6 @@ pub enum MiddlewareAction {
 }
 
 /// The response shape a Response Rate Limiting bucket charges.
-///
-/// The categories are the amplification-relevant classes of an authoritative
-/// answer. A recursive answer, an overlay answer and an early error are not
-/// charged at all, so no variant exists for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RrlCategory {
     /// `NOERROR` with a positive answer.
@@ -27,6 +23,8 @@ pub enum RrlCategory {
     NxDomain,
     /// A delegation referral (`AA=0`, `RA=0`, NS in the authority section).
     Referral,
+    /// A refusal, protocol error or failed lookup.
+    Error,
 }
 
 impl RrlCategory {
@@ -37,6 +35,7 @@ impl RrlCategory {
             Self::Nodata => "nodata",
             Self::NxDomain => "nxdomain",
             Self::Referral => "referral",
+            Self::Error => "error",
         }
     }
 }
@@ -101,8 +100,7 @@ pub struct RequestOutcome {
     /// so the XDP cache cannot infer this from the answer count.
     pub negative: bool,
     /// Set when the response was over a Response Rate Limiting bucket. `None`
-    /// when RRL did not charge it (disabled, exempt, TCP, recursive, early
-    /// error, or under the limit).
+    /// for bypassed or under-limit replies.
     pub rrl: Option<RrlLimited>,
     /// The bucket an XDP cache hit charges if the kernel RRL is enabled later.
     /// Stamped even when userspace RRL is off, so a runtime `set_rrl` covers

@@ -86,10 +86,10 @@ fn view_x_edns_x_negative_x_category_matrix_pins_key_flags_and_lifetime() {
                         category,
                         "category round-trips through the packed bits"
                     );
-                    assert_eq!(u16::from(value.resp_len), response.len() as u16);
+                    assert_eq!(value.resp_len, response.len() as u16);
                     assert_eq!(&value.resp_data[..response.len()], &response);
 
-                    let mut expected_key = key.clone();
+                    let mut expected_key = key;
                     assert_eq!(expected_key, key, "same dimensions produce one key");
                     expected_key.shape = shape ^ CACHE_SHAPE_EDNS;
                     assert_ne!(
@@ -150,7 +150,7 @@ fn clean_opt_guard_accepts_a_plain_opt_and_rejects_do_or_options() {
     assert!(!payload_ends_with_clean_opt(&with_options));
 
     assert!(
-        !payload_ends_with_clean_opt(&vec![0u8; 4]),
+        !payload_ends_with_clean_opt(&[0u8; 4]),
         "shorter than one OPT RR is not a clean OPT"
     );
 }

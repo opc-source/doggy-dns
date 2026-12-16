@@ -116,16 +116,12 @@ Part of [README](../README.md).
    `authoritative = false` hands it to a later plugin; a non-authoritative
    `forward` does the same.
 
-   Before emission, an opt-in `[rrl]` may charge an authoritative UDP positive,
-   NODATA, `NXDOMAIN` or referral. The key is the masked client prefix and the
-   category; the bucket is a token bucket of `rate * window_secs` responses.
-   An over-limit response is dropped, or every Nth one is sent as a `TC=1`
-   response with the original RCODE/AA/RA, empty sections and the echoed OPT.
-   An enforcing (dropped or truncated) response carries no XDP payload, so it is
-   never cached; a `log_only` verdict sends and caches the normal response.
-   TCP/DoT/DoH, recursive answers, an overlay's positive answer, early errors
-   and the in-process refresh path are not charged. A referral is charged by
-   response shape, including one served by an overlay zone. With XDP enabled,
+   Before emission, opt-in `[rrl]` checks client UDP candidates, including
+   resolver, overlay and error replies. Error and aggregate excess drops.
+   Other categories can slip a TC response. Neither drops nor slips populate
+   the XDP cache. Streams, ACL drops and internal refreshes spend no budget.
+   A failed client UDP send records SERVFAIL locally without retrying the datagram.
+   With XDP enabled, plain ACL refusals and
    kernel cache hits are charged from the same policy using a per-CPU bucket
    keyed by the masked prefix and the category frozen into the entry; the
    kernel and userspace tables keep separate budgets. `set_rrl`/reset swaps both
@@ -248,7 +244,7 @@ query ──▶ SqlAuthority::lookup
                │     past max_stale, source healthy ─▶ SERVFAIL
                │     source confirmed down ─▶ serve it without a staleness bound
                └─ miss ─▶ source confirmed down? ─▶ retired generation, or SERVFAIL
-                          else singleflight leader ─▶ SqlZoneSource::lookup
+                          else singleflight leader ─▶ SqlZoneSource::lookup_routed
                               (one read transaction)
                               ─▶ read fails ─▶ retired generation, or SERVFAIL
                               ─▶ serial must not lag the metadata serial
@@ -256,6 +252,13 @@ query ──▶ SqlAuthority::lookup
                                  difference retries once, then SERVFAIL
                               ─▶ answer cached under the epoch it was validated against
 ```
+
+The lazy handler captures the serial, authority mode and cache epoch under
+the same read lock as the delegation decision. A newer serial in the source
+transaction triggers a fresh check of the merged delegation path, even when
+a metadata poll completed between routing and fetching. A change of authority mode fails the read until metadata
+catches up. Singleflight followers receive the leader's result for that epoch
+even if it exceeds the LRU byte budget. Oversized entries do not evict other names.
 
 **What the source answers**, in this order, all from one read transaction that
 also returns the serial the answer was derived from:
@@ -327,7 +330,8 @@ PostgreSQL/MySQL, where only a serial bump is a change — and re-enumerates the
 served set plus every zone's metadata in one transaction when the signal moves,
 so one round sees one database snapshot. A new row is installed after that
 round; a deleted row's handler is dropped while its origin stays a tombstone
-answering `SERVFAIL` until the row returns. A snapshot
+answering `SERVFAIL` until the row returns. This also covers a row lost between
+startup enumeration and metadata loading. A snapshot
 build then runs in its own transaction with a 300-second budget. A connection
 holds no baseline until a round completes, so a new connection refreshes
 unconditionally on its first round. A failed build backs off by serial (30 s

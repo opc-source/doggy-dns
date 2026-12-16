@@ -201,6 +201,8 @@ fn mcp_snapshot_carries_controls_but_readyz_does_not() {
 
     let rrl = RrlState {
         policy: RrlPolicy::default(),
+        candidates: 10,
+        exempt: 0,
         over_limit: 5,
         dropped: 2,
         truncated: 1,

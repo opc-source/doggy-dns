@@ -180,7 +180,7 @@ allow = ["10.0.0.0/8"]
 deny = []
 action = "refuse"         # refuse | drop
 
-# Optional: Response Rate Limiting for authoritative UDP answers. Off by
+# Optional: Response Rate Limiting for client UDP answers. Off by
 # default; semantics and limits: "Response Rate Limiting (RRL)" below.
 [rrl]
 enabled = false
@@ -188,6 +188,9 @@ positive_per_second = 5   # per client prefix; 0 = unlimited; max 1,000,000
 nodata_per_second = 5
 nxdomain_per_second = 5
 referral_per_second = 5
+errors_per_second = 5
+all_per_second = 0
+bytes_per_second = 0
 window_secs = 15          # burst capacity is rate * window_secs
 slip = 2                  # 0 = drop every over-limit response; N = send
                           # every Nth over-limit response as TC=1, drop the rest
@@ -195,7 +198,7 @@ ipv4_prefix_len = 24
 ipv6_prefix_len = 56
 log_only = false          # count over-limit responses without suppressing them
 exempt_clients = []       # CIDRs never limited
-max_table_size = 200000   # hard cap on (prefix, category) buckets
+max_table_size = 200000   # hard cap on userspace prefixes
 
 # Optional: XDP kernel fast path (Linux, requires `--features xdp` build).
 # Usage, semantics and limits: docs/xdp.md
@@ -210,8 +213,8 @@ refresh_mode = "stale"      # "stale" replays an expired entry while one query
 refresh_lease_secs = 2      # one refresh leader per entry per lease, seconds
 attach_mode = "auto"        # "auto" attaches at startup, "manual" loads only
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
-                            # the bpffs file is <pin_path>_v3; a restart reuses
-                            # that map, so the path must not contain a dot
+                            # The loader adds _vN (cache format version).
+                            # bpffs paths must not contain a dot.
 ```
 
 `listen_addr` (`[server]` and `[control]`) takes an IPv4 or IPv6 literal. IPv6 may
@@ -374,56 +377,68 @@ is still replayed above the whole user-space pipeline).
 
 ## Response Rate Limiting (RRL)
 
-`[rrl]` bounds the amplification an authoritative answer can produce when a
-spoofed source address points a flood at a victim. It is opt-in and enforced in
-userspace, plus in the kernel for XDP cache hits. It charges the authoritative
-UDP response shapes an attacker can
-use — positive, NODATA, `NXDOMAIN` and referral — by the masked client prefix
-and category, so every client in one `/24` (or `/56`) shares a bucket.
+Enable `[rrl]` to limit outgoing client UDP responses by masked source prefix.
+Authoritative, overlay and resolver answers share the same positive, NODATA,
+NXDOMAIN and referral buckets. A CNAME chain uses the target verdict. Protocol
+errors, refusals (including ACL), unhandled queries and SERVFAIL share
+`errors_per_second` (default 5). Excess errors drop without a TCP retry hint.
+
+Two additional limits default to zero (off). `all_per_second` covers every
+category including those with an unlimited category rate. `bytes_per_second`
+accepts a u32 DNS payload rate, excluding IP and UDP headers. Userspace measures
+the candidate only when this budget is enabled. It counts the wire fields
+directly for empty responses and simple address answers, and uses the DNS
+encoder when compression affects the length. Both paths reserve
+the full candidate size even for a slip. A suppressed reply spends no aggregate
+budget. Exhausting either aggregate budget drops the response even with slip.
+A configured byte window must fit at least one expected answer per active CPU
+on the kernel path. Rates apply independently in kernel and userspace.
 
 Each bucket holds `rate * window_secs` responses and refills at `rate` per
 second. `0` per second means unlimited for that category, and a configured rate
-above 1,000,000 responses per second fails validation. Over the limit, `slip = 0`
+above 1,000,000 responses per second fails validation. For non-error category limits, `slip = 0`
 drops every response; `slip = N` sends a truncated (`TC=1`) response with the
 original RCODE and AA/RA flags, empty sections and the request's echoed OPT
 for every Nth over-limit response, and drops the rest. A legitimate client
-retries over TCP; a spoofed victim gets nothing. The slip counter restarts
+can retry over TCP. The slip counter restarts
 when a response is served. `log_only = true` records every over-limit verdict
 (and exports `dns.rrl.limited`) without suppressing anything, so rates can be
 tuned against real traffic first.
 
 `exempt_clients` is a CIDR list (same syntax and IPv4-mapped rule as `[acl]`);
 a client inside one is never charged. `max_table_size` caps the number of
-`(prefix, category)` buckets: at the cap one arbitrary bucket is evicted, so a
+prefix rows. At the cap the oldest admitted prefix is evicted, so a
 flood of new spoofed prefixes cannot grow memory without bound. Configured
 rates, prefixes, `window_secs`, `max_table_size` and every exempt CIDR are
 validated at startup even when `enabled = false`, and unknown keys are a parse
 error.
 
-Not covered: TCP, DoT and DoH; recursive (`native`/`forward`/`recursive`) and
-overlay answers; early errors (`FORMERR`, `NOTIMP`, `BADVERS`, ACL
-`REFUSED`/drops);
-and the in-process `flush_cache` refresh. A referral is charged by response
-shape, so a delegation served by an overlay zone (`authoritative = false`) is
-still charged; only an overlay's positive answer is exempt. A limited response
-is never written to the XDP cache, so it cannot be replayed later.
+TCP, DoT, DoH, ACL silent drops and internal refreshes spend no UDP budget.
+Hickory can send a header-only FORMERR for undecodable messages before the
+project handler runs. Those replies are outside this limiter. A dropped or
+slipped answer never enters the cache. For shared resolvers, tune the prefix
+and rates under `log_only` before enforcing, and restrict recursion with ACLs.
 
 With `[xdp]` enabled, kernel cache hits are charged too, from the policy above.
 The entry stores its category at write time (including while RRL is disabled, so
-a later `set_rrl` covers existing entries). The kernel keeps a per-CPU bucket
-keyed by masked prefix and category, and its bucket map has a fixed cap (a BPF
-map cannot be resized), so `max_table_size` bounds the userspace table only. The
-two tables are separate (budgets add) and the per-CPU split makes the kernel
+a later `set_rrl` covers existing entries). The kernel keeps one row per
+masked prefix and CPU, with separate category and aggregate budgets. The BPF
+map has a fixed capacity, so `max_table_size` bounds the userspace table only.
+The two tables are separate (budgets add) and the per-CPU split makes the kernel
 rate an approximation. The category is frozen until the entry expires or
 `flush_cache` clears it.
 
 `[rrl]` is replaceable at runtime through the MCP `set_rrl` tool (`reset`
-restores the startup policy). The change is process state, not the file; it
+restores the startup policy). In userspace, changing a rate from zero to
+nonzero starts that budget full. Other active budgets keep their balances.
+The change is process state, not the file; it
 swaps the userspace limiter and the kernel config/exempt tries in one call. A
-failed kernel sync is logged: once the disable write has succeeded the kernel
-side stays disabled (cache hits are not throttled) until a later sync succeeds;
-if even that write fails the kernel keeps its previous config. Userspace keeps
-enforcing every response that reaches it either way.
+failed sync leaves the kernel forwarding untouched queries to the userspace
+limiter until a later sync succeeds. If the initial bypass write fails the
+previous kernel policy remains active. Cache hits and kernel ACL refusals
+otherwise use kernel budgets, including both aggregate limits. Rates in bytes
+are rounded up to whole bytes per CPU. Response budgets permit a minimum
+burst of one reply per CPU and refill at the fractional per-CPU rate.
 
 ## SQL zones
 

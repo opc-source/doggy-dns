@@ -358,6 +358,7 @@ pub(crate) fn lookup(
         question_len,
         flags,
     )? {
+        RrlStage::Fallback => return Ok(Decision::Pass(None)),
         RrlStage::Continue => {}
         RrlStage::Drop => return Ok(Decision::RrlDropped),
         RrlStage::Truncated(truncated_len) => {

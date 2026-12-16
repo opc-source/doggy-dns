@@ -35,6 +35,8 @@ pub struct XdpCacheMiddleware {
     /// process instead of once per query: the failure repeats on every write
     /// that worker attempts, and the diagnostic value is in the first.
     warned_clone_failure: AtomicBool,
+    // A failed admission must not delete a concurrently refreshed answer.
+    stale_writers: Option<[std::sync::Mutex<()>; 64]>,
 }
 
 /// Sharing the template across threads is the whole point of the field, so
@@ -65,20 +67,20 @@ impl XdpCacheMiddleware {
             positive_ttl: config.positive_ttl,
             negative_ttl: config.negative_ttl,
             warned_clone_failure: AtomicBool::new(false),
+            stale_writers: matches!(config.refresh_mode, doggy_dns_basic::XdpRefreshMode::Stale)
+                .then(|| std::array::from_fn(|_| std::sync::Mutex::new(()))),
         }
     }
 }
 
-/// The kernel's RRL category bits for one cached response. A response the
-/// userspace limiter would not charge (overlay/recursive positive) is stored
-/// as `RRL_CATEGORY_NONE`, so a hit is never limited by the kernel either.
+/// Kernel bucket code stamped even if RRL is currently disabled.
 fn rrl_category_code(category: Option<RrlCategory>) -> u8 {
     match category {
         Some(RrlCategory::Positive) => RRL_CATEGORY_POSITIVE,
         Some(RrlCategory::Nodata) => RRL_CATEGORY_NODATA,
         Some(RrlCategory::NxDomain) => RRL_CATEGORY_NXDOMAIN,
         Some(RrlCategory::Referral) => RRL_CATEGORY_REFERRAL,
-        None => RRL_CATEGORY_NONE,
+        None | Some(RrlCategory::Error) => RRL_CATEGORY_NONE,
     }
 }
 
@@ -95,7 +97,12 @@ impl Middleware for XdpCacheMiddleware {
             return;
         }
 
-        let Some(ref resp_bytes) = outcome.response_bytes else {
+        let payload = outcome.response_bytes.as_deref();
+        if payload.is_none()
+            && (self.stale_writers.is_none()
+                || outcome.xdp_rrl_category.is_none()
+                || outcome.rrl.is_some_and(|v| !v.log_only))
+        {
             return;
         };
 
@@ -118,7 +125,9 @@ impl Middleware for XdpCacheMiddleware {
             Some(XdpCacheShape::Edns) => CACHE_SHAPE_EDNS,
             None => return,
         };
-        if shape == CACHE_SHAPE_EDNS && !payload_ends_with_clean_opt(resp_bytes) {
+        if shape == CACHE_SHAPE_EDNS
+            && payload.is_some_and(|bytes| !payload_ends_with_clean_opt(bytes))
+        {
             tracing::warn!(
                 qname = %qname,
                 "EDNS cache payload does not end with a clean OPT; entry not written"
@@ -129,20 +138,28 @@ impl Middleware for XdpCacheMiddleware {
         // Use kernel-compatible monotonic clock for TTL expiry
         let now_ns = now_ktime_ns();
 
-        let (key, value) = compute_cache_entry(
-            qname,
-            qtype,
-            qclass,
-            shape,
-            outcome.xdp_view_id,
-            outcome.negative,
-            rrl_category_code(outcome.xdp_rrl_category),
-            resp_bytes,
-            outcome.min_answer_ttl,
-            self.positive_ttl,
-            self.negative_ttl,
-            now_ns,
-        );
+        let (key, value) = if let Some(resp_bytes) = payload {
+            let (key, value) = compute_cache_entry(
+                qname,
+                qtype,
+                qclass,
+                shape,
+                outcome.xdp_view_id,
+                outcome.negative,
+                rrl_category_code(outcome.xdp_rrl_category),
+                resp_bytes,
+                outcome.min_answer_ttl,
+                self.positive_ttl,
+                self.negative_ttl,
+                now_ns,
+            );
+            (key, Some(value))
+        } else {
+            (
+                crate::cache::make_cache_key(qname, qtype, qclass, shape, outcome.xdp_view_id),
+                None,
+            )
+        };
 
         // The thread-local is borrowed and released inside this one synchronous
         // section: there is no `.await` between the borrow and its end, so the
@@ -169,6 +186,18 @@ impl Middleware for XdpCacheMiddleware {
                 }
             }
             let cache = slot.as_mut().expect("handle initialised above");
+
+            let _guard = self.stale_writers.as_ref().map(|locks| {
+                locks[key.name_hash as usize % locks.len()]
+                    .lock()
+                    .expect("cache writer lock")
+            });
+            let Some(value) = value else {
+                if let Err(error) = cache.retire_stale(&key, now_ns) {
+                    tracing::warn!(%error, %qname, "failed to retire stale XDP entry");
+                }
+                return;
+            };
             if let Err(e) = cache.insert(&key, &value) {
                 tracing::warn!(error = %e, qname = %qname, "failed to write XDP cache entry");
             }
