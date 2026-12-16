@@ -58,7 +58,7 @@ struct Bucket {
     /// When the bucket was last refilled.
     last: Instant,
     /// Over-limit responses since the bucket last allowed one or slipped, for
-    /// `slip`; a `log_only` verdict increments it without resetting.
+    /// `slip`, including simulated slips in log-only mode.
     over_limit: u64,
 }
 
@@ -175,14 +175,15 @@ impl Rrl {
 
     /// Charge one response, reserving the maximum DNS size if size is unknown.
     ///
-    /// Returns `None` when the response is under the limit, the category is
-    /// disabled (`0` per second), the client is exempt, or RRL is off. A
+    /// Returns `None` when the response is under the limit, the client is exempt,
+    /// or RRL is off. Aggregate limits also cover zero-rate categories. A
     /// returned verdict may still be `log_only`, in which case the caller sends
     /// the normal response and only records the verdict.
     pub fn limit(&self, ip: IpAddr, category: RrlCategory) -> Option<RrlLimited> {
         self.limit_sized(ip, category, || u16::MAX)
     }
 
+    #[inline]
     pub(crate) fn limit_sized(
         &self,
         ip: IpAddr,
@@ -192,6 +193,15 @@ impl Rrl {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
+        self.charge_enabled(ip, category, size)
+    }
+
+    fn charge_enabled(
+        &self,
+        ip: IpAddr,
+        category: RrlCategory,
+        size: impl FnOnce() -> u16,
+    ) -> Option<RrlLimited> {
         let compiled = self.effective.load();
         let config = compiled.config();
         // The fast-path flag is stored with release ordering after the policy,
@@ -264,8 +274,7 @@ impl Rrl {
                 None
             } else {
                 bucket.over_limit = bucket.over_limit.saturating_add(1);
-                if !config.log_only
-                    && category != RrlCategory::Error
+                if category != RrlCategory::Error
                     && config.slip > 0
                     && bucket.over_limit >= u64::from(config.slip)
                 {
@@ -278,7 +287,7 @@ impl Rrl {
         };
         // Reserve the full candidate size for a slip. Suppressed packets
         // consume no outbound budget.
-        if action != Some(RrlAction::Drop) || config.log_only {
+        if action != Some(RrlAction::Drop) {
             if let Some(count) = count {
                 count.tokens = (count.tokens - 1.0).max(0.0);
             }
@@ -299,7 +308,12 @@ impl Rrl {
         }
         Some(RrlLimited {
             category,
-            action,
+            // Preserve the existing log-only metric label even for a simulated slip.
+            action: if config.log_only {
+                RrlAction::Drop
+            } else {
+                action
+            },
             log_only: config.log_only,
         })
     }

@@ -39,7 +39,9 @@ command reference; the subset here covers most tasks.
   In userspace a rate changing from zero to nonzero starts full, preserving
   balances on continuously active budgets. At the table cap the oldest
   admitted prefix is evicted.
-  `log_only` sends and caches normally. XDP charges cache hits and plain ACL
+  `log_only` sends and caches normally while simulating enforcement. A
+  simulated drop spends no aggregate budget and a simulated slip reserves
+  the full response size. XDP charges cache hits and plain ACL
   refusals in kernel with separate per-CPU budgets. During `set_rrl`/reset
   sync, or after a failed sync, the original query goes to userspace until
   success. If the initial bypass write fails the kernel retains its old policy.

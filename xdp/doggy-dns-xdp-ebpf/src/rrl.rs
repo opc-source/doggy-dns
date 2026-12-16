@@ -67,20 +67,15 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
         return Verdict::Fallback;
     };
     let dst = key_ptr.cast::<u8>();
-    // Wide moves at constant offsets: `src` has `range` readable bytes (checked
-    // above) and `dst` addresses the 24-byte scratch key. Byte-wise copies here
-    // cost sixteen load/store pairs per address instead of two.
-    // Safety: as above. For IPv4 only the low four bytes are written here;
-    // `mask_map` zeroes the rest, so their prior contents never matter.
+    // The Ethernet header leaves the source at offset 26 or 22. Bounds
+    // checks prove readability, but packet memory has no word alignment.
+    // Safety: the range check covers the source, and the per-CPU scratch
+    // holds 16 address bytes. mask_map clears the unused IPv4 suffix.
     unsafe {
         if family == 6 {
-            let lo = *(src as *const u64);
-            let hi = *(src.add(8) as *const u64);
-            *(dst as *mut u64) = lo;
-            *(dst.add(8) as *mut u64) = hi;
+            dst.cast::<[u8; 16]>().write(src.cast::<[u8; 16]>().read());
         } else {
-            let v4 = *(src as *const u32);
-            *(dst as *mut u32) = v4;
+            dst.cast::<[u8; 4]>().write(src.cast::<[u8; 4]>().read());
         }
     }
 
@@ -190,16 +185,22 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
             bucket.over_limit = 0;
         } else {
             bucket.over_limit = bucket.over_limit.saturating_add(1);
-            if config.log_only != 0 {
-                verdict = Verdict::Logged;
-            } else if category != doggy_dns_xdp_abi::RRL_CATEGORY_ERROR
+            if category != doggy_dns_xdp_abi::RRL_CATEGORY_ERROR
                 && config.slip > 0
                 && bucket.over_limit >= u64::from(config.slip)
             {
                 bucket.over_limit = 0;
-                verdict = Verdict::Truncate;
+                verdict = if config.log_only != 0 {
+                    Verdict::Logged
+                } else {
+                    Verdict::Truncate
+                };
             } else {
-                return Verdict::Drop;
+                return if config.log_only != 0 {
+                    Verdict::Logged
+                } else {
+                    Verdict::Drop
+                };
             }
         }
     }

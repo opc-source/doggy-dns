@@ -403,7 +403,9 @@ for every Nth over-limit response, and drops the rest. A legitimate client
 can retry over TCP. The slip counter restarts
 when a response is served. `log_only = true` records every over-limit verdict
 (and exports `dns.rrl.limited`) without suppressing anything, so rates can be
-tuned against real traffic first.
+tuned against real traffic first. Both limiters simulate enforcement when
+charging aggregate budgets. A simulated drop spends neither responses nor
+bytes, and a simulated slip reserves one response and its full original size.
 
 `exempt_clients` is a CIDR list (same syntax and IPv4-mapped rule as `[acl]`);
 a client inside one is never charged. `max_table_size` caps the number of

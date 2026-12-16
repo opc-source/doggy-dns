@@ -279,6 +279,6 @@ Anti-patterns:
   [observability.md](observability.md#metrics).
 - Upstream negatives log at `debug`; failures at `warn` with the response code.
 - `flush_cache` applies to the resolver caches (a `recursive` cache only to
-  `clear all`); `set_acl`/`set_rrl`/`reset` apply chain-wide (RRL still never
-  charges recursive answers). See
+  `clear all`); `set_acl`/`set_rrl`/`reset` apply chain-wide. RRL charges resolver
+  UDP answers under the same budgets as authoritative answers. See
   [configuration.md](configuration.md#control-plane).

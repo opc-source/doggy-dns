@@ -32,7 +32,7 @@ doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 toml = { workspace = true }
 criterion = { workspace = true }

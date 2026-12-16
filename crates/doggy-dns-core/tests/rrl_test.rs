@@ -417,10 +417,9 @@ fn slip_counts_up_to_the_threshold_and_resets_on_truncate() {
     );
 }
 
-/// `log_only` returns before the slip check in the kernel, so it never
-/// truncates and never resets the run: every verdict is a logged drop.
+/// Simulated slips still count as logged verdicts, never actual truncations.
 #[test]
-fn log_only_with_slip_never_truncates_or_resets() {
+fn log_only_with_slip_never_reports_an_actual_truncation() {
     let rrl = Rrl::new(RrlConfig {
         enabled: true,
         positive_per_second: 1,
@@ -1414,4 +1413,57 @@ async fn failed_udp_answers_and_slips_never_send_an_unmetered_servfail() {
     let status = rrl.status();
     assert_eq!(status.truncated, 1);
     assert_eq!(status.candidates, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn logged_byte_excess_preserves_the_remaining_window() {
+    for log_only in [true, false] {
+        let rrl = Rrl::new(RrlConfig {
+            enabled: true,
+            errors_per_second: 0,
+            bytes_per_second: 100,
+            all_per_second: 2,
+            window_secs: 1,
+            log_only,
+            ..RrlConfig::default()
+        })
+        .expect("aggregate policy");
+        let server = handler(Arc::new(AuthorityChain::new(vec![])), rrl.clone());
+        // Bare REFUSED adds 18 bytes to the single label. Only 50 exceeds
+        // the remaining 30 bytes. The final 20 still fits both budgets.
+        for size in [70, 50, 20] {
+            let qname = format!("{}.", "a".repeat(size - 18));
+            let req = request_from(&qname, client([10, 0, 0, 1]), Protocol::Udp);
+            let sink = CapturingHandler::new();
+            server
+                .handle_request::<_, TokioTime>(&req, sink.clone())
+                .await;
+            assert_eq!(
+                sink.bytes().len(),
+                if log_only || size != 50 { size } else { 0 }
+            );
+        }
+        assert_eq!(rrl.status().over_limit, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn logged_category_drops_leave_aggregate_capacity_for_other_categories() {
+    for slip in [0, 1, 2] {
+        let rrl = Rrl::new(RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            all_per_second: 2,
+            window_secs: 1,
+            log_only: true,
+            slip,
+            ..RrlConfig::default()
+        })
+        .expect("aggregate policy");
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(rrl.limit(ip, RrlCategory::Positive).is_none());
+        assert!(rrl.limit(ip, RrlCategory::Positive).is_some());
+        // A simulated slip reserves a response, a simulated drop does not.
+        assert_eq!(rrl.limit(ip, RrlCategory::Error).is_some(), slip == 1);
+    }
 }
