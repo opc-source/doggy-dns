@@ -22,7 +22,7 @@ impl LazyZoneHandler {
     pub(super) async fn resolve_miss(
         &self,
         flight_key: FlightKey,
-        replace: Option<CacheKey>,
+        replace: Option<(CacheKey, u64)>,
         name: &LowerName,
         record_type: RecordType,
         route: Route,
@@ -69,10 +69,8 @@ impl LazyZoneHandler {
                 // failure: a follower stamping its older snapshot afterwards
                 // could overwrite an entry the leader (or a later refresh)
                 // already replaced. A refused permit is not an attempt either.
-                if let Some(old) = replace.as_ref()
-                    && let Some(current) = self.peek(old, route.epoch)
-                {
-                    self.mark_failure(old, &current);
+                if let Some((key, revision)) = replace {
+                    self.mark_failure(&key, revision, route.epoch);
                 }
                 flight.finish(FlightState::Failed);
                 Err(code)
@@ -84,12 +82,13 @@ impl LazyZoneHandler {
     /// The entry keeps being served until the refresh replaces it.
     pub(super) fn spawn_refresh(
         &self,
-        key: CacheKey,
+        old: (CacheKey, u64),
         name: LowerName,
         record_type: RecordType,
         route: Route,
     ) {
         let flight_key = FlightKey::Query {
+            epoch: route.epoch,
             view: route.view,
             name: name.clone(),
             qtype: record_type,
@@ -105,7 +104,7 @@ impl LazyZoneHandler {
             }
             let deadline = Instant::now() + handler.inner.config.query_timeout;
             handler
-                .background_refresh(flight_key, key, name, record_type, route, deadline)
+                .background_refresh(flight_key, old, name, record_type, route, deadline)
                 .await;
         });
     }
@@ -113,7 +112,7 @@ impl LazyZoneHandler {
     async fn background_refresh(
         &self,
         flight_key: FlightKey,
-        old_key: CacheKey,
+        old: (CacheKey, u64),
         name: LowerName,
         record_type: RecordType,
         route: Route,
@@ -142,17 +141,14 @@ impl LazyZoneHandler {
         drop(permit);
         match result {
             Ok(response) => {
-                let outcome =
-                    self.store_response(&name, record_type, route, &response, Some(&old_key));
+                let outcome = self.store_response(&name, record_type, route, &response, Some(&old));
                 self.inner.stats.refreshes.fetch_add(1, Ordering::Relaxed);
                 flight.finish(outcome);
             }
             Err(_) => {
                 // A failed refresh keeps the entry: it is still served stale
                 // until `max_stale`, and the backoff spaces out the retries.
-                if let Some(entry) = self.peek(&old_key, route.epoch) {
-                    self.mark_failure(&old_key, &entry);
-                }
+                self.mark_failure(&old.0, old.1, route.epoch);
                 flight.finish(FlightState::Failed);
             }
         }
@@ -167,7 +163,7 @@ impl LazyZoneHandler {
         record_type: RecordType,
         route: Route,
         response: &AuthorityResponse,
-        replace: Option<&CacheKey>,
+        replace: Option<&(CacheKey, u64)>,
     ) -> FlightState {
         let epoch = route.epoch;
         let prepared =
@@ -187,13 +183,12 @@ impl LazyZoneHandler {
             return FlightState::Failed;
         }
         let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
-        if let Some(old) = replace {
-            cache.remove(old);
-        }
+        // NXDOMAIN is shared across query types, whose flights are independent.
+        let current = replace.is_none_or(|(key, revision)| cache.remove_if_current(key, *revision));
         let Some((key, value, entry)) = prepared else {
             return FlightState::Failed;
         };
-        if let Some(entry) = entry {
+        if current && let Some(entry) = entry {
             cache.insert(key, entry);
         }
         FlightState::Succeeded(value, epoch)

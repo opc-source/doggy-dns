@@ -64,6 +64,7 @@ impl LazyZoneHandler {
         }
 
         let flight_key = FlightKey::Query {
+            epoch: route.epoch,
             view,
             name: name.clone(),
             qtype: record_type,
@@ -100,6 +101,7 @@ impl LazyZoneHandler {
                         .ok_or(ResponseCode::ServFail)?
                 } else {
                     let flight_key = FlightKey::Referral {
+                        epoch: route.epoch,
                         view,
                         cut: cut.clone(),
                     };
@@ -212,7 +214,12 @@ impl LazyZoneHandler {
                 && now >= entry.refresh_at
                 && now >= entry.next_attempt_at
             {
-                self.spawn_refresh(key.clone(), name.clone(), record_type, route);
+                self.spawn_refresh(
+                    (key.clone(), entry.revision),
+                    name.clone(),
+                    record_type,
+                    route,
+                );
             }
             return Ok(entry.value.to_response());
         }
@@ -236,7 +243,7 @@ impl LazyZoneHandler {
                 .cache
                 .lock()
                 .expect("cache lock poisoned")
-                .remove(key);
+                .remove_if_current(key, entry.revision);
             return Err(ResponseCode::ServFail);
         }
         if now < entry.next_attempt_at {
@@ -244,6 +251,7 @@ impl LazyZoneHandler {
             return Ok(entry.value.to_response());
         }
         let flight_key = FlightKey::Query {
+            epoch: route.epoch,
             view,
             name: name.clone(),
             qtype: record_type,
@@ -251,7 +259,7 @@ impl LazyZoneHandler {
         match self
             .resolve_miss(
                 flight_key,
-                Some(key.clone()),
+                Some((key.clone(), entry.revision)),
                 name,
                 record_type,
                 route,
@@ -272,23 +280,16 @@ impl LazyZoneHandler {
         }
     }
 
-    pub(super) fn mark_failure(&self, key: &CacheKey, entry: &CachedEntry) {
-        let failures = entry.failures.saturating_add(1);
-        let mut updated = entry.clone();
-        updated.next_attempt_at = Instant::now() + backoff(failures);
-        updated.failures = failures;
-        // Same epoch guard as `store_response`: a purge or metadata bump that
-        // lands between the caller's `peek` and this insert must not leave an
-        // invisible entry charging bytes under a dead epoch.
+    pub(super) fn mark_failure(&self, key: &CacheKey, revision: u64, epoch: u64) {
         let state = self.inner.state.read().expect("state lock poisoned");
-        if updated.epoch != state.epoch {
+        if epoch != state.epoch {
             return;
         }
-        self.inner
-            .cache
-            .lock()
-            .expect("cache lock poisoned")
-            .insert(key.clone(), updated);
+        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        if let Some(entry) = cache.current_mut(key, revision) {
+            entry.failures = entry.failures.saturating_add(1);
+            entry.next_attempt_at = Instant::now() + backoff(entry.failures);
+        }
     }
 }
 

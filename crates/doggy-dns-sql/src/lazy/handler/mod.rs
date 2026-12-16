@@ -71,15 +71,17 @@ struct Stats {
 }
 
 /// What one singleflight deduplicates: a query, or the NS lookup at a cut. The
-/// view is part of the key, so two views never share one leader's answer.
+/// epoch isolates lookups across metadata changes and full purges.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum FlightKey {
     Query {
+        epoch: u64,
         view: u32,
         name: LowerName,
         qtype: RecordType,
     },
     Referral {
+        epoch: u64,
         view: u32,
         cut: LowerName,
     },

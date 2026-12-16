@@ -191,6 +191,8 @@ command reference; the subset here covers most tasks.
 - Authoritative negatives `Break`; overlay negatives `Skip`. A retired
   generation serves positives and referrals only, never negatives. Deleting a
   zone's `zones` row decommissions it (`SERVFAIL`).
+- A full purge or serial advance isolates pending lazy lookups from new ones.
+  Expiry and refresh only modify the cache revision they observed.
 - A lazy zone added at runtime, or a lazy/snapshot flip, re-splits the plugin's
   cache and in-flight totals over the current lazy handlers and rebuilds them:
   their caches, epochs and per-zone counters restart. A deleted zone's

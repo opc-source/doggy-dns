@@ -257,8 +257,12 @@ The lazy handler captures the serial, authority mode and cache epoch under
 the same read lock as the delegation decision. A newer serial in the source
 transaction triggers a fresh check of the merged delegation path, even when
 a metadata poll completed between routing and fetching. A change of authority mode fails the read until metadata
-catches up. Singleflight followers receive the leader's result for that epoch
-even if it exceeds the LRU byte budget. Oversized entries do not evict other names.
+catches up. Metadata changes and full purges isolate new flights from pending
+queries and referral refreshes in the previous epoch. Singleflight followers
+receive the leader's result for that epoch even if it exceeds the LRU byte
+budget. Oversized entries do not evict other names.
+A refresh can replace or back off only the cache revision it read. This also
+protects a shared NXDOMAIN entry when two query types refresh it concurrently.
 
 **What the source answers**, in this order, all from one read transaction that
 also returns the serial the answer was derived from:

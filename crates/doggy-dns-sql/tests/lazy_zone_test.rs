@@ -1751,3 +1751,98 @@ async fn an_inflight_refresh_cannot_remove_a_retired_answer() {
     lookup(&handler, owner, RecordType::A).await;
     assert_eq!(handler.stats().retired_hits, 1);
 }
+
+#[tokio::test]
+async fn a_new_epoch_does_not_join_a_previous_lookup() {
+    for (purge, delegated) in [(false, false), (true, false), (false, true), (true, true)] {
+        let cuts: &[&str] = if delegated {
+            &["sub.example.com."]
+        } else {
+            &[]
+        };
+        let source = FakeSource::new(1, move |name, ty| {
+            if delegated {
+                referral()
+            } else {
+                answer(name, ty)
+            }
+        });
+        let handler = handler_with(
+            source.clone(),
+            metadata("example.com.", 1, cuts),
+            LazyZoneConfig::default(),
+        );
+        let owner = "www.sub.example.com.";
+        source.set_blocked(true);
+        let mut old = Box::pin(lookup(&handler, owner, RecordType::A));
+        tokio::select! {
+            () = wait_for(|| source.entered() > 0) => {}
+            _ = &mut old => panic!("the first lookup must block"),
+        }
+        if purge {
+            CachePurge::clear_all(&handler);
+        } else {
+            source.set_serial(2);
+            handler.apply_metadata(metadata("example.com.", 2, cuts));
+        }
+        source.set_blocked(false);
+        let fresh = lookup(&handler, owner, RecordType::A);
+        let finish = async {
+            source.release();
+            old.await
+        };
+        let (later, earlier) = tokio::join!(biased; fresh, finish);
+        for result in [later, earlier, lookup(&handler, owner, RecordType::A).await] {
+            assert!(matches!(
+                (delegated, result),
+                (
+                    false,
+                    LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+                ) | (
+                    true,
+                    LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+                )
+            ));
+        }
+        assert_eq!(source.lookups(), 2, "one fetch per epoch, purge={purge}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_refresh_cannot_replace_or_back_off_a_newer_nxdomain() {
+    for timeout in [false, true] {
+        let source = FakeSource::new(1, |name, ty| {
+            if ty == RecordType::A {
+                return answer(name, ty);
+            }
+            AuthorityResponse::Negative {
+                response_code: ResponseCode::NXDomain,
+                soa: Arc::new(soa("example.com.", 3)),
+            }
+        });
+        let handler = default_handler(&source);
+        let owner = "missing.example.com.";
+        lookup(&handler, owner, RecordType::AAAA).await;
+        tokio::time::advance(Duration::from_millis(2500)).await;
+        // A and AAAA refresh independently but share the same NXDOMAIN key.
+        source.set_blocked(true);
+        lookup(&handler, owner, RecordType::A).await;
+        wait_for(|| source.entered() == 1).await;
+        source.set_blocked(false);
+        lookup(&handler, owner, RecordType::AAAA).await;
+        wait_for(|| handler.stats().refreshes == 1).await;
+        if timeout {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            wait_for(|| handler.stats().failures == 1).await;
+        } else {
+            source.release();
+            wait_for(|| handler.stats().refreshes == 2).await;
+        }
+        let result = lookup(&handler, owner, RecordType::AAAA).await;
+        assert!(matches!(
+            result,
+            LookupControlFlow::Break(Ok(AuthorityResponse::Negative { .. }))
+        ));
+        assert_eq!(source.lookups(), if timeout { 4 } else { 3 });
+    }
+}
