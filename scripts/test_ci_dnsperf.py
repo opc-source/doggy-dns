@@ -28,6 +28,14 @@ class MeasurementTests(unittest.TestCase):
             path.write_text(report)
             return ci.validate(CompletedProcess([], status), path, **kwargs)
 
+    def test_one_client_per_thread(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ci.subprocess, "run") as run:
+            run.return_value = CompletedProcess([], 0, "", "")
+            ci.run_dnsperf("dnsperf", 5353, Path("queries"), 4, 100000, 30, Path(directory) / "out")
+            command = run.call_args.args[0]
+            for flag in ("-c", "-T"):
+                self.assertEqual(command[command.index(flag) + 1], "4")
+
     def test_valid(self):
         self.assertEqual(self.validate(questions=1000, duration=30), 1000)
 

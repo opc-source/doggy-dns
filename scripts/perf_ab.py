@@ -403,6 +403,9 @@ def run_dnsperf(
             str(queries),
             "-n",
             str(cycles),
+            # dnsperf caps the thread count at the number of clients (default 1).
+            "-c",
+            str(threads),
             "-T",
             str(threads),
             "-l",
@@ -599,7 +602,7 @@ def render_report(
         f"- Date: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
         f"- Host: `{host}`",
         f"- Bundle: `{bundle}` (CI-built; no local Rust compilation)",
-        f"- Load: `dnsperf -n 100000 -T {args.threads} -l {args.duration}` "
+        f"- Load: `dnsperf -n 100000 -c {args.threads} -T {args.threads} -l {args.duration}` "
         f"over {args.query_count} names, `RUST_LOG={args.rust_log}` "
         "(kernel-side logging stays at its warn default)",
         f"- Upstream: local `perf-upstream` on `127.0.0.1:{args.upstream_port}` "

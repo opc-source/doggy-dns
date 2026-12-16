@@ -26,7 +26,7 @@ meaningful.
 - Binary: `cargo build --release`, feature `xdp` off
 - Current CI runs `config/doggy-dns-stress.toml` with four workers and
   `RUST_LOG=warn`. `scripts/ci_dnsperf.py` starts a loopback upstream and
-  warms 1,000 names once before the 30 s measurement (`-n 100000 -T 4 -l 30`).
+  warms 1,000 names once before the 30 s measurement (`-n 100000 -c 4 -T 4 -l 30`).
   Earlier runs used a public upstream and a 10,000-query burst. Keep those
   figures separate from the current series.
 
@@ -63,7 +63,7 @@ other than the transport (check the `RUST_LOG=warn` suppression and the warm-up)
 ```bash
 cargo build --release
 RUST_LOG=warn ./target/release/doggy-dns config/doggy-dns-stress.toml &
-dnsperf -s 127.0.0.1 -p 5353 -d /tmp/queries.txt -n 100000 -T 4 -l 30
+dnsperf -s 127.0.0.1 -p 5353 -d /tmp/queries.txt -n 100000 -c 4 -T 4 -l 30
 cargo bench -p doggy-dns-core --bench handler_bench -- --save-baseline base
 ```
 
