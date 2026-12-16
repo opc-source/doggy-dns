@@ -67,10 +67,12 @@ impl XdpRrl {
             log_only: u8::from(config.log_only),
             ipv4_prefix_len: config.ipv4_prefix_len,
             ipv6_prefix_len: config.ipv6_prefix_len,
-            has_exemptions: u32::from(!compiled.exempt().is_empty()),
+            has_exemptions: u16::from(!compiled.exempt().is_empty()),
+            unlimited_categories: 0,
             response_epoch: self.installed.response_epoch,
             byte_epoch: self.installed.byte_epoch,
         };
+        next.unlimited_categories = next.unlimited_category_mask();
         // Compare with the last successful install, never the temporary bypass.
         let reset = next.enabled != self.installed.enabled
             || next.window_secs != self.installed.window_secs;
@@ -101,6 +103,7 @@ impl XdpRrl {
             ipv4_prefix_len: 32,
             ipv6_prefix_len: 128,
             has_exemptions: 0,
+            unlimited_categories: 0,
             response_epoch: 0,
             byte_epoch: 0,
         }

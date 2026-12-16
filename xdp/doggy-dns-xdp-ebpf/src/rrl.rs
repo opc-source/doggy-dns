@@ -11,10 +11,7 @@ use crate::{
     RRL_BUCKET_SCRATCH, RRL_BUCKETS, RRL_CONFIG, RRL_EXEMPT_V4, RRL_EXEMPT_V6, RRL_KEY_SCRATCH,
 };
 use aya_ebpf::{helpers::bpf_ktime_get_ns, maps::lpm_trie::Key};
-use doggy_dns_xdp_abi::{
-    RRL_CATEGORY_NODATA, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_REFERRAL, RRL_TOKEN_SCALE, RrlBucket,
-    rrl_refill,
-};
+use doggy_dns_xdp_abi::{RRL_TOKEN_SCALE, RrlBucket, rrl_refill};
 
 use crate::protocol::mapped_v4;
 
@@ -59,6 +56,12 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
     let range = if family == 6 { 16usize } else { 4usize };
     if (src as usize).saturating_add(range) > end {
         return Verdict::Fallback;
+    }
+
+    // A full category match here multiplies verifier states across key
+    // construction and map lookups. The policy writer folds in both budgets.
+    if config.unlimited_categories & (1u16 << (category & 7)) != 0 {
+        return Verdict::Pass;
     }
 
     // Build the key in the per-CPU scratch, not on the BPF stack: the cache
@@ -168,13 +171,7 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
             Verdict::Drop
         };
     }
-    let (index, rate) = match category {
-        RRL_CATEGORY_NODATA => (1, config.nodata_milli_per_second),
-        RRL_CATEGORY_NXDOMAIN => (2, config.nxdomain_milli_per_second),
-        RRL_CATEGORY_REFERRAL => (3, config.referral_milli_per_second),
-        doggy_dns_xdp_abi::RRL_CATEGORY_ERROR => (4, config.errors_milli_per_second),
-        _ => (0, config.positive_milli_per_second),
-    };
+    let (index, rate) = config.category_rate(category);
     let mut verdict = Verdict::Pass;
     if rate != 0 {
         let bucket = &mut row.categories[index];

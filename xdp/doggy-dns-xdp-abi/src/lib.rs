@@ -292,10 +292,42 @@ pub struct RrlRuntimeConfig {
     pub ipv4_prefix_len: u8,
     pub ipv6_prefix_len: u8,
     /// Skip the LPM lookup when both exemption tries are empty.
-    pub has_exemptions: u32,
+    pub has_exemptions: u16,
+    /// Bit `1 << category` skips prefix allocation only when every budget
+    /// for this category is unlimited, including both aggregate limits.
+    pub unlimited_categories: u16,
     /// Separate generations keep changes to one budget from refilling the other.
     pub response_epoch: u32,
     pub byte_epoch: u32,
+}
+
+impl RrlRuntimeConfig {
+    /// Shared by the policy writer and the kernel, including the positive
+    /// fallback for unclassified cache entries.
+    #[inline(always)]
+    pub fn category_rate(&self, category: u8) -> (usize, u64) {
+        match category {
+            RRL_CATEGORY_NODATA => (1, self.nodata_milli_per_second),
+            RRL_CATEGORY_NXDOMAIN => (2, self.nxdomain_milli_per_second),
+            RRL_CATEGORY_REFERRAL => (3, self.referral_milli_per_second),
+            RRL_CATEGORY_ERROR => (4, self.errors_milli_per_second),
+            _ => (0, self.positive_milli_per_second),
+        }
+    }
+
+    /// Compute once per policy change, before publishing the map entry.
+    pub fn unlimited_category_mask(&self) -> u16 {
+        if self.response_interval_ns != 0 || self.bytes_per_second != 0 {
+            return 0;
+        }
+        let mut mask = 0;
+        for category in 0..=rrl_category_from_cache_flags(RRL_CATEGORY_MASK) {
+            if self.category_rate(category).1 == 0 {
+                mask |= 1 << category;
+            }
+        }
+        mask
+    }
 }
 
 /// One kernel RRL prefix key: the masked client address and family. IPv4 uses `addr[0..4]`; the rest stays zero.
@@ -456,6 +488,7 @@ const _: () = {
     assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv4_prefix_len) == 66);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv6_prefix_len) == 67);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, has_exemptions) == 68);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, unlimited_categories) == 70);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, response_epoch) == 72);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, byte_epoch) == 76);
     assert!(core::mem::offset_of!(RrlBucket, tokens) == 0);

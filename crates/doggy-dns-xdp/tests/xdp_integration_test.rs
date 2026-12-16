@@ -3193,7 +3193,7 @@ mod linux_tests {
     }
 
     /// The DNS payload of a tapped Ethernet + IPv4 + UDP frame, if it is one.
-    fn tapped_dns_payload(frame: &[u8]) -> Option<&[u8]> {
+    fn tapped_dns_payload(frame: &[u8], source: u16, dest: u16) -> Option<&[u8]> {
         if frame.len() < 14 + 20 + 8 {
             return None;
         }
@@ -3213,7 +3213,11 @@ mod linux_tests {
         if limit < ip_hdr_len + 8 {
             return None;
         }
-        Some(&ip[ip_hdr_len + 8..limit])
+        let udp = &ip[ip_hdr_len..limit];
+        if udp[..2] != source.to_be_bytes() || udp[2..4] != dest.to_be_bytes() {
+            return None;
+        }
+        Some(&udp[8..])
     }
 
     /// The same for an Ethernet + IPv6 + UDP frame: the trailing bytes past the
@@ -3293,17 +3297,20 @@ mod linux_tests {
         send_frame_on_lo(&frame, libc::ETH_P_IP as u16);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let reply = loop {
-            if let Some(tapped) = recv_tapped_frame(sniffer)
-                && let Some(dns) = tapped_dns_payload(&tapped)
+            if tokio::time::Instant::now() >= deadline {
+                break None;
+            }
+            let Some(tapped) = recv_tapped_frame(sniffer) else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            // Other loopback DNS traffic can also carry QR=1.
+            if let Some(dns) = tapped_dns_payload(&tapped, port, src_port)
                 && dns.len() >= 12
                 && dns[2] & 0x80 != 0
             {
                 break Some(dns.to_vec());
             }
-            if tokio::time::Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(10));
         };
         // Safety: `sniffer` is a valid open fd returned by `open_lo_sniffer`.
         unsafe { libc::close(sniffer) };
@@ -3335,7 +3342,25 @@ mod linux_tests {
         let pin = pin_path("rrl", port);
         let _ = std::fs::remove_file(pinned_file(&pin));
 
+        use aya::maps::{Map, MapData, PerCpuHashMap, loaded_maps};
+        use doggy_dns_xdp::types::RrlKey;
+
+        // Only inspect the map created by this attachment.
+        let bucket_ids = || {
+            loaded_maps().filter_map(|info| {
+                let info = info.ok()?;
+                (info.name_as_str() == Some("RRL_BUCKETS")).then(|| info.id())
+            })
+        };
+        let existing: Vec<_> = bucket_ids().collect();
         let mut attach = attach_lo(&config_for(&pin), port);
+        let id = bucket_ids()
+            .find(|id| !existing.contains(id))
+            .expect("new RRL_BUCKETS");
+        let data = MapData::from_id(id).expect("open RRL_BUCKETS");
+        // Opaque eBPF Prefix value. Only the keys matter here.
+        let buckets = PerCpuHashMap::<_, RrlKey, [u8; 184]>::try_from(Map::PerCpuLruHashMap(data))
+            .expect("open per-CPU prefix table");
         let stats = attach.manager.take_stats();
         let mut rrl = attach.manager.take_rrl();
         let compiled = RrlConfig {
@@ -3350,7 +3375,6 @@ mod linux_tests {
         }
         .compile()
         .expect("rrl config compiles");
-        rrl.apply(&compiled).expect("apply kernel rrl");
 
         let mut cache = attach.manager.take_cache();
         let name = "rrl.example.";
@@ -3373,6 +3397,23 @@ mod linux_tests {
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
         let qname = Name::from_str(name).expect("name");
+        let unlimited = RrlConfig {
+            enabled: true,
+            positive_per_second: 0,
+            ..RrlConfig::default()
+        };
+        rrl.apply(&unlimited.compile().expect("valid policy"))
+            .expect("apply unlimited policy");
+        socket
+            .send_to(&query_for(&qname, 42), ("127.0.0.1", port))
+            .expect("send unlimited query");
+        assert_eq!(wait_for_stats(&stats, |s| s.hit > 0).hit, 1);
+        assert!(
+            buckets.keys().next().is_none(),
+            "unlimited hit allocated a prefix"
+        );
+
+        rrl.apply(&compiled).expect("apply kernel rrl");
         for id in 0..1024u16 {
             socket
                 .send_to(&query_for(&qname, id), ("127.0.0.1", port))
@@ -3399,6 +3440,11 @@ mod linux_tests {
             "kernel RRL must truncate some hits: {snapshot:?}"
         );
         assert_eq!(snapshot.rrl_logged, 0, "log_only is off: {snapshot:?}");
+        buckets
+            .keys()
+            .next()
+            .expect("limited hit allocated a prefix")
+            .expect("read prefix");
 
         // Disable the positive bucket so only the aggregate limits can drop.
         // A fallback to userspace would produce no kernel drop counter.
