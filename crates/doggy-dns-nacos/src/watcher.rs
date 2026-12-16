@@ -192,6 +192,10 @@ impl SubscriptionLedger {
             in_flight: Arc::clone(&self.in_flight),
             service: name.clone(),
         };
+        // A previous registration may have finished between the two set operations.
+        if self.subscribed.contains(service) {
+            return false;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(
                 "could not arm the nacos subscription for service '{}': no Tokio runtime is active",
