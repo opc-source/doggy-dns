@@ -19,6 +19,7 @@ cargo bench --workspace                        # Run all benchmarks
 cargo bench -p doggy-dns-core                 # Handler pipeline benchmarks only
 cargo bench --bench nacos_bench                # Single benchmark file
 cargo bench --bench handler_bench -- handler_pipeline_nacos_hit  # Filter by name
+cargo bench -p doggy-dns-core --bench rrl_bench  # Shared, spread, over-limit and eviction throughput
 cargo tarpaulin --config tarpaulin.toml        # Coverage (XML + HTML reports)
 cargo tarpaulin --workspace --out Stdout       # Coverage quick summary
 
@@ -361,7 +362,8 @@ parameterize over `worker_threads` 1..4.
 
 | Bench File | Benchmarks | Description |
 |------------|------------|-------------|
-| `crates/doggy-dns-core/benches/handler_bench.rs` | 3 x 4 | Handler pipeline (nacos hit, nacos nxdomain, empty-chain nxdomain) x worker_threads 1..4 |
+| `crates/doggy-dns-core/benches/handler_bench.rs` | 9 x 4 | Handler pipeline including Nacos, empty-chain REFUSED, rotation and XDP payload probes |
+| `crates/doggy-dns-core/benches/rrl_bench.rs` | 4 x 4 | Limiter calls across 1–4 concurrent workers sharing one prefix, spreading over 1024, exceeding the rate, or cycling through 65,536 prefixes with a 4096-row cap |
 | `crates/doggy-dns-nacos/benches/nacos_bench.rs` | 2 x 4 + 4 | Authority lookup (hit, miss) x worker_threads 1..4 + service-name extraction hit/miss/dotted and `to_dns_records` |
 | `crates/doggy-dns-plugin/benches/chain_bench.rs` | 2 x 4 | Authority chain (empty, nacos hit) x worker_threads 1..4 |
 
