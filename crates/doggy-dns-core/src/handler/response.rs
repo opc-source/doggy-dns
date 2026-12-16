@@ -339,34 +339,6 @@ impl DoggyDnsHandler {
         )
     }
 
-    /// Send `REFUSED` for a query no authority in the chain claimed. There is no
-    /// answering authority to name and nothing authoritative to cache, so the log
-    /// and the response leave both out.
-    pub(super) async fn send_unhandled<R: ResponseHandler>(
-        &self,
-        request: &Request,
-        response_handle: &mut R,
-        ctx: &QueryContext<'_>,
-    ) -> (ResponseInfo, RequestOutcome) {
-        tracing::info!(
-            request_id = ctx.request_id,
-            query = %ctx.query,
-            qtype = ?ctx.qtype,
-            response_code = ?ResponseCode::Refused,
-            "no authority handled query"
-        );
-        // A REFUSED reply is never cached; the outcome still carries the view
-        // from the single stamp in `dispatch`.
-        self.bare_error(
-            request,
-            response_handle,
-            ResponseCode::Refused,
-            self.error_class(),
-            ctx.client_traffic,
-        )
-        .await
-    }
-
     fn check_udp(
         &self,
         request: &Request,
@@ -382,7 +354,7 @@ impl DoggyDnsHandler {
         })
     }
 
-    async fn bare_error<R: ResponseHandler>(
+    pub(super) async fn bare_error<R: ResponseHandler>(
         &self,
         request: &Request,
         handle: &mut R,
@@ -390,15 +362,15 @@ impl DoggyDnsHandler {
         class: ResponseClass,
         client: bool,
     ) -> (ResponseInfo, RequestOutcome) {
-        let mut outcome = RequestOutcome::error(response_code);
-        if client && request.protocol() == Protocol::Udp {
-            outcome.rrl = self
-                .rrl
+        let limited = if client && request.protocol() == Protocol::Udp {
+            self.rrl
                 .limit_sized(request.src().ip(), RrlCategory::Error, || {
                     u16::try_from(empty_response_size(request)).unwrap_or(u16::MAX)
-                });
-        }
-        let info = if outcome.rrl.is_some_and(|limit| !limit.log_only) {
+                })
+        } else {
+            None
+        };
+        let info = if limited.is_some_and(|limit| !limit.log_only) {
             Header {
                 metadata: response_metadata(request, response_code, class),
                 counts: HeaderCounts::default(),
@@ -407,6 +379,8 @@ impl DoggyDnsHandler {
         } else {
             send_error(request, handle, response_code, class, None).await
         };
+        let mut outcome = RequestOutcome::error(response_code);
+        outcome.rrl = limited;
         (info, outcome)
     }
 
