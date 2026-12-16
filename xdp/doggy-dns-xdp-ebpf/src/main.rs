@@ -15,8 +15,8 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use doggy_dns_xdp_abi::{
-    ACL_TRIE_MAX_ENTRIES, AclRuntimeConfig, CacheKey, CacheValue, RRL_BUCKET_MAX_ENTRIES,
-    RrlBucket, RrlKey, RrlRuntimeConfig, VIEW_TRIE_MAX_ENTRIES, XdpRuntimeConfig, XdpStats,
+    ACL_TRIE_MAX_ENTRIES, AclRuntimeConfig, CacheKey, CacheValue, RRL_BUCKET_MAX_ENTRIES, RrlKey,
+    RrlRuntimeConfig, VIEW_TRIE_MAX_ENTRIES, XdpRuntimeConfig, XdpStats,
 };
 
 #[map]
@@ -57,7 +57,7 @@ static ACL_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE_
 static RRL_CONFIG: Array<RrlRuntimeConfig> = Array::with_max_entries(1, 0);
 
 #[map]
-static RRL_BUCKETS: LruPerCpuHashMap<RrlKey, RrlBucket> =
+static RRL_BUCKETS: LruPerCpuHashMap<RrlKey, rrl::Prefix> =
     LruPerCpuHashMap::with_max_entries(RRL_BUCKET_MAX_ENTRIES, 0);
 
 /// Per-CPU scratch for the key and the new-bucket value, kept off the BPF
@@ -66,7 +66,7 @@ static RRL_BUCKETS: LruPerCpuHashMap<RrlKey, RrlBucket> =
 static RRL_KEY_SCRATCH: PerCpuArray<RrlKey> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
-static RRL_BUCKET_SCRATCH: PerCpuArray<RrlBucket> = PerCpuArray::with_max_entries(1, 0);
+static RRL_BUCKET_SCRATCH: PerCpuArray<rrl::Prefix> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
 static RRL_EXEMPT_V4: LpmTrie<[u8; 4], u8> = LpmTrie::with_max_entries(ACL_TRIE_MAX_ENTRIES, 0);

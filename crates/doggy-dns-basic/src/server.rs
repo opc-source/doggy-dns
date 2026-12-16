@@ -32,6 +32,14 @@ pub struct ServerConfig {
     pub https: Option<HttpsConfig>,
 }
 
+impl ServerConfig {
+    /// UDP, TCP and XDP must agree on a single DNS port before startup.
+    pub fn validate_port(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.port != 0, "server.port must be greater than 0");
+        Ok(())
+    }
+}
+
 fn default_tcp_timeout() -> u64 {
     10
 }

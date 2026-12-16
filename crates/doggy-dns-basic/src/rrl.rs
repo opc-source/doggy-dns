@@ -1,6 +1,6 @@
 //! Response Rate Limiting (RRL) policy: TOML form and its compiled matcher.
 //!
-//! RRL bounds the amplification a spoofed-source authoritative response can
+//! RRL bounds the amplification a spoofed-source UDP response can
 //! produce. It is deliberately not a client quota: the key is the masked source
 //! address, so a whole `/24` (or `/56`) shares one bucket, exactly the way an
 //! attacker's spoofed source range shares the victim's bandwidth.
@@ -28,7 +28,7 @@ pub const MAX_RATE_PER_SECOND: u32 = 1_000_000;
 #[serde(default, deny_unknown_fields)]
 pub struct RrlConfig {
     /// Off by default: RRL changes what a client receives, so an operator opts
-    /// in after deciding the authoritative zones are an amplification surface.
+    /// in after deciding which rates suit the deployment.
     pub enabled: bool,
     /// Responses per second per client prefix for a positive answer. `0`
     /// means unlimited (the category is never limited); at most
@@ -43,6 +43,12 @@ pub struct RrlConfig {
     /// Responses per second per client prefix for a delegation referral. `0`
     /// means unlimited; at most [`MAX_RATE_PER_SECOND`].
     pub referral_per_second: u32,
+    /// Other UDP errors, including early refusals.
+    pub errors_per_second: u32,
+    /// Aggregate responses per prefix, including slips. Zero disables this cap.
+    pub all_per_second: u32,
+    /// Aggregate DNS payload bytes per prefix. Zero disables this cap.
+    pub bytes_per_second: u32,
     /// Bucket capacity in seconds: a prefix may burst `rate * window_secs`
     /// responses, then refills at `rate` per second. Must be greater than 0.
     pub window_secs: u32,
@@ -62,9 +68,8 @@ pub struct RrlConfig {
     /// resolver address. Same syntax as `[acl]`; IPv4-mapped literals are
     /// rejected for the same reason.
     pub exempt_clients: Vec<String>,
-    /// Hard cap on the number of `(prefix, category)` buckets. At the cap one
-    /// arbitrary bucket is evicted, so a spoofed-source flood cannot grow the
-    /// table without bound. Must be greater than 0.
+    /// Maximum userspace prefix rows. At capacity, admitting a new prefix
+    /// evicts the oldest admitted prefix (FIFO). Must be greater than 0.
     pub max_table_size: usize,
 }
 
@@ -76,6 +81,9 @@ impl Default for RrlConfig {
             nodata_per_second: 5,
             nxdomain_per_second: 5,
             referral_per_second: 5,
+            errors_per_second: 5,
+            all_per_second: 0,
+            bytes_per_second: 0,
             window_secs: 15,
             slip: 2,
             ipv4_prefix_len: 24,
@@ -106,6 +114,8 @@ impl RrlConfig {
             ("nodata_per_second", self.nodata_per_second),
             ("nxdomain_per_second", self.nxdomain_per_second),
             ("referral_per_second", self.referral_per_second),
+            ("errors_per_second", self.errors_per_second),
+            ("all_per_second", self.all_per_second),
         ] {
             if rate > MAX_RATE_PER_SECOND {
                 return Err(format!(

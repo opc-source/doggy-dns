@@ -116,12 +116,9 @@ data:
     # default-route interface read from /proc/net/route, which under hostNetwork
     # is the node's own uplink.
     #
-    # `pin_path` is where the cache map is pinned. A restart opens
-    # <pin_path>_v3 first and continues on the map already there, so cached
-    # answers survive a pod restart on the same node; the path must not contain
-    # a dot (bpffs cannot pin such a name). `cache_size` is applied only when the
-    # map is created — changing it takes effect once the pin file is removed, and
-    # startup warns when the two disagree.
+    # The loader appends _vN (cache format version) to the dot-free pin_path.
+    # A replacement pod on the same node reuses a compatible map, including
+    # its original capacity. cache_size applies only when creating a map.
     [xdp]
     enabled = true
     interface = ""

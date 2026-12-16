@@ -56,56 +56,50 @@ doggy-dns/                    # Binary entrypoint
 
 ## Features
 
-- **Service discovery**: Nacos (`<service>.<zone>.`; group/namespace are client
-  config), OS system resolver (hosts file first), and explicit upstream
-  forwarding, each optionally scoped to a `zones` list and chained by config
-  order.
-- **Authoritative SQL zones**: `kind = "sql"` serves zones from a read-only
-  SQL database (SQLite, PostgreSQL 15+, MySQL 8.4, picked by `database_url`;
-  wildcards, CNAME chasing, delegations with glue, negative TTLs),
-  with a bounded per-zone cache, singleflight, serve-stale, and serial-driven
-  invalidation, or with `zones.load_mode = 'snapshot'` as a whole zone loaded
-  into memory and refreshed when its serial moves, when an unloaded zone is
-  installed, or on a backoff retry. A zone can be an
-  **overlay** (`zones.authoritative = 0`) that hijacks the names it knows and
-  leaves the rest to later plugins.
-  → [docs/sql-zones.md](docs/sql-zones.md)
-- **Views**: BIND-style client-region views let one SQL zone answer different
-  records per source address, over a `default` baseline, with per-view caching
-  in userspace and in the XDP fast path.
-  → [docs/views.md](docs/views.md)
-- **Protocols**: UDP/TCP on the configured port; DoT (853) and DoH (443,
-  `/dns-query`) when `[server.tls]` / `[server.https]` are enabled.
-- **OTLP observability**: logs/metrics/traces on by default, CPU profiles opt-in;
-  presets for OpenObserve, OTel Collector, Vector. → [docs/observability.md](docs/observability.md)
-- **Runtime ACL**: `[acl]` allow/deny/default policy for all DNS protocols,
-  replaceable at runtime through the MCP `set_acl` tool (process state, not
-  persisted). With `[xdp]` on, UDP IPv4/IPv6 is filtered in the kernel before
-  the cache: `drop` becomes `XDP_DROP` and a plain query is answered `REFUSED`
-  in the kernel; EDNS/TSIG and malformed UDP still reach userspace.
-  → [docs/configuration.md](docs/configuration.md#acl)
-- **Response Rate Limiting**: opt-in `[rrl]` token buckets keyed by masked
-  client prefix and response category (positive/NODATA/NXDOMAIN/referral) for
-  authoritative UDP answers, with `slip` truncation and a `log_only` tuning
-  mode, replaceable at runtime through `set_rrl`. With `[xdp]` on, cache hits
-  are charged by the kernel from the same policy (per-CPU approximation); the
-  kernel and userspace tables keep separate budgets.
-  → [docs/configuration.md](docs/configuration.md#response-rate-limiting-rrl)
-- **Service control plane**: one HTTP listener with selectable endpoints —
-  MCP tools at `/mcp` (`get_status`, `list_plugins`, `get_config`,
-  `get_runtime_status`, plus the `set_log_level`, `flush_cache`, `set_acl` and
-  `set_rrl` runtime controls), and unauthenticated `/healthz` and `/readyz`
-  probes.
-  → [crates/doggy-dns-control/README.md](crates/doggy-dns-control/README.md)
-- **XDP fast path** (optional, Linux): answers cached DNS queries in the kernel
-  via an aya eBPF program; an expired entry keeps serving while one query per
-  `refresh_lease_secs` lease refreshes it (`refresh_mode = "stale"`).
-  → [docs/xdp.md](docs/xdp.md)
-- **Optional jemalloc allocator** (Linux/glibc and macOS, feature `jemalloc`,
-  off by default): on the forward path with a warm resolver cache it measured
-  +13% QPS and −15% CPU per query on Linux aarch64, and ≈ parity (~+1%, within
-  the run-to-run spread) on macOS aarch64.
-  → [docs/benchmarks/allocator-ab.md](docs/benchmarks/allocator-ab.md)
+### DNS and service discovery
+
+- **Protocols** include UDP and TCP on the configured port, DNS over TLS
+  (853) and DNS over HTTPS (443, `/dns-query`).
+- **Nacos service discovery** resolves `<service>.<zone>.` to instance
+  addresses. Group and namespace come from the Nacos client configuration.
+- **[Authoritative SQL zones](docs/sql-zones.md)** serve SQLite, PostgreSQL 15+
+  and MySQL 8.4 data through a bounded lazy cache or in-memory snapshots.
+  Zones support wildcards, CNAME chains, delegations with glue and negative
+  caching. Overlay zones pass unknown names to the next plugin.
+- **[Client views](docs/views.md)** override selected SQL records by source
+  address. Userspace and XDP keep cached answers separate for each view.
+- **[Resolvers](docs/resolvers.md)** can consult `/etc/hosts` and the system
+  resolver, forward to configured upstreams or recurse from root hints with
+  the `recursor` feature. Plugins run in configuration order and can be scoped
+  to specific zones.
+
+### Access control and performance
+
+- **[Access control](docs/configuration.md#acl)** applies allow and deny rules
+  across all DNS protocols. Denied requests can be dropped or answered with
+  `REFUSED`. XDP checks UDP clients before cache lookup.
+- **[Response rate limiting](docs/configuration.md#response-rate-limiting-rrl)**
+  limits UDP replies by client prefix and response category, with optional
+  total response and byte budgets. Use `log_only` to tune limits and `slip`
+  to signal TCP retries for eligible replies.
+- **[XDP fast path](docs/xdp.md)** serves cache hits and simple ACL refusals
+  in the Linux kernel. When RRL is enabled, the kernel charges both against
+  its own per-CPU budgets. Optional stale serving keeps expired answers
+  available while userspace refreshes them.
+- **[jemalloc](docs/benchmarks/allocator-ab.md)** is an optional allocator
+  for Linux with glibc and macOS. In warm forwarding tests it raised QPS by
+  13% and reduced CPU per query by 15% on Linux aarch64. The difference on
+  macOS aarch64 was within run-to-run variation.
+
+### Operations
+
+- **[Service control plane](crates/doggy-dns-control/README.md)** exposes
+  health and readiness probes at `/healthz` and `/readyz`. MCP tools at
+  `/mcp` inspect status and configuration, flush caches, and change logging,
+  ACL and RRL policies at runtime. Runtime changes last until restart.
+- **[OTLP observability](docs/observability.md)** exports logs, metrics and
+  traces by default, with opt-in CPU profiles and presets for OpenObserve,
+  OpenTelemetry Collector and Vector.
 
 ## Configuration
 
@@ -114,7 +108,7 @@ working config:
 
 ```toml
 [server]
-listen_addr = "0.0.0.0"
+listen_addr = "127.0.0.1"
 port = 15353
 worker_threads = 1
 

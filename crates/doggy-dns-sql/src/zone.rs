@@ -123,7 +123,7 @@ where
     }
 
     pub(crate) async fn load_zone(&mut self, origin: &LowerName) -> Result<Option<ZoneRow>> {
-        let key = origin.to_string();
+        let key = origin.to_ascii();
         let sql = render_sql::<DB>(&[
             "SELECT id, authoritative, load_mode, soa_mname, soa_rname, soa_serial, \
              soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl FROM zones WHERE name = ",
@@ -241,7 +241,7 @@ where
             // dot-terminated can never match: the cut would be silently ignored.
             // The schema CHECK rejects such a row, but this defense covers a
             // database built without it; a data error must not retry forever.
-            if stored != cut.to_string() {
+            if stored != cut.to_ascii() {
                 return Err(invalid_zone(origin, "cut name"));
             }
             cuts.entry(view).or_default().insert(cut);
@@ -461,7 +461,7 @@ fn stored_view_id(
 fn snapshot_name(origin: &LowerName, stored: &str, field: &'static str) -> Result<LowerName> {
     let name = Name::from_ascii(stored).map_err(|_| invalid_zone(origin, field))?;
     let lower = LowerName::from(name);
-    if stored != lower.to_string() {
+    if stored != lower.to_ascii() {
         return Err(invalid_zone(origin, field));
     }
     Ok(lower)

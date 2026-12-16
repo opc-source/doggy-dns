@@ -333,6 +333,8 @@ impl FakeRrl {
     fn state(&self) -> RrlState {
         RrlState {
             policy: self.current.lock().unwrap().clone(),
+            candidates: 10,
+            exempt: 0,
             over_limit: 0,
             dropped: 0,
             truncated: 0,

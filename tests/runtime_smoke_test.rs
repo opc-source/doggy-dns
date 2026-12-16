@@ -13,8 +13,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Both listeners pick an ephemeral port; the control plane logs the address it
-/// actually bound, and it only starts once every DNS socket is listening.
+fn dns_port() -> u16 {
+    doggy_dns_testutil::dns_test_port(std::net::Ipv4Addr::LOCALHOST)
+}
+
 fn config(port: u16) -> String {
     format!(
         r#"
@@ -42,11 +44,8 @@ upstream = ["127.0.0.1:9"]
 
 /// A forward-only fixture whose `authoritative` mode is explicit or omitted
 /// (the omitted case pins the default).
-fn forward_mode_config(
-    port: u16,
-    upstream: std::net::SocketAddr,
-    authoritative: Option<bool>,
-) -> String {
+fn forward_mode_config(upstream: std::net::SocketAddr, authoritative: Option<bool>) -> String {
+    let port = dns_port();
     let mode = authoritative
         .map(|value| format!("authoritative = {value}\n"))
         .unwrap_or_default();
@@ -76,7 +75,8 @@ upstream = ["{upstream}"]
 
 /// A forward plugin restricted to one zone: in-zone names are forwarded, every
 /// other name is skipped and the empty rest of the chain answers REFUSED.
-fn forward_zone_config(port: u16, upstream: std::net::SocketAddr) -> String {
+fn forward_zone_config(upstream: std::net::SocketAddr) -> String {
+    let port = dns_port();
     format!(
         r#"
 [server]
@@ -126,11 +126,12 @@ fn write_config_text(label: &str, contents: &str) -> (PathBuf, RemoveFileOnDrop)
 /// The `flush_cache` fixture: MCP only and token-less, plus one forward plugin
 /// pointed at the test's loopback upstream.
 fn flush_cache_config(upstream: std::net::SocketAddr) -> String {
+    let port = dns_port();
     format!(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -154,10 +155,12 @@ upstream = ["{upstream}"]
 /// startup policy is the disabled/empty default, so `set_acl {"reset": true}`
 /// has something distinguishable to restore.
 fn acl_config() -> String {
-    r#"
+    let port = dns_port();
+    format!(
+        r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -177,14 +180,13 @@ enabled = false
 kind = "forward"
 upstream = ["127.0.0.1:9"]
 "#
-    .to_string()
+    )
 }
 
 /// The enforced-ACL fixture: a deny-all `[acl]`, MCP only and token-less, and
-/// one forward plugin pointed at the test's loopback upstream. The DNS port is
-/// fixed rather than ephemeral because the refused query has to be addressed
-/// to it — only the control plane logs the port it bound.
-fn acl_enforcement_config(port: u16, upstream: std::net::SocketAddr) -> String {
+/// one forward plugin pointed at the test's loopback upstream.
+fn acl_enforcement_config(upstream: std::net::SocketAddr) -> String {
+    let port = dns_port();
     format!(
         r#"
 [server]
@@ -214,14 +216,14 @@ upstream = ["{upstream}"]
     )
 }
 
-/// Reserve a UDP port by binding it, then release it for the child to bind.
-/// The control plane only starts once every DNS socket is listening, so a
-/// query sent after `await_control_port` always meets a bound listener.
-fn free_udp_port() -> u16 {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve a udp port");
-    let port = socket.local_addr().expect("reserved address").port();
-    drop(socket);
-    port
+fn query_bytes(name: &str) -> Vec<u8> {
+    let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    let mut query = hickory_proto::op::Query::new();
+    query.set_name(hickory_proto::rr::Name::from_ascii(name).expect("valid query name"));
+    query.set_query_type(hickory_proto::rr::RecordType::A);
+    message.add_query(query);
+    message.to_vec().expect("encode query")
 }
 
 /// One UDP query from 127.0.0.1 to the child's DNS listener, waiting up to
@@ -235,15 +237,7 @@ fn udp_query(port: u16, name: &str) -> Message {
         .connect(("127.0.0.1", port))
         .expect("connect query socket");
 
-    let mut message = Message::new(7, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    let mut query = hickory_proto::op::Query::new();
-    query.set_name(hickory_proto::rr::Name::from_ascii(name).expect("valid query name"));
-    query.set_query_type(hickory_proto::rr::RecordType::A);
-    message.add_query(query);
-    socket
-        .send(&message.to_vec().expect("encode query"))
-        .expect("send query");
+    socket.send(&query_bytes(name)).expect("send query");
 
     let mut buf = [0u8; 1500];
     let read = socket.recv(&mut buf).expect("read UDP reply");
@@ -280,6 +274,12 @@ fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label:
 /// (SERVFAIL) and `missing.example.com` (NXDOMAIN) with a single A record, so
 /// the smoke test can assert a populated `records[]` and a forwarded negative.
 async fn spawn_mock_upstream() -> std::net::SocketAddr {
+    counted_mock_upstream().await.0
+}
+
+async fn counted_mock_upstream() -> (std::net::SocketAddr, std::sync::Arc<AtomicUsize>) {
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let served = calls.clone();
     let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind mock upstream");
@@ -293,6 +293,7 @@ async fn spawn_mock_upstream() -> std::net::SocketAddr {
             let Some(query) = request.queries.first().cloned() else {
                 continue;
             };
+            served.fetch_add(1, Ordering::Relaxed);
             let name = query.name().to_string();
             let broken = name.eq_ignore_ascii_case("broken.example.com.");
             let missing = name.eq_ignore_ascii_case("missing.example.com.");
@@ -319,7 +320,7 @@ async fn spawn_mock_upstream() -> std::net::SocketAddr {
                 .await;
         }
     });
-    addr
+    (addr, calls)
 }
 
 struct KillOnDrop(Child);
@@ -402,7 +403,7 @@ fn wait_for_exit(child: &mut Child) -> Option<std::process::ExitStatus> {
 
 #[test]
 fn dns_and_management_runtime_start_and_stop() {
-    let (config_path, _config_guard) = write_config("runtime-smoke", 0);
+    let (config_path, _config_guard) = write_config("runtime-smoke", dns_port());
 
     let (mut guard, lines_rx, readers) = start_binary(&config_path);
 
@@ -423,7 +424,7 @@ fn dns_and_management_runtime_start_and_stop() {
         }
     }
     let control_port =
-        control_port.unwrap_or_else(|| panic!("control plane never listened; output:\n{seen}"));
+        control_port.unwrap_or_else(|| panic!("missing UDP or control listener; output:\n{seen}"));
 
     let response = get_healthz(control_port);
     assert!(
@@ -508,7 +509,7 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
         write_config_text("flush-cache", &flush_cache_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let port = await_control_port(&lines_rx);
+    let (_, port) = await_ports(&lines_rx);
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
@@ -718,7 +719,7 @@ async fn flush_cache_enforces_the_refresh_cap_and_empty_names() {
         write_config_text("flush-cap", &flush_cache_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let port = await_control_port(&lines_rx);
+    let (_, port) = await_ports(&lines_rx);
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
@@ -809,7 +810,7 @@ async fn set_acl_round_trips_the_policy_through_the_binary() {
     let (config_path, _config_guard) = write_config_text("acl-round-trip", &acl_config());
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let port = await_control_port(&lines_rx);
+    let (_, port) = await_ports(&lines_rx);
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
@@ -868,12 +869,11 @@ async fn set_acl_round_trips_the_policy_through_the_binary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_enforces_the_acl_and_set_acl_opens_it() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) =
-        write_config_text("acl-enforcement", &acl_enforcement_config(port, upstream));
+        write_config_text("acl-enforcement", &acl_enforcement_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let control_port = await_control_port(&lines_rx);
+    let (port, control_port) = await_ports(&lines_rx);
 
     let refused = udp_query(port, "acl.example.com.");
     assert_eq!(
@@ -927,22 +927,35 @@ async fn binary_enforces_the_acl_and_set_acl_opens_it() {
     );
 }
 
-/// Drain the child's output until the control plane logs the port it bound.
-fn await_control_port(lines: &mpsc::Receiver<String>) -> u16 {
+/// The ephemeral control listener starts once all DNS sockets are bound.
+fn await_ports(lines: &mpsc::Receiver<String>) -> (u16, u16) {
     let mut seen = String::new();
+    let mut udp = None;
+    let mut control = None;
     for _ in 0..300 {
         match lines.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
                 seen.push_str(&line);
+                if let Some((_, addr)) = line.split_once("listening on UDP ") {
+                    udp = addr
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                        .map(|a| a.port());
+                }
                 if let Some(port) = control_port_from_log(&line) {
-                    return port;
+                    control = Some(port);
+                }
+                if let (Some(dns), Some(mcp)) = (udp, control) {
+                    assert_ne!(dns, 0, "missing bound UDP port");
+                    return (dns, mcp);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    panic!("control plane never listened; output:\n{seen}");
+    panic!("missing UDP or control listener; output:\n{seen}");
 }
 
 fn initialize_request() -> serde_json::Value {
@@ -1067,14 +1080,13 @@ fn thread_names(pid: u32) -> std::io::Result<Vec<String>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_hands_a_non_authoritative_forward_negative_on() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) = write_config_text(
         "forward-non-authoritative",
-        &forward_mode_config(port, upstream, Some(false)),
+        &forward_mode_config(upstream, Some(false)),
     );
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let _control_port = await_control_port(&lines_rx);
+    let (port, _) = await_ports(&lines_rx);
 
     let response = udp_query(port, "missing.example.com.");
     assert_eq!(
@@ -1094,12 +1106,11 @@ async fn binary_hands_a_non_authoritative_forward_negative_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_scopes_a_forward_plugin_to_its_zones() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) =
-        write_config_text("forward-zones", &forward_zone_config(port, upstream));
+        write_config_text("forward-zones", &forward_zone_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let _control_port = await_control_port(&lines_rx);
+    let (port, _) = await_ports(&lines_rx);
 
     let inside = udp_query(port, "svc.corp.test.");
     assert_eq!(
@@ -1125,14 +1136,13 @@ async fn binary_scopes_a_forward_plugin_to_its_zones() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_answers_a_forward_negative_by_default() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) = write_config_text(
         "forward-authoritative",
-        &forward_mode_config(port, upstream, None),
+        &forward_mode_config(upstream, None),
     );
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let _control_port = await_control_port(&lines_rx);
+    let (port, _) = await_ports(&lines_rx);
 
     let response = udp_query(port, "missing.example.com.");
     assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
@@ -1141,4 +1151,67 @@ async fn binary_answers_a_forward_negative_by_default() {
         "forward does not own the name"
     );
     assert!(response.metadata.recursion_available);
+}
+
+/// Only the loopback mock and the temporary DNS process are contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_cache_udp_accounting() {
+    let (upstream, calls) = counted_mock_upstream().await;
+    let mut fixture = forward_mode_config(upstream, None)
+        .replace("endpoints = [\"healthz\"]", "endpoints = [\"mcp\"]");
+    fixture.push_str(
+        r#"
+[rrl]
+enabled = true
+positive_per_second = 1
+window_secs = 1
+slip = 1
+"#,
+    );
+    let (path, _file) = write_config_text("forward-rrl", &fixture);
+    let (_guard, lines, _readers) = start_binary(&path);
+    let (port, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let start = tokio::time::Instant::now();
+    let first = udp_query(port, "www.example.com.");
+    let second = udp_query(port, "www.example.com.");
+    let elapsed = start.elapsed();
+    let status = call_tool(
+        control,
+        session.as_deref(),
+        "get_runtime_status",
+        serde_json::json!({}),
+    )
+    .await;
+    let rrl = &status["rrl"];
+    assert!(second.metadata.truncation);
+    assert!(second.answers.is_empty());
+    assert_eq!(rrl["candidates"], 2);
+    assert_eq!(rrl["overLimit"], 1);
+    assert_eq!(rrl["truncated"], 1);
+    assert_eq!(rrl["policy"]["enabled"], true);
+    assert_eq!(rrl["policy"]["positive_per_second"], 1);
+    assert_eq!(rrl["policy"]["slip"], 1);
+    assert_eq!(rrl["policy"]["window_secs"], 1);
+    assert_eq!(rrl["policy"]["log_only"], false);
+    assert!(elapsed < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(first.answers.len(), 1);
+    assert_eq!(second.metadata.response_code, ResponseCode::NoError);
+
+    // Retry the truncated query on the very same port over TCP.
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).expect("connect TCP");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("TCP timeout");
+    let query = query_bytes("www.example.com.");
+    tcp.write_all(&(query.len() as u16).to_be_bytes())
+        .expect("write length");
+    tcp.write_all(&query).expect("write query");
+    let mut len = [0; 2];
+    tcp.read_exact(&mut len).expect("read length");
+    let mut reply = vec![0; u16::from_be_bytes(len) as usize];
+    tcp.read_exact(&mut reply).expect("read TCP reply");
+    let reply = Message::from_vec(&reply).expect("parse TCP reply");
+    assert!(!reply.metadata.truncation);
+    assert_eq!(reply.answers.len(), 1);
 }

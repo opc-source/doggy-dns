@@ -55,6 +55,20 @@ impl DnsCacheMap {
         }
     }
 
+    /// Retire an expired answer that no longer fits the fast path. The
+    /// middleware serializes this check with writes for the same key.
+    pub(crate) fn retire_stale(&mut self, key: &CacheKey, now: u64) -> Result<()> {
+        if self.get(key)?.is_some_and(|entry| entry.expires_at <= now) {
+            match self.inner.remove(key) {
+                Ok(()) => {}
+                Err(aya::maps::MapError::SyscallError(e))
+                    if e.io_error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Delete every entry, or only those matching `filter`.
     ///
     /// Keys are snapshotted first: `bpf_map_get_next_key` skips or repeats when

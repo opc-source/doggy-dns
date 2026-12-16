@@ -35,13 +35,15 @@ pub const OPT_RR_LEN: usize = 11;
 pub const OPT_TYPE: u16 = 41;
 
 /// The RRL bucket `CacheValue::flags` records for a kernel-served hit.
-/// `RRL_CATEGORY_NONE` means the response shape is not charged (an overlay or
-/// recursive positive), so a hit is never limited.
+/// Unclassified entries use the positive rate as a conservative fallback.
 pub const RRL_CATEGORY_NONE: u8 = 0;
 pub const RRL_CATEGORY_POSITIVE: u8 = 1;
 pub const RRL_CATEGORY_NODATA: u8 = 2;
 pub const RRL_CATEGORY_NXDOMAIN: u8 = 3;
 pub const RRL_CATEGORY_REFERRAL: u8 = 4;
+pub const RRL_CATEGORY_ERROR: u8 = 5;
+/// During policy replacement the userspace limiter handles the original packet.
+pub const RRL_BYPASS: u8 = 2;
 
 /// Bits 1..=3 of `CacheValue::flags`; kept private so callers use the helpers.
 const RRL_CATEGORY_SHIFT: u16 = 1;
@@ -71,22 +73,12 @@ pub const fn cache_flags_have_opt(flags: u16) -> bool {
 /// the eBPF program refuses to copy a cached reply above it.
 pub const MAX_RESPONSE_SIZE: usize = 512;
 
-/// Layout version of the cache entries, written into the pin path.
+/// N in the bpffs pin path `<pin_path>_vN`.
 ///
-/// A restart reuses the pinned map, so entries survive it. That is the point,
-/// but it also means a build whose `CacheKey` or `CacheValue` layout changed,
-/// or whose flag bits changed meaning, would otherwise read entries its
-/// predecessor wrote. Version 1 is the baseline layout for the first release,
-/// including the RRL category bits; version 2 gives `CacheKey::question_len`
-/// the question's wire length; version 3 adds `CacheKey::shape` and replies
-/// flagged `FLAG_HAS_OPT`. Bump this constant for any later layout or
-/// key/flag-semantics change, so the next start creates a fresh (cold) map
-/// under the new path rather than misreading the old one. The previous path is
-/// left in bpffs and is safe to remove by hand.
-///
-/// `CacheKey::view_id` occupies the structure's trailing padding slot, so the
-/// entry layout is unchanged.
-pub const CACHE_FORMAT_VERSION: u32 = 3;
+/// Bump when the layout of a pinned key or value changes, or when existing
+/// bytes would be interpreted differently (including category flags). The
+/// previous pin stays available to older builds until explicitly removed.
+pub const CACHE_FORMAT_VERSION: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,7 +273,7 @@ pub const RRL_BUCKET_MAX_ENTRIES: u32 = 16_384;
 /// Kernel RRL switch and policy, written into `RRL_CONFIG`.
 ///
 /// The rates are milli-tokens per second already divided by the CPU count;
-/// the program only refills and compares, it never divides.
+/// the aggregate byte budget instead uses whole bytes per second.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RrlRuntimeConfig {
@@ -289,25 +281,61 @@ pub struct RrlRuntimeConfig {
     pub nodata_milli_per_second: u64,
     pub nxdomain_milli_per_second: u64,
     pub referral_milli_per_second: u64,
+    pub errors_milli_per_second: u64,
+    pub response_interval_ns: u64,
+    /// Bytes per second per CPU, in whole bytes to keep refill in u64.
+    pub bytes_per_second: u64,
     pub window_secs: u32,
     pub slip: u32,
     pub enabled: u8,
     pub log_only: u8,
     pub ipv4_prefix_len: u8,
     pub ipv6_prefix_len: u8,
-    /// Explicit tail padding so the whole 48-byte layout is initialised: the
-    /// struct is written as an `aya::Pod` map value, which requires no
-    /// implicit padding bytes.
-    pub _pad: u32,
+    /// Skip the LPM lookup when both exemption tries are empty.
+    pub has_exemptions: u16,
+    /// Bit `1 << category` skips prefix allocation only when every budget
+    /// for this category is unlimited, including both aggregate limits.
+    pub unlimited_categories: u16,
+    /// Separate generations keep changes to one budget from refilling the other.
+    pub response_epoch: u32,
+    pub byte_epoch: u32,
 }
 
-/// One kernel RRL bucket key: the masked client address plus the family and
-/// response category. IPv4 uses `addr[0..4]`; the rest stays zero.
+impl RrlRuntimeConfig {
+    /// Shared by the policy writer and the kernel, including the positive
+    /// fallback for unclassified cache entries.
+    #[inline(always)]
+    pub fn category_rate(&self, category: u8) -> (usize, u64) {
+        match category {
+            RRL_CATEGORY_NODATA => (1, self.nodata_milli_per_second),
+            RRL_CATEGORY_NXDOMAIN => (2, self.nxdomain_milli_per_second),
+            RRL_CATEGORY_REFERRAL => (3, self.referral_milli_per_second),
+            RRL_CATEGORY_ERROR => (4, self.errors_milli_per_second),
+            _ => (0, self.positive_milli_per_second),
+        }
+    }
+
+    /// Compute once per policy change, before publishing the map entry.
+    pub fn unlimited_category_mask(&self) -> u16 {
+        if self.response_interval_ns != 0 || self.bytes_per_second != 0 {
+            return 0;
+        }
+        let mut mask = 0;
+        for category in 0..=rrl_category_from_cache_flags(RRL_CATEGORY_MASK) {
+            if self.category_rate(category).1 == 0 {
+                mask |= 1 << category;
+            }
+        }
+        mask
+    }
+}
+
+/// One kernel RRL prefix key: the masked client address and family. IPv4 uses `addr[0..4]`; the rest stays zero.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RrlKey {
     pub addr: [u8; 16],
-    /// `family` in bits 0..8, `category` in bits 8..16. Packed into a scalar so
+    /// Address family in bits 0..8. Packed into a scalar so
     /// the key has no byte-array padding for LLVM to outline as a `memset` in
     /// the packet path (a call there loses the verifier's packet ranges).
     pub tag: u32,
@@ -336,7 +364,7 @@ const RRL_NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 /// Refill one kernel RRL bucket after `idle_ns` nanoseconds.
 ///
-/// A full window (`idle_ns >= window_ns`) refills to `capacity` and drops the
+/// A full window at sufficient rate refills to `capacity` and drops the
 /// carried remainder. Otherwise the whole seconds and the sub-second remainder
 /// are converted separately, and the numerator's remainder is carried in
 /// billionths of a milli-token. A carried billionth overflows into one
@@ -354,7 +382,12 @@ pub fn rrl_refill(
     window_ns: u64,
     capacity: u64,
 ) -> (u64, u64) {
-    if idle_ns >= window_ns {
+    // The minimum one-token burst can take several windows to refill.
+    if idle_ns >= window_ns
+        && (capacity > RRL_TOKEN_SCALE
+            || idle_ns / RRL_NANOS_PER_SECOND >= RRL_TOKEN_SCALE
+            || (window_ns / RRL_NANOS_PER_SECOND) * rate >= capacity)
+    {
         return (capacity, 0);
     }
     let idle_secs = idle_ns / RRL_NANOS_PER_SECOND;
@@ -428,12 +461,12 @@ const _: () = {
     assert!(core::mem::size_of::<XdpRuntimeConfig>() == 8);
     assert!(core::mem::size_of::<XdpStats>() == 88);
     assert!(core::mem::size_of::<AclRuntimeConfig>() == 4);
-    assert!(core::mem::size_of::<RrlRuntimeConfig>() == 48);
+    assert!(core::mem::size_of::<RrlRuntimeConfig>() == 80);
     assert!(core::mem::size_of::<RrlKey>() == 24);
     assert!(core::mem::align_of::<RrlKey>() == 4);
     assert!(core::mem::size_of::<RrlBucket>() == 32);
     assert!(core::mem::align_of::<CacheKey>() == 8);
-    // Pinned `dns_cache_v3` entries are read back field by field, so the field
+    // Pinned `DNS_CACHE` entries are read back field by field, so the field
     // order is part of the on-disk layout: a transposed pair keeps the size
     // assertions above green while reinterpreting every hit.
     assert!(core::mem::offset_of!(CacheKey, name_hash) == 0);
@@ -445,13 +478,19 @@ const _: () = {
     assert!(core::mem::offset_of!(RrlRuntimeConfig, nodata_milli_per_second) == 8);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, nxdomain_milli_per_second) == 16);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, referral_milli_per_second) == 24);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, window_secs) == 32);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, slip) == 36);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, enabled) == 40);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, log_only) == 41);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv4_prefix_len) == 42);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv6_prefix_len) == 43);
-    assert!(core::mem::offset_of!(RrlRuntimeConfig, _pad) == 44);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, errors_milli_per_second) == 32);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, response_interval_ns) == 40);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, bytes_per_second) == 48);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, window_secs) == 56);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, slip) == 60);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, enabled) == 64);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, log_only) == 65);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv4_prefix_len) == 66);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv6_prefix_len) == 67);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, has_exemptions) == 68);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, unlimited_categories) == 70);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, response_epoch) == 72);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, byte_epoch) == 76);
     assert!(core::mem::offset_of!(RrlBucket, tokens) == 0);
     assert!(core::mem::offset_of!(RrlBucket, last_ns) == 8);
     assert!(core::mem::offset_of!(RrlBucket, over_limit) == 16);

@@ -11,15 +11,26 @@ use crate::{
     RRL_BUCKET_SCRATCH, RRL_BUCKETS, RRL_CONFIG, RRL_EXEMPT_V4, RRL_EXEMPT_V6, RRL_KEY_SCRATCH,
 };
 use aya_ebpf::{helpers::bpf_ktime_get_ns, maps::lpm_trie::Key};
-use doggy_dns_xdp_abi::{
-    RRL_CATEGORY_NODATA, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL,
-    RRL_TOKEN_SCALE, rrl_refill,
-};
+use doggy_dns_xdp_abi::{RRL_TOKEN_SCALE, RrlBucket, rrl_refill};
 
 use crate::protocol::mapped_v4;
 
+/// One lookup owns all budgets. Aggregate buckets store their next free
+/// transmission times, avoiding three independent map lookups and refills.
+#[repr(C)]
+pub(crate) struct Prefix {
+    categories: [RrlBucket; 5],
+    next_response: u64,
+    next_byte: u64,
+    response_epoch: u32,
+    byte_epoch: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Prefix>() == 184);
+
 /// What the kernel should do with one cache hit.
 pub(crate) enum Verdict {
+    Fallback,
     Pass,
     /// `log_only`: replay normally, count the over-limit hit.
     Logged,
@@ -32,26 +43,24 @@ pub(crate) enum Verdict {
 /// variable offset into the packet (`src + prefix_bytes`) drops the verifier's
 /// packet range, so the mask runs on the scratch key instead.
 #[inline(always)]
-pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Verdict {
+pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size: u16) -> Verdict {
     let Some(config) = RRL_CONFIG.get(0) else {
-        return Verdict::Pass;
+        return Verdict::Fallback;
     };
+    if config.enabled == doggy_dns_xdp_abi::RRL_BYPASS {
+        return Verdict::Fallback;
+    }
     if config.enabled == 0 {
         return Verdict::Pass;
     }
-    let rate = match category {
-        RRL_CATEGORY_POSITIVE => config.positive_milli_per_second,
-        RRL_CATEGORY_NODATA => config.nodata_milli_per_second,
-        RRL_CATEGORY_NXDOMAIN => config.nxdomain_milli_per_second,
-        RRL_CATEGORY_REFERRAL => config.referral_milli_per_second,
-        _ => return Verdict::Pass,
-    };
-    if rate == 0 {
-        return Verdict::Pass;
-    }
-
     let range = if family == 6 { 16usize } else { 4usize };
     if (src as usize).saturating_add(range) > end {
+        return Verdict::Fallback;
+    }
+
+    // A full category match here multiplies verifier states across key
+    // construction and map lookups. The policy writer folds in both budgets.
+    if config.unlimited_categories & (1u16 << (category & 7)) != 0 {
         return Verdict::Pass;
     }
 
@@ -60,23 +69,18 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
     // bucket on the stack left too little headroom for the parse and replay
     // frames.
     let Some(key_ptr) = RRL_KEY_SCRATCH.get_ptr_mut(0) else {
-        return Verdict::Pass;
+        return Verdict::Fallback;
     };
     let dst = key_ptr.cast::<u8>();
-    // Wide moves at constant offsets: `src` has `range` readable bytes (checked
-    // above) and `dst` addresses the 24-byte scratch key. Byte-wise copies here
-    // cost sixteen load/store pairs per address instead of two.
-    // Safety: as above. For IPv4 only the low four bytes are written here;
-    // `mask_map` zeroes the rest, so their prior contents never matter.
+    // The Ethernet header leaves the source at offset 26 or 22. Bounds
+    // checks prove readability, but packet memory has no word alignment.
+    // Safety: the range check covers the source, and the per-CPU scratch
+    // holds 16 address bytes. mask_map clears the unused IPv4 suffix.
     unsafe {
         if family == 6 {
-            let lo = *(src as *const u64);
-            let hi = *(src.add(8) as *const u64);
-            *(dst as *mut u64) = lo;
-            *(dst.add(8) as *mut u64) = hi;
+            dst.cast::<[u8; 16]>().write(src.cast::<[u8; 16]>().read());
         } else {
-            let v4 = *(src as *const u32);
-            *(dst as *mut u32) = v4;
+            dst.cast::<[u8; 4]>().write(src.cast::<[u8; 4]>().read());
         }
     }
 
@@ -113,81 +117,105 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8) -> Ve
     // would silently drop every exempt CIDR narrower than the RRL prefix
     // length: a /32 exemption under the default /24 masks to a /24 network
     // address that no /32 trie entry contains.
-    if is_exempt(family, dst) {
+    if config.has_exemptions != 0 && is_exempt(family, dst) {
         return Verdict::Pass;
     }
 
     mask_map(dst, bits);
-    // Safety: `mask_map` wrote all 16 `addr` bytes, and this writes the two
-    // scalar fields.
-    unsafe {
-        core::ptr::addr_of_mut!((*key_ptr).tag)
-            .write(u32::from(family) | (u32::from(category) << 8));
-        core::ptr::addr_of_mut!((*key_ptr)._pad).write(0);
-    }
-    let key = unsafe { &*key_ptr };
-
-    // At least one response of burst per CPU, even when the configured window
-    // holds fewer than one response across the whole machine. Userspace caps
-    // a configured rate at 1_000_000 responses/s, so the per-CPU milli rate is
-    // at most 1_000_000_000; with `window_secs` u32 this product stays inside
-    // u64 — a plain multiply avoids the `__multi3` libcall.
-    let capacity = (rate * u64::from(config.window_secs)).max(RRL_TOKEN_SCALE);
-    let now = unsafe { bpf_ktime_get_ns() };
-
-    let Some(bucket) = RRL_BUCKETS.get_ptr_mut(key) else {
-        // The first hit of a new prefix is served, like the userspace bucket
-        // that starts full and charges itself. The value is built in scratch
-        // for the same stack reason as the key.
-        let Some(new_ptr) = RRL_BUCKET_SCRATCH.get_ptr_mut(0) else {
-            return Verdict::Pass;
-        };
-        // Safety: the scratch belongs to this CPU and every field is written.
-        unsafe {
-            core::ptr::addr_of_mut!((*new_ptr).tokens)
-                .write(capacity.saturating_sub(RRL_TOKEN_SCALE));
-            core::ptr::addr_of_mut!((*new_ptr).last_ns).write(now);
-            core::ptr::addr_of_mut!((*new_ptr).over_limit).write(0);
-            core::ptr::addr_of_mut!((*new_ptr).carry).write(0);
+    let key = unsafe { &mut *key_ptr };
+    key._pad = 0;
+    key.tag = u32::from(family);
+    let ptr = match RRL_BUCKETS.get_ptr_mut(key) {
+        Some(ptr) => ptr,
+        None => {
+            let Some(zero) = RRL_BUCKET_SCRATCH.get(0) else {
+                return Verdict::Fallback;
+            };
+            // BPF_NOEXIST protects a simultaneous insertion on another CPU.
+            let _ = RRL_BUCKETS.insert(key, zero, 1);
+            let Some(ptr) = RRL_BUCKETS.get_ptr_mut(key) else {
+                return Verdict::Fallback;
+            };
+            ptr
         }
-        let _ = RRL_BUCKETS.insert(key, unsafe { &*new_ptr }, 0);
-        return Verdict::Pass;
     };
-    // Safety: the pointer belongs to this CPU's map lookup result and stays
-    // valid for the duration of the program.
-    let bucket = unsafe { &mut *bucket };
-
+    // This CPU owns the row for the remainder of the program.
+    let row = unsafe { &mut *ptr };
+    // Deadlines are expressed in time at the previous rate. Reset lazily,
+    // including rows that saw no traffic while the policy was disabled.
+    if row.response_epoch != config.response_epoch {
+        row.next_response = 0;
+        row.response_epoch = config.response_epoch;
+    }
+    if row.byte_epoch != config.byte_epoch {
+        row.next_byte = 0;
+        row.byte_epoch = config.byte_epoch;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
     let window_ns = u64::from(config.window_secs) * 1_000_000_000;
-    let idle_ns = now.saturating_sub(bucket.last_ns);
-    let (tokens, carry) = rrl_refill(
-        bucket.tokens,
-        bucket.carry,
-        idle_ns,
-        rate,
-        window_ns,
-        capacity,
-    );
-    bucket.tokens = tokens;
-    bucket.carry = carry;
-    bucket.last_ns = now;
-
-    if bucket.tokens >= RRL_TOKEN_SCALE {
-        bucket.tokens -= RRL_TOKEN_SCALE;
-        bucket.over_limit = 0;
-        return Verdict::Pass;
+    let interval = config.response_interval_ns;
+    let next_response = row.next_response.max(now) + interval;
+    let byte_rate = config.bytes_per_second;
+    let byte_cost = if byte_rate == 0 {
+        0
+    } else {
+        (u64::from(size) * 1_000_000_000).div_ceil(byte_rate)
+    };
+    let next_byte = row.next_byte.max(now) + byte_cost;
+    if (interval != 0 && next_response > now + window_ns.max(interval))
+        || (byte_rate != 0 && next_byte > now + window_ns)
+    {
+        return if config.log_only != 0 {
+            Verdict::Logged
+        } else {
+            Verdict::Drop
+        };
     }
-
-    bucket.over_limit += 1;
-    if config.log_only != 0 {
-        return Verdict::Logged;
+    let (index, rate) = config.category_rate(category);
+    let mut verdict = Verdict::Pass;
+    if rate != 0 {
+        let bucket = &mut row.categories[index];
+        let capacity = (rate * u64::from(config.window_secs)).max(RRL_TOKEN_SCALE);
+        if bucket.last_ns == 0 {
+            bucket.tokens = capacity;
+        } else {
+            (bucket.tokens, bucket.carry) = rrl_refill(
+                bucket.tokens,
+                bucket.carry,
+                now.saturating_sub(bucket.last_ns),
+                rate,
+                window_ns,
+                capacity,
+            );
+        }
+        bucket.last_ns = now;
+        if bucket.tokens >= RRL_TOKEN_SCALE {
+            bucket.tokens -= RRL_TOKEN_SCALE;
+            bucket.over_limit = 0;
+        } else {
+            bucket.over_limit = bucket.over_limit.saturating_add(1);
+            if category != doggy_dns_xdp_abi::RRL_CATEGORY_ERROR
+                && config.slip > 0
+                && bucket.over_limit >= u64::from(config.slip)
+            {
+                bucket.over_limit = 0;
+                verdict = if config.log_only != 0 {
+                    Verdict::Logged
+                } else {
+                    Verdict::Truncate
+                };
+            } else {
+                return if config.log_only != 0 {
+                    Verdict::Logged
+                } else {
+                    Verdict::Drop
+                };
+            }
+        }
     }
-    // Count up to N instead of `over_limit % slip`: a variable 64-bit modulo
-    // can lower to a compiler-rt call, which an eBPF program cannot link.
-    if config.slip > 0 && bucket.over_limit >= u64::from(config.slip) {
-        bucket.over_limit = 0;
-        return Verdict::Truncate;
-    }
-    Verdict::Drop
+    row.next_response = next_response;
+    row.next_byte = next_byte;
+    verdict
 }
 
 /// Mask the copied address in place, zeroing every byte outside the prefix.

@@ -63,7 +63,7 @@ where
     /// handler routes the query name itself — so the source stops the chain
     /// there.
     async fn load_is_cut(&mut self, name: &LowerName) -> Result<bool> {
-        let key = name.to_string();
+        let key = name.to_ascii();
         let sql = render_sql::<DB>(&[
             "SELECT 1 FROM names WHERE zone_id = ",
             " AND view IN (",
@@ -84,7 +84,7 @@ where
     /// queried type). The union is what makes a default-only name resolvable
     /// for a view client.
     async fn load_names_has(&mut self, name: &LowerName) -> Result<bool> {
-        let key = name.to_string();
+        let key = name.to_ascii();
         let sql = render_sql::<DB>(&[
             "SELECT 1 FROM names WHERE zone_id = ",
             " AND view IN (",
@@ -125,7 +125,7 @@ where
         view: &str,
     ) -> Result<Option<(i64, u32)>> {
         let zone_origin = self.origin;
-        let key = name.to_string();
+        let key = name.to_ascii();
         let code = i64::from(u16::from(record_type));
         let sql = render_sql::<DB>(&[
             "SELECT r.view, r.id, r.ttl FROM rrsets r WHERE r.zone_id = ",
@@ -179,7 +179,7 @@ where
     /// RRset cap counts exactly the RRsets a snapshot keeps.
     async fn load_all_rrsets(&mut self, name: &LowerName) -> Result<Vec<(RecordType, u32, i64)>> {
         let zone_origin = self.origin;
-        let key = name.to_string();
+        let key = name.to_ascii();
         let soa = i64::from(u16::from(RecordType::SOA));
         // Two views, so at most two rows per type; one past the cap is still
         // enough to detect an over-cap name after the merge.

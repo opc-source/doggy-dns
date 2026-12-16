@@ -31,6 +31,15 @@ pub struct LazyZoneHandler {
     inner: Arc<Inner>,
 }
 
+/// Delegation and the version used to validate it must come from one read.
+#[derive(Clone, Copy)]
+struct Route {
+    view: u32,
+    serial: u32,
+    authoritative: bool,
+    epoch: u64,
+}
+
 struct Inner {
     origin: LowerName,
     source: Arc<dyn ZoneSource>,
@@ -62,15 +71,17 @@ struct Stats {
 }
 
 /// What one singleflight deduplicates: a query, or the NS lookup at a cut. The
-/// view is part of the key, so two views never share one leader's answer.
+/// epoch isolates lookups across metadata changes and full purges.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum FlightKey {
     Query {
+        epoch: u64,
         view: u32,
         name: LowerName,
         qtype: RecordType,
     },
     Referral {
+        epoch: u64,
         view: u32,
         cut: LowerName,
     },
@@ -270,22 +281,24 @@ impl LazyZoneHandler {
 
     /// The closest cut at or above `name`: the selected view's own cut, or
     /// `default`'s (which applies to every view).
-    fn nearest_cut(&self, name: &LowerName, view: u32) -> Option<LowerName> {
+    fn route(&self, name: &LowerName, view: u32) -> (Route, Option<LowerName>) {
         let view_name = self.inner.views.name(view);
         let state = self.inner.state.read().expect("state lock poisoned");
-        crate::query::nearest_cut(
+        let cut = crate::query::nearest_cut(
             state.metadata.cuts.get(view_name),
             state.metadata.cuts.get(DEFAULT_VIEW_NAME),
             &self.inner.origin,
             name,
+        );
+        (
+            Route {
+                view,
+                serial: state.metadata.serial(),
+                authoritative: state.metadata.authoritative,
+                epoch: state.epoch,
+            },
+            cut,
         )
-    }
-
-    /// Snapshot the metadata and the epoch in one state read, so an entry
-    /// derived from this metadata is stamped with the epoch it was read under.
-    fn metadata_and_epoch(&self) -> (ZoneMetadata, u64) {
-        let state = self.inner.state.read().expect("state lock poisoned");
-        (state.metadata.clone(), state.epoch)
     }
 
     /// The synthesized DS-at-cut NODATA. The carried SOA is clamped to the
@@ -379,7 +392,10 @@ fn cached_form(
         } => Some((
             CacheKey::Referral {
                 view,
-                cut: name.clone(),
+                cut: authorities
+                    .first()
+                    .map(|ns| LowerName::new(&ns.name))
+                    .unwrap_or_else(|| name.clone()),
             },
             CachedValue::Referral {
                 authorities: Arc::clone(authorities),

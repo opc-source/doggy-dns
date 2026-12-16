@@ -339,3 +339,26 @@ pub fn hosts_a_entry() -> Option<(String, Ipv4Addr)> {
     }
     None
 }
+
+/// Pick distinct ports for parallel fixtures, below the usual ephemeral range
+/// so outgoing connections and mock upstreams won't take them before startup.
+/// The child binds its own sockets, so an unrelated process can still race it.
+pub fn dns_test_port(ip: impl Into<std::net::IpAddr>) -> u16 {
+    use std::net::{TcpListener, UdpSocket};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let ip = ip.into();
+    for _ in 0..128 {
+        let offset = std::process::id()
+            .wrapping_mul(131)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 10000 + (offset % 20000) as u16;
+        if let Ok(_tcp) = TcpListener::bind((ip, port))
+            && UdpSocket::bind((ip, port)).is_ok()
+        {
+            return port;
+        }
+    }
+    panic!("no free TCP and UDP port for {ip}");
+}

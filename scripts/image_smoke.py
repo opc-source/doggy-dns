@@ -39,6 +39,7 @@ import argparse
 import os
 import random
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -66,7 +67,8 @@ QTYPE_NUMBERS = {"A": 1, "AAAA": 28}
 # Chosen so they cannot be mistaken for real infrastructure: 192.0.2.0/24 is
 # TEST-NET-1, and the pin gets a directory of its own under bpffs.
 FAKE_ANSWER_IP = "192.0.2.1"
-DEFAULT_XDP_PIN_PATH = "/sys/fs/bpf/doggy-dns-smoke/dns_cache"
+# Both starts share a private directory, so an older run cannot satisfy the check.
+DEFAULT_XDP_PIN_PATH = f"/sys/fs/bpf/doggy-dns-smoke-{secrets.token_hex(8)}/dns_cache"
 REUSE_LOG_LINE = "reusing the pinned DNS_CACHE map"
 XDP_FALLBACK_LINE = "failed to initialize XDP fast path, continuing without it"
 
@@ -591,11 +593,14 @@ def check_xdp_compiled(args, name):
 
 def check_pinned_map(args, name):
     """The pinned map file must exist inside the container at its pin path."""
-    pinned = f"{DEFAULT_XDP_PIN_PATH}_v3"
-    result = runtime_command(args, "exec", name, "test", "-e", pinned, check=False)
-    if result.returncode != 0:
-        listing = runtime_command(args, "exec", name, "ls", "-laR", "/sys/fs/bpf", check=False)
-        raise SmokeFailure(f"no pinned map at {pinned}; /sys/fs/bpf: {combined(listing)}")
+    directory, base = os.path.split(DEFAULT_XDP_PIN_PATH)
+    listing = runtime_command(args, "exec", name, "ls", "-1", directory)
+    pins = [
+        entry for entry in listing.stdout.splitlines()
+        if re.fullmatch(rf"{re.escape(base)}_v[0-9]+", entry)
+    ]
+    if len(pins) != 1:
+        raise SmokeFailure(f"expected one versioned map in {directory}, found {pins!r}")
 
 
 # --------------------------------------------------------------------------- #

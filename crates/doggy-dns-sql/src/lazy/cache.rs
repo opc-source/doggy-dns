@@ -106,6 +106,7 @@ impl CachedValue {
 
 #[derive(Clone)]
 pub(crate) struct CachedEntry {
+    pub(crate) revision: u64,
     pub(crate) value: CachedValue,
     /// `value.bytes()`, computed once: a purge or an eviction must not re-encode
     /// every cached record to learn its size.
@@ -127,6 +128,7 @@ impl CachedEntry {
     pub(crate) fn new(value: CachedValue, ttl: Duration, now: Instant, epoch: u64) -> Self {
         let bytes = value.bytes();
         Self {
+            revision: 0,
             value,
             bytes,
             expires_at: now + ttl,
@@ -144,6 +146,7 @@ impl CachedEntry {
 
 pub(crate) struct BoundedCache {
     map: LruCache<CacheKey, CachedEntry>,
+    revision: u64,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -153,6 +156,7 @@ impl BoundedCache {
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             map: LruCache::unbounded(),
+            revision: 0,
             bytes: 0,
             max_entries,
             max_bytes,
@@ -176,7 +180,32 @@ impl BoundedCache {
         self.bytes = self.map.iter().map(|(_, entry)| entry.bytes).sum();
     }
 
-    pub(crate) fn insert(&mut self, key: CacheKey, entry: CachedEntry) {
+    pub(crate) fn current_mut(
+        &mut self,
+        key: &CacheKey,
+        revision: u64,
+    ) -> Option<&mut CachedEntry> {
+        self.map
+            .peek_mut(key)
+            .filter(|entry| entry.revision == revision)
+    }
+
+    pub(crate) fn remove_if_current(&mut self, key: &CacheKey, revision: u64) -> bool {
+        if self.current_mut(key, revision).is_none() {
+            return false;
+        }
+        self.remove(key);
+        true
+    }
+
+    pub(crate) fn insert(&mut self, key: CacheKey, mut entry: CachedEntry) {
+        if entry.bytes > self.max_bytes {
+            self.remove(&key);
+            return;
+        }
+        // Two refreshes can complete in the same clock tick and zone epoch.
+        self.revision = self.revision.wrapping_add(1);
+        entry.revision = self.revision;
         self.bytes += entry.bytes;
         if let Some((_, replaced)) = self.map.push(key, entry) {
             self.bytes = self.bytes.saturating_sub(replaced.bytes);

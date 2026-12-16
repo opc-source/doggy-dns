@@ -3,12 +3,7 @@ description: >-
   Install dnsperf (optional) and run the warmup plus measured dnsperf passes
   shared by the XDP stress job and the Perf E2E workflow (and used install-only
   by the perf bundle). Server start/kill and query-file generation stay at the
-  call site (they differ per site, and the caller may prefix dnsperf with sudo).
-  The measured pass keeps its output for the caller's report script.
-
-  Flag rationale lives next to each call site: `-n` cycles the input at most N
-  times, `-l` caps wall clock, and whichever binds first ends the run; `|| true`
-  keeps a dnsperf failure from turning a report-only job red.
+  call site. Only complete, warmed NOERROR samples are valid.
 inputs:
   install:
     description: apt-get install dnsperf before anything else.
@@ -22,8 +17,8 @@ inputs:
     description: File that receives the measured run's stdout and stderr. Required when run is true.
     required: false
     default: ""
-  sudo:
-    description: Prefix dnsperf with sudo (the XDP arm runs its server as root).
+  xdp:
+    description: Verify the loopback XDP attachment before measuring.
     required: false
     default: "false"
   count:
@@ -52,25 +47,37 @@ runs:
     - name: Install dnsperf
       if: inputs.install == 'true'
       shell: bash
-      run: sudo apt-get update && sudo apt-get install -y dnsperf
-    - name: Check inputs
-      if: inputs.run == 'true'
-      shell: bash
       env:
-        DNS_PERF_OUTPUT: ${{ inputs.output }}
+        XDP: ${{ inputs.xdp }}
       run: |
-        if [ -z "$DNS_PERF_OUTPUT" ]; then
-          echo "::error::dnsperf-run: output is required when run is true"; exit 1
+        # dnsperf is in Ubuntu universe. Unrelated runner repositories can return 403.
+        sources=/etc/apt/sources.list.d/ubuntu.sources
+        if [[ ! -f "$sources" ]]; then
+          sources=/etc/apt/sources.list  # ubuntu-22.04 perf bundle
         fi
-    - name: Warm up
+        apt_opts=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+        sudo apt-get "${apt_opts[@]}" --no-list-cleanup update
+        sudo apt-get "${apt_opts[@]}" install -y dnsperf
+        if [[ "$XDP" == true ]] && ! sudo bpftool version; then
+          # The hosted kernel may differ from the generic Ubuntu kernel.
+          sudo apt-get "${apt_opts[@]}" install -y linux-tools-generic
+          tool=$(find /usr/lib/linux-tools -name bpftool -type f | sort -V | tail -1)
+          sudo install -m 755 "${tool:?bpftool missing}" /usr/local/bin/bpftool
+          sudo bpftool version
+        fi
+    - name: Warm up and measure against a local upstream
       if: inputs.run == 'true'
       shell: bash
       env:
-        DNS_PERF_SUDO: ${{ inputs.sudo == 'true' && 'sudo' || '' }}
-      run: $DNS_PERF_SUDO dnsperf -s 127.0.0.1 -p ${{ inputs.port }} -d ${{ inputs.queries-file }} -n 1 -l 5 > /dev/null 2>&1 || true
-    - name: Measure
-      if: inputs.run == 'true'
-      shell: bash
-      env:
-        DNS_PERF_SUDO: ${{ inputs.sudo == 'true' && 'sudo' || '' }}
-      run: $DNS_PERF_SUDO dnsperf -s 127.0.0.1 -p ${{ inputs.port }} -d ${{ inputs.queries-file }} -n ${{ inputs.count }} -T ${{ inputs.threads }} -l ${{ inputs.duration }} > ${{ inputs.output }} 2>&1 || true
+        OUTPUT: ${{ inputs.output }}
+        QUERIES: ${{ inputs.queries-file }}
+        PORT: ${{ inputs.port }}
+        COUNT: ${{ inputs.count }}
+        THREADS: ${{ inputs.threads }}
+        DURATION: ${{ inputs.duration }}
+        XDP: ${{ inputs.xdp }}
+      run: |
+        args=()
+        if [[ "$XDP" == true ]]; then args+=(--xdp); fi
+        python3 scripts/ci_dnsperf.py --queries "$QUERIES" --output "${OUTPUT:?missing output}" \
+          --port "$PORT" --count "$COUNT" --threads "$THREADS" --duration "$DURATION" "${args[@]}"

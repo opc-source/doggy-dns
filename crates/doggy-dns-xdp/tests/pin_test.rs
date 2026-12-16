@@ -43,15 +43,11 @@ fn pin_path_stays_pinnable() {
     );
 }
 
-/// A pinned map is reused across restarts, so the version in the path is what
-/// keeps a build with a different entry layout or key/flag semantics from
-/// reading its predecessor's entries. Version 1 is the baseline layout (the
-/// RRL category bits are part of it); version 2 gives `CacheKey::question_len`
-/// the question's wire length. A later such change bumps it and strands the
-/// previous path, which is the point.
+/// Keep this expectation independent of the ABI constant. Older pins can
+/// contain unclassified resolver and overlay answers with the same layout.
 #[test]
 fn cache_format_version_matches_the_entry_layout() {
-    assert_eq!(CACHE_FORMAT_VERSION, 3);
+    assert_eq!(CACHE_FORMAT_VERSION, 4);
 }
 
 /// The shape a pinned map must have to be reusable is the shape this build's

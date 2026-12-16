@@ -73,9 +73,8 @@ def format_report(userspace, xdp):
 | Userspace-only | {fmt(userspace['latency_avg'])} | {fmt(userspace['latency_min'])} | {fmt(userspace['latency_max'])} |
 | XDP | {fmt(xdp['latency_avg']) if xdp else 'N/A'} | {fmt(xdp['latency_min']) if xdp else 'N/A'} | {fmt(xdp['latency_max']) if xdp else 'N/A'} |
 
-> Note: XDP stress test runs with `continue-on-error: true` because GitHub Actions
-> runners may not support XDP attachment to loopback. If XDP data shows N/A or
-> ratio is ~1.0x, the XDP fast path was not active.
+> Both arms use the same local upstream and a warm cache. The XDP arm
+> requires loopback attachment and kernel hits for at least 50% of completions.
 """
     return report
 
@@ -104,8 +103,8 @@ def format_single(run):
 
 > Measured with `RUST_LOG=warn` on the `forward` plugin, so per-query `info`
 > logs are suppressed and this is not the default configuration's number.
-> Compare against docs/benchmarks/userspace-baseline.md; shared-runner variance
-> makes the absolute value meaningless on its own.
+> Compare allocator arms within this run. The local upstream differs from
+> older measurements using public DNS.
 """
 
 

@@ -12,6 +12,7 @@ pub async fn build_server<H: RequestHandler>(
     config: &DoggyDnsConfig,
     handler: H,
 ) -> Result<Server<H>> {
+    config.server.validate_port()?;
     let mut server = Server::new(handler);
 
     let addr = socket_addr(&config.server.listen_addr, config.server.port)

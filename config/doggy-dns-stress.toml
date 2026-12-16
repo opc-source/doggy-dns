@@ -9,4 +9,5 @@ enabled = false
 [[plugins]]
 kind = "forward"
 enabled = true
-upstream = ["8.8.8.8:53"]
+# scripts/ci_dnsperf.py starts the local fixture for each arm.
+upstream = ["127.0.0.1:15354"]

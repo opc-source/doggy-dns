@@ -487,6 +487,40 @@ mod linux_tests {
         let snapshot = wait_for_stats(&stats, |s| s.acl_refused >= 1);
         assert!(snapshot.acl_refused >= 1);
 
+        let mut rrl = manager.take_rrl();
+        let mut policy = doggy_dns_basic::rrl::RrlConfig {
+            enabled: true,
+            errors_per_second: 1,
+            slip: 1,
+            window_secs: 1,
+            ..Default::default()
+        };
+        let socket = UdpSocket::bind("127.0.0.2:0").expect("bind denied client");
+        for log_only in [true, false] {
+            policy.log_only = log_only;
+            rrl.apply(&policy.compile().expect("error policy"))
+                .expect("sync error policy");
+            for id in 0..64 {
+                socket
+                    .send_to(&query("cached.example.", id), ("127.0.0.1", port))
+                    .expect("send");
+            }
+            let limited = wait_for_stats(&stats, |s| {
+                if log_only {
+                    s.rrl_logged > 0
+                } else {
+                    s.rrl_dropped > 0
+                }
+            });
+            if log_only {
+                assert!(limited.rrl_logged > 0);
+                assert_eq!(limited.rrl_dropped, 0);
+            } else {
+                assert!(limited.rrl_dropped > 0);
+                assert_eq!(limited.rrl_truncated, 0);
+            }
+        }
+        drop(rrl);
         drop(cache);
         drop(manager);
         cleanup(&pin);

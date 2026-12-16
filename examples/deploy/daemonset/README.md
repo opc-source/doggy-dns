@@ -59,9 +59,9 @@ this pod deliberately does not have. The systemd unit in the file's header is th
 prerequisite. Without bpffs the server still starts — the fast path logs a warning
 and the pod serves from userspace.
 
-The cache map is pinned at `<pin_path>_v3`, and a restart reuses that map instead
-of creating an empty one, so answers already in the cache survive the pod being
-replaced. Three rules follow from that:
+The cache map is pinned at `<pin_path>_vN`, where `N` is the cache format
+version. A replacement pod on the same node reuses the map when the format
+matches.
 
 - `pin_path` must not contain a `.`: bpffs refuses to pin an object whose name
   has a dot, and the server rejects such a config at startup rather than failing
@@ -69,5 +69,5 @@ replaced. Three rules follow from that:
 - `cache_size` is fixed when the map is first created. Changing it later changes
   nothing until the pin file is removed; the server warns at startup when the
   pinned map and the config disagree, and keeps running on the pinned map.
-- The version suffix is the cache layout version. Bumping it is how a release
-  forces a cold start after an incompatible change to the cached entry format.
+- An incompatible [cache format](../../../docs/xdp.md) starts cold with a
+  different pin path.

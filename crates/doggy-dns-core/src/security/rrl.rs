@@ -1,8 +1,8 @@
-//! Response Rate Limiting: per-prefix token buckets for authoritative answers.
+//! Response Rate Limiting: per-prefix token buckets for UDP replies.
 //!
 //! The policy (rates, prefixes, slip, exemptions) is validated in
 //! [`doggy_dns_basic::rrl`]; this module owns the live state. A key is the
-//! masked client address plus the response category, so every client in one
+//! masked client address with separate budgets per category, so every client in one
 //! `/24` or `/56` shares the same bucket and a spoofed-source flood is bounded
 //! per block rather than per address.
 //!
@@ -16,6 +16,7 @@ use dashmap::DashMap;
 use doggy_dns_basic::acl::{mask_ip, normalize_ip};
 use doggy_dns_basic::rrl::{CompiledRrl, RrlConfig};
 use doggy_dns_plugin::{RrlAction, RrlCategory, RrlLimited};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -23,11 +24,31 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::time::Instant;
 
-/// Kernel-RRL sync sink. A failure is logged and the kernel keeps its previous
-/// policy; the userspace limiter has already switched, so it stays the one
-/// authority for traffic that reaches it.
+/// Kernel policy sync. Userspace applies the new policy even on sync failure.
 pub trait RrlKernelSink: Send + Sync {
     fn apply(&self, policy: &CompiledRrl) -> Result<(), String>;
+}
+
+#[derive(Default)]
+struct Prefix {
+    categories: [Option<Bucket>; 5],
+    total: Option<Bucket>,
+    bytes: Option<Bucket>,
+}
+
+impl Bucket {
+    fn refill(slot: &mut Option<Self>, rate: u32, window: u32, now: Instant) -> &mut Self {
+        let capacity = f64::from(rate) * f64::from(window);
+        let bucket = slot.get_or_insert(Self {
+            tokens: capacity,
+            last: now,
+            over_limit: 0,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * f64::from(rate)).min(capacity);
+        bucket.last = now;
+        bucket
+    }
 }
 
 /// One token bucket and its slip counter.
@@ -37,7 +58,7 @@ struct Bucket {
     /// When the bucket was last refilled.
     last: Instant,
     /// Over-limit responses since the bucket last allowed one or slipped, for
-    /// `slip`; a `log_only` verdict increments it without resetting.
+    /// `slip`, including simulated slips in log-only mode.
     over_limit: u64,
 }
 
@@ -48,12 +69,27 @@ pub struct RrlStatus {
     pub config: RrlConfig,
     /// Every over-limit verdict, `log_only` included.
     pub over_limit: u64,
+    /// Client UDP candidates seen while the policy was enabled, exemptions included.
+    pub candidates: u64,
+    pub exempt: u64,
     /// Enforcing drops.
     pub dropped: u64,
     /// Enforcing `TC=1` responses.
     pub truncated: u64,
     /// `log_only` verdicts.
     pub logged: u64,
+}
+
+// Updating a single cache line serializes workers even on unrelated prefixes.
+const STRIPES: usize = 32;
+#[repr(align(128))]
+struct Counter(AtomicU64);
+
+thread_local! {
+    static STRIPE: usize = {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES
+    };
 }
 
 /// The process-wide RRL state shared by every request path.
@@ -65,7 +101,13 @@ pub struct Rrl {
     /// policy and kernel-map installs.
     writer: Mutex<()>,
     kernel: OnceLock<Arc<dyn RrlKernelSink>>,
-    buckets: DashMap<(IpAddr, RrlCategory), Bucket>,
+    // Keep budgets together so even a one-row table cannot evict its own total.
+    buckets: DashMap<IpAddr, Prefix>,
+    // Only misses take this lock. The FIFO gives both the exact size and an
+    // eviction victim without walking the DashMap shards.
+    admission: Mutex<VecDeque<IpAddr>>,
+    candidates: [Counter; STRIPES],
+    exempt: AtomicU64,
     over_limit: AtomicU64,
     dropped: AtomicU64,
     truncated: AtomicU64,
@@ -79,6 +121,9 @@ fn log_policy(event: &'static str, config: &RrlConfig, reset: bool) {
         nodata_per_second = config.nodata_per_second,
         nxdomain_per_second = config.nxdomain_per_second,
         referral_per_second = config.referral_per_second,
+        errors_per_second = config.errors_per_second,
+        all_per_second = config.all_per_second,
+        bytes_per_second = config.bytes_per_second,
         window_secs = config.window_secs,
         slip = config.slip,
         ipv4_prefix_len = config.ipv4_prefix_len,
@@ -112,6 +157,9 @@ impl Rrl {
             writer: Mutex::new(()),
             kernel: OnceLock::new(),
             buckets: DashMap::new(),
+            admission: Mutex::new(VecDeque::new()),
+            candidates: std::array::from_fn(|_| Counter(AtomicU64::new(0))),
+            exempt: AtomicU64::new(0),
             over_limit: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
@@ -125,16 +173,35 @@ impl Rrl {
         Self::new(RrlConfig::default()).expect("the built-in default RRL compiles")
     }
 
-    /// Charge one authoritative response.
+    /// Charge one response, reserving the maximum DNS size if size is unknown.
     ///
-    /// Returns `None` when the response is under the limit, the category is
-    /// disabled (`0` per second), the client is exempt, or RRL is off. A
+    /// Returns `None` when the response is under the limit, the client is exempt,
+    /// or RRL is off. Aggregate limits also cover zero-rate categories. A
     /// returned verdict may still be `log_only`, in which case the caller sends
     /// the normal response and only records the verdict.
     pub fn limit(&self, ip: IpAddr, category: RrlCategory) -> Option<RrlLimited> {
+        self.limit_sized(ip, category, || u16::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn limit_sized(
+        &self,
+        ip: IpAddr,
+        category: RrlCategory,
+        size: impl FnOnce() -> u16,
+    ) -> Option<RrlLimited> {
         if !self.enabled.load(Ordering::Acquire) {
             return None;
         }
+        self.charge_enabled(ip, category, size)
+    }
+
+    fn charge_enabled(
+        &self,
+        ip: IpAddr,
+        category: RrlCategory,
+        size: impl FnOnce() -> u16,
+    ) -> Option<RrlLimited> {
         let compiled = self.effective.load();
         let config = compiled.config();
         // The fast-path flag is stored with release ordering after the policy,
@@ -143,11 +210,15 @@ impl Rrl {
         if !config.enabled {
             return None;
         }
+        self.candidates[STRIPE.with(|i| *i)]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
         if compiled.exempt().iter().any(|cidr| cidr.contains(ip)) {
+            self.exempt.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let rate = rate_for(config, category);
-        if rate == 0 {
+        if rate == 0 && config.all_per_second == 0 && config.bytes_per_second == 0 {
             return None;
         }
 
@@ -156,49 +227,76 @@ impl Rrl {
             IpAddr::V4(_) => config.ipv4_prefix_len,
             IpAddr::V6(_) => config.ipv6_prefix_len,
         };
-        let key = (mask_ip(ip, prefix), category);
-        let now = Instant::now();
-        let capacity = f64::from(rate) * f64::from(config.window_secs);
-
-        // Only a new key can grow the table; an existing bucket is updated in
-        // place. Evict before inserting so a flood of new prefixes stays near
-        // the cap (concurrent misses can each pass the check, so the true bound
-        // is the cap plus the in-flight workers, never unbounded).
-        if !self.buckets.contains_key(&key) {
-            self.make_room(config.max_table_size);
-        }
-
-        let mut bucket = self.buckets.entry(key).or_insert_with(|| Bucket {
-            tokens: capacity,
-            last: now,
-            over_limit: 0,
-        });
-        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * f64::from(rate)).min(capacity);
-        bucket.last = now;
-
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            // A served response ends the burst, so the next over-limit run
-            // starts its slip count from one again.
-            bucket.over_limit = 0;
-            return None;
-        }
-
-        bucket.over_limit = bucket.over_limit.saturating_add(1);
-        // Match the kernel limiter: log_only returns before the slip check and
-        // never resets the run; otherwise the Nth over-limit response (at or
-        // past `slip`) splits the run and resets the counter, and the rest drop.
-        let action = if config.log_only {
-            RrlAction::Drop
-        } else if config.slip > 0 && bucket.over_limit >= u64::from(config.slip) {
-            bucket.over_limit = 0;
-            RrlAction::Truncate
+        let key = mask_ip(ip, prefix);
+        let bytes = if config.bytes_per_second > 0 {
+            size()
         } else {
-            RrlAction::Drop
+            0
         };
-        drop(bucket);
-
+        let mut row = if let Some(row) = self.buckets.get_mut(&key) {
+            row
+        } else {
+            // Serialize misses with policy replacement. Use the live cap even
+            // when this request started under an older policy.
+            let mut queue = self.admission.lock().expect("RRL admission lock");
+            if let Some(row) = self.buckets.get_mut(&key) {
+                row
+            } else {
+                self.trim(
+                    &mut queue,
+                    self.effective.load().config().max_table_size - 1,
+                );
+                queue.push_back(key);
+                self.buckets.entry(key).or_default()
+            }
+        };
+        let now = Instant::now();
+        let prefix = &mut *row;
+        let window = config.window_secs;
+        let count = (config.all_per_second != 0)
+            .then(|| Bucket::refill(&mut prefix.total, config.all_per_second, window, now));
+        let bandwidth = (config.bytes_per_second != 0)
+            .then(|| Bucket::refill(&mut prefix.bytes, config.bytes_per_second, window, now));
+        let action = if count.as_ref().is_some_and(|b| b.tokens < 1.0)
+            || bandwidth
+                .as_ref()
+                .is_some_and(|b| b.tokens < f64::from(bytes))
+        {
+            Some(RrlAction::Drop)
+        } else if rate == 0 {
+            None
+        } else {
+            let bucket =
+                Bucket::refill(&mut prefix.categories[category as usize], rate, window, now);
+            if bucket.tokens >= 1.0 {
+                bucket.tokens -= 1.0;
+                bucket.over_limit = 0;
+                None
+            } else {
+                bucket.over_limit = bucket.over_limit.saturating_add(1);
+                if category != RrlCategory::Error
+                    && config.slip > 0
+                    && bucket.over_limit >= u64::from(config.slip)
+                {
+                    bucket.over_limit = 0;
+                    Some(RrlAction::Truncate)
+                } else {
+                    Some(RrlAction::Drop)
+                }
+            }
+        };
+        // Reserve the full candidate size for a slip. Suppressed packets
+        // consume no outbound budget.
+        if action != Some(RrlAction::Drop) {
+            if let Some(count) = count {
+                count.tokens = (count.tokens - 1.0).max(0.0);
+            }
+            if let Some(bandwidth) = bandwidth {
+                bandwidth.tokens = (bandwidth.tokens - f64::from(bytes)).max(0.0);
+            }
+        }
+        drop(row);
+        let action = action?;
         self.over_limit.fetch_add(1, Ordering::Relaxed);
         if config.log_only {
             self.logged.fetch_add(1, Ordering::Relaxed);
@@ -210,7 +308,12 @@ impl Rrl {
         }
         Some(RrlLimited {
             category,
-            action,
+            // Preserve the existing log-only metric label even for a simulated slip.
+            action: if config.log_only {
+                RrlAction::Drop
+            } else {
+                action
+            },
             log_only: config.log_only,
         })
     }
@@ -247,6 +350,12 @@ impl Rrl {
         let compiled = self.effective.load();
         RrlStatus {
             config: compiled.config().clone(),
+            candidates: self
+                .candidates
+                .iter()
+                .map(|c| c.0.load(Ordering::Relaxed))
+                .sum(),
+            exempt: self.exempt.load(Ordering::Relaxed),
             over_limit: self.over_limit.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
             truncated: self.truncated.load(Ordering::Relaxed),
@@ -257,7 +366,46 @@ impl Rrl {
     fn install(&self, compiled: Arc<CompiledRrl>) {
         let _writer = self.writer.lock().expect("rrl writer lock is not poisoned");
         let enabled = compiled.config().enabled;
-        self.effective.store(Arc::clone(&compiled));
+        {
+            let mut queue = self.admission.lock().expect("RRL admission lock");
+            let old = self.effective.load();
+            let starts = |a, b| a == 0 && b != 0;
+            let total = starts(
+                old.config().all_per_second,
+                compiled.config().all_per_second,
+            );
+            let bytes = starts(
+                old.config().bytes_per_second,
+                compiled.config().bytes_per_second,
+            );
+            let categories = [
+                RrlCategory::Positive,
+                RrlCategory::Nodata,
+                RrlCategory::NxDomain,
+                RrlCategory::Referral,
+                RrlCategory::Error,
+            ]
+            .map(|c| starts(rate_for(old.config(), c), rate_for(compiled.config(), c)));
+            // A re-enabled budget starts full, without resetting the debt of
+            // any continuously active budget. Keep this off the packet path.
+            if total || bytes || categories.contains(&true) {
+                for mut row in self.buckets.iter_mut() {
+                    if total {
+                        row.total = None;
+                    }
+                    if bytes {
+                        row.bytes = None;
+                    }
+                    for (bucket, reset) in row.categories.iter_mut().zip(categories) {
+                        if reset {
+                            *bucket = None;
+                        }
+                    }
+                }
+            }
+            self.effective.store(Arc::clone(&compiled));
+            self.trim(&mut queue, compiled.config().max_table_size);
+        }
         // Release pairs with the acquire load in `limit`, matching the ACL
         // install order: the policy is visible before the flag that arms it.
         self.enabled.store(enabled, Ordering::Release);
@@ -268,27 +416,14 @@ impl Rrl {
         {
             tracing::warn!(
                 %error,
-                "failed to sync RRL to the XDP kernel maps; once the disable write succeeded \
-                 the kernel side stays disabled (if even that write failed it keeps its \
-                 previous config); logged here, not retried"
+                "failed to sync RRL to XDP. Traffic falls back to userspace unless the initial bypass write failed, in which case the previous policy remains active"
             );
         }
     }
 
-    /// Drop one arbitrary bucket when the table is at its cap. The choice does
-    /// not need to be fair: a key that survives simply keeps its state, and a
-    /// key that is evicted starts a fresh bucket, which is exactly what a flood
-    /// of new spoofed prefixes would do anyway.
-    fn make_room(&self, max_table_size: usize) {
-        if self.buckets.len() < max_table_size {
-            return;
-        }
-        // Copy the key out and let the iterator drop before removing. Holding a
-        // `RefMulti` (or the iterator that owns it) while calling `remove` takes
-        // a write lock on the same shard the iterator still read-locks, which
-        // deadlocks.
-        let victim = self.buckets.iter().next().map(|entry| *entry.key());
-        if let Some(victim) = victim {
+    fn trim(&self, queue: &mut VecDeque<IpAddr>, cap: usize) {
+        while queue.len() > cap {
+            let victim = queue.pop_front().expect("non-empty admission queue");
             self.buckets.remove(&victim);
         }
     }
@@ -300,5 +435,6 @@ fn rate_for(config: &RrlConfig, category: RrlCategory) -> u32 {
         RrlCategory::Nodata => config.nodata_per_second,
         RrlCategory::NxDomain => config.nxdomain_per_second,
         RrlCategory::Referral => config.referral_per_second,
+        RrlCategory::Error => config.errors_per_second,
     }
 }

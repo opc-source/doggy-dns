@@ -5,10 +5,10 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone)]
 pub(crate) enum FlightState {
     Running,
-    Succeeded,
+    Succeeded(super::cache::CachedValue, u64),
     Failed,
 }
 
@@ -74,7 +74,7 @@ impl<K: Eq + Hash + Clone> Flight<K> {
     /// must treat any state but `Succeeded` as a failure.
     pub(crate) async fn wait(&mut self) -> FlightState {
         let _ = self.receiver.changed().await;
-        *self.receiver.borrow()
+        self.receiver.borrow().clone()
     }
 
     pub(crate) fn finish(mut self, state: FlightState) {

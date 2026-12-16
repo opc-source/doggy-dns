@@ -80,4 +80,17 @@ pub trait ZoneSource: Send + Sync {
         name: &LowerName,
         record_type: RecordType,
     ) -> anyhow::Result<LookupResult>;
+
+    /// The serial and authority mode used for the caller's delegation decision.
+    /// Transactional sources can revalidate that decision on a newer read.
+    async fn lookup_routed(
+        &self,
+        origin: &LowerName,
+        view: u32,
+        name: &LowerName,
+        record_type: RecordType,
+        _route: Option<(u32, bool)>,
+    ) -> anyhow::Result<LookupResult> {
+        self.lookup(origin, view, name, record_type).await
+    }
 }

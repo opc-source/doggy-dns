@@ -11,7 +11,7 @@ command reference; the subset here covers most tasks.
 ### Admission and response flags
 
 - Pipeline order: ACL → EDNS version → opcode → `before_request` → request parse
-  → class/transfer gate → authority chain → RRL (authoritative UDP) →
+  → class/transfer gate → authority chain → RRL (client UDP) →
   `after_request`. The view is selected from the source address once at the
   start of `dispatch`, before the ACL gate, and is fixed for the request.
 - ACL: listener-wide, `deny` wins, then `allow`, then `default`. `refuse`
@@ -26,20 +26,28 @@ command reference; the subset here covers most tasks.
   Runtime `set_acl`/reset is not persisted; a failed kernel sync is logged and
   the kernel keeps its previous header (or stays disabled) until a later sync
   succeeds, while userspace keeps enforcing for traffic that reaches it.
-- RRL: opt-in `[rrl]`. It charges authoritative UDP responses by masked client
-  prefix and category (positive, NODATA, NXDOMAIN, referral); TCP/DoT/DoH,
-  recursive answers, overlay positives, early errors and the in-process refresh
-  are never charged; a referral is charged by shape, even from an overlay zone.
-  `slip = 0` drops over-limit responses; `slip = N` sends every Nth as `TC=1`
-  with the original RCODE/AA/RA and echoed OPT; `log_only` records without
-  suppressing; `exempt_clients` bypasses. An IPv4-mapped IPv6 source
-  (`::ffff:a.b.c.d`) is charged and exempted as its IPv4 form in both limiters.
-  A dropped or truncated response is never cached; a `log_only` verdict still
-  sends and caches the normal response.
-  With `[xdp]` on, cache hits are charged in the kernel from the same policy
-  under a separate per-CPU budget; `set_rrl`/reset swaps both sides. A failed
-  kernel sync leaves the kernel side disabled (or on its previous config if even
-  the disable write failed) until a later sync; userspace keeps enforcing.
+- Opt-in `[rrl]` checks every client UDP response produced by the handler or
+  XDP, including recursive and overlay answers, by masked prefix and category
+  (positive, NODATA, NXDOMAIN, referral, error). ACL drop, stream transports
+  and in-process refresh spend nothing. Hickory can send a decode failure
+  FORMERR before dispatch. Explicit exemptions bypass all budgets. IPv4-mapped
+  sources match IPv4 in both limiters. A failed client UDP send reports
+  SERVFAIL locally and to middleware, retains its RRL verdict and produces
+  no cache entry or second datagram.
+  Category `slip = N` sends every Nth excess answer as TC with the original
+  flags, RCODE and echoed OPT. Zero slip, errors and exhausted aggregate
+  response or byte budgets drop. Drops and slips are never cached.
+  In userspace a rate changing from zero to nonzero starts full, preserving
+  balances on continuously active budgets. At the table cap the oldest
+  admitted prefix is evicted.
+  `log_only` sends and caches normally while simulating enforcement. A
+  simulated drop spends no aggregate budget and a simulated slip reserves
+  the full response size. XDP charges cache hits and plain ACL
+  refusals in kernel with separate per-CPU budgets. A changed per-CPU
+  aggregate rate resets that budget. A window change or re-enabling RRL
+  resets both kernel aggregate budgets. During `set_rrl`/reset
+  sync, or after a failed sync, the original query goes to userspace until
+  success. If the initial bypass write fails the kernel retains its old policy.
   Rates, window, prefixes and table cap:
   [configuration.md](docs/configuration.md#response-rate-limiting-rrl).
 - EDNS: version above 0 answers `BADVERS` before the opcode check. A supported
@@ -175,7 +183,8 @@ command reference; the subset here covers most tasks.
   `zones.load_mode` (`lazy` or `snapshot`). Bump the serial on every change:
   PostgreSQL/MySQL detect only a serial move, and a snapshot zone rebuilds only
   on a forward serial move. A rollback, or an exact 2^31 difference, is refused
-  and the old metadata stays.
+  and the old metadata stays. Lazy reads validate delegation against the
+  serial used for routing, even across a concurrent metadata poll.
 - A configured zone whose metadata is not loaded (database unavailable at
   startup) answers `SERVFAIL` (a `Continue` when the plugin-level default is
   overlay), never `NXDOMAIN`. A filter used as that provisional set is replaced
@@ -185,6 +194,8 @@ command reference; the subset here covers most tasks.
 - Authoritative negatives `Break`; overlay negatives `Skip`. A retired
   generation serves positives and referrals only, never negatives. Deleting a
   zone's `zones` row decommissions it (`SERVFAIL`).
+- A full purge or serial advance isolates pending lazy lookups from new ones.
+  Expiry and refresh only modify the cache revision they observed.
 - A lazy zone added at runtime, or a lazy/snapshot flip, re-splits the plugin's
   cache and in-flight totals over the current lazy handlers and rebuilds them:
   their caches, epochs and per-zone counters restart. A deleted zone's
@@ -244,7 +255,8 @@ command reference; the subset here covers most tasks.
   error naming the feature. It needs `roots`, an IANA root hints file; a
   missing, unreadable or address-free file aborts startup.
 - One lookup has a fixed 20 s deadline: the in-flight recursion is aborted and
-  the query answers provisional `SERVFAIL`. `max_inflight_lookups` (default
+  the query answers provisional `SERVFAIL` without waiting for cleanup.
+  The child keeps the permit until it exits. `max_inflight_lookups` (default
   1024) is a non-queuing cap — a lookup over it answers `SERVFAIL` immediately.
   An empty upstream answer is NODATA (`NameExists`), never a cached positive.
 - A failed delegation (`ForwardNS`) is provisional like `SERVFAIL`. DO is not
@@ -404,10 +416,10 @@ TOML config at `config/doggy-dns.toml`. Structs live in `crates/doggy-dns-basic`
 kind, `PluginKind`, `AclConfig`, `ViewConfig`/`ViewCatalog`); `doggy-dns-core`
 re-exports the module as `config`.
 
-`validate_config()` enforces: `worker_threads` and TLS/HTTPS file rules;
+`validate_config()` enforces: a nonzero `server.port`, `worker_threads` and TLS/HTTPS file rules;
 remote-config fields; every `[acl]` entry as a CIDR and every `[rrl]` prefix
 length, rate, window, table cap and exempt CIDR (both even when disabled; each
-RRL rate is at most 1,000,000 responses/second, and `0` is still unlimited);
+RRL response rate is at most 1,000,000 responses/second, and `0` is still unlimited);
 plugin rules (at least one enabled plugin — a config with no `[[plugins]]` at
 all is rejected, and so is one whose entries are all disabled — Nacos fields
 and zone, `nameservers` only on zone owners, `service_pattern` non-blank,

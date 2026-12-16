@@ -14,6 +14,12 @@ on:
       # This workflow's jobs now install their toolchain through a local
       # composite action and post through another: an edit there must rerun
       # them, or a broken action can land green.
+      - 'config/doggy-dns-stress*.toml'
+      - 'scripts/ci_dnsperf.py'
+      - 'scripts/perf_ab.py'
+      - 'scripts/perf_upstream.c'
+      - 'scripts/sql_e2e_load.py'
+      - 'scripts/xdp_stress_report.py'
       - '.github/actions/**'
       - '.github/workflows/xdp-ci.yml'
   pull_request:
@@ -25,6 +31,12 @@ on:
       - 'crates/doggy-dns-plugin/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
+      - 'config/doggy-dns-stress*.toml'
+      - 'scripts/ci_dnsperf.py'
+      - 'scripts/perf_ab.py'
+      - 'scripts/perf_upstream.c'
+      - 'scripts/sql_e2e_load.py'
+      - 'scripts/xdp_stress_report.py'
       - '.github/actions/**'
       - '.github/workflows/xdp-ci.yml'
 
@@ -194,6 +206,7 @@ jobs:
         with:
           install: true
           run: false
+          xdp: true
       - name: Build eBPF program
         run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
       - name: Build doggy-dns (with XDP)
@@ -208,19 +221,14 @@ jobs:
       # holding the step's stdout pipe would keep the step from finishing.
       - name: Start server (userspace path)
         run: |
-          ./target/release/doggy-dns config/doggy-dns-stress.toml > /tmp/userspace-server.log 2>&1 &
+          RUST_LOG=warn ./target/release/doggy-dns config/doggy-dns-stress.toml > /tmp/userspace-server.log 2>&1 &
           echo $! > /tmp/server.pid
-          sleep 2
       # `-n` cycles the input at most N times, `-l` caps wall clock, and
       # whichever binds first ends the run. At `-n 10` the cycle count won:
       # 10,000 queries, i.e. ~250 ms in this arm and ~80 ms in the XDP arm,
       # so this "30 second stress test" measured a startup burst instead of
       # steady state. `-n 100000` leaves `-l 30` in charge, giving both arms
       # a 30 second window so the reported ratio compares like with like.
-      # Caveat: this config forwards to 8.8.8.8:53, so a window 100x longer
-      # may include upstream refreshes the burst never reached; treat the
-      # userspace figure as new-series, not comparable with the pre-change
-      # numbers in docs/benchmarks/userspace-baseline.md.
       - name: Run dnsperf (userspace-only)
         uses: ./.github/actions/dnsperf-run
         with:
@@ -232,22 +240,22 @@ jobs:
           port: 5353
           queries-file: /tmp/queries.txt
       - name: Stop userspace server
-        run: kill $(cat /tmp/server.pid)
-      - name: Start server (XDP)
-        continue-on-error: true
         run: |
-          sudo ./target/release/doggy-dns config/doggy-dns-stress-xdp.toml > /tmp/xdp-server.log 2>&1 &
+          pid=$(cat /tmp/server.pid)
+          kill "$pid"
+          timeout 10 tail --pid="$pid" -f /dev/null
+      - name: Start server (XDP)
+        run: |
+          sudo env RUST_LOG=warn ./target/release/doggy-dns config/doggy-dns-stress-xdp.toml > /tmp/xdp-server.log 2>&1 &
           echo $! | sudo tee /tmp/server.pid
-          sleep 2
         env:
           XDP_INTERFACE: lo
       # Time-bounded window, matching the userspace arm above.
       - name: Run dnsperf (XDP)
-        continue-on-error: true
         uses: ./.github/actions/dnsperf-run
         with:
           install: false
-          sudo: true
+          xdp: true
           output: /tmp/xdp-result.txt
           count: 100000
           threads: 4
@@ -256,8 +264,11 @@ jobs:
           queries-file: /tmp/queries.txt
       - name: Stop XDP server
         run: sudo kill $(cat /tmp/server.pid) || true
+      - name: Show server logs on failure
+        if: failure()
+        run: tail -n 80 /tmp/*-server.log || true
       - name: Generate comparison report
-        run: python3 scripts/xdp_stress_report.py /tmp/userspace-result.txt /tmp/xdp-result.txt > /tmp/stress-report.md || echo "Stress report generation skipped (dnsperf failed)" > /tmp/stress-report.md
+        run: python3 scripts/xdp_stress_report.py /tmp/userspace-result.txt /tmp/xdp-result.txt > /tmp/stress-report.md
       - name: Write job summary
         if: always()
         run: |

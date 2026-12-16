@@ -63,6 +63,7 @@ async-trait = { workspace = true }
 core_affinity = { workspace = true }
 
 [dev-dependencies]
+doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
 # tests/runtime_smoke_test.rs drives the `flush_cache` MCP tool over HTTP and

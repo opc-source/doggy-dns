@@ -336,7 +336,7 @@ where
                     // handler so every query inside it answers SERVFAIL until
                     // the row returns.
                     warn!(zone = %origin, "configured zone disappeared from the database");
-                    self.remove(origin);
+                    self.block_zone(origin);
                 }
                 // A signed zone is refused, not retried: the condition is in the
                 // data, so the round would fail on every poll. The zone is
@@ -345,7 +345,7 @@ where
                 // still refresh.
                 Err(error) if is_signed_zone(&error) => {
                     warn!(zone = %origin, error = %error, "skipping a signed zone");
-                    self.remove(origin);
+                    self.block_zone(origin);
                 }
                 // Other unrepresentable data keeps the metadata that was loaded
                 // last: a rollback or a typo is the writer's to fix, and the
@@ -591,12 +591,12 @@ where
             }
             Ok(None) => {
                 warn!(zone = %origin, "configured zone disappeared from the database");
-                self.remove(origin);
+                self.block_zone(origin);
                 BuildOutcome::Settled
             }
             Err(error) if is_signed_zone(&error) => {
                 warn!(zone = %origin, error = %error, "skipping a signed zone");
-                self.remove(origin);
+                self.block_zone(origin);
                 BuildOutcome::Settled
             }
             Err(error) if is_permanent_zone_error(&error) => {
@@ -640,6 +640,16 @@ where
                 }
             }
         }
+    }
+
+    fn block_zone(&self, origin: &LowerName) {
+        // Publish before detaching the handler so a missing owner cannot
+        // briefly fall through to the next resolver.
+        self.blocked
+            .write()
+            .expect("blocked zones lock")
+            .insert(origin.clone());
+        self.remove(origin);
     }
 
     fn remove(&self, origin: &LowerName) {

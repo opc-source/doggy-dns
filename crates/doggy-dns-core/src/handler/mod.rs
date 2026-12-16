@@ -179,6 +179,9 @@ impl DoggyDnsHandler {
         outcome: &RequestOutcome,
         started: usize,
     ) {
+        if started == 0 && span.is_disabled() {
+            return;
+        }
         let duration_ms = start.elapsed().as_millis() as u64;
         record_outcome(span, outcome, duration_ms);
         for middleware in &self.middlewares[..started] {
@@ -317,6 +320,7 @@ impl DoggyDnsHandler {
                         &mut response_handle,
                         response_code,
                         self.error_class(),
+                        enforce_acl,
                         0,
                         start,
                         &span_for_body,
@@ -341,6 +345,7 @@ impl DoggyDnsHandler {
                             &mut response_handle,
                             ResponseCode::Refused,
                             self.error_class(),
+                            enforce_acl,
                             index + 1,
                             start,
                             &span_for_body,
@@ -364,6 +369,7 @@ impl DoggyDnsHandler {
                             &mut response_handle,
                             ResponseCode::FormErr,
                             self.error_class(),
+                            enforce_acl,
                             middleware_count,
                             start,
                             &span_for_body,
@@ -394,6 +400,7 @@ impl DoggyDnsHandler {
                         &mut response_handle,
                         response_code,
                         self.error_class(),
+                        enforce_acl,
                         middleware_count,
                         start,
                         &span_for_body,
@@ -449,8 +456,21 @@ impl DoggyDnsHandler {
                         .await
                 }
                 LookupControlFlow::Skip => {
-                    self.send_unhandled(request, &mut response_handle, &ctx)
-                        .await
+                    tracing::info!(
+                        request_id,
+                        query = %ctx.query,
+                        qtype = ?ctx.qtype,
+                        response_code = ?ResponseCode::Refused,
+                        "no authority handled query"
+                    );
+                    self.bare_error(
+                        request,
+                        &mut response_handle,
+                        ResponseCode::Refused,
+                        self.error_class(),
+                        ctx.client_traffic,
+                    )
+                    .await
                 }
             };
             // Every chain outcome carries the client's view once, here, instead

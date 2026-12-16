@@ -241,6 +241,27 @@ fn refuse(
         return Ok((xdp_action::XDP_PASS, None));
     }
 
+    // All pass-through gates precede accounting, before any packet rewrite.
+    let (family, src) = if ipv6 {
+        (6, data + ETH_HDR_LEN + 8)
+    } else {
+        (4, data + ETH_HDR_LEN + 12)
+    };
+    use crate::rrl::Verdict;
+    match crate::rrl::charge(
+        family,
+        src as *const u8,
+        end,
+        doggy_dns_xdp_abi::RRL_CATEGORY_ERROR,
+        old_dns_len as u16,
+    ) {
+        Verdict::Fallback => return Ok((xdp_action::XDP_PASS, None)),
+        Verdict::Drop | Verdict::Truncate => {
+            return Ok((xdp_action::XDP_DROP, Some(Outcome::RrlDropped)));
+        }
+        Verdict::Logged => crate::record(Outcome::RrlLogged),
+        Verdict::Pass => {}
+    }
     let flags = DNS_FLAG_QR
         | (old_flags & (DNS_OPCODE_MASK | DNS_FLAG_RD | DNS_FLAG_CD))
         | DNS_RCODE_REFUSED;

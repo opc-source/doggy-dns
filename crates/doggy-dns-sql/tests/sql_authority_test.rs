@@ -2346,3 +2346,149 @@ async fn a_dnssec_row_after_the_snapshot_load_drops_the_handler() {
     ));
     conn.close().await.expect("close writer");
 }
+
+#[tokio::test]
+async fn deleted_owner_overlay_default() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "example.com.", 1).await;
+    let authority = build_with_default(
+        &db.url(),
+        &["example.com."],
+        LazyZoneConfig::default(),
+        false,
+    )
+    .await;
+    assert!(authority.is_authoritative_for(&lower("www.example.com.")));
+    sqlx::query("DELETE FROM zones")
+        .execute(&mut conn)
+        .await
+        .expect("delete");
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh");
+    let flow = query(&authority, "www.example.com.", RecordType::A).await;
+    assert!(matches!(
+        flow,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+#[tokio::test]
+async fn new_delegation_before_poll() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    let mut tx = conn.begin().await.expect("tx");
+    insert_name(&mut tx, zone, "child.example.com.", true).await;
+    insert_rrset(
+        &mut tx,
+        zone,
+        "child.example.com.",
+        RecordType::NS,
+        60,
+        &[RData::NS(NS(
+            Name::from_str("ns.child.example.com.").expect("ns")
+        ))],
+    )
+    .await;
+    insert_a(
+        &mut tx,
+        zone,
+        "ns.child.example.com.",
+        Ipv4Addr::new(192, 0, 2, 4),
+    )
+    .await;
+    set_serial(&mut tx, "example.com.", 2).await;
+    tx.commit().await.expect("commit");
+    let before = query(&authority, "ns.child.example.com.", RecordType::A).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh");
+    let after = query(&authority, "ns.child.example.com.", RecordType::A).await;
+    assert!(matches!(
+        after,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+    ));
+    assert!(matches!(
+        before,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+    ));
+}
+
+async fn idn_record(mode: &str) {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    set_load_mode(&mut conn, zone, mode).await;
+    let label = "xn--fsqu00a.example.com.";
+    let ip = Ipv4Addr::new(192, 0, 2, 9);
+    insert_a(&mut conn, zone, label, ip).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    let actual = query(&authority, label, RecordType::A).await;
+    if let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) = &actual
+    {
+        panic!(
+            "{label} was looked up as {} and answered {response_code:?}",
+            lower(label)
+        );
+    }
+    assert_eq!(a_address(actual), ip);
+}
+
+#[tokio::test]
+async fn idn_lazy() {
+    idn_record("lazy").await;
+}
+
+#[tokio::test]
+async fn idn_snapshot() {
+    idn_record("snapshot").await;
+}
+
+#[tokio::test]
+async fn idn_filter() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let origin = "xn--fsqu00a.com.";
+    insert_zone(&mut conn, origin, 1).await;
+    let authority = build(&db.url(), &[origin], LazyZoneConfig::default()).await;
+    let actual = query(&authority, origin, RecordType::SOA).await;
+    assert_eq!(authority.snapshot().configured, 1);
+    assert!(matches!(
+        actual,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn failed_startup_enumeration_marks_a_filterless_source_down() {
+    let authority = build(&missing_db_url(), &[], LazyZoneConfig::default()).await;
+    assert!(matches!(
+        query(&authority, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert!(
+        authority.snapshot().source_down,
+        "startup enumeration failed"
+    );
+}
+
+#[tokio::test]
+async fn a_zone_missing_after_enumeration_blocks_even_an_overlay_at_startup() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    // An escaped label enumerates as example.com. but the canonical equality
+    // lookup misses, deterministically simulating a deletion between reads.
+    insert_zone(&mut conn, r"\145xample.com.", 1).await;
+    let authority = build_with_default(&db.url(), &[], LazyZoneConfig::default(), false).await;
+    assert_eq!(authority.snapshot().configured, 1);
+    assert!(authority.snapshot().zones.is_empty());
+    assert!(matches!(
+        query(&authority, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}

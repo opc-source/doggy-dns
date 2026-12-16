@@ -6,7 +6,7 @@ use super::security::rrl_category;
 use super::xdp_payload::{serialize_for_xdp, xdp_error_payload};
 use super::{DoggyDnsHandler, QueryContext, ResponseClass, Sections};
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory};
+use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
 use hickory_proto::rr::{RData, Record};
 use hickory_server::net::xfer::Protocol;
@@ -130,15 +130,7 @@ impl DoggyDnsHandler {
         // verdict is returned: the XDP cache stamps it so a later `set_rrl` can
         // charge kernel hits written before it was enabled.
         let category = rrl_category(sections);
-        // RRL charges the authoritative UDP amplification surface only: an
-        // admin refresh, a stream transport, a recursive answer and an early
-        // error all skip it. A `log_only` verdict is recorded on the outcome
-        // but the response below is sent normally.
-        let limited = if ctx.client_traffic && request.protocol() == Protocol::Udp {
-            category.and_then(|category| self.rrl.limit(request.src().ip(), category))
-        } else {
-            None
-        };
+        let limited = self.check_udp(request, ctx.client_traffic, sections, category);
         if let Some(limited) = limited.filter(|limited| !limited.log_only) {
             return match limited.action {
                 RrlAction::Truncate => {
@@ -231,7 +223,7 @@ impl DoggyDnsHandler {
                 // enforcing verdict returned above. Keep it for metrics so the
                 // operator can tune the rates before switching to enforcement.
                 outcome.rrl = limited;
-                outcome.xdp_rrl_category = category;
+                outcome.xdp_rrl_category = Some(category);
                 (info, outcome)
             }
             Err(e) => {
@@ -243,19 +235,32 @@ impl DoggyDnsHandler {
                     error = %e,
                     "failed to send response"
                 );
-                (
-                    send_error(
-                        request,
-                        response_handle,
-                        ResponseCode::ServFail,
-                        self.error_class(),
-                        None,
-                    )
-                    .await,
-                    RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority_owned()),
-                )
+                self.send_failed(request, response_handle, ctx, limited)
+                    .await
             }
         }
+    }
+
+    pub(super) async fn send_failed<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        handle: &mut R,
+        ctx: &QueryContext<'_>,
+        limited: Option<RrlLimited>,
+    ) -> (ResponseInfo, RequestOutcome) {
+        let code = ResponseCode::ServFail;
+        let class = self.error_class();
+        // The original datagram may already have left. Never retry client UDP.
+        let info = if ctx.client_traffic && request.protocol() == Protocol::Udp {
+            local_info(request, code, class)
+        } else {
+            send_error(request, handle, code, class, None)
+                .await
+                .unwrap_or_else(|| local_info(request, code, class))
+        };
+        let mut outcome = RequestOutcome::authority_error(code, ctx.authority_owned());
+        outcome.rrl = limited;
+        (info, outcome)
     }
 
     /// Send the answer an authority could not produce. Only a negative one is
@@ -279,35 +284,17 @@ impl DoggyDnsHandler {
         };
         let soa = carried_soa(error);
 
-        // An authoritative zone's NXDOMAIN/NODATA normally reaches the handler
-        // as `AuthorityResponse::Negative` and is charged in `emit`. A custom
-        // authoritative backend can still deliver the resolver-shaped
-        // `NetError` variant on the error channel; it is the same amplification
-        // surface, so charge it here too. A SERVFAIL and every non-authoritative
-        // error stay out of RRL.
-        let category = if matches!(class, ResponseClass::Authoritative) {
-            match response_code {
-                ResponseCode::NXDomain => Some(RrlCategory::NxDomain),
-                ResponseCode::NoError if negative_cacheable => Some(RrlCategory::Nodata),
-                _ => None,
-            }
-        } else {
-            None
+        let sections = Sections {
+            class,
+            response_code,
+            answers: &[],
+            authorities: &[],
+            additionals: &[],
+            soa: soa.as_ref(),
         };
-        let limited = if ctx.client_traffic && request.protocol() == Protocol::Udp {
-            category.and_then(|category| self.rrl.limit(request.src().ip(), category))
-        } else {
-            None
-        };
+        let category = rrl_category(&sections);
+        let limited = self.check_udp(request, ctx.client_traffic, &sections, category);
         if let Some(limited) = limited.filter(|limited| !limited.log_only) {
-            let sections = Sections {
-                class,
-                response_code,
-                answers: &[],
-                authorities: &[],
-                additionals: &[],
-                soa: soa.as_ref(),
-            };
             return match limited.action {
                 RrlAction::Truncate => {
                     self.emit_truncated(request, response_handle, &sections, ctx, limited)
@@ -316,12 +303,6 @@ impl DoggyDnsHandler {
                 RrlAction::Drop => self.emit_dropped(request, &sections, ctx, limited),
             };
         }
-
-        let resp_bytes = if self.xdp_enabled && negative_cacheable {
-            xdp_error_payload(request, response_code, class, soa.as_ref())
-        } else {
-            None
-        };
 
         if response_code == ResponseCode::ServFail {
             tracing::warn!(
@@ -333,53 +314,73 @@ impl DoggyDnsHandler {
                 response_code = ?response_code,
                 "authority returned error"
             );
-        } else {
+        }
+        let Some(info) =
+            send_error(request, response_handle, response_code, class, soa.as_ref()).await
+        else {
+            let mut outcome =
+                RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority_owned());
+            outcome.rrl = limited;
+            return (local_info(request, ResponseCode::ServFail, class), outcome);
+        };
+        if negative_cacheable {
             log_negative(ctx, self.views.name(ctx.view), response_code);
         }
+        let resp_bytes = if self.xdp_enabled && negative_cacheable {
+            xdp_error_payload(request, response_code, class, soa.as_ref())
+        } else {
+            None
+        };
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
-        // A `log_only` verdict is the only one that reaches here: an enforcing
-        // verdict returned above. Keep it for metrics.
         outcome.rrl = limited;
-        outcome.xdp_rrl_category = category;
-        (
-            send_error(request, response_handle, response_code, class, soa.as_ref()).await,
-            outcome,
-        )
+        outcome.xdp_rrl_category = Some(category);
+        (info, outcome)
     }
 
-    /// Send `REFUSED` for a query no authority in the chain claimed. There is no
-    /// answering authority to name and nothing authoritative to cache, so the log
-    /// and the response leave both out.
-    pub(super) async fn send_unhandled<R: ResponseHandler>(
+    fn check_udp(
         &self,
         request: &Request,
-        response_handle: &mut R,
-        ctx: &QueryContext<'_>,
+        client: bool,
+        sections: &Sections<'_>,
+        category: RrlCategory,
+    ) -> Option<RrlLimited> {
+        if !client || request.protocol() != Protocol::Udp {
+            return None;
+        }
+        self.rrl.limit_sized(request.src().ip(), category, || {
+            candidate_size(request, sections)
+        })
+    }
+
+    pub(super) async fn bare_error<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        handle: &mut R,
+        response_code: ResponseCode,
+        class: ResponseClass,
+        client: bool,
     ) -> (ResponseInfo, RequestOutcome) {
-        tracing::info!(
-            request_id = ctx.request_id,
-            query = %ctx.query,
-            qtype = ?ctx.qtype,
-            response_code = ?ResponseCode::Refused,
-            "no authority handled query"
-        );
-        // A REFUSED reply is never cached; the outcome still carries the view
-        // from the single stamp in `dispatch`.
-        let outcome = RequestOutcome::error(ResponseCode::Refused);
-        (
-            send_error(
-                request,
-                response_handle,
-                ResponseCode::Refused,
-                self.error_class(),
-                None,
-            )
-            .await,
-            outcome,
-        )
+        let limited = if client && request.protocol() == Protocol::Udp {
+            self.rrl
+                .limit_sized(request.src().ip(), RrlCategory::Error, || {
+                    u16::try_from(empty_response_size(request)).unwrap_or(u16::MAX)
+                })
+        } else {
+            None
+        };
+        let info = if limited.is_some_and(|limit| !limit.log_only) {
+            local_info(request, response_code, class)
+        } else {
+            send_error(request, handle, response_code, class, None)
+                .await
+                .unwrap_or_else(|| local_info(request, ResponseCode::ServFail, class))
+        };
+        let mut outcome = RequestOutcome::error(info.response_code);
+        outcome.rrl = limited;
+        (info, outcome)
     }
 
     /// Report an error outcome and send the bare error response, with the
@@ -394,19 +395,77 @@ impl DoggyDnsHandler {
         response_handle: &mut R,
         response_code: ResponseCode,
         class: ResponseClass,
+        client: bool,
         started: usize,
         start: Instant,
         span: &tracing::Span,
     ) -> ResponseInfo {
-        self.finish(
-            request,
-            start,
-            span,
-            &RequestOutcome::error(response_code),
-            started,
-        );
-        send_error(request, response_handle, response_code, class, None).await
+        let (info, outcome) = self
+            .bare_error(request, response_handle, response_code, class, client)
+            .await;
+        self.finish(request, start, span, &outcome, started);
+        info
     }
+}
+
+// Hickory echoes the original question bytes. Our OPT carries no options.
+fn empty_response_size(request: &Request) -> usize {
+    12 + request.queries.as_bytes().len() + if request.edns.is_some() { 11 } else { 0 }
+}
+
+fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
+    if sections.authorities.is_empty() && sections.soa.is_none() && sections.additionals.is_empty()
+    {
+        let base = empty_response_size(request);
+        if sections.answers.is_empty() {
+            return u16::try_from(base).unwrap_or(u16::MAX);
+        }
+        // Hickory seeds compression with the entire question including QTYPE
+        // and QCLASS. A shorter first owner cannot match that byte string.
+        if let [rr] = sections.answers {
+            let owner = rr.name.len() + usize::from(!rr.name.is_root());
+            if request.queries.as_bytes().len() > owner {
+                let data = match rr.data {
+                    RData::A(_) => Some(4),
+                    RData::AAAA(_) => Some(16),
+                    _ => None,
+                };
+                if let Some(data) = data {
+                    return u16::try_from(base + owner + 10 + data).unwrap_or(u16::MAX);
+                }
+            }
+        }
+    }
+
+    // General records need the encoder's compression decisions. Never keep
+    // large responses in thread-local storage or borrow it across an await.
+    thread_local! {
+        static BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    BUFFER.with(|slot| {
+        let mut bytes = slot.take();
+        bytes.clear();
+        let mut encoder = hickory_proto::serialize::binary::BinEncoder::new(&mut bytes);
+        let edns = response_edns(request);
+        let result = response_builder(request, edns.as_ref())
+            .build(
+                response_metadata(request, sections.response_code, sections.class),
+                sections.answers.iter(),
+                sections.authorities,
+                sections.soa,
+                sections.additionals,
+            )
+            .destructive_emit(&mut encoder);
+        let size = if result.is_err() {
+            u16::MAX
+        } else {
+            u16::try_from(bytes.len()).unwrap_or(u16::MAX)
+        };
+        if bytes.capacity() <= 4096 {
+            slot.set(bytes);
+        }
+        size
+    })
 }
 
 /// Map an authority lookup error to the DNS response code it represents.
@@ -551,13 +610,21 @@ pub(super) fn response_metadata(
     metadata
 }
 
-pub(super) async fn send_error<R: ResponseHandler>(
+fn local_info(request: &Request, code: ResponseCode, class: ResponseClass) -> ResponseInfo {
+    Header {
+        metadata: response_metadata(request, code, class),
+        counts: HeaderCounts::default(),
+    }
+    .into()
+}
+
+async fn send_error<R: ResponseHandler>(
     request: &Request,
     response_handle: &mut R,
     response_code: ResponseCode,
     class: ResponseClass,
     soa: Option<&Record>,
-) -> ResponseInfo {
+) -> Option<ResponseInfo> {
     let edns = response_edns(request);
     let builder = response_builder(request, edns.as_ref());
     let response = builder.build(
@@ -568,18 +635,14 @@ pub(super) async fn send_error<R: ResponseHandler>(
         &[],
     );
     match response_handle.send_response(response).await {
-        Ok(info) => info,
+        Ok(info) => Some(info),
         Err(e) => {
             tracing::error!(
                 response_code = ?response_code,
                 error = %e,
                 "failed to send error response"
             );
-            Header {
-                metadata: response_metadata(request, ResponseCode::ServFail, class),
-                counts: HeaderCounts::default(),
-            }
-            .into()
+            None
         }
     }
 }

@@ -21,6 +21,12 @@ mod wire {
         pub nodata_per_second: u32,
         pub nxdomain_per_second: u32,
         pub referral_per_second: u32,
+        /// Other UDP errors, including early refusals.
+        pub errors_per_second: u32,
+        /// Aggregate responses per prefix, including slips. Zero disables this cap.
+        pub all_per_second: u32,
+        /// Aggregate DNS payload bytes per prefix. Zero disables this cap.
+        pub bytes_per_second: u32,
         pub window_secs: u32,
         pub slip: u32,
         pub ipv4_prefix_len: u8,
@@ -38,6 +44,9 @@ mod wire {
                 nodata_per_second: 5,
                 nxdomain_per_second: 5,
                 referral_per_second: 5,
+                errors_per_second: 5,
+                all_per_second: 0,
+                bytes_per_second: 0,
                 window_secs: 15,
                 slip: 2,
                 ipv4_prefix_len: 24,
@@ -61,6 +70,8 @@ pub struct RrlState {
     pub policy: RrlPolicy,
     /// Every over-limit verdict, `log_only` included.
     pub over_limit: u64,
+    pub candidates: u64,
+    pub exempt: u64,
     /// Enforcing drops.
     pub dropped: u64,
     /// Enforcing `TC=1` responses.
