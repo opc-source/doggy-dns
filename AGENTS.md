@@ -32,7 +32,8 @@ command reference; the subset here covers most tasks.
   and in-process refresh spend nothing. Hickory can send a decode failure
   FORMERR before dispatch. Explicit exemptions bypass all budgets. IPv4-mapped
   sources match IPv4 in both limiters. A failed client UDP send reports
-  SERVFAIL locally without sending a second datagram.
+  SERVFAIL locally and to middleware, retains its RRL verdict and produces
+  no cache entry or second datagram.
   Category `slip = N` sends every Nth excess answer as TC with the original
   flags, RCODE and echoed OPT. Zero slip, errors and exhausted aggregate
   response or byte budgets drop. Drops and slips are never cached.

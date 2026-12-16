@@ -6,7 +6,7 @@ use super::security::rrl_category;
 use super::xdp_payload::{serialize_for_xdp, xdp_error_payload};
 use super::{DoggyDnsHandler, QueryContext, ResponseClass, Sections};
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory};
+use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
 use hickory_proto::rr::{RData, Record};
 use hickory_server::net::xfer::Protocol;
@@ -235,7 +235,8 @@ impl DoggyDnsHandler {
                     error = %e,
                     "failed to send response"
                 );
-                self.send_failed(request, response_handle, ctx).await
+                self.send_failed(request, response_handle, ctx, limited)
+                    .await
             }
         }
     }
@@ -245,24 +246,21 @@ impl DoggyDnsHandler {
         request: &Request,
         handle: &mut R,
         ctx: &QueryContext<'_>,
+        limited: Option<RrlLimited>,
     ) -> (ResponseInfo, RequestOutcome) {
         let code = ResponseCode::ServFail;
         let class = self.error_class();
-        // The original datagram may already have left. Report failure locally
-        // without sending a second response outside its RRL reservation.
+        // The original datagram may already have left. Never retry client UDP.
         let info = if ctx.client_traffic && request.protocol() == Protocol::Udp {
-            Header {
-                metadata: response_metadata(request, code, class),
-                counts: HeaderCounts::default(),
-            }
-            .into()
+            local_info(request, code, class)
         } else {
-            send_error(request, handle, code, class, None).await
+            send_error(request, handle, code, class, None)
+                .await
+                .unwrap_or_else(|| local_info(request, code, class))
         };
-        (
-            info,
-            RequestOutcome::authority_error(code, ctx.authority_owned()),
-        )
+        let mut outcome = RequestOutcome::authority_error(code, ctx.authority_owned());
+        outcome.rrl = limited;
+        (info, outcome)
     }
 
     /// Send the answer an authority could not produce. Only a negative one is
@@ -306,12 +304,6 @@ impl DoggyDnsHandler {
             };
         }
 
-        let resp_bytes = if self.xdp_enabled && negative_cacheable {
-            xdp_error_payload(request, response_code, class, soa.as_ref())
-        } else {
-            None
-        };
-
         if response_code == ResponseCode::ServFail {
             tracing::warn!(
                 request_id = ctx.request_id,
@@ -322,21 +314,30 @@ impl DoggyDnsHandler {
                 response_code = ?response_code,
                 "authority returned error"
             );
-        } else {
+        }
+        let Some(info) =
+            send_error(request, response_handle, response_code, class, soa.as_ref()).await
+        else {
+            let mut outcome =
+                RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority_owned());
+            outcome.rrl = limited;
+            return (local_info(request, ResponseCode::ServFail, class), outcome);
+        };
+        if negative_cacheable {
             log_negative(ctx, self.views.name(ctx.view), response_code);
         }
+        let resp_bytes = if self.xdp_enabled && negative_cacheable {
+            xdp_error_payload(request, response_code, class, soa.as_ref())
+        } else {
+            None
+        };
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
-        // A `log_only` verdict is the only one that reaches here: an enforcing
-        // verdict returned above. Keep it for metrics.
         outcome.rrl = limited;
         outcome.xdp_rrl_category = Some(category);
-        (
-            send_error(request, response_handle, response_code, class, soa.as_ref()).await,
-            outcome,
-        )
+        (info, outcome)
     }
 
     fn check_udp(
@@ -345,7 +346,7 @@ impl DoggyDnsHandler {
         client: bool,
         sections: &Sections<'_>,
         category: RrlCategory,
-    ) -> Option<doggy_dns_plugin::RrlLimited> {
+    ) -> Option<RrlLimited> {
         if !client || request.protocol() != Protocol::Udp {
             return None;
         }
@@ -371,15 +372,13 @@ impl DoggyDnsHandler {
             None
         };
         let info = if limited.is_some_and(|limit| !limit.log_only) {
-            Header {
-                metadata: response_metadata(request, response_code, class),
-                counts: HeaderCounts::default(),
-            }
-            .into()
+            local_info(request, response_code, class)
         } else {
-            send_error(request, handle, response_code, class, None).await
+            send_error(request, handle, response_code, class, None)
+                .await
+                .unwrap_or_else(|| local_info(request, ResponseCode::ServFail, class))
         };
-        let mut outcome = RequestOutcome::error(response_code);
+        let mut outcome = RequestOutcome::error(info.response_code);
         outcome.rrl = limited;
         (info, outcome)
     }
@@ -611,13 +610,21 @@ pub(super) fn response_metadata(
     metadata
 }
 
-pub(super) async fn send_error<R: ResponseHandler>(
+fn local_info(request: &Request, code: ResponseCode, class: ResponseClass) -> ResponseInfo {
+    Header {
+        metadata: response_metadata(request, code, class),
+        counts: HeaderCounts::default(),
+    }
+    .into()
+}
+
+async fn send_error<R: ResponseHandler>(
     request: &Request,
     response_handle: &mut R,
     response_code: ResponseCode,
     class: ResponseClass,
     soa: Option<&Record>,
-) -> ResponseInfo {
+) -> Option<ResponseInfo> {
     let edns = response_edns(request);
     let builder = response_builder(request, edns.as_ref());
     let response = builder.build(
@@ -628,18 +635,14 @@ pub(super) async fn send_error<R: ResponseHandler>(
         &[],
     );
     match response_handle.send_response(response).await {
-        Ok(info) => info,
+        Ok(info) => Some(info),
         Err(e) => {
             tracing::error!(
                 response_code = ?response_code,
                 error = %e,
                 "failed to send error response"
             );
-            Header {
-                metadata: response_metadata(request, ResponseCode::ServFail, class),
-                counts: HeaderCounts::default(),
-            }
-            .into()
+            None
         }
     }
 }

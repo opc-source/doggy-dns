@@ -138,7 +138,8 @@ impl DoggyDnsHandler {
                     error = %e,
                     "failed to send truncated response"
                 );
-                self.send_failed(request, response_handle, ctx).await
+                self.send_failed(request, response_handle, ctx, Some(limited))
+                    .await
             }
         }
     }

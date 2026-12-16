@@ -1467,3 +1467,55 @@ async fn logged_category_drops_leave_aggregate_capacity_for_other_categories() {
         assert_eq!(rrl.limit(ip, RrlCategory::Error).is_some(), slip == 1);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_udp_sends_report_servfail_without_cache_payload_or_second_charge() {
+    for (chain, category, log_only) in [
+        (error_negative_chain(), RrlCategory::NxDomain, true),
+        (error_negative_chain(), RrlCategory::NxDomain, false),
+        (positive_chain(), RrlCategory::Positive, true),
+        (
+            Arc::new(AuthorityChain::new(vec![])),
+            RrlCategory::Error,
+            true,
+        ),
+    ] {
+        let capture = Arc::new(OutcomeCapture::default());
+        let rrl = Rrl::new(RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            nxdomain_per_second: 1,
+            errors_per_second: 1,
+            window_secs: 1,
+            slip: 1,
+            log_only,
+            ..Default::default()
+        })
+        .expect("valid policy");
+        let handler = DoggyDnsHandler::new(
+            vec![capture.clone() as Arc<dyn Middleware>],
+            chain,
+            true,
+            AnswerRotation::new(false),
+        )
+        .with_rrl(rrl.clone());
+        let req = request_from(NAME, client([10, 0, 0, 1]), Protocol::Udp);
+        for over_limit in [false, true] {
+            let sender = FailFirst::default();
+            let info = handler
+                .handle_request::<_, TokioTime>(&req, sender.clone())
+                .await;
+            let outcome = capture.take().expect("middleware outcome");
+            assert_eq!(info.response_code, ResponseCode::ServFail);
+            assert_eq!(outcome.response_code, ResponseCode::ServFail);
+            assert!(!outcome.negative);
+            assert!(outcome.response_bytes.is_none() && outcome.xdp_rrl_category.is_none());
+            assert_eq!(
+                outcome.rrl.map(|v| (v.category, v.log_only)),
+                over_limit.then_some((category, log_only))
+            );
+            assert!(sender.0.message().is_none());
+        }
+        assert_eq!(rrl.status().candidates, 2);
+    }
+}

@@ -120,7 +120,8 @@ Part of [README](../README.md).
    resolver, overlay and error replies. Error and aggregate excess drops.
    Other categories can slip a TC response. Neither drops nor slips populate
    the XDP cache. Streams, ACL drops and internal refreshes spend no budget.
-   A failed client UDP send records SERVFAIL locally without retrying the datagram.
+   A failed client UDP send records SERVFAIL locally and in middleware.
+   It preserves the RRL verdict, skips XDP caching and never retries the datagram.
    With XDP enabled, plain ACL refusals and
    kernel cache hits are charged from the same policy using a per-CPU bucket
    keyed by the masked prefix and the category frozen into the entry; the
