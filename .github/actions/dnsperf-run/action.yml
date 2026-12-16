@@ -52,7 +52,15 @@ runs:
     - name: Install dnsperf
       if: inputs.install == 'true'
       shell: bash
-      run: sudo apt-get update && sudo apt-get install -y dnsperf
+      run: |
+        # dnsperf is in Ubuntu universe. Unrelated runner repositories can return 403.
+        sources=/etc/apt/sources.list.d/ubuntu.sources
+        if [[ ! -f "$sources" ]]; then
+          sources=/etc/apt/sources.list  # ubuntu-22.04 perf bundle
+        fi
+        apt_opts=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+        sudo apt-get "${apt_opts[@]}" --no-list-cleanup update
+        sudo apt-get "${apt_opts[@]}" install -y dnsperf
     - name: Check inputs
       if: inputs.run == 'true'
       shell: bash
