@@ -42,11 +42,7 @@ upstream = ["127.0.0.1:9"]
 
 /// A forward-only fixture whose `authoritative` mode is explicit or omitted
 /// (the omitted case pins the default).
-fn forward_mode_config(
-    port: u16,
-    upstream: std::net::SocketAddr,
-    authoritative: Option<bool>,
-) -> String {
+fn forward_mode_config(upstream: std::net::SocketAddr, authoritative: Option<bool>) -> String {
     let mode = authoritative
         .map(|value| format!("authoritative = {value}\n"))
         .unwrap_or_default();
@@ -54,7 +50,7 @@ fn forward_mode_config(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = {port}
+port = 0
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -76,12 +72,12 @@ upstream = ["{upstream}"]
 
 /// A forward plugin restricted to one zone: in-zone names are forwarded, every
 /// other name is skipped and the empty rest of the chain answers REFUSED.
-fn forward_zone_config(port: u16, upstream: std::net::SocketAddr) -> String {
+fn forward_zone_config(upstream: std::net::SocketAddr) -> String {
     format!(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = {port}
+port = 0
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -181,15 +177,13 @@ upstream = ["127.0.0.1:9"]
 }
 
 /// The enforced-ACL fixture: a deny-all `[acl]`, MCP only and token-less, and
-/// one forward plugin pointed at the test's loopback upstream. The DNS port is
-/// fixed rather than ephemeral because the refused query has to be addressed
-/// to it — only the control plane logs the port it bound.
-fn acl_enforcement_config(port: u16, upstream: std::net::SocketAddr) -> String {
+/// one forward plugin pointed at the test's loopback upstream.
+fn acl_enforcement_config(upstream: std::net::SocketAddr) -> String {
     format!(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = {port}
+port = 0
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -212,16 +206,6 @@ kind = "forward"
 upstream = ["{upstream}"]
 "#
     )
-}
-
-/// Reserve a UDP port by binding it, then release it for the child to bind.
-/// The control plane only starts once every DNS socket is listening, so a
-/// query sent after `await_control_port` always meets a bound listener.
-fn free_udp_port() -> u16 {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve a udp port");
-    let port = socket.local_addr().expect("reserved address").port();
-    drop(socket);
-    port
 }
 
 /// One UDP query from 127.0.0.1 to the child's DNS listener, waiting up to
@@ -430,7 +414,7 @@ fn dns_and_management_runtime_start_and_stop() {
         }
     }
     let control_port =
-        control_port.unwrap_or_else(|| panic!("control plane never listened; output:\n{seen}"));
+        control_port.unwrap_or_else(|| panic!("missing UDP or control listener; output:\n{seen}"));
 
     let response = get_healthz(control_port);
     assert!(
@@ -515,7 +499,7 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
         write_config_text("flush-cache", &flush_cache_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let port = await_control_port(&lines_rx);
+    let (_, port) = await_ports(&lines_rx);
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
@@ -725,7 +709,7 @@ async fn flush_cache_enforces_the_refresh_cap_and_empty_names() {
         write_config_text("flush-cap", &flush_cache_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let port = await_control_port(&lines_rx);
+    let (_, port) = await_ports(&lines_rx);
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
@@ -816,7 +800,7 @@ async fn set_acl_round_trips_the_policy_through_the_binary() {
     let (config_path, _config_guard) = write_config_text("acl-round-trip", &acl_config());
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let port = await_control_port(&lines_rx);
+    let (_, port) = await_ports(&lines_rx);
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
@@ -875,12 +859,11 @@ async fn set_acl_round_trips_the_policy_through_the_binary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_enforces_the_acl_and_set_acl_opens_it() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) =
-        write_config_text("acl-enforcement", &acl_enforcement_config(port, upstream));
+        write_config_text("acl-enforcement", &acl_enforcement_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let control_port = await_control_port(&lines_rx);
+    let (port, control_port) = await_ports(&lines_rx);
 
     let refused = udp_query(port, "acl.example.com.");
     assert_eq!(
@@ -934,22 +917,36 @@ async fn binary_enforces_the_acl_and_set_acl_opens_it() {
     );
 }
 
-/// Drain the child's output until the control plane logs the port it bound.
-fn await_control_port(lines: &mpsc::Receiver<String>) -> u16 {
+/// Let the child bind port zero directly. Probing and releasing a port
+/// before spawning it leaves a race with other parallel fixtures.
+fn await_ports(lines: &mpsc::Receiver<String>) -> (u16, u16) {
     let mut seen = String::new();
+    let mut udp = None;
+    let mut control = None;
     for _ in 0..300 {
         match lines.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
                 seen.push_str(&line);
+                if let Some((_, addr)) = line.split_once("listening on UDP ") {
+                    udp = addr
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                        .map(|a| a.port());
+                }
                 if let Some(port) = control_port_from_log(&line) {
-                    return port;
+                    control = Some(port);
+                }
+                if let (Some(dns), Some(mcp)) = (udp, control) {
+                    assert_ne!(dns, 0, "missing bound UDP port");
+                    return (dns, mcp);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    panic!("control plane never listened; output:\n{seen}");
+    panic!("missing UDP or control listener; output:\n{seen}");
 }
 
 fn initialize_request() -> serde_json::Value {
@@ -1074,14 +1071,13 @@ fn thread_names(pid: u32) -> std::io::Result<Vec<String>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_hands_a_non_authoritative_forward_negative_on() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) = write_config_text(
         "forward-non-authoritative",
-        &forward_mode_config(port, upstream, Some(false)),
+        &forward_mode_config(upstream, Some(false)),
     );
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let _control_port = await_control_port(&lines_rx);
+    let (port, _) = await_ports(&lines_rx);
 
     let response = udp_query(port, "missing.example.com.");
     assert_eq!(
@@ -1101,12 +1097,11 @@ async fn binary_hands_a_non_authoritative_forward_negative_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_scopes_a_forward_plugin_to_its_zones() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) =
-        write_config_text("forward-zones", &forward_zone_config(port, upstream));
+        write_config_text("forward-zones", &forward_zone_config(upstream));
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let _control_port = await_control_port(&lines_rx);
+    let (port, _) = await_ports(&lines_rx);
 
     let inside = udp_query(port, "svc.corp.test.");
     assert_eq!(
@@ -1132,14 +1127,13 @@ async fn binary_scopes_a_forward_plugin_to_its_zones() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_answers_a_forward_negative_by_default() {
     let upstream = spawn_mock_upstream().await;
-    let port = free_udp_port();
     let (config_path, _config_guard) = write_config_text(
         "forward-authoritative",
-        &forward_mode_config(port, upstream, None),
+        &forward_mode_config(upstream, None),
     );
 
     let (_guard, lines_rx, _readers) = start_binary(&config_path);
-    let _control_port = await_control_port(&lines_rx);
+    let (port, _) = await_ports(&lines_rx);
 
     let response = udp_query(port, "missing.example.com.");
     assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
@@ -1154,8 +1148,7 @@ async fn binary_answers_a_forward_negative_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_cache_udp_accounting() {
     let (upstream, calls) = counted_mock_upstream().await;
-    let port = free_udp_port();
-    let mut fixture = forward_mode_config(port, upstream, None)
+    let mut fixture = forward_mode_config(upstream, None)
         .replace("endpoints = [\"healthz\"]", "endpoints = [\"mcp\"]");
     fixture.push_str(
         r#"
@@ -1168,7 +1161,7 @@ slip = 1
     );
     let (path, _file) = write_config_text("forward-rrl", &fixture);
     let (_guard, lines, _readers) = start_binary(&path);
-    let control = await_control_port(&lines);
+    let (port, control) = await_ports(&lines);
     let session = initialize_session(control).await;
     let start = tokio::time::Instant::now();
     let first = udp_query(port, "www.example.com.");
