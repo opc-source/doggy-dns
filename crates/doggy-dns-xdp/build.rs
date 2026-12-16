@@ -90,8 +90,9 @@ fn write_placeholder(elf_path: &Path) {
 }
 
 fn main() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ebpf_dir = manifest_dir.join("../../xdp/doggy-dns-xdp-ebpf");
+    // Cargo reuses build-script output across checkouts sharing a target dir.
+    // Absolute rerun paths would keep watching the previous checkout.
+    let ebpf_dir = PathBuf::from("../../xdp/doggy-dns-xdp-ebpf");
     let abi_dir = ebpf_dir.with_file_name("doggy-dns-xdp-abi");
 
     // Tell cargo to rerun if any eBPF or shared-ABI source changes. The lines
