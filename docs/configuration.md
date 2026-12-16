@@ -9,7 +9,7 @@ Part of [README](../README.md); see also [observability.md](observability.md),
 ```toml
 [server]
 listen_addr = "0.0.0.0"
-port = 15353
+port = 15353              # 1..65535, shared by UDP, TCP and XDP
 tcp_timeout = 10          # seconds, default 10
 shutdown_timeout = 5      # seconds, default 5
 worker_threads = 1        # default 1 (suitable for DaemonSet, one per node)
@@ -219,7 +219,9 @@ pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 
 `listen_addr` (`[server]` and `[control]`) takes an IPv4 or IPv6 literal. IPv6 may
 be written bare (`::1`, `::`) or bracketed (`[::1]`); `::` listens on all
-interfaces. TLS and HTTPS reuse `[server].listen_addr` with their own port.
+interfaces. `server.port` must be nonzero because UDP, TCP and XDP share the
+configured port. `control.port = 0` lets the OS select a management port.
+TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
 `cache_size` on `native`/`forward`/`recursive` bounds entries, not bytes:
 hickory keeps the resolved messages and has no byte cap (`max_cache_bytes` is a

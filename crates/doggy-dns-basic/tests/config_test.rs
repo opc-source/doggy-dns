@@ -136,6 +136,35 @@ fn nacos_record_ttl_reads_max_ttl() {
 }
 
 #[test]
+fn dns_port_must_be_nonzero_while_control_can_use_an_ephemeral_port() {
+    let mut config: DoggyDnsConfig = toml::from_str(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 0
+
+[control]
+enabled = true
+port = 0
+
+[[plugins]]
+kind = "native"
+enabled = true
+"#,
+    )
+    .expect("parse config");
+    for enabled in [true, false] {
+        config.xdp.enabled = enabled;
+        let err = validate_config(&config).expect_err("zero DNS port");
+        assert!(err.to_string().contains("server.port"), "{err}");
+    }
+    for port in [1, u16::MAX] {
+        config.server.port = port;
+        validate_config(&config).expect("valid DNS port");
+    }
+}
+
+#[test]
 fn parse_minimal_config() {
     let toml_str = r#"
 [server]
@@ -2356,6 +2385,9 @@ fn rrl_defaults_match_the_documented_policy() {
     assert_eq!(rrl.nodata_per_second, 5);
     assert_eq!(rrl.nxdomain_per_second, 5);
     assert_eq!(rrl.referral_per_second, 5);
+    assert_eq!(rrl.errors_per_second, 5);
+    assert_eq!(rrl.all_per_second, 0);
+    assert_eq!(rrl.bytes_per_second, 0);
     assert_eq!(rrl.window_secs, 15);
     assert_eq!(rrl.slip, 2);
     assert_eq!(rrl.ipv4_prefix_len, 24);
@@ -2423,12 +2455,16 @@ fn rrl_rejects_rates_above_the_upper_bound() {
         nodata_per_second: MAX_RATE_PER_SECOND,
         nxdomain_per_second: MAX_RATE_PER_SECOND,
         referral_per_second: MAX_RATE_PER_SECOND,
+        errors_per_second: MAX_RATE_PER_SECOND,
+        all_per_second: MAX_RATE_PER_SECOND,
+        bytes_per_second: u32::MAX,
         ..Default::default()
     };
     at_bound
         .compile()
         .expect("the upper bound is inclusive for every category");
 
+    assert!(toml::from_str::<RrlConfig>("bytes_per_second = 4294967296").is_err());
     let above = MAX_RATE_PER_SECOND + 1;
     for (field, config) in [
         (
@@ -2456,6 +2492,20 @@ fn rrl_rejects_rates_above_the_upper_bound() {
             "referral_per_second",
             RrlConfig {
                 referral_per_second: above,
+                ..at_bound.clone()
+            },
+        ),
+        (
+            "errors_per_second",
+            RrlConfig {
+                errors_per_second: above,
+                ..at_bound.clone()
+            },
+        ),
+        (
+            "all_per_second",
+            RrlConfig {
+                all_per_second: above,
                 ..at_bound.clone()
             },
         ),

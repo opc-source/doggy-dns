@@ -15,34 +15,38 @@ fn handler() -> DoggyDnsHandler {
     )
 }
 
-#[tokio::test]
-async fn build_server_binds_ipv6_wildcard_listen_addr() {
-    let config: DoggyDnsConfig = toml::from_str(
+fn config(listen_addr: &str, port: u16) -> DoggyDnsConfig {
+    toml::from_str(&format!(
         r#"
 [server]
-listen_addr = "::"
-port = 0
-"#,
-    )
-    .expect("parse failed");
+listen_addr = "{listen_addr}"
+port = {port}
+"#
+    ))
+    .expect("parse config")
+}
 
-    build_server(&config, handler())
+#[tokio::test]
+async fn build_server_binds_ipv6_wildcard_listen_addr() {
+    let port = doggy_dns_testutil::dns_test_port(std::net::Ipv6Addr::UNSPECIFIED);
+    build_server(&config("::", port), handler())
         .await
         .expect("IPv6 listen address should bind");
 }
 
 #[tokio::test]
 async fn build_server_binds_bracketed_ipv6_listen_addr() {
-    let config: DoggyDnsConfig = toml::from_str(
-        r#"
-[server]
-listen_addr = "[::1]"
-port = 0
-"#,
-    )
-    .expect("parse failed");
-
-    build_server(&config, handler())
+    let port = doggy_dns_testutil::dns_test_port(std::net::Ipv6Addr::LOCALHOST);
+    build_server(&config("[::1]", port), handler())
         .await
         .expect("bracketed IPv6 listen address should bind");
+}
+
+#[tokio::test]
+async fn build_server_rejects_zero_dns_port_without_config_validation() {
+    let config = config("127.0.0.1", 0);
+    let Err(error) = build_server(&config, handler()).await else {
+        panic!("zero DNS port should fail before binding");
+    };
+    assert!(error.to_string().contains("server.port"));
 }

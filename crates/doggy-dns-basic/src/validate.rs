@@ -7,6 +7,7 @@ use crate::xdp::XdpRefreshMode;
 use std::collections::HashSet;
 
 pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
+    config.server.validate_port()?;
     anyhow::ensure!(
         config.server.worker_threads > 0,
         "server.worker_threads must be greater than 0"

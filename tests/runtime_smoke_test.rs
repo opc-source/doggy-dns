@@ -13,8 +13,10 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Both listeners pick an ephemeral port; the control plane logs the address it
-/// actually bound, and it only starts once every DNS socket is listening.
+fn dns_port() -> u16 {
+    doggy_dns_testutil::dns_test_port(std::net::Ipv4Addr::LOCALHOST)
+}
+
 fn config(port: u16) -> String {
     format!(
         r#"
@@ -43,6 +45,7 @@ upstream = ["127.0.0.1:9"]
 /// A forward-only fixture whose `authoritative` mode is explicit or omitted
 /// (the omitted case pins the default).
 fn forward_mode_config(upstream: std::net::SocketAddr, authoritative: Option<bool>) -> String {
+    let port = dns_port();
     let mode = authoritative
         .map(|value| format!("authoritative = {value}\n"))
         .unwrap_or_default();
@@ -50,7 +53,7 @@ fn forward_mode_config(upstream: std::net::SocketAddr, authoritative: Option<boo
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -73,11 +76,12 @@ upstream = ["{upstream}"]
 /// A forward plugin restricted to one zone: in-zone names are forwarded, every
 /// other name is skipped and the empty rest of the chain answers REFUSED.
 fn forward_zone_config(upstream: std::net::SocketAddr) -> String {
+    let port = dns_port();
     format!(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -122,11 +126,12 @@ fn write_config_text(label: &str, contents: &str) -> (PathBuf, RemoveFileOnDrop)
 /// The `flush_cache` fixture: MCP only and token-less, plus one forward plugin
 /// pointed at the test's loopback upstream.
 fn flush_cache_config(upstream: std::net::SocketAddr) -> String {
+    let port = dns_port();
     format!(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -150,10 +155,12 @@ upstream = ["{upstream}"]
 /// startup policy is the disabled/empty default, so `set_acl {"reset": true}`
 /// has something distinguishable to restore.
 fn acl_config() -> String {
-    r#"
+    let port = dns_port();
+    format!(
+        r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -173,17 +180,18 @@ enabled = false
 kind = "forward"
 upstream = ["127.0.0.1:9"]
 "#
-    .to_string()
+    )
 }
 
 /// The enforced-ACL fixture: a deny-all `[acl]`, MCP only and token-less, and
 /// one forward plugin pointed at the test's loopback upstream.
 fn acl_enforcement_config(upstream: std::net::SocketAddr) -> String {
+    let port = dns_port();
     format!(
         r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
@@ -208,6 +216,16 @@ upstream = ["{upstream}"]
     )
 }
 
+fn query_bytes(name: &str) -> Vec<u8> {
+    let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    let mut query = hickory_proto::op::Query::new();
+    query.set_name(hickory_proto::rr::Name::from_ascii(name).expect("valid query name"));
+    query.set_query_type(hickory_proto::rr::RecordType::A);
+    message.add_query(query);
+    message.to_vec().expect("encode query")
+}
+
 /// One UDP query from 127.0.0.1 to the child's DNS listener, waiting up to
 /// five seconds for the reply.
 fn udp_query(port: u16, name: &str) -> Message {
@@ -219,15 +237,7 @@ fn udp_query(port: u16, name: &str) -> Message {
         .connect(("127.0.0.1", port))
         .expect("connect query socket");
 
-    let mut message = Message::new(7, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    let mut query = hickory_proto::op::Query::new();
-    query.set_name(hickory_proto::rr::Name::from_ascii(name).expect("valid query name"));
-    query.set_query_type(hickory_proto::rr::RecordType::A);
-    message.add_query(query);
-    socket
-        .send(&message.to_vec().expect("encode query"))
-        .expect("send query");
+    socket.send(&query_bytes(name)).expect("send query");
 
     let mut buf = [0u8; 1500];
     let read = socket.recv(&mut buf).expect("read UDP reply");
@@ -393,7 +403,7 @@ fn wait_for_exit(child: &mut Child) -> Option<std::process::ExitStatus> {
 
 #[test]
 fn dns_and_management_runtime_start_and_stop() {
-    let (config_path, _config_guard) = write_config("runtime-smoke", 0);
+    let (config_path, _config_guard) = write_config("runtime-smoke", dns_port());
 
     let (mut guard, lines_rx, readers) = start_binary(&config_path);
 
@@ -917,8 +927,7 @@ async fn binary_enforces_the_acl_and_set_acl_opens_it() {
     );
 }
 
-/// Let the child bind port zero directly. Probing and releasing a port
-/// before spawning it leaves a race with other parallel fixtures.
+/// The ephemeral control listener starts once all DNS sockets are bound.
 fn await_ports(lines: &mpsc::Receiver<String>) -> (u16, u16) {
     let mut seen = String::new();
     let mut udp = None;
@@ -1189,4 +1198,20 @@ slip = 1
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(first.answers.len(), 1);
     assert_eq!(second.metadata.response_code, ResponseCode::NoError);
+
+    // Retry the truncated query on the very same port over TCP.
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).expect("connect TCP");
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("TCP timeout");
+    let query = query_bytes("www.example.com.");
+    tcp.write_all(&(query.len() as u16).to_be_bytes())
+        .expect("write length");
+    tcp.write_all(&query).expect("write query");
+    let mut len = [0; 2];
+    tcp.read_exact(&mut len).expect("read length");
+    let mut reply = vec![0; u16::from_be_bytes(len) as usize];
+    tcp.read_exact(&mut reply).expect("read TCP reply");
+    let reply = Message::from_vec(&reply).expect("parse TCP reply");
+    assert!(!reply.metadata.truncation);
+    assert_eq!(reply.answers.len(), 1);
 }

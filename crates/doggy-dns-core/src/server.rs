@@ -12,6 +12,7 @@ pub async fn build_server<H: RequestHandler>(
     config: &DoggyDnsConfig,
     handler: H,
 ) -> Result<Server<H>> {
+    config.server.validate_port()?;
     let mut server = Server::new(handler);
 
     let addr = socket_addr(&config.server.listen_addr, config.server.port)
@@ -23,19 +24,15 @@ pub async fn build_server<H: RequestHandler>(
     // `SO_REUSEPORT`. The option is what lets a restart overlap its predecessor
     // on this address; the count only decides how many receive paths the kernel
     // spreads incoming datagrams across.
-    let mut udp_addr = addr;
-    for index in 0..udp_count {
+    for _ in 0..udp_count {
         let udp_socket = reuseport::bind_udp(addr).await?;
-        if index == 0 && addr.port() == 0 {
-            udp_addr = udp_socket.local_addr().context("read bound UDP address")?;
-        }
         server.register_socket(udp_socket);
     }
     tracing::info!(
         count = udp_count,
         reuseport = reuseport::DNS_PORT_OVERLAP_SUPPORTED,
         "listening on UDP {}",
-        udp_addr
+        addr
     );
 
     // TCP — one listener, armed the same way: an overlap needs every socket on

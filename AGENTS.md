@@ -416,7 +416,7 @@ TOML config at `config/doggy-dns.toml`. Structs live in `crates/doggy-dns-basic`
 kind, `PluginKind`, `AclConfig`, `ViewConfig`/`ViewCatalog`); `doggy-dns-core`
 re-exports the module as `config`.
 
-`validate_config()` enforces: `worker_threads` and TLS/HTTPS file rules;
+`validate_config()` enforces: a nonzero `server.port`, `worker_threads` and TLS/HTTPS file rules;
 remote-config fields; every `[acl]` entry as a CIDR and every `[rrl]` prefix
 length, rate, window, table cap and exempt CIDR (both even when disabled; each
 RRL response rate is at most 1,000,000 responses/second, and `0` is still unlimited);

@@ -53,6 +53,7 @@ fn a_recursive_plugin_reports_its_dedicated_pool() {
     )
     .expect("write root hints");
 
+    let port = doggy_dns_testutil::dns_test_port(std::net::Ipv4Addr::LOCALHOST);
     let config = temp_path("config", "toml");
     std::fs::write(
         &config,
@@ -60,7 +61,7 @@ fn a_recursive_plugin_reports_its_dedicated_pool() {
             r#"
 [server]
 listen_addr = "127.0.0.1"
-port = 0
+port = {port}
 worker_threads = 1
 shutdown_timeout = 2
 
