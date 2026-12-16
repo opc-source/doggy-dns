@@ -68,9 +68,8 @@ pub struct RrlConfig {
     /// resolver address. Same syntax as `[acl]`; IPv4-mapped literals are
     /// rejected for the same reason.
     pub exempt_clients: Vec<String>,
-    /// Hard cap on the number of prefix rows. At the cap one
-    /// arbitrary prefix is evicted, so a spoofed-source flood cannot grow the
-    /// table without bound. Must be greater than 0.
+    /// Maximum userspace prefix rows. At capacity, admitting a new prefix
+    /// evicts the oldest admitted prefix (FIFO). Must be greater than 0.
     pub max_table_size: usize,
 }
 

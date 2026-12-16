@@ -60,10 +60,30 @@ other than the transport (check the `RUST_LOG=warn` suppression and the warm-up)
 
 ## Reproduce
 
+Run from the repository root with Python 3, a C compiler and `dnsperf`.
+Keep loopback ports 5353 and 15354 free. The CI driver starts the local
+upstream, waits for DNS readiness, warms the cache and checks the measured run.
+
 ```bash
-cargo build --release
-RUST_LOG=warn ./target/release/doggy-dns config/doggy-dns-stress.toml &
-dnsperf -s 127.0.0.1 -p 5353 -d /tmp/queries.txt -n 100000 -c 4 -T 4 -l 30
+(
+  set -eu
+  cargo build --release
+  work=$(mktemp -d)
+  for i in {1..1000}; do
+    echo "svc-${i}.nacos.default.doggy.test A"
+  done > "$work/queries.txt"
+  RUST_LOG=warn "${CARGO_TARGET_DIR:-target}/release/doggy-dns" config/doggy-dns-stress.toml &
+  pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+  python3 scripts/ci_dnsperf.py --queries "$work/queries.txt" --output "$work/result.txt"
+  cat "$work/result.txt"
+  echo "Results saved in $work"
+)
+```
+
+Run the component benchmark separately.
+
+```bash
 cargo bench -p doggy-dns-core --bench handler_bench -- --save-baseline base
 ```
 

@@ -61,9 +61,9 @@ impl RrlAction {
 
 /// One over-limit verdict from the limiter.
 ///
-/// `action` is the action that would be taken; `log_only` says whether it was
-/// actually applied. Metrics count every verdict, so a `log_only` deployment
-/// still shows the traffic it would have suppressed.
+/// In enforcement mode, `action` records the applied action. In `log_only`
+/// mode, every over-limit verdict reports `Drop` for metrics, including
+/// simulated slips, and the full response is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RrlLimited {
     pub category: RrlCategory,
@@ -104,8 +104,8 @@ pub struct RequestOutcome {
     pub rrl: Option<RrlLimited>,
     /// The bucket an XDP cache hit charges if the kernel RRL is enabled later.
     /// Stamped even when userspace RRL is off, so a runtime `set_rrl` covers
-    /// entries written before it was switched on. `None` for shapes the
-    /// limiter never charges.
+    /// entries written before it was switched on. `None` means no replay
+    /// category was recorded. The original UDP reply may still incur a charge.
     pub xdp_rrl_category: Option<RrlCategory>,
     /// The view the client selected, part of the XDP cache key (`0` for
     /// `default`). Two clients in different views must never share an entry, so
