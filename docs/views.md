@@ -138,9 +138,8 @@ being keyed `default`, so the kernel never guesses a view.
 
 The id is folded into `CacheKey.view_id` (`0` = `default`), so a hit never
 crosses views: a client cannot replay another view's reply, and an expired
-entry elects one refresh leader per view. `CacheKey.view_id` occupies the
-structure's former trailing padding, so the entry layout and
-`CACHE_FORMAT_VERSION` (`3`) are unchanged.
+entry elects one refresh leader per view. The view ID occupies the former
+trailing padding of `CacheKey`, keeping the key size unchanged.
 
 - Seeding happens before the program is attached, from the same `Arc` catalog
   the handler selects with, so the kernel id and the userspace verdict for one

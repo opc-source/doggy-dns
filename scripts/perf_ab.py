@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -33,8 +34,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-PIN_DIR = Path("/sys/fs/bpf/doggy-dns-perf")
-PIN_FILE = PIN_DIR / "dns_cache_v3"
+# The bundle can use a different cache format than this checkout.
+PIN_DIR = Path("/sys/fs/bpf") / f"doggy-dns-perf-{secrets.token_hex(8)}"
 BPFFS = Path("/sys/fs/bpf")
 
 
@@ -260,7 +261,9 @@ def clear_pinned_cache() -> None:
     # The userspace-only smoke runs without root, and /sys/fs/bpf is root-only:
     # there, even probing for our file can raise EACCES instead of ENOENT.
     try:
-        PIN_FILE.unlink()
+        for pin in PIN_DIR.iterdir():
+            if re.fullmatch(r"dns_cache_v[0-9]+", pin.name):
+                pin.unlink(missing_ok=True)
     except (FileNotFoundError, PermissionError):
         pass
     try:
