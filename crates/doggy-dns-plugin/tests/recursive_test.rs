@@ -316,8 +316,8 @@ impl RecursiveLookup for SlowFirstThenAnswer {
     }
 }
 
-/// A deadline aborts the still-running recursion; the permit must be free for
-/// the next lookup, not held by the detached task.
+/// Cancellation is cooperative. A new lookup must be admitted once the
+/// aborted child has finished cleaning up.
 #[tokio::test]
 async fn an_aborted_recursion_releases_its_permit() {
     let handler = RecursiveAuthority::from_parts(
@@ -343,21 +343,25 @@ async fn an_aborted_recursion_releases_its_permit() {
         LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     ));
 
-    let second = handler
-        .lookup(
-            &Name::from_str("slow.example.").expect("name").into(),
-            RecordType::A,
-            None,
-            LookupOptions::default(),
-        )
-        .await;
-    assert!(
-        matches!(
-            second,
-            LookupControlFlow::Break(Ok(AuthLookup::Response(_)))
-        ),
-        "the aborted lookup must have released its permit"
-    );
+    let name = Name::from_str("slow.example.").expect("name").into();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let next = handler
+                .lookup(&name, RecordType::A, None, LookupOptions::default())
+                .await;
+            match next {
+                LookupControlFlow::Break(Ok(AuthLookup::Response(_))) => break,
+                LookupControlFlow::Continue(Err(LookupError::ResponseCode(
+                    ResponseCode::ServFail,
+                ))) => {
+                    tokio::task::yield_now().await;
+                }
+                _ => panic!("unexpected recursion outcome"),
+            }
+        }
+    })
+    .await
+    .expect("the aborted child must release its permit");
 }
 
 struct Gated {
@@ -611,4 +615,131 @@ async fn a_recursion_instance_reports_its_executor() {
         Duration::from_secs(1),
     );
     assert_eq!(dedicated.dedicated().map(|(_, threads)| threads), Some(2));
+}
+
+struct PendingUntilCancelled {
+    started: Notify,
+    stopped: Notify,
+}
+
+#[async_trait::async_trait]
+impl RecursiveLookup for PendingUntilCancelled {
+    async fn resolve(
+        &self,
+        _query: Query,
+        _now: tokio::time::Instant,
+    ) -> Result<Message, RecursorError> {
+        struct OnDrop<'a>(&'a Notify);
+        impl Drop for OnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _guard = OnDrop(&self.stopped);
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_lookup_stops_the_recursion() {
+    let pending = Arc::new(PendingUntilCancelled {
+        started: Notify::new(),
+        stopped: Notify::new(),
+    });
+    let handler = authority(
+        pending.clone(),
+        Duration::from_secs(300),
+        Duration::from_secs(20),
+    );
+    let request = tokio::spawn(async move {
+        handler
+            .lookup(
+                &Name::from_str("cancel.example.").expect("name").into(),
+                RecordType::A,
+                None,
+                LookupOptions::default(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), pending.started.notified())
+        .await
+        .expect("recursion started");
+    request.abort();
+    assert!(request.await.is_err());
+    tokio::time::timeout(Duration::from_secs(1), pending.stopped.notified())
+        .await
+        .expect("the child must be dropped when its caller goes away");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadline_does_not_wait_for_child_cleanup() {
+    struct SlowCleanup {
+        started: Notify,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl RecursiveLookup for SlowCleanup {
+        async fn resolve(
+            &self,
+            _query: Query,
+            _now: tokio::time::Instant,
+        ) -> Result<Message, RecursorError> {
+            struct Guard<'a>(&'a SlowCleanup);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.started.notify_one();
+                    let _ = self
+                        .0
+                        .release
+                        .lock()
+                        .expect("receiver")
+                        .recv_timeout(Duration::from_secs(3));
+                }
+            }
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _guard = Guard(self);
+            std::future::pending().await
+        }
+    }
+
+    let (release, wait) = std::sync::mpsc::channel();
+    let slow = Arc::new(SlowCleanup {
+        started: Notify::new(),
+        release: Mutex::new(wait),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let handler = RecursiveAuthority::from_parts(
+        slow.clone(),
+        Arc::new(|| Err(RecursorError::Timeout)),
+        RecursionExecutor::Shared(tokio::runtime::Handle::current()),
+        1,
+        Duration::from_secs(300),
+        Duration::from_millis(50),
+    );
+    let name = Name::from_str("slow.example.").expect("name").into();
+    let lookup = || handler.lookup(&name, RecordType::A, None, LookupOptions::default());
+    let result = tokio::time::timeout(Duration::from_secs(1), lookup())
+        .await
+        .expect("deadline must not wait for cleanup");
+    assert!(matches!(
+        result,
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    tokio::time::timeout(Duration::from_secs(1), slow.started.notified())
+        .await
+        .expect("cleanup started");
+    assert!(matches!(
+        lookup().await,
+        LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(
+        slow.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "permit held during cleanup"
+    );
+    release.send(()).expect("cleanup can now finish");
 }

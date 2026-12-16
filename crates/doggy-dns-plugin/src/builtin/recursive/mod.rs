@@ -241,9 +241,8 @@ impl ZoneHandler for RecursiveAuthority {
             "dns.answers.count" = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-        // Held here so it releases exactly when this future returns, including
-        // on the timeout/abort path below.
-        let Some(_permit) = self.gate.clone().try_acquire_owned().ok() else {
+        // Keep the permit until the child actually exits, even on cancellation.
+        let Some(permit) = self.gate.clone().try_acquire_owned().ok() else {
             span.record("otel.status_code", "ERROR");
             return LookupControlFlow::Continue(Err(LookupError::ResponseCode(
                 ResponseCode::ServFail,
@@ -253,18 +252,24 @@ impl ZoneHandler for RecursiveAuthority {
         let query = Query::query(crate::builtin::wire_query_name(name), rtype);
         let now = tokio::time::Instant::now();
         let deadline = now + self.deadline;
-        let mut joined = self
-            .executor
-            .spawn(async move { recursor.resolve(query, now).await });
+        let mut joined = self.executor.spawn(async move {
+            let _permit = permit;
+            recursor.resolve(query, now).await
+        });
+        struct Cancel(tokio::task::AbortHandle);
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _cancel = Cancel(joined.abort_handle());
         match tokio::time::timeout_at(deadline, &mut joined)
             .instrument(span.clone())
             .await
         {
             Err(_) => {
-                // Abort the still-running recursion: dropping the handle alone
-                // would detach it, so the permit would bound concurrent waits
-                // rather than concurrent recursions.
-                joined.abort();
+                // Cancel on return. The child owns its permit until cleanup
+                // finishes, but cleanup must not extend the caller's deadline.
                 span.record("otel.status_code", "ERROR");
                 tracing::warn!(query = %name, qtype = ?rtype, "recursion deadline exceeded");
                 LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
