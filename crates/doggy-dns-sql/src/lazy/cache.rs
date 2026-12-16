@@ -177,6 +177,10 @@ impl BoundedCache {
     }
 
     pub(crate) fn insert(&mut self, key: CacheKey, entry: CachedEntry) {
+        if entry.bytes > self.max_bytes {
+            self.remove(&key);
+            return;
+        }
         self.bytes += entry.bytes;
         if let Some((_, replaced)) = self.map.push(key, entry) {
             self.bytes = self.bytes.saturating_sub(replaced.bytes);

@@ -2,8 +2,8 @@
 
 use super::super::cache::{CacheKey, CachedEntry, CachedValue};
 use super::super::flight::FlightState;
-use super::resolve::query_keys;
-use super::{FlightKey, LazyZoneHandler, cached_form};
+
+use super::{FlightKey, LazyZoneHandler, Route, cached_form};
 use crate::LookupResult;
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
@@ -25,7 +25,7 @@ impl LazyZoneHandler {
         replace: Option<CacheKey>,
         name: &LowerName,
         record_type: RecordType,
-        view: u32,
+        route: Route,
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
         let mut flight = self.inner.flights.join(flight_key);
@@ -34,11 +34,11 @@ impl LazyZoneHandler {
                 Ok(state) => state,
                 Err(_) => return Err(ResponseCode::ServFail),
             };
-            if state == FlightState::Succeeded
-                && let Some(response) =
-                    self.cached_after_success(replace.as_ref(), name, record_type, view)
+            // The result may never fit in the LRU, or may already be evicted.
+            if let FlightState::Succeeded(value, epoch) = state
+                && epoch == self.epoch()
             {
-                return Ok(response);
+                return Ok(value.to_response());
             }
             return Err(ResponseCode::ServFail);
         }
@@ -55,19 +55,13 @@ impl LazyZoneHandler {
                 return Err(ResponseCode::ServFail);
             }
         };
-        let result = self.fetch_checked(name, record_type, view, deadline).await;
+        let result = self.fetch_checked(name, record_type, route, deadline).await;
         drop(permit);
         match result {
-            Ok((response, epoch)) => {
-                if let Some(old) = replace.as_ref() {
-                    self.inner
-                        .cache
-                        .lock()
-                        .expect("cache lock poisoned")
-                        .remove(old);
-                }
-                self.store_response(name, record_type, view, &response, epoch);
-                flight.finish(FlightState::Succeeded);
+            Ok(response) => {
+                let outcome =
+                    self.store_response(name, record_type, route, &response, replace.as_ref());
+                flight.finish(outcome);
                 Ok(response)
             }
             Err(code) => {
@@ -76,7 +70,7 @@ impl LazyZoneHandler {
                 // could overwrite an entry the leader (or a later refresh)
                 // already replaced. A refused permit is not an attempt either.
                 if let Some(old) = replace.as_ref()
-                    && let Some(current) = self.peek(old)
+                    && let Some(current) = self.peek(old, route.epoch)
                 {
                     self.mark_failure(old, &current);
                 }
@@ -86,42 +80,6 @@ impl LazyZoneHandler {
         }
     }
 
-    /// Read what the leader just filled. The entry may have moved to another
-    /// key, so the old key is tried first and the query keys after. The referral
-    /// key covers a cold referral miss, where the leader stores a `Referral` for
-    /// the cut and a follower must read it instead of answering `SERVFAIL`; for
-    /// an ordinary lookup the extra probe simply misses.
-    fn cached_after_success(
-        &self,
-        fallback: Option<&CacheKey>,
-        name: &LowerName,
-        record_type: RecordType,
-        view: u32,
-    ) -> Option<AuthorityResponse> {
-        let epoch = self.epoch();
-        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
-        if let Some(entry) = fallback.and_then(|key| cache.get(key))
-            && entry.epoch == epoch
-        {
-            return Some(entry.value.to_response());
-        }
-        let referral = CacheKey::Referral {
-            view,
-            cut: name.clone(),
-        };
-        for key in query_keys(name, record_type, view)
-            .iter()
-            .chain(std::iter::once(&referral))
-        {
-            if let Some(entry) = cache.get(key)
-                && entry.epoch == epoch
-            {
-                return Some(entry.value.to_response());
-            }
-        }
-        None
-    }
-
     /// Start a background refresh unless one is already running for this key.
     /// The entry keeps being served until the refresh replaces it.
     pub(super) fn spawn_refresh(
@@ -129,10 +87,10 @@ impl LazyZoneHandler {
         key: CacheKey,
         name: LowerName,
         record_type: RecordType,
-        view: u32,
+        route: Route,
     ) {
         let flight_key = FlightKey::Query {
-            view,
+            view: route.view,
             name: name.clone(),
             qtype: record_type,
         };
@@ -142,9 +100,12 @@ impl LazyZoneHandler {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let handler = LazyZoneHandler { inner };
+            if handler.epoch() != route.epoch {
+                return;
+            }
             let deadline = Instant::now() + handler.inner.config.query_timeout;
             handler
-                .background_refresh(flight_key, key, name, record_type, view, deadline)
+                .background_refresh(flight_key, key, name, record_type, route, deadline)
                 .await;
         });
     }
@@ -155,7 +116,7 @@ impl LazyZoneHandler {
         old_key: CacheKey,
         name: LowerName,
         record_type: RecordType,
-        view: u32,
+        route: Route,
         deadline: Instant,
     ) {
         let mut flight = self.inner.flights.join(flight_key);
@@ -175,23 +136,21 @@ impl LazyZoneHandler {
                 return;
             }
         };
-        let result = self.fetch_checked(&name, record_type, view, deadline).await;
+        let result = self
+            .fetch_checked(&name, record_type, route, deadline)
+            .await;
         drop(permit);
         match result {
-            Ok((response, epoch)) => {
-                self.inner
-                    .cache
-                    .lock()
-                    .expect("cache lock poisoned")
-                    .remove(&old_key);
-                self.store_response(&name, record_type, view, &response, epoch);
+            Ok(response) => {
+                let outcome =
+                    self.store_response(&name, record_type, route, &response, Some(&old_key));
                 self.inner.stats.refreshes.fetch_add(1, Ordering::Relaxed);
-                flight.finish(FlightState::Succeeded);
+                flight.finish(outcome);
             }
             Err(_) => {
                 // A failed refresh keeps the entry: it is still served stale
                 // until `max_stale`, and the backoff spaces out the retries.
-                if let Some(entry) = self.peek(&old_key) {
+                if let Some(entry) = self.peek(&old_key, route.epoch) {
                     self.mark_failure(&old_key, &entry);
                 }
                 flight.finish(FlightState::Failed);
@@ -206,67 +165,64 @@ impl LazyZoneHandler {
         &self,
         name: &LowerName,
         record_type: RecordType,
-        view: u32,
+        route: Route,
         response: &AuthorityResponse,
-        epoch: u64,
-    ) {
-        let Some((key, value, ttl)) = cached_form(name, record_type, view, response) else {
-            return;
-        };
-        // An overlay caches its negatives too: they are correct data, and the
-        // client-facing rule is enforced by `AuthorityHandler::lookup`, which
-        // still classifies `Negative` as `Skip`. A cached negative is only a
-        // fall-through marker — never answered — and sharing it keeps a
-        // singleflight follower waking after the leader's negative from
-        // answering `SERVFAIL` while the leader skips.
-        // No TTL means no records to derive one from: an empty answer is not
-        // cached, rather than cached with a lifetime nothing vouched for.
-        let Some(ttl) = ttl else {
-            return;
-        };
-        let ttl = Duration::from_secs(u64::from(ttl));
-        let ttl = if matches!(
-            &value,
-            CachedValue::Negative { .. } | CachedValue::ChainedNegative { .. }
-        ) {
-            // The source already clamps the negative TTL it hands back; clamping
-            // here too keeps the entry's lifetime bounded for any `ZoneSource`.
-            match self.inner.config.negative_ttl_cap {
-                Some(cap) => ttl.min(Duration::from_secs(u64::from(cap))),
-                None => ttl,
-            }
-        } else {
-            ttl.max(self.inner.config.min_cache_ttl)
-        };
-        let entry = CachedEntry::new(value, ttl, Instant::now(), epoch);
-        // Hold the state read guard across the epoch check and the insert: a
-        // metadata bump or purge cannot clear the cache between them and leave
-        // an invisible, byte-charging entry under a dead epoch.
+        replace: Option<&CacheKey>,
+    ) -> FlightState {
+        let epoch = route.epoch;
+        let prepared =
+            cached_form(name, record_type, route.view, response).map(|(key, value, ttl)| {
+                // Overlay negatives are shared fall-through markers. Empty
+                // answers have no TTL and only reach singleflight followers.
+                let entry = ttl.map(|ttl| {
+                    let ttl = self.cache_ttl(&value, ttl);
+                    CachedEntry::new(value.clone(), ttl, Instant::now(), epoch)
+                });
+                (key, value, entry)
+            });
+        // A late refresh must neither evict a retired answer nor overwrite a
+        // newer generation. Commit both changes under the same epoch guard.
         let state = self.inner.state.read().expect("state lock poisoned");
         if epoch != state.epoch {
-            return;
+            return FlightState::Failed;
         }
-        self.inner
-            .cache
-            .lock()
-            .expect("cache lock poisoned")
-            .insert(key, entry);
+        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        if let Some(old) = replace {
+            cache.remove(old);
+        }
+        let Some((key, value, entry)) = prepared else {
+            return FlightState::Failed;
+        };
+        if let Some(entry) = entry {
+            cache.insert(key, entry);
+        }
+        FlightState::Succeeded(value, epoch)
     }
 
-    /// Fetch and validate one answer, returning it with the epoch it was
-    /// validated against. The epoch is captured *before* the fetch: a metadata
-    /// bump or a `flush_cache` during the read increments it, so the result is
-    /// answered but not cached under the epoch that already cleared the cache.
+    fn cache_ttl(&self, value: &CachedValue, ttl: u32) -> Duration {
+        let ttl = Duration::from_secs(u64::from(ttl));
+        match value {
+            CachedValue::Negative { .. } | CachedValue::ChainedNegative { .. } => {
+                match self.inner.config.negative_ttl_cap {
+                    Some(cap) => ttl.min(Duration::from_secs(u64::from(cap))),
+                    None => ttl,
+                }
+            }
+            _ => ttl.max(self.inner.config.min_cache_ttl),
+        }
+    }
+
+    /// Keep the original delegation decision and epoch across retries.
+    /// Only a fresh route can use the new serial without checking for cuts.
     async fn fetch_checked(
         &self,
         name: &LowerName,
         record_type: RecordType,
-        view: u32,
+        route: Route,
         deadline: Instant,
-    ) -> Result<(AuthorityResponse, u64), ResponseCode> {
-        let epoch = self.epoch();
+    ) -> Result<AuthorityResponse, ResponseCode> {
         for _ in 0..2 {
-            let result = self.fetch(name, record_type, view, deadline).await?;
+            let result = self.fetch(name, record_type, route, deadline).await?;
             // Validate against the serial *after* the fetch: metadata may have
             // moved while the source was reading.
             let state = self.inner.state.read().expect("state lock poisoned");
@@ -277,7 +233,7 @@ impl LazyZoneHandler {
             // cached serial (a rollback), or one exactly 2^31 away, is refused.
             if SerialNumber::new(result.serial) >= SerialNumber::new(state.metadata.serial()) {
                 drop(state);
-                return Ok((result.response, epoch));
+                return Ok(result.response);
             }
             drop(state);
             warn!(name = %name, "zone serial moved during lookup; retrying");
@@ -289,17 +245,20 @@ impl LazyZoneHandler {
         &self,
         name: &LowerName,
         record_type: RecordType,
-        view: u32,
+        route: Route,
         deadline: Instant,
     ) -> Result<LookupResult, ResponseCode> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(ResponseCode::ServFail);
         }
-        let lookup = self
-            .inner
-            .source
-            .lookup(&self.inner.origin, view, name, record_type);
+        let lookup = self.inner.source.lookup_routed(
+            &self.inner.origin,
+            route.view,
+            name,
+            record_type,
+            Some((route.serial, route.authoritative)),
+        );
         match tokio::time::timeout(remaining, lookup).await {
             Err(_) => {
                 self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);

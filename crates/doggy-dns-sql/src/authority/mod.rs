@@ -62,6 +62,8 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// instead of leaking to a later plugin. Guarded because the database can
     /// add zones at runtime.
     configured: RwLock<BTreeSet<LowerName>>,
+    // Deleted and signed zones must never fall through to a resolver.
+    blocked: RwLock<HashSet<LowerName>>,
     /// The configured `zones` pre-filter: `None` means every database zone.
     /// `Some` names are canonical lowercase FQDNs.
     filter: Option<Vec<String>>,
@@ -164,8 +166,12 @@ where
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
         // The database owns the zone set; a non-empty `origins` is a pre-filter.
-        let filter = (!origins.is_empty())
-            .then(|| origins.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let filter = (!origins.is_empty()).then(|| {
+            origins
+                .iter()
+                .map(|name| name.to_ascii())
+                .collect::<Vec<_>>()
+        });
 
         let (configured, enumerated) = match source.zone_names().await {
             Ok(names) => {
@@ -219,7 +225,8 @@ where
         let provisional = !enumerated && filter.is_some();
 
         let mut loaded = Vec::with_capacity(configured.len());
-        let mut unavailable = false;
+        let mut blocked = HashSet::new();
+        let mut unavailable = !enumerated;
         // Startup shares the management runtime with the control plane, so a
         // database that accepts the connection but never answers must not park
         // it: metadata gets its own budget and a whole snapshot the build one.
@@ -230,11 +237,12 @@ where
                 .await
             {
                 Ok(Some(zone)) => loaded.push((origin.clone(), zone)),
-                // The set was read from the same database; a row that vanished
-                // between the two reads is not a configuration error.
-                Ok(None) => {
+                // Only a successful enumeration proves the origin once existed.
+                Ok(None) if enumerated => {
+                    blocked.insert(origin.clone());
                     warn!(zone = %origin, "zone disappeared during startup");
                 }
+                Ok(None) => {}
                 // A data condition — DNSSEC RRsets, or a value the columns
                 // cannot represent — is a configuration error, not an
                 // availability one: it cannot clear by waiting for the database,
@@ -257,7 +265,7 @@ where
                 loaded.iter().map(|(origin, _)| origin).collect();
             configured
                 .iter()
-                .filter(|origin| !loaded_origins.contains(*origin))
+                .filter(|origin| !loaded_origins.contains(*origin) && !blocked.contains(*origin))
                 .cloned()
                 .collect()
         };
@@ -269,6 +277,7 @@ where
         let authority = Self {
             source,
             configured: RwLock::new(configured),
+            blocked: RwLock::new(blocked),
             filter,
             set_known: AtomicBool::new(set_known),
             provisional: AtomicBool::new(provisional),
@@ -337,6 +346,10 @@ where
                 origin.clone(),
                 Arc::new(ZoneHandler::Lazy(Arc::new(handler))),
             );
+        self.blocked
+            .write()
+            .expect("blocked zones lock")
+            .remove(origin);
     }
 
     /// Re-split the plugin-level budgets over the lazy zones now loaded and
@@ -388,6 +401,15 @@ where
 /// The rest needs no read-layer bounds: it routes on config and the handlers
 /// already installed.
 impl<DB: SqlBackend> Inner<DB> {
+    fn unloaded_authoritative(&self, origin: &LowerName) -> bool {
+        self.default_authoritative
+            || self
+                .blocked
+                .read()
+                .expect("blocked zones lock")
+                .contains(origin)
+    }
+
     fn install_snapshot(&self, origin: &LowerName, snapshot: ZoneSnapshot) {
         let handler = SnapshotZoneHandler::new(
             snapshot,
@@ -403,6 +425,10 @@ impl<DB: SqlBackend> Inner<DB> {
                 origin.clone(),
                 Arc::new(ZoneHandler::Snapshot(Arc::new(handler))),
             );
+        self.blocked
+            .write()
+            .expect("blocked zones lock")
+            .remove(origin);
     }
 
     /// The served zone that owns `name`: the longest served suffix.
@@ -513,7 +539,7 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
             // mode is not known either, so the plugin-level default classifies
             // the failure.
             None => enter_chain(
-                self.default_authoritative,
+                self.unloaded_authoritative(&origin),
                 Err(LookupError::ResponseCode(ResponseCode::ServFail)),
             ),
         }
@@ -533,9 +559,12 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
         if !self.set_known.load(Ordering::Relaxed) {
             return self.default_authoritative;
         }
-        self.owner_handler(name)
+        let Some(origin) = self.owner(name) else {
+            return self.default_authoritative;
+        };
+        self.handler(&origin)
             .map(|handler| handler.authoritative())
-            .unwrap_or(self.default_authoritative)
+            .unwrap_or_else(|| self.unloaded_authoritative(&origin))
     }
 }
 

@@ -5,7 +5,7 @@
 //! is the snapshot that answer was derived from.
 
 use crate::backend::{Backend, SqlBackend};
-use crate::query::answer;
+use crate::query::{ZoneStore, answer, route_cut};
 use crate::store::SqlStore;
 use crate::zone::Reads;
 use crate::{LoadMode, LookupResult, ZoneMetadata, ZoneSource};
@@ -232,6 +232,18 @@ where
         name: &LowerName,
         record_type: RecordType,
     ) -> Result<LookupResult> {
+        self.lookup_routed(origin, view, name, record_type, None)
+            .await
+    }
+
+    async fn lookup_routed(
+        &self,
+        origin: &LowerName,
+        view: u32,
+        name: &LowerName,
+        record_type: RecordType,
+        route: Option<(u32, bool)>,
+    ) -> anyhow::Result<LookupResult> {
         let view_name = self.views.name(view);
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
@@ -241,7 +253,30 @@ where
         let serial = zone.serial;
         let response = {
             let mut store = SqlStore::new(&mut *tx, zone.id, &zone.origin_lower, view_name);
-            answer(&self.config, &zone, &mut store, name, record_type).await?
+            // A commit can introduce a delegation before the next metadata poll.
+            // Only a changed serial pays for a walk of the merged view's cuts.
+            let mut cut = None;
+            if let Some((previous, authoritative)) = route {
+                anyhow::ensure!(
+                    zone.authoritative == authoritative,
+                    "zone authority changed before refresh"
+                );
+                if previous != serial && origin.zone_of(name) {
+                    let mut probe = name.clone();
+                    while probe != *origin {
+                        if store.is_cut(&probe).await? {
+                            cut = Some(probe);
+                            break;
+                        }
+                        probe = probe.base_name();
+                    }
+                }
+            }
+            if let Some(cut) = cut {
+                route_cut(&self.config, &zone, &mut store, &cut, name, record_type).await?
+            } else {
+                answer(&self.config, &zone, &mut store, name, record_type).await?
+            }
         };
         tx.commit().await?;
         Ok(LookupResult { serial, response })
@@ -371,6 +406,17 @@ impl SqlZoneSource {
 
 #[async_trait]
 impl ZoneSource for SqlZoneSource {
+    async fn lookup_routed(
+        &self,
+        origin: &LowerName,
+        view: u32,
+        name: &LowerName,
+        record_type: RecordType,
+        route: Option<(u32, bool)>,
+    ) -> anyhow::Result<LookupResult> {
+        on_source!(self, inner => inner.lookup_routed(origin, view, name, record_type, route).await)
+    }
+
     async fn lookup(
         &self,
         origin: &LowerName,
