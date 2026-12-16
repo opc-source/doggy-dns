@@ -42,7 +42,9 @@ command reference; the subset here covers most tasks.
   `log_only` sends and caches normally while simulating enforcement. A
   simulated drop spends no aggregate budget and a simulated slip reserves
   the full response size. XDP charges cache hits and plain ACL
-  refusals in kernel with separate per-CPU budgets. During `set_rrl`/reset
+  refusals in kernel with separate per-CPU budgets. A changed per-CPU
+  aggregate rate resets that budget. A window change or re-enabling RRL
+  resets both kernel aggregate budgets. During `set_rrl`/reset
   sync, or after a failed sync, the original query goes to userspace until
   success. If the initial bypass write fails the kernel retains its old policy.
   Rates, window, prefixes and table cap:

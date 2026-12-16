@@ -25,9 +25,11 @@ pub(crate) struct Prefix {
     categories: [RrlBucket; 5],
     next_response: u64,
     next_byte: u64,
+    response_epoch: u32,
+    byte_epoch: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<Prefix>() == 176);
+const _: () = assert!(core::mem::size_of::<Prefix>() == 184);
 
 /// What the kernel should do with one cache hit.
 pub(crate) enum Verdict {
@@ -136,6 +138,16 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
     };
     // This CPU owns the row for the remainder of the program.
     let row = unsafe { &mut *ptr };
+    // Deadlines are expressed in time at the previous rate. Reset lazily,
+    // including rows that saw no traffic while the policy was disabled.
+    if row.response_epoch != config.response_epoch {
+        row.next_response = 0;
+        row.response_epoch = config.response_epoch;
+    }
+    if row.byte_epoch != config.byte_epoch {
+        row.next_byte = 0;
+        row.byte_epoch = config.byte_epoch;
+    }
     let now = unsafe { bpf_ktime_get_ns() };
     let window_ns = u64::from(config.window_secs) * 1_000_000_000;
     let interval = config.response_interval_ns;

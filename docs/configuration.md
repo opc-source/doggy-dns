@@ -433,6 +433,9 @@ rate an approximation. The category is frozen until the entry expires or
 `[rrl]` is replaceable at runtime through the MCP `set_rrl` tool (`reset`
 restores the startup policy). In userspace, changing a rate from zero to
 nonzero starts that budget full. Other active budgets keep their balances.
+In XDP, a change to an effective per-CPU aggregate rate resets only that
+budget. A window change or re-enabling RRL resets both aggregate budgets.
+Reapplying an identical policy preserves both deadlines.
 The change is process state, not the file; it
 swaps the userspace limiter and the kernel config/exempt tries in one call. A
 failed sync leaves the kernel forwarding untouched queries to the userspace

@@ -293,6 +293,9 @@ pub struct RrlRuntimeConfig {
     pub ipv6_prefix_len: u8,
     /// Skip the LPM lookup when both exemption tries are empty.
     pub has_exemptions: u32,
+    /// Separate generations keep changes to one budget from refilling the other.
+    pub response_epoch: u32,
+    pub byte_epoch: u32,
 }
 
 /// One kernel RRL prefix key: the masked client address and family. IPv4 uses `addr[0..4]`; the rest stays zero.
@@ -426,7 +429,7 @@ const _: () = {
     assert!(core::mem::size_of::<XdpRuntimeConfig>() == 8);
     assert!(core::mem::size_of::<XdpStats>() == 88);
     assert!(core::mem::size_of::<AclRuntimeConfig>() == 4);
-    assert!(core::mem::size_of::<RrlRuntimeConfig>() == 72);
+    assert!(core::mem::size_of::<RrlRuntimeConfig>() == 80);
     assert!(core::mem::size_of::<RrlKey>() == 24);
     assert!(core::mem::align_of::<RrlKey>() == 4);
     assert!(core::mem::size_of::<RrlBucket>() == 32);
@@ -453,6 +456,8 @@ const _: () = {
     assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv4_prefix_len) == 66);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, ipv6_prefix_len) == 67);
     assert!(core::mem::offset_of!(RrlRuntimeConfig, has_exemptions) == 68);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, response_epoch) == 72);
+    assert!(core::mem::offset_of!(RrlRuntimeConfig, byte_epoch) == 76);
     assert!(core::mem::offset_of!(RrlBucket, tokens) == 0);
     assert!(core::mem::offset_of!(RrlBucket, last_ns) == 8);
     assert!(core::mem::offset_of!(RrlBucket, over_limit) == 16);

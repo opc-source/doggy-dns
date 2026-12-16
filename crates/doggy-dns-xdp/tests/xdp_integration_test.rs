@@ -3425,6 +3425,70 @@ mod linux_tests {
             assert_eq!(after.rrl_truncated, prior.rrl_truncated);
         }
 
+        // Start on a fresh prefix. Each low budget fits exactly one reply
+        // per second on the CPU sending the loopback traffic.
+        let _cpu = OneCpu::pin();
+        // Safety: sysconf has no preconditions for this selector.
+        let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+        assert!(cpus > 0);
+        let cpus = cpus as u32;
+        let sender = UdpSocket::bind("127.0.3.1:0").expect("bind fresh prefix");
+        let probe = || {
+            sender
+                .send_to(&query_for(&qname, 42), ("127.0.0.1", port))
+                .expect("probe");
+            recv_datagram_with_timeout(&sender, Duration::from_millis(100)).is_some()
+        };
+        let mut policy = RrlConfig {
+            enabled: true,
+            positive_per_second: 0,
+            all_per_second: cpus,
+            window_secs: 4,
+            ..Default::default()
+        };
+        let mut apply = |policy: &RrlConfig| {
+            rrl.apply(&policy.compile().expect("valid policy"))
+                .expect("update policy");
+        };
+        apply(&policy);
+        for _ in 0..4 {
+            assert!(probe());
+        }
+        policy.bytes_per_second = cpus * cached.len() as u32;
+        apply(&policy);
+        assert!(!probe(), "a byte change must preserve count debt");
+        policy.window_secs = 1;
+        apply(&policy);
+        assert!(probe(), "the shorter window must discard old deadlines");
+        policy.all_per_second = cpus * 10;
+        apply(&policy);
+        assert!(!probe(), "a count change must preserve byte debt");
+        policy.bytes_per_second *= 10;
+        apply(&policy);
+        assert!(probe(), "a faster byte rate must take effect immediately");
+        policy.all_per_second = cpus;
+        apply(&policy);
+        assert!(probe());
+        apply(&policy);
+        assert!(
+            !probe(),
+            "reapplying the same policy must retain the deadline"
+        );
+        policy.all_per_second *= 10;
+        apply(&policy);
+        assert!(probe(), "a faster count rate must take effect immediately");
+        policy.all_per_second = cpus;
+        apply(&policy);
+        assert!(probe());
+        policy.enabled = false;
+        apply(&policy);
+        policy.enabled = true;
+        apply(&policy);
+        assert!(
+            probe(),
+            "re-enabling without intervening hits must start fresh"
+        );
+
         drop(cache);
         drop(rrl);
         drop(attach);
@@ -4367,10 +4431,10 @@ mod linux_tests {
         }
 
         let snapshot = wait_for_stats(&stats, |snapshot| {
-            u64::from(snapshot.hit) >= expected_hits && u64::from(snapshot.miss) >= expected_misses
+            snapshot.hit >= expected_hits && snapshot.miss >= expected_misses
         });
-        assert_eq!(u64::from(snapshot.hit), expected_hits, "{snapshot:?}");
-        assert_eq!(u64::from(snapshot.miss), expected_misses, "{snapshot:?}");
+        assert_eq!(snapshot.hit, expected_hits, "{snapshot:?}");
+        assert_eq!(snapshot.miss, expected_misses, "{snapshot:?}");
         assert_eq!(snapshot.expired, 0, "{snapshot:?}");
         assert_eq!(snapshot.acl_refused, 0, "{snapshot:?}");
         assert_eq!(snapshot.acl_dropped, 0, "{snapshot:?}");

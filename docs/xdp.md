@@ -407,7 +407,7 @@ diagram leaves out:
 - **RRL charges cache hits and plain ACL refusals in the kernel** — the entry carries the category
   stamped at write time. One per-CPU row per masked prefix holds five category
   buckets and the next available transmission times for the aggregate response
-  and payload limits. Each row costs 176 bytes (2.75 MiB per CPU for 16,384
+  and payload limits. Each row costs 184 bytes (2.875 MiB per CPU for 16,384
   entries before map overhead). `exempt_clients` is matched against the client's
   own address before the prefix mask, like the userspace `cidr.contains`, so an
   exemption narrower than the prefix length still applies. Over the limit it is

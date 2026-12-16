@@ -18,6 +18,7 @@ pub struct XdpRrl {
     /// Per-CPU bucket tables split each configured rate. The aggregate rate is
     /// approximate but bounded; see `RRL_BUCKET_MAX_ENTRIES`.
     cpus: u64,
+    installed: RrlRuntimeConfig,
 }
 
 impl XdpRrl {
@@ -31,6 +32,7 @@ impl XdpRrl {
             exempt_v6: LpmTrie::try_from(take(ebpf, "RRL_EXEMPT_V6")?)
                 .context("RRL_EXEMPT_V6 has an unexpected key or value type")?,
             cpus,
+            installed: Self::disabled(),
         })
     }
 
@@ -48,7 +50,7 @@ impl XdpRrl {
         }
 
         let config = compiled.config();
-        self.write_config(&RrlRuntimeConfig {
+        let mut next = RrlRuntimeConfig {
             positive_milli_per_second: milli_per_second(config.positive_per_second, self.cpus),
             nodata_milli_per_second: milli_per_second(config.nodata_per_second, self.cpus),
             nxdomain_milli_per_second: milli_per_second(config.nxdomain_per_second, self.cpus),
@@ -66,7 +68,21 @@ impl XdpRrl {
             ipv4_prefix_len: config.ipv4_prefix_len,
             ipv6_prefix_len: config.ipv6_prefix_len,
             has_exemptions: u32::from(!compiled.exempt().is_empty()),
-        })
+            response_epoch: self.installed.response_epoch,
+            byte_epoch: self.installed.byte_epoch,
+        };
+        // Compare with the last successful install, never the temporary bypass.
+        let reset = next.enabled != self.installed.enabled
+            || next.window_secs != self.installed.window_secs;
+        if reset || next.response_interval_ns != self.installed.response_interval_ns {
+            next.response_epoch = next.response_epoch.wrapping_add(1);
+        }
+        if reset || next.bytes_per_second != self.installed.bytes_per_second {
+            next.byte_epoch = next.byte_epoch.wrapping_add(1);
+        }
+        self.write_config(&next)?;
+        self.installed = next;
+        Ok(())
     }
 
     fn disabled() -> RrlRuntimeConfig {
@@ -85,6 +101,8 @@ impl XdpRrl {
             ipv4_prefix_len: 32,
             ipv6_prefix_len: 128,
             has_exemptions: 0,
+            response_epoch: 0,
+            byte_epoch: 0,
         }
     }
 
