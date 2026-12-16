@@ -24,17 +24,11 @@ meaningful.
 - Local bench machine: CherishCai, Apple M1, 8 cores, macOS 26.6.2 (Darwin
   arm64), rustc 1.99.1 (stable)
 - Binary: `cargo build --release`, feature `xdp` off
-- Server config: `config/doggy-dns-stress.toml` (forward to 8.8.8.8:53,
-  `worker_threads = 4`), `RUST_LOG=warn`
-- Load: `dnsperf -s 127.0.0.1 -p 5353 -d /tmp/queries.txt -n 100000 -T 4 -l 30`
-  over 1000 names, after one 5 s warm-up pass — `-l 30` ends the run, so the
-  the sample is 30 s of steady state. CI used `-n 10` before this change, which
-  capped the run at 10 cycles of the file (10,000 queries: ~80 ms with XDP,
-  ~250 ms without), so the end-to-end figures recorded here — taken on that
-  short window — are not comparable with runs of the command above. The window
-  is now 100x longer, and this config forwards to `8.8.8.8:53`, so cached
-  answers can expire inside it in a way they never did during a burst; read the
-  first runs of the new window as a fresh series rather than a continuation.
+- Current CI runs `config/doggy-dns-stress.toml` with four workers and
+  `RUST_LOG=warn`. `scripts/ci_dnsperf.py` starts a loopback upstream and
+  warms 1,000 names once before the 30 s measurement (`-n 100000 -T 4 -l 30`).
+  Earlier runs used a public upstream and a 10,000-query burst. Keep those
+  figures separate from the current series.
 
 ## End-to-end
 
@@ -79,10 +73,8 @@ cargo bench -p doggy-dns-core --bench handler_bench -- --save-baseline base
   `chain_bench`, `nacos_bench`), never end-to-end: `NacosServiceWatcher::new`
   propagates a connection error and aborts boot, so a Nacos stress config
   requires a live server in the job.
-- The `forward` scenario's answer set is whatever `8.8.8.8` returns, so its
-  QPS is partly the upstream's. It measures our transport, not our compute.
-- The job is report-only: it never fails a PR on a regression, because runner
-  variance is not yet characterised well enough to gate merges on it.
+- CI rejects invalid measurements, including packet loss or requests to
+  the upstream during measurement. Throughput differences are informational.
 
 ## After the hot-path round
 

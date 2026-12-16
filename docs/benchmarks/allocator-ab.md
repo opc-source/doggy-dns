@@ -2,7 +2,8 @@
 
 This records the local measurements that decided the opt-in `jemalloc` build
 feature and its platform gate. They are local experiments, not a CI baseline;
-the `Perf E2E` job now runs a system/jemalloc pair as a report-only matrix.
+the `Perf E2E` job validates both system and jemalloc measurements.
+The throughput difference is informational.
 
 - Date: 2026-11-22
 - Machine: podman `libkrun` VM, aarch64, 4 vCPU, 7.45 GiB

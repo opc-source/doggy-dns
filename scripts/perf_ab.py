@@ -157,6 +157,8 @@ def dump_upstream_count(process: subprocess.Popen, count_file: Path) -> int:
         except OSError:
             pass
         time.sleep(0.01)
+    else:
+        raise BenchError("upstream did not publish a fresh counter")
     lines = count_file.read_text().splitlines()
     require(bool(lines), f"upstream count file {count_file} is empty")
     return int(lines[-1])
@@ -190,10 +192,10 @@ def _stats_bytes(value) -> bytes:
     raise BenchError(f"unexpected XDP_STATS value encoding: {type(value).__name__}")
 
 
-def xdp_stats_snapshot(raw_path: Path) -> dict | None:
+def xdp_stats_snapshot(raw_path: Path, *, sudo: bool = False) -> dict | None:
     """Sum the per-CPU XDP_STATS counters, or None if they cannot be read."""
     result = subprocess.run(
-        ["bpftool", "-j", "map", "dump", "name", "XDP_STATS"],
+        (["sudo", "-n"] if sudo else []) + ["bpftool", "-j", "map", "dump", "name", "XDP_STATS"],
         capture_output=True,
         text=True,
         check=False,
@@ -255,6 +257,17 @@ def xdp_stats_snapshot(raw_path: Path) -> dict | None:
         return totals
     except (ValueError, TypeError, KeyError, BenchError):
         return None
+
+
+def check_xdp_hits(before: dict, after: dict, completed: int) -> tuple[int, int]:
+    hits = (after["hit"] + after["negative_hit"]) - (before["hit"] + before["negative_hit"])
+    misses = after["miss"] - before["miss"]
+    require(
+        hits >= completed * 0.5,
+        f"XDP counters moved by only {hits} hits for {completed} completed "
+        f"queries (misses {misses}); the kernel fast path did not answer",
+    )
+    return hits, misses
 
 
 def clear_pinned_cache() -> None:
@@ -528,17 +541,9 @@ def run_arm(
                 f"XDP was not attached to {args.interface} after the measured run",
             )
             if stats_before is not None and stats_after is not None:
-                hits = (stats_after["hit"] + stats_after["negative_hit"]) - (
-                    stats_before["hit"] + stats_before["negative_hit"]
-                )
-                misses = stats_after["miss"] - stats_before["miss"]
+                hits, misses = check_xdp_hits(stats_before, stats_after, completed)
                 row["xdp_hits"] = hits
                 row["xdp_misses"] = misses
-                require(
-                    hits >= completed * 0.5,
-                    f"XDP counters moved by only {hits} hits for {completed} completed "
-                    f"queries (misses {misses}); the kernel fast path did not answer",
-                )
             else:
                 log(f"{tag}: XDP_STATS not readable; relying on server CPU time")
             require(

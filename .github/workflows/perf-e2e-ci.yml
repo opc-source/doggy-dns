@@ -37,11 +37,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # The stress report script is this job's renderer, so its suite runs here:
-      # a broken --single mode fails this job loudly before the report step can
-      # silently emit nothing.
-      - name: Report script tests
-        run: python3 scripts/test_xdp_stress_report.py -v
+      - name: Test performance harness and XDP pins
+        run: |
+          python3 scripts/test_xdp_stress_report.py -v
+          python3 scripts/test_ci_dnsperf.py -v
+          python3 scripts/test_xdp_pins.py -v
       - name: Install dnsperf
         uses: ./.github/actions/dnsperf-run
         with:
@@ -60,13 +60,6 @@ jobs:
           cargo build --release
           RUST_LOG=warn ./target/release/doggy-dns config/doggy-dns-stress.toml > /tmp/e2e-server.log 2>&1 &
           echo $! > /tmp/server.pid
-          for i in $(seq 1 50); do
-            if ss -lunH 'sport = :5353' | grep -q . && ss -ltnH 'sport = :5353' | grep -q .; then break; fi
-            sleep 0.1
-          done
-          if ! ss -lunH 'sport = :5353' | grep -q . || ! ss -ltnH 'sport = :5353' | grep -q .; then
-            echo "system-allocator arm never bound :5353"; cat /tmp/e2e-server.log; exit 1
-          fi
       # `-n 100000` rather than `-n 10` so the `-l 30` wall-clock limit is
       # what ends the run: 10 cycles of a 1000-name file finish in a quarter
       # of a second on this transport (~40k QPS), which measured a startup
@@ -104,13 +97,6 @@ jobs:
           grep -q 'allocator.*jemalloc' /tmp/jemalloc-identify.log || { echo "jemalloc arm did not select jemalloc"; cat /tmp/jemalloc-identify.log; exit 1; }
           RUST_LOG=warn ./target/release/doggy-dns config/doggy-dns-stress.toml > /tmp/e2e-jemalloc-server.log 2>&1 &
           echo $! > /tmp/server-jemalloc.pid
-          for i in $(seq 1 50); do
-            if ss -lunH 'sport = :5353' | grep -q . && ss -ltnH 'sport = :5353' | grep -q .; then break; fi
-            sleep 0.1
-          done
-          if ! ss -lunH 'sport = :5353' | grep -q . || ! ss -ltnH 'sport = :5353' | grep -q .; then
-            echo "jemalloc arm never bound :5353"; cat /tmp/e2e-jemalloc-server.log; exit 1
-          fi
       - name: Run dnsperf (jemalloc arm)
         uses: ./.github/actions/dnsperf-run
         with:
@@ -132,20 +118,13 @@ jobs:
           if kill -0 "$pid" 2>/dev/null; then echo "jemalloc server $pid still running"; exit 1; fi
       - name: Generate report
         run: |
-          for arm in e2e e2e-jemalloc; do
-            if ! grep -q 'Queries per second' "/tmp/${arm}-result.txt"; then
-              echo "${arm} produced no dnsperf result"; cat "/tmp/${arm}-result.txt"; exit 1
-            fi
-          done
-          python3 scripts/xdp_stress_report.py --single /tmp/e2e-result.txt > /tmp/e2e-report.md \
-            || echo "E2E report generation skipped (dnsperf produced no parseable output)" > /tmp/e2e-report.md
-          python3 scripts/xdp_stress_report.py --single /tmp/e2e-jemalloc-result.txt > /tmp/e2e-jemalloc-report.md \
-            || echo "Jemalloc E2E report generation skipped (dnsperf produced no parseable output)" > /tmp/e2e-jemalloc-report.md
+          python3 scripts/xdp_stress_report.py --single /tmp/e2e-result.txt > /tmp/e2e-report.md
+          python3 scripts/xdp_stress_report.py --single /tmp/e2e-jemalloc-result.txt > /tmp/e2e-jemalloc-report.md
       - name: Write job summary
         if: always()
         run: |
           {
-            echo "## Userspace E2E (report-only)"
+            echo "## Userspace E2E"
             echo "E2E measured with \`RUST_LOG=warn\` (per-query info logs suppressed). The two allocator arms run sequentially on this runner."
             echo '### Allocator arm: system (default build)'
             cat /tmp/e2e-report.md 2>/dev/null || echo "no e2e report"
@@ -166,9 +145,6 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
-      # Both files can legitimately be absent: an earlier step may have produced
-      # nothing, and this is a report-only job. Reading them unguarded would turn
-      # a missing artefact into a red check.
       - name: Assemble PR comment body
         if: |
           github.event_name == 'pull_request' &&
@@ -176,17 +152,9 @@ jobs:
         run: |
           {
             printf '## Userspace E2E — system (default build)\n\n'
-            if [ -f /tmp/e2e-report.md ]; then
-              cat /tmp/e2e-report.md
-            else
-              printf '_/tmp/e2e-report.md was not produced by this run_\n'
-            fi
+            cat /tmp/e2e-report.md
             printf '\n## Userspace E2E — jemalloc (`--features jemalloc`)\n\n'
-            if [ -f /tmp/e2e-jemalloc-report.md ]; then
-              cat /tmp/e2e-jemalloc-report.md
-            else
-              printf '_/tmp/e2e-jemalloc-report.md was not produced by this run_\n'
-            fi
+            cat /tmp/e2e-jemalloc-report.md
           } > /tmp/comment-body.md
       # A push to main has no issue/PR to comment on, and fork PRs get a
       # read-only token, so only same-repo PRs can be commented on.

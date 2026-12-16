@@ -33,3 +33,8 @@ class PinTests(unittest.TestCase):
             with patch.object(perf_ab, "PIN_DIR", directory):
                 perf_ab.clear_pinned_cache()
                 self.assertEqual({p.name for p in directory.iterdir()}, keep)
+
+
+
+if __name__ == "__main__":
+    unittest.main()

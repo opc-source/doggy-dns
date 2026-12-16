@@ -83,9 +83,13 @@ DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
 > `perf-bench-ci.yml` runs the three criterion benches as parallel base-vs-PR
 > jobs; `perf-e2e-ci.yml` runs two 30-second dnsperf passes (system and
 > jemalloc) on the same runner, so read the pair as a same-run comparison.
-> Neither gates a PR on a performance delta — shared-runner variance is not
-> characterised well enough — but a build failure or the allocator no-op guard
-> fails the job. The end-to-end Nacos scenario is absent because the server
+> Timing differences are informational. Build failures, allocator mismatches
+> and invalid measurements fail CI. Each dnsperf arm waits for TCP and UDP,
+> warms all 1,000 names against a local upstream and requires only NOERROR
+> replies, zero loss and at least 99% of the requested measurement time.
+> Upstream traffic during measurement fails the run. The XDP arm also waits
+> for attachment and requires kernel hits for at least half the completions.
+> The end-to-end Nacos scenario is absent because the server
 > aborts boot when Nacos is unreachable. `XDP Stress Test` compares XDP against
 > userspace from one run, not PR against main; `-l` (30 s wall clock), not
 > `-n`, bounds both. Reference numbers:
@@ -132,7 +136,7 @@ Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
-| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`), plus the stress-report renderer suite |
+| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`), plus `test_ci_dnsperf.py`, `test_xdp_pins.py` and `test_xdp_stress_report.py` |
 | **Scripts (sql)** | Python suites for the SQL tooling scripts; path-filtered to those files |
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
 | **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
