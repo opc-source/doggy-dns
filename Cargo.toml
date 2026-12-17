@@ -93,7 +93,7 @@ doggy-dns-xdp = { path = "crates/doggy-dns-xdp", optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [workspace.dependencies]
-hickory-server = { version = "0.26", features = ["tls-ring", "https-ring", "resolver"] }
+hickory-server = { version = "0.26", features = ["tls-aws-lc-rs", "https-aws-lc-rs", "resolver"] }
 hickory-proto = "0.26"
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
 nacos-sdk = "0.9.0-beta"

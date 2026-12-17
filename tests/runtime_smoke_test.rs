@@ -1215,3 +1215,74 @@ slip = 1
     assert!(!reply.metadata.truncation);
     assert_eq!(reply.answers.len(), 1);
 }
+
+#[test]
+fn encrypted_listeners_start_with_default_binary_features() {
+    let (conf, _conf) = write_config_text(
+        "openssl",
+        "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    );
+    let cert = RemoveFileOnDrop(temp_config_path("cert"));
+    let key = RemoveFileOnDrop(temp_config_path("key"));
+    assert!(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-keyout"
+            ])
+            .arg(&key.0)
+            .arg("-config")
+            .arg(conf)
+            .arg("-out")
+            .arg(&cert.0)
+            .output()
+            .expect("openssl req")
+            .status
+            .success()
+    );
+    for section in ["tls", "https"] {
+        let port = dns_port();
+        let mut contents = config(port);
+        let encrypted = std::iter::repeat_with(dns_port)
+            .find(|p| *p != port)
+            .unwrap();
+        contents.push_str(&format!(
+            r#"
+[server.{section}]
+enabled = true
+port = {encrypted}
+cert_path = "{}"
+key_path = "{}"
+"#,
+            cert.0.display(),
+            key.0.display()
+        ));
+        let (path, _cfg) = write_config_text(section, &contents);
+        let (_child, lines, _readers) = start_binary(&path);
+        await_ports(&lines);
+        let out = Command::new("openssl")
+            .args([
+                "s_client",
+                "-connect",
+                &format!("127.0.0.1:{encrypted}"),
+                "-alpn",
+                if section == "https" { "h2" } else { "dot" },
+                "-CAfile",
+            ])
+            .arg(&cert.0)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Verify return code: 0"),
+            "{out:?}"
+        );
+    }
+}

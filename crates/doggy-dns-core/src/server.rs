@@ -127,8 +127,11 @@ fn load_rustls_config(
         .with_context(|| format!("failed to parse {label} private key"))?
         .context("no private key found")?;
 
-    rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .with_context(|| format!("failed to build {label} server config"))
+    rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .with_context(|| format!("failed to build {label} server config"))
 }
