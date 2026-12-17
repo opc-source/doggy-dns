@@ -72,7 +72,7 @@ pub enum AuthorityResponse {
         answers: Arc<[Record]>,
         additionals: Arc<[Record]>,
     },
-    /// native/forward answer, kept as hickory produced it so
-    /// `AuthLookup::Resolved` still borrows instead of cloning.
+    /// Keep Hickory's resolver result intact so the handler can borrow
+    /// the records from both `Resolved` and `Response`.
     External(AuthLookup),
 }

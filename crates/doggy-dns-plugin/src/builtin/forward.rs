@@ -6,9 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_resolver::Resolver;
-use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
-};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
@@ -48,31 +46,21 @@ impl ForwardAuthority {
             })
             .collect();
 
-        let config = ResolverConfig::from_parts(None, vec![], name_servers);
-
-        let mut opts = ResolverOpts::default();
+        let mut builder = Resolver::builder_with_config(
+            ResolverConfig::from_name_servers(name_servers),
+            TokioRuntimeProvider::default(),
+        );
+        let opts = builder.options_mut();
         opts.cache_size = cache_size;
         opts.positive_min_ttl = Some(min_ttl);
         opts.positive_max_ttl = Some(max_ttl);
         opts.negative_max_ttl = Some(max_ttl);
-        // A forwarder answers from its upstreams; letting the daemon host's
-        // /etc/hosts silently override a public name is never what the operator
-        // asked for.
         opts.use_hosts_file = ResolveHosts::Never;
-
-        let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
-            .with_options(opts)
-            .build()?;
-
+        let resolver = builder.build()?;
         Ok(Self::from_resolver(resolver, upstream_count, max_ttl))
     }
 
-    /// Build from a caller-supplied resolver.
-    ///
-    /// `new` builds one around the configured upstreams; this is the seam for
-    /// tests that need specific resolver options such as a short timeout.
-    /// `max_ttl` is the ceiling the plugin applies to an upstream negative SOA
-    /// it carries out, so the seam also has to know the configured window.
+    /// Accept a configured resolver for tests with custom upstream timeouts.
     pub fn from_resolver(
         resolver: Resolver<TokioRuntimeProvider>,
         upstream_count: usize,
@@ -143,7 +131,7 @@ impl ZoneHandler for ForwardAuthority {
         {
             Ok(lookup) => {
                 let answers = lookup.answers().len();
-                span.record("dns.answers.count", tracing::field::display(answers));
+                span.record("dns.answers.count", answers);
                 span.record("otel.status_code", "OK");
                 if answers == 0 {
                     tracing::debug!(
@@ -159,6 +147,7 @@ impl ZoneHandler for ForwardAuthority {
             Err(e) => {
                 let (response_code, lookup_error) = classify_error(&e);
                 let negative = is_negative(response_code);
+                span.record("dns.answers.count", 0_u64);
                 span.record("otel.status_code", if negative { "OK" } else { "ERROR" });
                 if negative {
                     tracing::debug!(

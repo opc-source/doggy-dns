@@ -270,9 +270,7 @@ fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label:
     }
 }
 
-/// A loopback upstream: answers every name except `broken.example.com`
-/// (SERVFAIL) and `missing.example.com` (NXDOMAIN) with a single A record, so
-/// the smoke test can assert a populated `records[]` and a forwarded negative.
+/// Loopback upstream with positive, negative, alias and failure fixtures.
 async fn spawn_mock_upstream() -> std::net::SocketAddr {
     counted_mock_upstream().await.0
 }
@@ -308,7 +306,43 @@ async fn counted_mock_upstream() -> (std::net::SocketAddr, std::sync::Arc<Atomic
                 ResponseCode::NoError
             };
             response.add_query(query.clone());
-            if !broken && !missing {
+            let alias = match name.as_str() {
+                "inline.example.com." => Some("missing.example.com."),
+                "alias.example.com." => Some("middle.example.com."),
+                "middle.example.com." => Some("missing.example.com."),
+                "empty-alias.example.com." => Some("empty.example.com."),
+                _ => None,
+            };
+            if let Some(target) = alias {
+                response.add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    30,
+                    RData::CNAME(hickory_proto::rr::rdata::CNAME(target.parse().unwrap())),
+                ));
+            }
+            if name == "inline.example.com."
+                && query.query_type() == hickory_proto::rr::RecordType::A
+            {
+                response.metadata.response_code = ResponseCode::NXDomain;
+            }
+            if response.metadata.response_code == ResponseCode::NXDomain
+                || name == "empty.example.com."
+            {
+                let zone = hickory_proto::rr::Name::from_ascii("example.com.").unwrap();
+                response.add_authority(Record::from_rdata(
+                    zone.clone(),
+                    60,
+                    RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                        zone.clone(),
+                        zone,
+                        1,
+                        60,
+                        60,
+                        600,
+                        60,
+                    )),
+                ));
+            } else if !broken && alias.is_none() {
                 response.add_answer(Record::from_rdata(
                     query.name().clone(),
                     30,
@@ -1276,6 +1310,34 @@ slip = 1
     let reply = Message::from_vec(&reply).expect("parse TCP reply");
     assert!(!reply.metadata.truncation);
     assert_eq!(reply.answers.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarded_alias_uses_resolver_negative_soa_and_fallback() {
+    let upstream = spawn_mock_upstream().await;
+    for owner in [true, false] {
+        let (path, _cfg) =
+            write_config_text("aliases", &forward_mode_config(upstream, Some(owner)));
+        let (_child, lines, _readers) = start_binary(&path);
+        let (port, _) = await_ports(&lines);
+        for (name, code) in [
+            ("alias.example.com.", ResponseCode::NXDomain),
+            ("inline.example.com.", ResponseCode::NXDomain),
+            ("empty-alias.example.com.", ResponseCode::NoError),
+        ] {
+            for _ in 0..2 {
+                let reply = udp_query(port, name);
+                assert!(!reply.metadata.authoritative && reply.metadata.recursion_available);
+                if owner {
+                    assert_eq!(reply.metadata.response_code, code);
+                    assert!(reply.answers.is_empty(), "{reply:?}");
+                    assert!(matches!(reply.authorities[0].data, RData::SOA(_)));
+                } else {
+                    assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+                }
+            }
+        }
+    }
 }
 
 #[test]

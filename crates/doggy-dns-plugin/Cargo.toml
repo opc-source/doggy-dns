@@ -24,6 +24,7 @@ tokio = { workspace = true }
 arc-swap = { workspace = true, optional = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 dashmap = { workspace = true }

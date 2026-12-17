@@ -941,6 +941,7 @@ dependencies = [
  "hickory-server",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
