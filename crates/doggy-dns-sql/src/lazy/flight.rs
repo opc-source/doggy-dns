@@ -7,6 +7,7 @@ use tokio::sync::watch;
 
 #[derive(Clone)]
 pub(crate) enum FlightState {
+    Queued,
     Running,
     Succeeded(super::cache::CachedValue, u64),
     Failed,
@@ -32,7 +33,7 @@ impl<K: Eq + Hash + Clone> Flights<K> {
             .contains_key(key)
     }
 
-    pub(crate) fn join(&self, key: K) -> Flight<K> {
+    pub(crate) fn join(&self, key: K, queued: bool) -> Flight<K> {
         let mut map = self.map.lock().expect("flight map poisoned");
         if let Some(sender) = map.get(&key) {
             Flight {
@@ -43,7 +44,11 @@ impl<K: Eq + Hash + Clone> Flights<K> {
                 finished: false,
             }
         } else {
-            let (sender, receiver) = watch::channel(FlightState::Running);
+            let (sender, receiver) = watch::channel(if queued {
+                FlightState::Queued
+            } else {
+                FlightState::Running
+            });
             map.insert(key.clone(), sender);
             Flight {
                 leader: true,
@@ -69,12 +74,23 @@ impl<K: Eq + Hash + Clone> Flight<K> {
         self.leader
     }
 
-    /// Wait for the leader to settle. A leader that was dropped without
-    /// finishing closes the channel, leaving `Running` behind, so the caller
-    /// must treat any state but `Succeeded` as a failure.
+    pub(crate) fn queued(&self) -> bool {
+        matches!(*self.receiver.borrow(), FlightState::Queued)
+    }
+
+    pub(crate) fn admitted(&self) {
+        let map = self.map.lock().expect("flight map poisoned");
+        if let Some(sender) = map.get(&self.key) {
+            sender.send_replace(FlightState::Running);
+        }
+    }
+
     pub(crate) async fn wait(&mut self) -> FlightState {
-        let _ = self.receiver.changed().await;
-        self.receiver.borrow().clone()
+        // Admission wakes queued followers but only completion supplies a result.
+        self.receiver
+            .wait_for(|state| matches!(state, FlightState::Succeeded(..) | FlightState::Failed))
+            .await
+            .map_or(FlightState::Failed, |state| state.clone())
     }
 
     pub(crate) fn finish(mut self, state: FlightState) {

@@ -457,6 +457,18 @@ where
             {
                 self.queue_build(round, origin, Some(handler), metadata.serial());
             } else {
+                if handler.is_lazy()
+                    && self
+                        .build_retries
+                        .build_retry_pending(origin, handler.serial())
+                {
+                    // Keep a pending flip retryable if the writer restores the accepted serial.
+                    if self.build_retries.build_allowed(origin, handler.serial()) {
+                        self.build_retries
+                            .record_build_retry(origin, handler.serial());
+                    }
+                    return;
+                }
                 // Without a serial move this row does not ask for a build, so
                 // an entry left by an earlier attempt is stale.
                 self.build_retries.clear_build_retry(origin);
@@ -536,8 +548,17 @@ where
                     );
                     return BuildOutcome::Settled;
                 }
-                // A lazy predecessor is replaced by the flip itself: its serial
-                // was advanced with the new metadata before the build queued.
+                // A flip already published pending.serial through the lazy handler.
+                // Its build uses a later transaction and may see a rollback.
+                if pending
+                    .previous
+                    .as_deref()
+                    .is_some_and(ZoneHandler::is_lazy)
+                    && !flip_serial_allowed(pending.serial, serial)
+                {
+                    warn!(zone = %origin, accepted = pending.serial, serial, "rejecting stale snapshot during mode change");
+                    return BuildOutcome::Permanent;
+                }
                 if let Some(previous) = pending.previous.as_deref()
                     && previous.as_snapshot().is_some()
                     && !serial_advanced(previous.serial(), serial)
@@ -659,6 +680,10 @@ where
             .remove(origin);
         self.build_retries.clear_build_retry(origin);
     }
+}
+
+fn flip_serial_allowed(accepted: u32, built: u32) -> bool {
+    built == accepted || serial_advanced(accepted, built)
 }
 
 /// RFC 1982 forward move. A rollback or an exact 2^31 difference is not one.

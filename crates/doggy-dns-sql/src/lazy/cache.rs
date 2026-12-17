@@ -190,6 +190,29 @@ impl BoundedCache {
             .filter(|entry| entry.revision == revision)
     }
 
+    /// A sibling refresh may already have consumed the shared NXDOMAIN.
+    /// Only discard typed verdicts that predate it, never a newer refresh.
+    pub(crate) fn consume_nxdomain(
+        &mut self,
+        keys: &[CacheKey; 3],
+        epoch: u64,
+        revision: u64,
+    ) -> bool {
+        if keys.iter().any(|key| {
+            self.map
+                .peek(key)
+                .is_some_and(|entry| entry.epoch == epoch && entry.revision > revision)
+        }) {
+            return false;
+        }
+        for key in keys {
+            if self.map.peek(key).is_some_and(|entry| entry.epoch == epoch) {
+                self.remove(key);
+            }
+        }
+        true
+    }
+
     pub(crate) fn remove_if_current(&mut self, key: &CacheKey, revision: u64) -> bool {
         if self.current_mut(key, revision).is_none() {
             return false;

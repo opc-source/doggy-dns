@@ -18,6 +18,9 @@ impl LazyZoneHandler {
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
         let (route, cut) = self.route(name, view);
+        if crate::refreshing() && self.inner.health.is_down() {
+            return Err(ResponseCode::ServFail);
+        }
         if let Some(cut) = cut {
             // The parent owns DS at the cut; with DNSSEC RRsets refused this
             // phase, that answer is NODATA and needs no source.
@@ -74,6 +77,7 @@ impl LazyZoneHandler {
             .await
         {
             Ok(response) => Ok(response),
+            Err(code) if crate::refreshing() => Err(code),
             Err(code) => self.retired_response(&keys, route.epoch).ok_or(code),
         }
     }
@@ -110,6 +114,7 @@ impl LazyZoneHandler {
                         .await
                     {
                         Ok(response) => response,
+                        Err(code) if crate::refreshing() => return Err(code),
                         Err(code) => self
                             .retired_response(std::slice::from_ref(&key), route.epoch)
                             .ok_or(code)?,
@@ -206,7 +211,8 @@ impl LazyZoneHandler {
     ) -> Result<AuthorityResponse, ResponseCode> {
         let view = route.view;
         let now = Instant::now();
-        if now < entry.expires_at {
+        let refresh = crate::refreshing();
+        if !refresh && now < entry.expires_at {
             self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
             // A near-expiry hit is served from the cache; the refresh runs off
             // the request path and must not delay this answer.
@@ -234,19 +240,8 @@ impl LazyZoneHandler {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(entry.value.to_response());
         }
-        if entry.stale_for(now) > self.inner.config.max_stale {
-            self.inner
-                .stats
-                .rejected_stale
-                .fetch_add(1, Ordering::Relaxed);
-            self.inner
-                .cache
-                .lock()
-                .expect("cache lock poisoned")
-                .remove_if_current(key, entry.revision);
-            return Err(ResponseCode::ServFail);
-        }
-        if now < entry.next_attempt_at {
+        let over_age = entry.stale_for(now) > self.inner.config.max_stale;
+        if !refresh && !over_age && now < entry.next_attempt_at {
             self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(entry.value.to_response());
         }
@@ -271,7 +266,19 @@ impl LazyZoneHandler {
                 self.inner.stats.refreshes.fetch_add(1, Ordering::Relaxed);
                 Ok(response)
             }
-            Err(code) if route.epoch != self.epoch() => Err(code),
+            Err(code) if refresh || route.epoch != self.epoch() => Err(code),
+            // Waiting for the source or a flight leader can exhaust the stale window.
+            Err(code)
+                if over_age
+                    || (entry.stale_for(Instant::now()) > self.inner.config.max_stale
+                        && !self.inner.health.is_down()) =>
+            {
+                self.inner
+                    .stats
+                    .rejected_stale
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(code)
+            }
             // The leader already recorded the failure; serve the stale entry.
             Err(_) => {
                 self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);

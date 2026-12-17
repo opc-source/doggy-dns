@@ -183,6 +183,10 @@ impl AuthorityHandler for SqlAuthority {
 }
 
 impl CachePurge for SqlAuthority {
+    fn clear_before_refresh(&self) -> bool {
+        false
+    }
+
     fn clear_all(&self) {
         on_inner!(self, inner => inner.clear_all())
     }

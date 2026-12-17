@@ -12,8 +12,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-/// One change probe read: a stalled poll would otherwise park the management
-/// runtime the control plane shares. Not the metadata budget.
+/// Connecting and probing each get a fresh deadline so a stalled database
+/// cannot prevent the poller from reconnecting.
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl<DB> Inner<DB>
@@ -67,7 +67,10 @@ where
                 // The pool configures its own connections, but this one never
                 // passes through it: `connect_dedicated` applies the same
                 // session setup here, before the probe runs.
-                match DB::connect_dedicated(&options).await {
+                match tokio::time::timeout(POLL_TIMEOUT, DB::connect_dedicated(&options))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("metadata connection timed out")))
+                {
                     Ok(mut conn) => {
                         loop {
                             let read = tokio::time::timeout(

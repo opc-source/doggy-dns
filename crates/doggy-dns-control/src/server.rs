@@ -142,8 +142,8 @@ mod args {
         pub view: Option<String>,
     }
 
-    /// Which layers `flush_cache` touches: `clear` only drops entries;
-    /// `refresh` also re-resolves every (name, type) through the server.
+    /// Refresh resolves each pair through the server. SQL retains the old
+    /// entry until a successful lookup replaces it in the selected view.
     #[derive(
         Debug,
         Clone,
@@ -412,7 +412,7 @@ impl DoggyMcpServer {
 
     #[tool(
         name = "flush_cache",
-        description = "Purge the DNS response caches: XDP entries and forward/native resolver caches for the given names (optionally restricted to record_types), or everything. `strategy = refresh` re-resolves the given names through the server so the XDP entries are overwritten with fresh answers; it requires `names`, and its optional `view` names the view to resolve through (default when omitted).",
+        description = "Clear lazy SQL, native, forward and XDP entries across views for selected names and record_types. Clear all to include recursive caches. Refresh requires names and resolves one view (default if omitted), bypassing ACL and RRL. It clears native and forward entries first, replaces lazy SQL data on success and writes cacheable plain XDP replies.",
         annotations(
             title = "Flush DNS caches",
             read_only_hint = false,

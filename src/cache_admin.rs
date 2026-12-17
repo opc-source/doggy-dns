@@ -18,10 +18,8 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 /// Upper bound on the names and `(name, type)` pairs one `flush_cache` call
-/// may touch. Clear runs every plugin layer for each name and refresh schedules
-/// one resolution per pair, so the cap bounds both the work handed to the
-/// management runtime and a refresh's upstream burst; the control plane may run
-/// without a bearer token.
+/// may touch. Bound total work even on a control plane without a bearer
+/// token. The refresh window separately limits concurrent resolutions.
 const FLUSH_LIMIT: usize = 1024;
 
 /// Purge seam over the XDP cache handle, implemented by `src/xdp/linux.rs`.
@@ -160,13 +158,14 @@ impl Caches {
         }
     }
 
-    /// Run the plugin cache layers for every name off the management runtime,
-    /// returning their labels.
+    /// Return only the layers actually cleared. A refresh lets SQL keep
+    /// the selected view's previous answer until a replacement succeeds.
     ///
     /// Layers first: a miss in the window must not refill XDP from a cache
     /// this purge was meant to clear.
     async fn clear_layers(
         &self,
+        refresh: bool,
         names: &[Name],
         record_types: &[RecordType],
     ) -> Result<Vec<String>, CacheAdminError> {
@@ -182,7 +181,7 @@ impl Caches {
             for (label, layer) in &layers {
                 // A recursion cache is dropped whole: a targeted flush would
                 // cold-start it, so the layer only answers `clear all`.
-                if !layer.flushes_by_name() {
+                if !layer.flushes_by_name() || (refresh && !layer.clear_before_refresh()) {
                     continue;
                 }
                 for name in &names {
@@ -201,7 +200,7 @@ impl Caches {
         }
     }
 
-    /// Resolve every `(name, type)` concurrently, one task each, and return the
+    /// Resolve a bounded window of (name, type) pairs and return the
     /// outcomes in the caller's order. A task that panicked has nothing to
     /// report, so its slot stays empty and its failure joins the errors.
     ///
@@ -216,21 +215,24 @@ impl Caches {
         view: u32,
         errors: &mut Vec<String>,
     ) -> Vec<RefreshedName> {
+        const WINDOW: usize = 16;
         let mut jobs = JoinSet::new();
-        for (i, name) in names.iter().enumerate() {
-            for (j, &rtype) in record_types.iter().enumerate() {
+        let mut slots: Vec<Option<RefreshedName>> = vec![None; names.len() * record_types.len()];
+        let mut pending =
+            (0..names.len()).flat_map(|i| (0..record_types.len()).map(move |j| (i, j)));
+        loop {
+            for (i, j) in pending.by_ref().take(WINDOW - jobs.len()) {
                 let handler = Arc::clone(&self.handler);
-                let name = name.clone();
+                let name = names[i].clone();
+                let rtype = record_types[j];
                 jobs.spawn(async move {
-                    (
-                        (i, j),
-                        resolve_in_process(&handler, &name, rtype, Some(view)).await,
-                    )
+                    let lookup = resolve_in_process(&handler, &name, rtype, Some(view));
+                    ((i, j), doggy_dns_sql::refresh_lookup(lookup).await)
                 });
             }
-        }
-        let mut slots: Vec<Option<RefreshedName>> = vec![None; names.len() * record_types.len()];
-        while let Some(joined) = jobs.join_next().await {
+            let Some(joined) = jobs.join_next().await else {
+                break;
+            };
             match joined {
                 Ok(((i, j), resolution)) => {
                     let status = resolution.status().into_owned();
@@ -355,7 +357,13 @@ impl CacheAdmin for Caches {
         };
         check_flush_limit(strategy, names.len(), record_types.len())?;
         let mut errors = Vec::new();
-        let resolvers_flushed = self.clear_layers(&names, &record_types).await?;
+        let resolvers_flushed = self
+            .clear_layers(
+                matches!(strategy, FlushStrategy::Refresh),
+                &names,
+                &record_types,
+            )
+            .await?;
         let (xdp_entries_removed, refreshed) = match strategy {
             FlushStrategy::Clear => {
                 let removed = match &self.xdp {

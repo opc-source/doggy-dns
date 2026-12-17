@@ -266,3 +266,23 @@ async fn view_x_ttl_matrix_refreshes_only_the_expired_view() {
     );
     assert_eq!(harness.source.lookups(), 4);
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_admin_refresh_keeps_both_view_revisions() {
+    let h = harness();
+    let name = "www.example.com.";
+    for view in [DEFAULT_VIEW_ID, h.city] {
+        answered_ip(lookup(&h.handler, view, name).await);
+    }
+    h.source.set_failing(true);
+    assert!(matches!(
+        doggy_dns_sql::refresh_lookup(lookup(&h.handler, h.city, name)).await,
+        LookupControlFlow::Break(Err(_))
+    ));
+    assert_eq!(
+        answered_ip(lookup(&h.handler, DEFAULT_VIEW_ID, name).await),
+        DEFAULT_IP
+    );
+    assert_eq!(answered_ip(lookup(&h.handler, h.city, name).await), CITY_IP);
+    assert_eq!(h.source.lookups(), 3);
+}

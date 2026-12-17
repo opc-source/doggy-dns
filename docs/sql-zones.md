@@ -1,7 +1,7 @@
 # SQL zones
 
-The plugin's configuration fields are in [configuration.md](configuration.md),
-section "SQL zones".
+See [SQL plugin settings](configuration.md#sql-zones) for connection and cache
+limits, and [answer construction](architecture.md#answer-construction) for lookup order.
 
 ## Read-only access
 
@@ -48,14 +48,11 @@ zone's previous metadata and logs a warning, while startup aborts.
 
 ## The writer's contract
 
-A committed change reaches queries after the next poll, and only when the serial
-moved up.
+Commit each change with a forward serial increment, including changes to
+`zones.authoritative` and `load_mode`. Use unsigned 32-bit serials and steps
+smaller than 2^31 (RFC 1982). A rollback or a step of exactly 2^31 leaves the
+previous metadata in service.
 
-- *Bump the serial forward on every change*, including a `zones.authoritative`
-  or `load_mode` flip. An unchanged serial changes nothing; a rollback or a 2^31
-  difference is refused with a `warn` and the old metadata stays.
-- *Keep one increment below 2^31*: RFC 1982 arithmetic only orders values less
-  than 2^31 apart (the schema bounds a value to `0..=4294967295`).
 - *Write no DNSSEC RRsets.* A zone holding `DS`/`RRSIG`/`NSEC`/`DNSKEY`/`NSEC3`/
   `NSEC3PARAM` rows in any view is refused at load. A lazy zone re-checks whenever a
   DNSSEC/`ANY` lookup reaches the source, so a cache miss answers `SERVFAIL`
@@ -77,94 +74,70 @@ moved up.
   detected; SQLite's `data_version` sees the commit and runs a metadata round,
   but a snapshot zone still rebuilds only when the serial moves.
 
-A lookup whose read carries a serial newer than the cached metadata answers, so a
-commit opens no `SERVFAIL` window; a rollback answers `SERVFAIL` unless the
-retired generation has a positive or referral answer. `flush_cache` purges both
-generations.
+A lazy lookup can see a newer serial before the poller does. It rechecks
+delegation against that read. A rollback fails the lookup unless the retired
+generation can supply a positive answer or referral. A serial advance retires
+the current generation for every view.
 
 ## Views
 
-`names` and `rrsets` carry a `view` column that is part of their keys; `zones`
-and `records` stay view-independent. One lookup merges the selected view over
-`default` per type, with `names`/cut unions, and answers a negative only when
-neither view holds the name. Lazy and snapshot stores merge identically, with
-the same writer contract: `default` is the baseline and a view only adds or
-overrides. Rows of an undeclared view are invisible to lazy reads and skipped
-by a snapshot build.
-
-Schema keys, merged-read rules, writer contract and XDP interaction:
-[views.md](views.md).
+Store shared records in `default` and only overrides or additions in other
+views. The [SQL storage guide](views.md#sql-storage) covers keys, merged reads
+and the writer contract. SOA and serial belong to the zone.
 
 ## Availability during a source outage
 
-The source is down when a change-signal poll (`PRAGMA data_version` or the
-manifest query), the startup metadata read, a metadata round timeout or a commit
-fails (a single zone's schema/data error is not an outage). While down, both
-generations keep serving, `max_stale_secs` is suspended, and a current miss
-falls back to the retired generation without waiting on the database. Retired
-negatives are never served. A never-cached name and a never-loaded zone still
-answer `SERVFAIL` until the database answers. Both generations share the
-`cache_size`/`max_cache_bytes` budget; recovery resumes the normal bound.
+A failed startup read, change probe, zone enumeration, metadata timeout or
+transaction commit marks the source down. A zone-local data error affects
+only that zone.
+
+| Source state | Lazy cache behavior |
+|---|---|
+| Healthy, entry expired | Refresh within the lookup deadline. On failure, use the old value only if its age at fallback is still within `max_stale_secs`. Time spent waiting counts. |
+| Healthy, entry beyond that limit | The first query attempts a fresh read. Failure returns `SERVFAIL`. |
+| Confirmed down | Suspend the age limit. Serve the current entry or a retired positive or referral without waiting for SQL. Otherwise return `SERVFAIL`. |
+
+Recovery restores the age limit. Both generations share the entry and byte
+budgets. Retired negatives never answer because the update may have added
+the name or type.
 
 ## Snapshot zones
 
-With `load_mode = 'snapshot'` the whole zone is loaded in one read transaction
-at startup and rebuilt in one when its serial moves forward. The answer
-algorithm is the lazy one, but queries read only memory. A failed rebuild keeps
-the previous snapshot, counts `sql.snapshot.build_failures` and backs off by
-serial (30 s doubling to 300 s); a zone-local failure does not stop the other
-builds, while a build timeout or lost connection ends the round and a
-begin/commit failure marks the source down. A corrupt record or signed zone
-fails startup for that zone. Builds run serially before DNS starts (300 s each),
-there is no size cap, and `sql.snapshot.records`/`bytes` plus `/readyz` report
-the footprint; a rebuild peaks near twice the reported size (plus
-intermediates). A rebuild — and only a serial bump triggers one — is also the
-only way the zone sees ordinary rows committed after its load; until then it
-keeps answering its previous data, and `flush_cache` has nothing to purge. A
-metadata round checks DNSSEC and drops a signed handler without a serial bump,
-and old snapshot data is not retroactively signed. The XDP fast path adds no
-invalidation of its own either: a kernel entry
-expires on its own deadline and then reads whatever the snapshot holds (see
-[XDP and SQL zones](#xdp-and-sql-zones)).
+Snapshot queries read only memory. Each build reads the whole zone in one
+transaction with a 300 s deadline. Startup runs builds serially and rejects
+corrupt records and signed zones. There is no size cap. Plan for two copies
+plus temporary storage during rebuilds. Check `sql.snapshot.records`,
+`sql.snapshot.bytes` and `/readyz` for the installed footprint.
+
+A lazy-to-snapshot switch publishes the new metadata before building.
+The snapshot must match or advance that serial. A rollback or an ambiguous
+step leaves the lazy handler in service. Replacing an existing snapshot
+requires a forward move.
+
+Failed rebuilds retain the last snapshot and increment `sql.snapshot.build_failures`.
+Retries back off per serial from 30 s to 300 s. Other zones proceed unless a
+build times out or loses its connection. A failed begin or commit marks the
+source down. The [DNSSEC rule](#the-writers-contract) also applies during
+metadata rounds, even without a serial change.
 
 ## Startup
 
-The served set comes from the database's `zones` table. The plugin-level `zones`
-list is only a pre-filter: it narrows the set, and a listed zone with no row is
-ignored with a warning (the database is the authority). An unreadable database
-does not fail startup: with a pre-filter, the listed zones start unloaded; with
-none, the set stays unknown, so every name answers `SERVFAIL` (never
-`NXDOMAIN`; a provisional `Continue` for an overlay). The refresh task installs
-the real set once the database answers. A lazy zone reads only metadata; a
-snapshot zone reads the whole zone.
+The initial `zones` enumeration has a 30 s deadline. On failure the poller
+retries in the background. With a configured filter, only its origins start
+unloaded. Without one the plugin returns `SERVFAIL` for every name until it
+knows the served set. Overlay failures remain provisional.
+
+The first successful enumeration replaces the provisional set. Filter entries
+without rows are ignored with a warning. New rows become visible after a
+metadata round. Within the plugin the longest served suffix wins.
 
 ## XDP and SQL zones
 
-The fast path may be enabled for SQL zones. Nothing in the SQL path invalidates
-the kernel cache, so a committed change is not visible at the moment it
-commits — but every kernel entry carries its own deadline, so the two converge:
+SQL commits and snapshot rebuilds leave kernel entries intact. With stale
+replay enabled, a failing refresh can keep an old answer in service indefinitely,
+even after SQL has recovered. See [XDP expiry](xdp.md#limitations--notes).
 
-- A positive entry (an answer or a referral) lives `min(smallest answer TTL,
-  xdp.positive_ttl)`; a negative one (NXDOMAIN or NODATA) lives
-  `xdp.negative_ttl`. The replayed record TTLs are not rewritten.
-- With `refresh_mode = "off"` every expired query is passed to userspace, so a
-  committed change is visible after at most one entry lifetime.
-- With `refresh_mode = "stale"` (the default) an expired entry keeps being
-  replayed while one query per `refresh_lease_secs` lease refreshes it, so the
-  change lands after about one entry lifetime plus one lease.
-- There is no max-stale bound: while userspace keeps failing to refresh — the
-  database is down, say — the expired entry keeps serving the old answer. A
-  `flush_cache` with `clear` purges the kernel map as well as the plugin caches
-  and forces convergence at once; `refresh` re-resolves the named entries in
-  process, which overwrites them. A snapshot zone ignores both, since its own
-  rebuild is what it waits for.
-- Each view is cached under its own entry, so a change to one view leaves
-  another's entry until its own deadline. A serial bump retires the zone's lazy
-  entries for every view; a purge spans every view and `refresh` names one. See
-  [views.md](views.md#xdp-fast-path).
-
-So the fast path costs at most one entry lifetime of staleness on top of what
-the zone already does: a lazy zone's own cache and serve-stale window, or a
-snapshot zone's wait for the next serial bump (DNSSEC rows are checked
-separately by metadata rounds). `[server] rotate_answers` does apply (see
-[Answer rotation](configuration.md#answer-rotation)).
+To discard cached answers, use [`flush_cache`](../crates/doggy-dns-control/README.md#flush_cache)
+with `clear`. This reaches both lazy generations and the kernel cache.
+A snapshot must first load the new serial or the next miss can refill XDP
+from the old snapshot.

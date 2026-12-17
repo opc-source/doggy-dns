@@ -709,6 +709,68 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
     assert_eq!(entries[0]["name"], "a.example.com.", "{deduped}");
 }
 
+#[tokio::test]
+async fn refresh_limits_pending_queries_and_preserves_input_order() {
+    use tokio::time::timeout;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (path, _config) = write_config_text(
+        "refresh-window",
+        &flush_cache_config(socket.local_addr().unwrap()),
+    );
+    let (_child, lines, _readers) = start_binary(&path);
+    let (_, port) = await_ports(&lines);
+    let session = initialize_session(port).await;
+    let names: Vec<_> = (0..17).map(|i| format!("n{i}.example.com.")).collect();
+    let refresh = call_tool(
+        port,
+        session.as_deref(),
+        "flush_cache",
+        serde_json::json!({"names": names, "record_types": ["A"], "strategy": "refresh"}),
+    );
+    let upstream = async {
+        let mut buf = [0; 1500];
+        let mut pending = Vec::new();
+        for batch in [16, 1] {
+            for _ in 0..batch {
+                let (n, src) = socket.recv_from(&mut buf).await.unwrap();
+                pending.push((Message::from_vec(&buf[..n]).unwrap(), src));
+            }
+            if batch == 16 {
+                // No slot can open until the upstream releases a reply.
+                assert!(
+                    timeout(Duration::from_millis(100), socket.recv_from(&mut buf))
+                        .await
+                        .is_err()
+                );
+            }
+            while let Some((mut response, src)) = pending.pop() {
+                response.metadata.message_type = MessageType::Response;
+                response.metadata.recursion_available = true;
+                response.add_answer(Record::from_rdata(
+                    response.queries[0].name().clone(),
+                    30,
+                    RData::A(A::new(192, 0, 2, 9)),
+                ));
+                socket
+                    .send_to(&response.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(refresh, upstream)
+    })
+    .await
+    .expect("the final pair must run when a slot opens");
+    let entries = result["refreshed"].as_array().unwrap();
+    assert_eq!(entries.len(), names.len());
+    for (entry, name) in entries.iter().zip(names) {
+        assert_eq!(entry["name"], name);
+        assert_eq!(entry["status"], "NOERROR");
+    }
+}
+
 /// The refresh fan-out cap and the empty-name rejection, over the real
 /// transport: the cap counts de-duplicated pairs, and an empty string must not
 /// reach hickory (which would parse it as the root).

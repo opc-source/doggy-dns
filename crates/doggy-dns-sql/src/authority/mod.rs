@@ -173,7 +173,13 @@ where
                 .collect::<Vec<_>>()
         });
 
-        let (configured, enumerated) = match source.zone_names().await {
+        let (configured, enumerated) = match tokio::time::timeout(
+            METADATA_READ_TIMEOUT,
+            source.zone_names(),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("initial zone enumeration timed out")))
+        {
             Ok(names) => {
                 if let Some(filter) = &filter {
                     for name in filter {
@@ -231,7 +237,7 @@ where
         // database that accepts the connection but never answers must not park
         // it: metadata gets its own budget and a whole snapshot the build one.
         let metadata_timeout = METADATA_READ_TIMEOUT;
-        for origin in &configured {
+        for origin in configured.iter().filter(|_| enumerated) {
             match source
                 .load(origin, metadata_timeout, SNAPSHOT_BUILD_TIMEOUT)
                 .await

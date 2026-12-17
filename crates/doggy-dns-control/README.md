@@ -6,30 +6,10 @@ controls — and plain health probes backed by live runtime signals.
 
 ## Overview
 
-This crate provides the control plane listener. The MCP protocol side serves
-tools over Streamable HTTP; all but `set_log_level`, `flush_cache`, `set_acl`
-and `set_rrl` are read-only. The health endpoints report live runtime signals sampled at
-request time. It is designed for integration with the doggy-dns-console project
-and other AI-powered management tools, and as a Kubernetes probe target.
-
-**Key properties:**
-
-- **Disabled by default** — set `[control].enabled = true` to activate.
-- **Endpoint selection** — `control.endpoints` decides which routes exist
-  (`mcp`, `healthz`, `readyz`); everything else 404s.
-- **Four runtime controls** — `set_log_level` retargets the log filters
-  (`readOnlyHint = false`, non-destructive, idempotent), `flush_cache`
-  purges the DNS response caches (same annotations), `set_acl` replaces or
-  restores the listener-wide ACL and, when the XDP fast path is enabled, rebuilds
-  the kernel ACL maps in the same call, and `set_rrl` replaces or restores the
-  Response Rate Limiting policy in both the userspace limiter and the kernel
-  maps (same annotations; neither writes anything to disk, so the change does
-  not survive a restart). The other four tools are read-only, and the current
-  filters, ACL and RRL policies ride along in `get_runtime_status`.
-- **Non-fatal** — if the control plane port is already in use, the DNS server continues running and the bind is retried every 10s until the port frees (see `BIND_RETRY_INTERVAL`). The control port is deliberately *not* in the `SO_REUSEPORT` group the DNS sockets join: two processes answering `/readyz` for one node would look like two instances.
-- **Config redaction** — `get_config` recursively replaces sensitive values (`password`, `token`, `secret`, `authorization`, `api_key`, `apikey`, `passwd`, `database_url`) with `"***"`, and masks every value under `observability.headers` because header names are operator-chosen. A SQL plugin's `database_url` is a DSN that can carry a user and password, so the whole value is masked rather than its parts.
-- **Optional Bearer auth** — set `[control].token` to require `Authorization: Bearer <token>` on `/mcp`; health endpoints never require it. A listener that serves `mcp` with no token logs one startup `warn`: every mutating tool is then open to any client that can reach the port. `/mcp` also accepts only the `Host` values in `[control].allowed_hosts`, which default to the loopback names (`localhost`, `127.0.0.1`, `::1`); an explicit empty list accepts any `Host`.
-- **Discovery** — the node publishes `doggy_dns.ip_addr` and `doggy_dns.control.port` OTel resource attributes so doggy-dns-console can join `http://{ip_addr}:{control_port}/mcp` and discover instances without static configuration. The join still has to pass the `Host` check: `[control].allowed_hosts` defaults to the loopback names, so a wildcard bind reached through its egress IP must list that IP (or set an explicit empty list to disable the check).
+The optional control listener serves MCP tools over Streamable HTTP and
+samples health signals on demand. Only routes in `control.endpoints` exist.
+See [listener setup and discovery](../../docs/configuration.md#control-plane)
+and the [mutating tools](#mutating-surface) before exposing the port.
 
 ## Configuration
 
@@ -143,6 +123,10 @@ sensitive values redacted. The raw, unexpanded file content is captured once by
 `load_config` at startup and parsed through `toml::Value` when the MCP state is
 built; the tool never touches the filesystem per call. Comments and ordering
 are not preserved, and expanded secrets never leave the process.
+
+The tool recursively masks `password`, `token`, `secret`, `authorization`,
+`api_key`, `apikey`, `passwd`, the entire `database_url` and every value under
+`observability.headers` with `"***"`.
 
 **Input:** `{}` (no arguments)
 
@@ -313,61 +297,37 @@ own crates, so the bridge never re-exports the SDK's logs.
 
 ### `flush_cache`
 
-Purges the DNS response caches — the XDP kernel map and the `forward`/`native`/
-`recursive` resolver caches (a `recursive` layer answers only `all: true`: its
-recursion cache is dropped whole rather than name by name). Nacos' naming cache
-is not a response cache and is untouched.
-
-**Input:** exactly one of `names` and `all`.
+Use `clear` (default) to evict entries or `refresh` to resolve names in process.
 
 ```json
-{ "names": ["order-service.nacos.local"], "record_types": ["A", "AAAA"] }
+{"strategy":"refresh","view":"default","names":["a.example.com."],"record_types":["A"]}
 ```
 
-- `names` — the names to purge, or
-- `"all": true` — purge every entry in every layer
-- `record_types` — only with `names`; defaults to `A`, `AAAA`. List any other
-  types you also want (case-sensitive), e.g. `["A", "AAAA", "TXT"]`. Types not
-  listed are not purged: their existing entries stay until their own TTL
-  expires. Use `all` to purge every type.
-- `strategy` — `"clear"` (default) drops entries; `"refresh"` re-resolves them
-  and requires `names`.
-- `view` — only with `strategy = "refresh"`: the view the refresh resolves
-  through (see [views.md](../../docs/views.md#control-plane)). Any declared view
-  name, or an explicit `"default"`; omitted means `default`. An unknown name is
-  invalid params, and `clear`/`all` have no view dimension, so combining either
-  with `view` is rejected.
+- Supply either nonempty `names` or `"all": true`. Only `clear` supports `all`.
+- With `names`, `record_types` defaults to `["A","AAAA"]`. An explicit list
+  must be nonempty and case-sensitive. Other types stay cached.
+- Only `refresh` accepts `view`. Use a [declared view](../../docs/views.md)
+  or `default` (also used when omitted).
+- Invalid combinations, names, types or views and requests exceeding 1024
+  distinct names or 1024 distinct (name, type) pairs fail with `invalid_params`
+  before any changes.
 
-Validation rejects `names` together with `all`, neither, an empty `names` or
-`record_types` list, `all` with `record_types`, `refresh` with `all`, `view`
-without `refresh`, and an unparsable name or record type — all before any
-cache is touched. A process
-with no purge layer at all (XDP off and no `forward`/`native`/`recursive` or
-`sql` plugin) answers `internal_error`; a recursive-only config is a layer for
-`clear all` but declines a name-scoped `clear` or `refresh`, whose resolution
-then simply refills that cache. When one layer fails mid-call the others have
-already run; the tool still answers `internal_error` with the collected errors,
-so a failure does not mean nothing was purged.
+| Layer | `clear` (all views) | `refresh` (one view) |
+|---|---|---|
+| SQL lazy | Evict from both generations | Bypass hits, wait for a permit within the lookup deadline and replace the observed revision only on success |
+| Native and forward | Evict selected entries or all | Evict selected entries before resolution |
+| Recursive | Rebuild only for `all` | Resolve through the existing cache |
+| SQL snapshot and Nacos naming cache | Unchanged | Unchanged |
+| [XDP](../../docs/xdp.md#limitations--notes) | Purge matching keys or the whole map | Overwrite only cacheable plain replies. EDNS entries expire independently |
 
-`clear` removes resolver entries first, then XDP entries: a window miss then
-resolves fresh data instead of refilling XDP from a stale resolver cache. A
-full purge walks the map best-effort while DNS workers may still be writing, so
-stragglers can remain; run it again if needed. `refresh` clears the resolver
-entries for the given names, then resolves every (name, type) through the full
-request pipeline so the XDP entries are overwritten with fresh answers. It
-never deletes an XDP entry, so a failed resolution leaves the old one in place
-until its TTL expires; the outcome is reported per (name, type) as `status`,
-`answers` and the answer `records` in the response.
-A refresh is an ordinary query: it advances the answer-rotation cursor and is
-visible in logs and metrics as a normal query. It is internal admin traffic, so
-it bypasses the listener ACL — a deny-by-default `[acl]` refuses clients, not
-the server's own cache refresh, and a refresh never increments `denied` or
-`dropped`. The bypass also means the ACL does not gate what the call returns:
-the resolved answers are handed back to the MCP caller in `refreshed`, even on
-a listener whose policy allows no clients at all. Both `clear` and `refresh`
-reject a call as invalid params when it covers more than 1024 names or more
-than 1024 `(name, type)` pairs (`names` × `record_types`, after
-de-duplication).
+`clear` runs plugin layers before XDP. Concurrent writes can survive a full
+purge. The tool returns `internal_error` if no purge layer is configured
+or a layer fails.
+A failed call may already have cleared some entries.
+
+**Access warning.** `refresh` bypasses ACL and RRL and returns answers to the
+MCP caller even when the ACL denies every client. It runs up to 16 pairs
+concurrently per call, with normal logging, metrics and answer rotation.
 
 **Output:** snake_case, unlike the camelCase bodies of the other tools.
 
@@ -379,20 +339,13 @@ de-duplication).
 {"strategy":"refresh","view":"default","record_types":["A","AAAA"],"xdp":null,"resolvers":["native[0]"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
 ```
 
-`xdp` is `null` when the XDP layer did not run (fast path disabled, or
-`refresh`, which never deletes); otherwise it reports `entries_removed`,
-which may be 0. `record_types` is the effective set, and `all` reports an
-empty list. `view` is the view a refresh resolved through, `default` when the
-call named none; it is absent for `clear` and `all`, which purge every view.
-Per-name purging matches the FNV64 name hash stored in the key, so
-a hash collision could also drop another name's entry
-([xdp.md](../../docs/xdp.md)); such an entry refills on the next query. Input
-names are echoed FQDN-normalized, so `a.example.com` comes back as
-`a.example.com.`. Each `refreshed[]` entry reports the resolution's `status`
-(`NOERROR`, `NODATA` for a NOERROR response without answers, `NXDOMAIN`,
-`SERVFAIL`, or another RFC mnemonic), the `answers` count, and the answer
-`records` as `{name, record_type, ttl, data}` with RDATA in textual form. A
-failed resolution is not a tool error — it is simply what the refresh found.
+- `resolvers` lists layers cleared, including SQL lazy only for `clear`.
+  `xdp` reports `entries_removed` (possibly zero), or `null` when disabled
+  or refreshing. `record_types` is empty for `all`.
+- Only `refresh` echoes `view`. Each `refreshed` item gives the normalized
+  FQDN, record type, DNS `status` (`NODATA` for NOERROR without answers),
+  answer count and records with textual RDATA. Resolution failures such as
+  `SERVFAIL` appear per item and do not fail the tool call.
 
 ### `set_acl`
 
