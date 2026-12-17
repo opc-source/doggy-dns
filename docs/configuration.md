@@ -38,31 +38,9 @@ rotate_answers = true     # default true: cycle the trailing A/AAAA records per 
 logging = true
 #log_format = "text"      # stdout log format: "text" (default) or "json"
 
-# Optional OTLP export (disabled by default). Per-signal fields, backend
-# presets and endpoint precedence: docs/observability.md
+# Optional OTLP export. See docs/observability.md for per-signal settings.
 [observability]
 enabled = false
-backend = "openobserve"                  # openobserve | otel-collector | vector | custom
-endpoint = "http://127.0.0.1:5080/api/default"
-service_name = "doggy-dns"
-headers = { "stream-name" = "doggy-dns" }
-basic_auth = { username = "root@example.com", password = "${OPENOBSERVE_PASSWORD}" }
-
-[observability.logs]
-enabled = true
-level = "warn"                        # stdout + OTLP; RUST_LOG overrides
-stdout = true
-
-[observability.metrics]
-enabled = true
-interval_secs = 15
-
-[observability.traces]
-enabled = true
-sample_ratio = 0.05   # normal traffic; tracing::error! spans are always captured
-
-[observability.profiles]
-enabled = false       # CPU only, Linux/macOS, OTLP Profiles Alpha
 
 # Plugins are evaluated in order. First Break wins; Continue is a fallback.
 [[plugins]]
@@ -94,18 +72,8 @@ max_ttl = 6
 #database_url = "mysql://doggy:doggy@127.0.0.1:3306/doggy"
 # Optional pre-filter; omit to serve every zone in the database.
 #zones = ["example.com.", "internal.example.com."]
-#any = "minimal"                      # QTYPE=ANY: one RFC 8482 HINFO by default; "full" expands every RRset
-#authoritative = true                 # plugin-level default, used only while a zone's metadata is unloaded;
-#                                     # the per-zone zones.authoritative column decides once it loads (see below)
-#metadata_refresh_interval_secs = 5   # change-probe interval; default 5
-#query_timeout_secs = 3               # default 3
-#max_connections = 4                  # default 4
-#max_inflight_lookups = 256           # default 256, split across the plugin's lazy zones
-#cache_size = 65536                   # default 65536, split across the plugin's lazy zones
-#max_cache_bytes = 268435456          # default 256 MiB, split across the plugin's lazy zones
-#max_stale_secs = 3600                # default 3600
-#min_cache_ttl_secs = 0               # default 0
-#negative_cache_ttl_secs = 300        # unset by default: no cap beyond the SOA's own
+#any = "minimal"
+# See the SQL zones table below for cache, TTL and concurrency settings.
 
 [[plugins]]
 kind = "native"
@@ -140,21 +108,7 @@ max_ttl = 600             # also caps the negative cache entry TTL and the emitt
 #case_randomization = true # DNS 0x20 anti-spoofing; default true for this kind
 #authoritative = true      # default; false hands NXDOMAIN/NODATA to a later plugin
 
-# Choosing between native, forward and recursive, and the topologies each
-# implies: [resolvers.md](resolvers.md).
-
-# Optional: client-region views over the SQL zones. See "Views" below.
-#[[views]]
-#name = "beijing"
-#match_clients = ["10.1.0.0/16", "10.2.0.0/16"]
-
-# Optional: hot-reload config from Nacos config service
-[remote_config]
-enabled = false
-server_addr = "127.0.0.1:8848"
-namespace = "public"
-group = "DOGGY_DNS"
-data_id = "doggy-dns.toml"
+# Optional: [[views]] requires an enabled SQL plugin. See Views below.
 
 # Optional: node-side service control plane (one HTTP listener).
 # `endpoints` selects what is exposed: "mcp" (JSON-RPC tools at /mcp, plus
@@ -223,16 +177,8 @@ interfaces. `server.port` must be nonzero because UDP, TCP and XDP share the
 configured port. `control.port = 0` lets the OS select a management port.
 TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
-`cache_size` on `native`/`forward`/`recursive` bounds entries, not bytes:
-hickory keeps the resolved messages and has no byte cap (`max_cache_bytes` is a
-SQL-zone knob), so size it to the pod's memory. `min_ttl`/`max_ttl` clamp the
-answer and negative TTLs.
-
-At least one plugin must be enabled: a config with no `[[plugins]]`, or one whose
-entries are all disabled, is rejected at startup. A name every enabled plugin
-skips is answered `REFUSED`; the server does not claim it does not exist.
-`authoritative = false` makes any plugin hand its negatives on; see
-[Non-authoritative overlay zones](#non-authoritative-overlay-zones).
+Enable at least one `[[plugins]]` entry. A query skipped by every entry
+returns `REFUSED`. See [overlay policy](#non-authoritative-overlay-zones).
 
 `zones` is the entry's match set; config order is the only precedence, and
 matching is a label suffix (`evil-example.com.` is not inside `example.com.`).
@@ -244,60 +190,24 @@ label is letters, digits and `-` (no `_`, `*`, or edge hyphens).
 
 ## CPU affinity
 
-`cpu_affinity` gives each DNS worker thread its own core, so a worker keeps that
-core's caches for the process lifetime instead of being re-placed wherever the
-scheduler finds room. The list must be as long as `worker_threads` with unique core
-ids; worker `i` (thread name `doggy-dns-worker-i`) is pinned to `cpu_affinity[i]`.
+Set one unique core ID per DNS worker. For example, `worker_threads = 4`
+and `cpu_affinity = [0, 2, 4, 6]` put workers 0–3 on the even-numbered cores.
+The management runtime and dedicated recursion pools remain unpinned.
 
-```text
-  cpu_affinity = [0, 2, 4, 6], worker_threads = 4
-
-  kernel scheduler                userspace: doggy-dns process
-  ------------------              ------------------------------------
-  core 0  ─────────────────────▶  worker #0
-  core 1   (no worker here)       free for the load generator / OS
-  core 2  ─────────────────────▶  worker #1
-  core 3   (no worker here)       free for the load generator / OS
-  core 4  ─────────────────────▶  worker #2
-  core 5   (no worker here)       free for the load generator / OS
-  core 6  ─────────────────────▶  worker #3
-  core 7   (no worker here)       free for the load generator / OS
-```
-
-On a 4-core / 8-vCPU Linux node with the load generator pinned to the *other*
-cores, that is +3.8% ~ +4.6% QPS at `worker_threads = 4`; sharing a core with a
-competitor costs 21% ~ 30% — far more than the gain, which is why
-[benchmarks/cpu-affinity-report-2026-11-02.md](benchmarks/cpu-affinity-report-2026-11-02.md) insists on
-pinning the client too.
-
-Two caveats: a core id is a hard mask on Linux/Android, Windows and the BSDs but
-only an L2-placement *hint* on Apple platforms (the Apple Silicon host checked here
-rejected the call outright, kern 46), and every unpinned worker says why
-(`pinned worker thread to CPU core` on success, `failed to pin worker thread to CPU
-core` on failure), so confirm on the target with `taskset -p`/`ps -o psr`. The
-management runtime
-(control plane, XDP polling, CPU profile collection) is not pinned and can share any
-core, including a DNS worker's.
+Linux, Android, Windows and BSD enforce a core mask. Apple platforms treat
+affinity as a placement hint and may reject it. Check startup logs and verify
+placement on Linux with `taskset -p` or `ps -o psr`. Keep the load generator on
+separate cores when [benchmarking affinity](benchmarks/cpu-affinity-report-2026-11-02.md).
 
 ## Answer rotation
 
-`rotate_answers` (default `true`) cycles a response's trailing address records —
-the last record and every `A`/`AAAA` record before it, both families in one
-tail. The k-th rotated response starts at the k-th address on one process-wide
-cursor, so clients that use the first record spread across instances. Everything
-ahead keeps its position: a `CNAME` stays ahead of the addresses it points at,
-and no other record type is reordered, because only address records form the
-interchangeable instance list rotation exists for. A tail shorter than two
-records does not rotate and does not advance the cursor; an answer whose last
-record is not an address (a trailing `RRSIG`, for example) is left alone. Set it
-to `false` for the authority's own order on every query — useful when a client
-or a test needs a stable answer set; authoritative deployments usually do.
+`rotate_answers = true` (default) rotates the trailing run of A and AAAA
+records together by one position per response on a process-wide cursor.
+Earlier records such as CNAME stay in place. A tail shorter than two addresses
+leaves the order and cursor unchanged. Set `false` to keep authority order.
 
-Rotation happens in the handler, so every authority gets it and negatives and
-the apex `SOA` are untouched. With the XDP fast path enabled, a cache hit
-replays the order captured when the entry was written until its TTL expires;
-startup logs one `warn` when both settings are on. See
-[xdp.md](xdp.md#limitations--notes).
+[XDP hits](xdp.md#limitations--notes) repeat the order captured at insertion.
+Startup warns when both features are enabled.
 
 ## ACL
 
@@ -307,75 +217,29 @@ EDNS-version refusals. Matching order is `deny` → `allow` → `default`;
 `action = "refuse"` answers `REFUSED` with `AA=0`/`RA=0`, while
 `action = "drop"` sends nothing. A bare address means `/32` or `/128`.
 
-When `[xdp]` is enabled, the policy is also written into the kernel ACL maps:
-UDP IPv4/IPv6 queries are filtered before the cache, `drop` becomes `XDP_DROP`,
-and a plain-query-shaped packet is answered with a kernel `REFUSED`; that
-includes non-`QUERY` opcodes, matching the userspace ACL-first order. EDNS/TSIG
-and malformed UDP reach userspace. The kernel copy is rebuilt on every
-`set_acl`/`reset`; while it is being rebuilt,
-and after a failed map write, `bypass_cache` sends allowed IPv4 and IPv6
-traffic to userspace instead of the cache, so the userspace policy gates it (a
-WARN is logged). If the very first write (the disable) fails, the kernel keeps
-its previous header, so the previous kernel policy stays in force until a later
-sync succeeds. Runtime changes through the MCP `set_acl` tool are process state
-only: they do not modify this file and do not survive a restart.
+Write IPv4 rules as IPv4. The server normalizes mapped client addresses to
+IPv4 and rejects mapped IPv6 rules such as `::ffff:10.0.0.0/104`. Use
+`10.0.0.0/8` instead. [Validation](#validation) also covers disabled policies.
 
-The lists are matched exactly as written, so use plain IPv4/IPv6 forms: only the
-query source address is normalized, never the literal. An IPv4-mapped IPv6 literal
-(`::ffff:10.0.0.0/104`) is therefore **rejected** — every IPv4 source is
-normalized to an IPv4 address, which an IPv6 block never covers, so such a rule
-could never match and would turn a deny list into a silent fail-open. The error
-tells the operator to write the IPv4 block (`10.0.0.0/8`) instead. A client that
-reaches the listener over IPv4-mapped IPv6 is matched as its IPv4 address.
-
-A malformed entry fails loudly. `validate_config` compiles `[acl]` even when
-`enabled = false`, so a bad CIDR in a dormant table still aborts startup rather
-than surfacing the day the policy is switched on. An unknown key inside `[acl]`
-is a parse error as well — a misspelled `denny` would otherwise leave the deny
-list empty and silently weaken the policy — while an omitted field keeps its
-documented default.
-
-`set_acl` takes exactly one of `policy` (a full replacement) and `reset`
-(restore the startup policy); passing both or neither is rejected, and an
-unknown field in the arguments or in `policy` is an error rather than a
-silently weaker policy. A replacement is not a patch: every omitted field takes
-its default, so `{"policy":{"allow":["10.0.0.0/8"]}}` installs a **disabled**
-policy — one that serves everyone — not an enabled one with that rule added. The
-tool's contract is in
-[crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md#set_acl).
-
-There is no ACL × XDP mutual-exclusion rule: a deployment may enable both, and
-with both on the kernel copy is what gates UDP before the cache. The policy's
-counters (`denied`, `dropped`) count user-space decisions only; kernel
-refusals and drops are counted separately as
-`dns.xdp.queries{result=acl_refused}` and `{result=acl_dropped}`.
+[`set_acl`](../crates/doggy-dns-control/README.md#set_acl) replaces the entire
+policy until restart or reset. Include `enabled = true` to enforce it.
+[XDP](xdp.md#how-it-works) filters UDP before cache lookup and counts kernel
+decisions separately. A failed initial disable write leaves the previous
+kernel policy active. After a successful disable, allowed traffic goes to
+userspace until synchronization succeeds.
 
 ### ACL limits
 
-This is admission control, not authentication. A UDP source address is
-spoofable, so a rule set decides which sources the server spends work on, not
-who is entitled to an answer; reflection and amplification remain RRL and
-network concerns. Behind a reverse proxy, DoT and DoH connections arrive from
-the proxy's address, so the ACL decides for the proxy rather than the client
-and per-client policy degenerates — apply it at the proxy instead, or keep the
-listener reachable only by the proxy. `drop` silences the packets that reach
-the handler; a malformed or undecodable packet is answered `FORMERR` by hickory
-before the ACL runs, and `drop` is not flood-proof: the datagram has already
-been received and parsed by the time the policy sees it. On the stream
-transports `drop` is not silent to the client either: a UDP query just times
-out, while a TCP or DoT connection is left hanging open until it, or the
-client, times out — and a DoH request never gets its response headers, so the
-HTTP/2 stream is reset when the handler returns and the client sees an immediate
-stream error rather than waiting out the HTTP timeout.
+UDP source addresses can be spoofed. Use [RRL](#response-rate-limiting-rrl)
+and network controls as well. Behind a proxy, enforce client rules there
+because the DNS listener sees the proxy address.
 
-The `flush_cache` refresh resolves through an internal in-process path that
-bypasses this policy, so a deny-by-default listener can still overwrite its own
-XDP entries and the refresh traffic is not counted in `denied` or `dropped`. The
-bypass covers the tool's result too: the resolved answers are returned to the MCP
-caller in `refreshed`, so a listener that refuses every client still reports what
-its own refresh resolved. No other user-space path skips it: every client request,
-on every transport, is checked before the opcode and EDNS gates (an XDP cache hit
-is still replayed above the whole user-space pipeline).
+Hickory can send `FORMERR` for undecodable packets before dispatch. For
+requests reaching the handler, `drop` sends no DNS reply. UDP times out,
+TCP and DoT stay open until timeout, and DoH resets the HTTP/2 stream.
+
+Internal [cache refresh](../crates/doggy-dns-control/README.md#flush_cache)
+bypasses the ACL and exposes its answers to the MCP caller.
 
 ## Response Rate Limiting (RRL)
 
@@ -449,19 +313,9 @@ burst of one reply per CPU and refill at the fractional per-CPU rate.
 
 ## SQL zones
 
-`kind = "sql"` serves zones from SQLite, PostgreSQL 15+ or MySQL 8.4, chosen
-by `database_url`. The database's `zones` table owns the served set; the
-plugin-level `zones` list is only a pre-filter. A new row is served after the
-next metadata round; a deleted row's handler is dropped and its names answer
-`SERVFAIL` until the row returns. Each row carries the SOA, the zone mode
-(`authoritative`, `0`/`1`, default `1`) and `load_mode`; `names`, `rrsets` and
-`records` hold the data as hickory wire blobs. Routing uses the longest served
-suffix, so neither config nor database row order matters. An authoritative zone
-answers an unknown in-zone name with `NXDOMAIN`; a row with `authoritative = 0`
-is an overlay and hands negatives on (see "Non-authoritative overlay zones").
-`load_mode = "lazy"` reads on a cache miss; `"snapshot"` loads the whole zone
-into memory and rebuilds it when the serial moves. A load-mode flip needs a
-serial bump like any other zone change.
+`database_url` selects SQLite, PostgreSQL 15+ or MySQL 8.4. Each row of
+`zones` selects ownership and `load_mode` (`lazy` or `snapshot`). See the
+[SQL guide](sql-zones.md) for schema, serial updates and recovery.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
@@ -471,7 +325,7 @@ serial bump like any other zone change.
 | `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of every served zone's serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA, cut list and DNSSEC state; a signed zone's handler is dropped, and a snapshot zone whose serial moved is rebuilt |
 | `query_timeout_secs` | 3 | Bound on one lookup source read, including the retry after a serial change. A metadata round gets 30 s and a snapshot build 300 s; both are internal, not configurable |
 | `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for the change probe |
-| `max_inflight_lookups` | 256 | Plugin total, split across the lazy zones (see below). A lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued; the connection pool bounds the database itself |
+| `max_inflight_lookups` | 256 | Plugin total, split across the lazy zones (see below). A client lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued. Admin refresh may wait for a permit within the query deadline |
 | `cache_size` | 65536 | Entries, plugin total, split across the lazy zones (see below). The default comes from the resolver field, so a multi-zone plugin should set it |
 | `max_cache_bytes` | 268435456 | Bytes, plugin total, split across the lazy zones (same shares) |
 | `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see [sql-zones.md](sql-zones.md#availability-during-a-source-outage) |
@@ -485,21 +339,10 @@ startup counts as lazy, and adding a lazy zone at runtime (or a lazy/snapshot
 flip) re-splits every share and rebuilds those handlers, restarting their
 caches, epochs and per-zone counters. A deleted zone's tombstone keeps no share.
 
-`nameservers`, `server_addr`, `namespace`, `group` and
-`service_pattern` are Nacos fields: validation rejects them on a SQL plugin,
-because the apex `NS`/`SOA` are database rows, not config. `any` is the
-reverse: only the `sql` kind reads it today, and validation rejects it on a
-kind that does not support it. `upstream` is forward-only and `min_ttl` takes
-effect only on a resolver (`native`/`forward`/`recursive`); `max_ttl` also
-serves as the Nacos record TTL (default 6 s), while `sql` rejects both TTL
-knobs. Every kind accepts `zones`.
-
-**Not served.** DNSSEC records are not synthesized or validated, and `AXFR`/`IXFR`
-are answered `REFUSED` for every plugin (see "Validation" and
-[architecture.md](architecture.md#sql-zones)).
-
-Schemas, read-only access, the writer contract and availability:
-[sql-zones.md](sql-zones.md).
+SQL rejects the Nacos fields `nameservers`, `server_addr`, `namespace`,
+`group` and `service_pattern`, and the resolver fields `upstream`, `min_ttl`
+and `max_ttl`. Only SQL accepts `any`. See [DNSSEC restrictions](sql-zones.md#the-writers-contract)
+and [transfer handling](architecture.md#request-flow).
 
 ## Resolvers (native / forward / recursive)
 
@@ -516,7 +359,7 @@ the shared negative/failure semantics and the topologies each implies:
 | `worker_threads` | unset on `recursive` | Unset runs recursion on the DNS worker runtime; N builds a dedicated N-thread pool (`doggy-dns-recursive`) for that plugin. `cpu_affinity` does not apply to that pool |
 | `max_inflight_lookups` | `1024` on `recursive`, `256` on `sql` | Shared with SQL. On `recursive` it is a hard cap with no queue: a lookup over it answers `SERVFAIL` immediately. On `sql` it is a plugin total split across the lazy zones |
 | `cache_size` | `65536` | Response entries, not bytes. On `sql` it is a plugin total split across the lazy zones |
-| `min_ttl` / `max_ttl` | `10` / `300` s | Clamp positive entries and the negative entry; `max_ttl` also caps the SOA carried on a `forward`/`recursive` negative |
+| `min_ttl` / `max_ttl` | `10` / `300` s | Both bounds apply to positive entries. Only `max_ttl` caps negative entries and the SOA returned by `forward` or `recursive` |
 | `zones` | empty (every name) | Optional name scope; `.` is the explicit catch-all |
 | `authoritative` | `true` | `false` hands `NXDOMAIN`/`NODATA` to a later plugin instead of answering them |
 
@@ -549,9 +392,7 @@ answers provisional `SERVFAIL`.
 
 ## Views
 
-BIND-style views: the same SQL zones answer different records depending on the
-client's source address. `default` is the implicit baseline; a view stores only
-override rows. A non-empty list requires an enabled `sql` plugin.
+Declare views at startup with at least one enabled SQL plugin.
 
 ```toml
 [[views]]
@@ -563,20 +404,15 @@ name = "shanghai"
 match_clients = ["10.3.0.0/16"]
 ```
 
-`name` is `[a-z0-9_-]{1,63}`, unique, with `default` reserved; `match_clients`
-takes one or more addresses/CIDRs in `[acl]` syntax, at most 4096 rules in total
-across every view. Selection, merging, the XDP cache and `flush_cache`:
-[views.md](views.md).
+Use unique names matching `[a-z0-9_-]{1,63}`. The implicit `default` is
+reserved. Each view needs at least one address or CIDR in [ACL](#acl) syntax.
+A block can belong to only one view. The catalog accepts up to 4096 views
+and 4096 rules in total. See [view IDs, selection and merging](views.md).
 
 ## Non-authoritative overlay zones
 
-Zone-owning plugins (`nacos`, `sql`) are authoritative by default. An **overlay**
-— `authoritative = false` on `nacos`, `zones.authoritative = 0` on a `sql` zone —
-answers the names it knows and leaves everything else to the plugins listed after
-it. For `sql` the switch is **per zone**, so one plugin can hold an authoritative
-zone beside an overlay one; the plugin-level `authoritative` is only the default
-for a configured zone whose metadata is not loaded yet. Nacos keeps a single
-plugin-level flag because one plugin serves several zones through one client.
+Set `authoritative = false` on Nacos or `zones.authoritative = 0` on a SQL
+zone. SQL uses the plugin flag only until it loads the zone's metadata.
 
 | Result | Authoritative (default) | Overlay |
 |--------|-------------------------|-----------------------------------|
@@ -585,39 +421,18 @@ plugin-level flag because one plugin serves several zones through one client.
 | `NXDOMAIN` / `NODATA` / empty | `AA=1`, `RA=0`, `Break` | `Skip` — the next plugin answers |
 | Backend failure | `Break(SERVFAIL)` | `Continue(SERVFAIL)` — a later resolver may answer; if none does, `SERVFAIL` |
 
-Because an overlay breaks on positives but skips on negatives, it **requires a
-resolver behind it** — normally a `forward` (or `native`) plugin listed after
-it. Without one, an unknown name inside the overlay's zone reaches the end of
-the chain and is answered `REFUSED`, not `NXDOMAIN`. An overlay response is
-`AA=0`/`RA=1` on the wire, so a client sees a recursive answer, and the overlay
-never answers from its negative cache. A Nacos overlay keeps no response cache,
-so every unknown name re-enters the chain. A SQL overlay caches the negative as
-correct data, but the entry only marks a fall-through: concurrent and later
-lookups share it, so the marker is never served as a verdict and the source is
-re-read when the entry expires, the zone epoch moves, or a near-expiry hit
-spawns a background refresh. Every query for an unknown name still goes through
-the rest of the chain.
-
-Every plugin kind accepts `authoritative`. On a resolver, `false` hands upstream
-`NXDOMAIN`/`NODATA` to the next plugin instead of answering it, so the name is
-looked up by both; the response class stays external (`AA=0`, `RA=1`), a
-non-negative upstream code such as `REFUSED` is still final, and a `native`
-negative carries no SOA. Every kind defaults to `true`; `authoritative = false`
-is the explicit opt-out. A chain no plugin answers still ends as `REFUSED`.
+Place a resolver after an overlay. Otherwise an all-skip query ends in
+`REFUSED`. SQL can cache a negative as a fall-through marker. Nacos keeps
+no response cache. For `authoritative = false` on a resolver, see
+[resolver semantics](resolvers.md#shared-semantics).
 
 ## Nacos subscription
 
 The bundled client (nacos-sdk 0.9.0-beta) requires a Nacos server of at least
 2.3.0.
 
-The authority keeps no instance cache of its own: every answer is the client's
-naming cache. An empty cache read is a miss, not a `NODATA`. A cache entry
-loaded from a previous run serves names during a start-up outage;
-`emergency_start` lets the process start and bind DNS while the registry is
-unreachable. A failed or timed-out lookup answers `SERVFAIL` rather than
-`NXDOMAIN`, so an outage is not negative-cached. The source-selection table, the
-ledger and the SDK behaviour are in
-[architecture.md#nacos-integration](architecture.md#nacos-integration).
+The SDK's disk cache can serve a startup outage. See [Nacos integration](architecture.md#nacos-integration)
+for lookup order, subscription timing and backoff.
 
 `service_pattern` selects which names may reach Nacos. A configured pattern is a
 regex wrapped in whole-name anchors (`order-service` therefore cannot match
@@ -633,24 +448,10 @@ subscribed or fetched, and since the authority owns its zone, querying it
 answers `NXDOMAIN` rather than falling through to
 `native`/`forward`/`recursive`.
 
-The first answer for a name arms its subscription in a background task, so the
-query path does not wait for registry registration; the ledger records the name
-only after `subscribe` succeeds. Later pushes and the periodic refresh keep the
-cache current, so a service registered after start needs no scan. Instance
-lookups that reach Nacos are bounded at three seconds; a cache read taken
-*instead of* a lookup is bounded at 50 milliseconds. A disconnected initial
-subscribe fails fast inside the SDK, and the 50 ms bound still covers a ready
-connection whose request hangs. Three failures in a row open a 30-second
-backoff window: while it is open, an unledgered name is served from the cache
-or refused with `SERVFAIL` without waiting on the registry, and cached names
-keep serving. These bounds, the threshold and the window are constants, not
-config.
-
-Empty-push protection is disabled, so a service losing its last instance
-empties the client's cache instead of continuing to answer the old address. A
-known service with no healthy/enabled instance also answers `NXDOMAIN`:
-`get_all_instances` returns an empty list for both that case and an unknown
-name.
+Empty-push protection is disabled. Losing the last usable instance clears
+the old addresses. An authoritative zone returns `NXDOMAIN` for an unknown
+service or a confirmed empty list. Failed lookups without cached data return
+`SERVFAIL`.
 
 `nameservers` gives the zone a public apex: `NS` queries at the apex return the
 configured set, and the first entry becomes the SOA MNAME. Glue belongs to the
@@ -678,12 +479,19 @@ ordering are not preserved.
 
 ## Validation
 
-Startup validation (`validate_config()`) enforces the rules summarized in
-[AGENTS.md](../AGENTS.md#configuration) and the field tables above (plus
-[xdp.md](xdp.md#xdp-configuration)), including that `remote_config` fields are
-non-empty when enabled. In particular, `[acl]` and `[rrl]` are compiled even
-when `enabled = false`, so a malformed CIDR, prefix, rate or table cap aborts
-startup before the feature is switched on.
+Startup validates the field tables above and [XDP settings](xdp.md#xdp-configuration).
+Invalid ACL and RRL entries fail validation even in disabled sections.
+
+- `server.worker_threads` must be positive. Each enabled TLS or HTTPS
+  listener needs existing certificate and key paths.
+- Plugin fields must match the selected kind. Only Nacos accepts configured
+  `nameservers`, and its optional `service_pattern` must contain non-whitespace.
+  SQL reads apex records from the database.
+- Resolver TTLs must satisfy `min_ttl <= max_ttl`. Both SQL and recursive
+  plugins accept a positive `max_inflight_lookups`.
+
+`[remote_config]` is reserved. Enabling it validates `server_addr` and
+`data_id`, but the running server does not load updates from Nacos.
 
 Parse-time strictness: unknown top-level keys and unknown keys inside `[acl]`,
 `[rrl]`, `[[plugins]]` and `[[views]]` entries are rejected, so a misspelled
@@ -692,75 +500,24 @@ ignored.
 
 ## Control plane
 
-One HTTP listener whose exposed surface is chosen by `control.endpoints`;
-disabled by default. `mcp` nests the JSON-RPC tools at `/mcp` over
-Streamable HTTP — `get_status` (instance identity/uptime), `list_plugins`
-(authority chain), `get_config` (TOML with secrets redacted) and
-`get_runtime_status` (live signals sampled at call time, plus the current log
-filter directives and the effective ACL and RRL policies) — plus four runtime
-controls. `set_log_level` replaces or
-resets the log filter of every enabled output (see
-[observability.md](observability.md#runtime-log-level)). `set_acl` replaces or
-restores the `[acl]` policy for the user-space path (`policy`, or
-`"reset": true`) without touching the file. `set_rrl` does the same for
-`[rrl]`, and with XDP on it rewrites the kernel config and exempt tries in the
-same call. `flush_cache` purges
-the DNS response caches: pass `names` (optionally `record_types`, default
-`A/AAAA`, case-sensitive) or `all = true`. `strategy = "clear"` (default)
-removes entries plugin-cache-first then XDP; `strategy = "refresh"` (requires
-`names`) re-resolves each (name, type) in process to overwrite the entries, and
-its optional `view` selects the view to resolve through (see
-[views.md#control-plane](views.md#control-plane); omitted is `default`).
-Both strategies reject a call as invalid params when it covers more than 1024
-names or more than 1024 `(name, type)` pairs (`names` × `record_types`, after
-de-duplication). Both reach a `sql` plugin's lazy per-zone caches as well as the resolver
-caches; a snapshot zone holds immutable data, so `flush_cache` is a no-op
-there — bump its serial to replace it. A `recursive` cache is rebuilt only by
-`all = true`; see [resolvers.md](resolvers.md#operational-notes). Nacos'
-naming cache is not a response cache and is not touched. The Bearer
-token guards this endpoint only. `healthz` is a
-trivial liveness probe and `readyz` reports live runtime signals (each Nacos
-plugin's subscribed-name count under `nacos[<index>]` (the same index as its
-chain label); each `sql` plugin's per-zone stats — origin, serial,
-mode (`lazy`/`snapshot`), epoch, the mode's nested block (cache/retired
-counters or snapshot footprint/build/lookup counters) and the `sourceDown`
-flag — each recursive plugin's `recursive[<index>]` block (see
-[resolvers.md](resolvers.md#recursive)) and the XDP attach state); both are
-plain GET,
-never require auth and always answer 200 — `readyz` is a report, not a verdict,
-so deciding what counts as "not ready" stays with the operator or
-doggy-dns-console. Full
-contract: [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md).
+`[control]` is disabled by default. Select the HTTP routes with `endpoints`.
 
-`/mcp` accepts only the `Host` headers listed in `control.allowed_hosts`, so a
-web page the operator's browser loads cannot drive the control port through DNS
-rebinding. The default is the loopback set — `localhost`, `127.0.0.1` and `::1` —
-because the listener binds loopback by default; add the node names or
-`host:port` values a console reaches the node by. An **explicit**
-`allowed_hosts = []` disables the check and accepts any `Host`; that is the
-documented opt-out, not what an omitted field means. `control.token` is the only
-guard on the mutating tools: when `[control]` serves `mcp` without a token the
-server logs one startup `warn`, because any client that can reach the port can
-then call `set_acl` or `set_rrl` (a single `{"policy":{"enabled":false}}`
-switches either off) and read the policies and the redacted configuration. Startup is not
-refused — a loopback-only port with no token is a supported local setup — so set
-a token whenever anything beyond trusted operators can reach the port.
+| Endpoint | Access | Purpose |
+|---|---|---|
+| `mcp` | Optional Bearer token and Host allowlist | [Streamable HTTP tools](../crates/doggy-dns-control/README.md#tools), including [cache operations](../crates/doggy-dns-control/README.md#flush_cache) |
+| `healthz` | Public GET | Liveness, always HTTP 200 |
+| `readyz` | Public GET | [Runtime signals](../crates/doggy-dns-control/README.md#get_runtime_status), always HTTP 200. The caller evaluates readiness. |
 
-A restart overlaps its predecessor on the DNS port, because every DNS socket
-binds with `SO_REUSEPORT` (see `reuseport_listen_num`). The control port is not
-in that group — two processes answering `/readyz` would report two instances of
-one node — so a successor that finds it held keeps trying every 10s until the
-predecessor releases it, and DNS serves alone in the meantime.
+Set `token` whenever untrusted clients can reach the port. Without a token
+the server warns at startup and reachable clients with an accepted Host can
+change ACL and RRL policies and read redacted configuration.
 
-When observability is enabled, the node publishes `doggy_dns.ip_addr` — a
-concrete bind address as-is, loopback for a loopback bind, or the egress
-interface IP for a wildcard bind — plus `doggy_dns.dns.port` and
-`doggy_dns.control.port` whenever the control plane is enabled, regardless of
-which endpoints it serves (TLS/HTTPS ports are included when those listeners
-are enabled). doggy-dns-console joins
-`http://{ip_addr}:{control_port}/mcp`, so no static endpoint list is needed.
-The console's `Host` header must also be admitted by `[control].allowed_hosts`:
-the default list is the loopback names, so a wildcard bind seen through its
-egress IP needs that IP added (or an explicit empty list, which disables the
-`Host` check). If the console reaches nodes through a different address (NAT,
-reverse proxy), configure `MCP_ENDPOINTS` there.
+`allowed_hosts` defaults to `localhost`, `127.0.0.1` and `::1`. Add the names
+or `host:port` values used by the console. An explicit empty list disables
+Host checking. See [authentication](../crates/doggy-dns-control/README.md#authentication).
+
+The control listener retries a busy port every 10 s while DNS keeps serving.
+With observability enabled, doggy-dns-console discovers the MCP endpoint
+from `doggy_dns.ip_addr` and `doggy_dns.control.port`. A wildcard bind
+advertises the egress IP, which must also be allowed. For NAT or a reverse
+proxy, set `MCP_ENDPOINTS` on the console.

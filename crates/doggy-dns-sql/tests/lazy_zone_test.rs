@@ -603,6 +603,39 @@ async fn an_expired_entry_within_max_stale_is_served() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refresh_timeout_cannot_extend_the_stale_window() {
+    let source = FakeSource::new(1, one_second_answer);
+    let handler = with_stale(source.clone(), Duration::from_secs(5));
+    let name = "www.example.com.";
+    lookup(&handler, name, RecordType::A).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    // Only one second of stale allowance remains when the 3s lookup starts.
+    source.set_blocked(true);
+    assert!(matches!(
+        lookup(&handler, name, RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+    assert_eq!(source.lookups(), 2);
+    assert_eq!(handler.stats().rejected_stale, 1);
+    assert_eq!(handler.stats().stale_hits, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_source_refills_over_age_entry_on_first_query() {
+    let source = FakeSource::new(1, one_second_answer);
+    let handler = with_stale(source.clone(), Duration::from_secs(5));
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    tokio::time::advance(Duration::from_secs(7)).await;
+    assert!(matches!(
+        lookup(&handler, "www.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+    lookup(&handler, "www.example.com.", RecordType::A).await;
+    assert_eq!(source.lookups(), 2);
+    assert_eq!(handler.stats().rejected_stale, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stale_beyond_max_stale_is_servfail() {
     let source = FakeSource::new(1, one_second_answer);
     let handler = with_stale(source.clone(), Duration::from_secs(5));
@@ -616,9 +649,10 @@ async fn stale_beyond_max_stale_is_servfail() {
     ));
     assert_eq!(
         source.lookups(),
-        1,
-        "a rejected stale entry is not re-fetched"
+        2,
+        "an over-age entry must try the source without stale fallback"
     );
+    assert_eq!(handler.stats().rejected_stale, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -645,6 +679,7 @@ async fn a_down_source_serves_stale_beyond_max_stale() {
         other => panic!("expected the cached answer during an outage, got {other}"),
     }
     assert_eq!(source.lookups(), 1, "an outage must not attempt the source");
+    assert_eq!(handler.stats().rejected_stale, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1260,17 +1295,6 @@ async fn stats_count_hits_and_misses() {
     assert!(stats.bytes > 0);
 }
 
-#[tokio::test(start_paused = true)]
-async fn stats_count_rejected_stale() {
-    let source = FakeSource::new(1, one_second_answer);
-    let handler = with_stale(source.clone(), Duration::from_secs(5));
-    lookup(&handler, "www.example.com.", RecordType::A).await;
-    tokio::time::advance(Duration::from_secs(7)).await;
-    lookup(&handler, "www.example.com.", RecordType::A).await;
-
-    assert_eq!(handler.stats().rejected_stale, 1);
-}
-
 #[tokio::test]
 async fn stats_count_cut_paths() {
     let source = FakeSource::new(1, |_, _| referral());
@@ -1844,5 +1868,208 @@ async fn late_refresh_cannot_replace_or_back_off_a_newer_nxdomain() {
             LookupControlFlow::Break(Ok(AuthorityResponse::Negative { .. }))
         ));
         assert_eq!(source.lookups(), if timeout { 4 } else { 3 });
+    }
+}
+
+#[tokio::test]
+async fn admin_refresh_waits_for_the_zone_permit() {
+    let source = FakeSource::new(1, answer);
+    source.set_blocked(true);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig {
+            max_inflight_lookups: 1,
+            ..LazyZoneConfig::default()
+        },
+    );
+    let (a, aaaa, ()) = tokio::join!(
+        doggy_dns_sql::refresh_lookup(lookup(&handler, "www.example.com.", RecordType::A)),
+        doggy_dns_sql::refresh_lookup(lookup(&handler, "www.example.com.", RecordType::AAAA)),
+        async {
+            wait_for(|| source.entered() == 1).await;
+            source.release();
+        }
+    );
+    assert!(matches!(a, LookupControlFlow::Break(Ok(_))));
+    assert!(matches!(aaaa, LookupControlFlow::Break(Ok(_))));
+    assert_eq!(handler.stats().rejected_inflight, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_miss_does_not_wait_for_queued_admin_refresh() {
+    let source = FakeSource::new(1, answer);
+    source.set_blocked(true);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig {
+            max_inflight_lookups: 1,
+            ..Default::default()
+        },
+    );
+    let first = lookup(&handler, "busy.example.com.", RecordType::A);
+    let second =
+        doggy_dns_sql::refresh_lookup(lookup(&handler, "queued.example.com.", RecordType::A));
+    let client = async {
+        assert_eq!(source.entered(), 1);
+        let result = lookup(&handler, "queued.example.com.", RecordType::A).await;
+        assert!(matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+        assert_eq!(handler.stats().rejected_inflight, 1);
+    };
+    tokio::select! {
+        biased;
+        _ = first => panic!("first query should still hold the permit"),
+        _ = second => panic!("admin should be queued"),
+        _ = client => {}
+        _ = tokio::time::sleep(Duration::from_millis(100)) => panic!("client waited for admin"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admin_refresh_replaces_shared_nxdomain_with_both_types() {
+    let absent = Arc::new(AtomicBool::new(true));
+    let missing = absent.clone();
+    let source = FakeSource::new(1, move |q, t| {
+        if missing.load(Ordering::Relaxed) {
+            AuthorityResponse::Negative {
+                response_code: ResponseCode::NXDomain,
+                soa: Arc::new(soa("example.com.", 60)),
+            }
+        } else {
+            answer(q, t)
+        }
+    });
+    let handler = default_handler(&source);
+    let owner = "new.example.com.";
+    lookup(&handler, owner, RecordType::A).await;
+    absent.store(false, Ordering::Relaxed);
+    source.set_serial(2);
+    source.set_blocked(true);
+    let (a, b, ()) = tokio::join!(
+        doggy_dns_sql::refresh_lookup(lookup(&handler, owner, RecordType::A)),
+        doggy_dns_sql::refresh_lookup(lookup(&handler, owner, RecordType::AAAA)),
+        async {
+            wait_for(|| source.entered() == 2).await;
+            source.release();
+        }
+    );
+    assert!(matches!(
+        a,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+    assert!(matches!(
+        b,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
+            response_code: ResponseCode::NoError,
+            ..
+        }))
+    ));
+    assert_eq!(source.lookups(), 3);
+    lookup(&handler, owner, RecordType::A).await;
+    lookup(&handler, owner, RecordType::AAAA).await;
+    assert_eq!(source.lookups(), 3, "both refreshed entries should be warm");
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_and_admin_share_an_admitted_refresh() {
+    let source = FakeSource::new(1, answer);
+    source.set_blocked(true);
+    let handler = handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig {
+            max_inflight_lookups: 1,
+            ..Default::default()
+        },
+    );
+    let query = || lookup(&handler, "www.example.com.", RecordType::A);
+    let (admin, client, ()) = tokio::join!(
+        biased;
+        doggy_dns_sql::refresh_lookup(query()),
+        query(),
+        async {
+            assert_eq!(source.entered(), 1);
+            source.release();
+        }
+    );
+    assert!(matches!(admin, LookupControlFlow::Break(Ok(_))));
+    assert!(matches!(client, LookupControlFlow::Break(Ok(_))));
+    assert_eq!(source.lookups(), 1);
+    assert_eq!(handler.stats().rejected_inflight, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_replaces_nodata_hidden_by_shared_nxdomain() {
+    for concurrent in [false, true] {
+        let exists = Arc::new(AtomicBool::new(false));
+        let present = exists.clone();
+        let source = FakeSource::new(1, move |q, t| {
+            if present.load(Ordering::Relaxed) {
+                answer(q, t)
+            } else {
+                AuthorityResponse::Negative {
+                    response_code: if t == RecordType::TXT {
+                        ResponseCode::NXDomain
+                    } else {
+                        ResponseCode::NoError
+                    },
+                    soa: Arc::new(soa("example.com.", 60)),
+                }
+            }
+        });
+        let handler = default_handler(&source);
+        let owner = "new.example.com.";
+        let query = |t| lookup(&handler, owner, t);
+        for (serial, ty, expected) in [
+            (1, RecordType::A, ResponseCode::NoError),
+            (2, RecordType::TXT, ResponseCode::NXDomain),
+        ] {
+            source.set_serial(serial);
+            let LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) =
+                query(ty).await
+            else {
+                panic!("expected a negative for {ty}");
+            };
+            assert_eq!(response_code, expected);
+        }
+        exists.store(true, Ordering::Relaxed);
+        source.set_serial(3);
+        let refresh = |ty| doggy_dns_sql::refresh_lookup(query(ty));
+        let refreshed = if concurrent {
+            source.set_blocked(true);
+            let (aaaa, a, ()) = tokio::join!(
+                biased;
+                refresh(RecordType::AAAA),
+                refresh(RecordType::A),
+                async {
+                    wait_for(|| source.entered() == 2).await;
+                    source.release();
+                }
+            );
+            assert!(matches!(
+                aaaa,
+                LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
+                    response_code: ResponseCode::NoError,
+                    ..
+                }))
+            ));
+            a
+        } else {
+            refresh(RecordType::A).await
+        };
+        for result in [refreshed, query(RecordType::A).await] {
+            assert!(
+                matches!(
+                    result,
+                    LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+                ),
+                "concurrent={concurrent}: {result}"
+            );
+        }
+        assert_eq!(source.lookups(), 3 + usize::from(concurrent));
     }
 }

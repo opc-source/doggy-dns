@@ -25,9 +25,8 @@ the others ignore it. The `-jemalloc` tags use jemalloc as the global allocator.
 The allocator A/B is aarch64-only; the amd64 jemalloc images are built and
 smoked but were not benchmarked.
 
-The runtime base is glibc Debian rather than a musl or distroless image because
-`aws-lc-sys` and `ring` — pulled in by rustls for DoT and DoH — are built with
-`cmake` and a C toolchain and link against glibc at run time.
+The runtime image uses Debian with glibc. DoT and DoH share the rustls
+AWS-LC provider. The build stage needs CMake and a C toolchain for `aws-lc-sys`.
 
 ```
         :main (userspace)                    :main-xdp (fast path)

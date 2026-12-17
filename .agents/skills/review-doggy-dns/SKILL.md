@@ -1,6 +1,6 @@
 ---
 name: review-doggy-dns
-description: 按 doggy-dns 工程口味评审 diff/PR、重构与性能优化：热路径开销、代码精简、抽象/crate 边界、docs/注释去冗余，以及 macOS 本地测试与 Linux-only 测试选型（podman 优先，docker 兜底）。
+description: 按 doggy-dns 工程口味评审 diff/PR、重构与性能优化：热路径开销、代码精简、抽象/crate 边界、docs/注释去冗余，以及 macOS 本地测试（含 Podman Linux 容器内的 XDP 内核与 verifier 测试，Docker 兜底）。
 ---
 
 # doggy-dns Review
@@ -53,6 +53,16 @@ description: 按 doggy-dns 工程口味评审 diff/PR、重构与性能优化：
 
 ## 本地测试（macOS）
 
+### XDP 内核验证先检查 Linux 容器
+
+**macOS 可以通过 Podman Machine 的 Linux 内核运行 XDP 集成测试。** 宿主 Cargo 跳过 eBPF 编译或生成 stub 时，继续检查容器。不能仅凭 `uname` 返回 Darwin 就跳过内核验证。
+
+1. 执行 `command -v podman`、`podman machine list` 和 `podman images`。必要时启动已有 machine，优先复用合适的本地镜像（例如 `localhost/xdp-gcc:snap`）。Podman 不可用时检查 Docker。
+2. 按 [开发指南](../../../docs/development.md#xdp-kernel-tests-from-macos) 在独立网络命名空间的临时 Linux 容器中测试当前改动。确认有 BPF 和网络管理权限、可写 bpffs、`lo`、nightly、rust-src 和 bpf-linker。检查实际嵌入的 ELF，排除占位文件和旧产物。
+3. 分别运行常规测试和四组 `--ignored` 内核测试（integration、ACL、purge、refresh write）。核对各组实际通过数，结束后清理临时容器。报告区分 macOS 宿主、Linux VM 内核和物理网卡。容器受限时说明具体阻塞，并检查对应提交的 Linux CI。
+
+### 常规检查
+
 基线按改动范围取用：
 
 ```bash
@@ -78,5 +88,4 @@ podman run -d --name doggy-nacos -e MODE=standalone \
 
 - 对应 env：`DOGGY_TEST_PG_URL`、`DOGGY_TEST_MYSQL_URL`、`DOGGY_NACOS_ADDR`；跑完 `podman rm -f doggy-sql-pg doggy-sql-mysql doggy-nacos`。
 - 镜像 smoke 加 `--runtime podman`，命令见 `docs/development.md`。
-- XDP：macOS 只能跑 stub 和用户态组件；`cargo test -p doggy-dns-xdp`、`cargo bench -p doggy-dns-xdp`。内核集成/verifier 结论必须来自原生 Linux 或 CI（root/CAP_BPF+bpffs/bpf-linker+pinned nightly）。
 - views e2e 需回环别名 `sudo ifconfig lo0 alias 127.0.1.2 up`、`127.0.1.3`，前缀视图见 `docs/development.md`；native/recursive e2e 依赖真实网络；dnsperf 不在 PATH 时 `brew install dnsperf`。

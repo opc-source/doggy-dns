@@ -28,8 +28,16 @@ impl LazyZoneHandler {
         route: Route,
         deadline: Instant,
     ) -> Result<AuthorityResponse, ResponseCode> {
-        let mut flight = self.inner.flights.join(flight_key);
+        let admin = crate::refreshing();
+        let mut flight = self.inner.flights.join(flight_key, admin);
         if !flight.is_leader() {
+            if !admin && flight.queued() {
+                self.inner
+                    .stats
+                    .rejected_inflight
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(ResponseCode::ServFail);
+            }
             let state = match tokio::time::timeout_at(deadline, flight.wait()).await {
                 Ok(state) => state,
                 Err(_) => return Err(ResponseCode::ServFail),
@@ -43,9 +51,17 @@ impl LazyZoneHandler {
             return Err(ResponseCode::ServFail);
         }
 
-        let permit = match self.inner.permits.try_acquire() {
-            Ok(permit) => permit,
-            Err(_) => {
+        let permit = if admin {
+            tokio::time::timeout_at(deadline, self.inner.permits.acquire())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            self.inner.permits.try_acquire().ok()
+        };
+        let permit = match permit {
+            Some(permit) => permit,
+            None => {
                 self.inner
                     .stats
                     .rejected_inflight
@@ -55,6 +71,9 @@ impl LazyZoneHandler {
                 return Err(ResponseCode::ServFail);
             }
         };
+        if admin {
+            flight.admitted();
+        }
         let result = self.fetch_checked(name, record_type, route, deadline).await;
         drop(permit);
         match result {
@@ -118,7 +137,7 @@ impl LazyZoneHandler {
         route: Route,
         deadline: Instant,
     ) {
-        let mut flight = self.inner.flights.join(flight_key);
+        let mut flight = self.inner.flights.join(flight_key, false);
         if !flight.is_leader() {
             let _ = flight.wait().await;
             return;
@@ -183,11 +202,22 @@ impl LazyZoneHandler {
             return FlightState::Failed;
         }
         let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
-        // NXDOMAIN is shared across query types, whose flights are independent.
-        let current = replace.is_none_or(|(key, revision)| cache.remove_if_current(key, *revision));
         let Some((key, value, entry)) = prepared else {
             return FlightState::Failed;
         };
+        let current = replace.is_none_or(|(old, revision)| {
+            if matches!(old, CacheKey::NxDomain { .. })
+                && matches!(key, CacheKey::Positive { .. } | CacheKey::NoData { .. })
+            {
+                cache.consume_nxdomain(
+                    &super::resolve::query_keys(name, record_type, route.view),
+                    epoch,
+                    *revision,
+                )
+            } else {
+                cache.remove_if_current(old, *revision)
+            }
+        });
         if current && let Some(entry) = entry {
             cache.insert(key, entry);
         }

@@ -13,7 +13,7 @@ authentication) changes.
 |--------|----------|---------|-------|
 | Logs | `/v1/logs` | enabled, level `info` | stdout uses the same level |
 | Metrics | `/v1/metrics` | enabled, 15s interval | DNS-aware histogram buckets |
-| Traces | `/v1/traces` | enabled, 5% sampling | `dns.request` / `dns.resolve` / `dns.forward` / `dns.recursive` spans |
+| Traces | `/v1/traces` | enabled, 5% sampling | `dns.request` / `dns.resolve` / `dns.native` / `dns.forward` / `dns.recursive` spans |
 | Profiles | `/v1/profiles` | disabled | CPU only, Linux/macOS, OTLP Profiles Alpha |
 
 ## Runtime log level
@@ -257,6 +257,9 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 | `tokio.runtime.alive_tasks` | gauge | `1` | same |
 | `tokio.runtime.global_queue_depth` | gauge | `1` | same |
 
+`sql.lazy.rejected_stale` counts lookups that fail because the fallback is
+too old. A successful refill leaves the counter unchanged.
+
 `sql.lazy.outage_stale_hits` is a subset of `sql.lazy.stale_hits`, and
 `sql.lazy.retired_hits` answers a current miss, so those lookups also count in
 `sql.lazy.misses`. `sql.lazy.entries`/`bytes` include the retired generation,
@@ -368,8 +371,8 @@ answers 200.
 |------|------------|
 | `dns.request` | `request_id`, `dns.question.name`, `dns.question.type`, `network.protocol.name`, `client.address`, `client.port`, `dns.acl.action` (denials only), `dns.view`, `dns.response.code`, `dns.authority`, `dns.answers.count`, `dns.duration_ms`, `otel.kind=server` |
 | `dns.resolve` | `dns.question.name`, `dns.question.type`, `dns.view`, `dns.authority`, `dns.answers.count` |
-| `dns.forward` | `dns.question.name`, `dns.question.type`, `dns.upstream.count`, `dns.answers.count`, `otel.kind=client` |
-| `dns.recursive` | `dns.question.name`, `dns.question.type`, `dns.answers.count`, `otel.status_code`, `otel.kind=client` |
+| `dns.forward` | `dns.question.name`, `dns.question.type`, `dns.upstream.count`, `dns.answers.count`, `otel.status_code`, `otel.kind=client` |
+| `dns.native`, `dns.recursive` | `dns.question.name`, `dns.question.type`, `dns.answers.count`, `otel.status_code`, `otel.kind=client` |
 | `dns.error` | `error.message`, `error.target`, `code.filepath`, `code.lineno`, `otel.status_code=ERROR`, `doggy.force_sample=true` |
 
 Sampling is parent-based trace-ID ratio for normal traffic.

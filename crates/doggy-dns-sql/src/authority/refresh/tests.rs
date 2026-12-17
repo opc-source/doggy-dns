@@ -44,3 +44,13 @@ fn keeps_zone_data_and_other_sqlx_errors_local() {
         assert!(!is_connection_error(&wrapped), "{wrapped:#}");
     }
 }
+
+#[test]
+fn flip_build_must_match_or_advance_the_already_published_serial() {
+    use super::flip_serial_allowed;
+    assert!(!flip_serial_allowed(8, 6));
+    assert!(!flip_serial_allowed(8, 8 + (1 << 31)));
+    assert!(flip_serial_allowed(8, 8));
+    assert!(flip_serial_allowed(8, 9));
+    assert!(flip_serial_allowed(u32::MAX, 0));
+}

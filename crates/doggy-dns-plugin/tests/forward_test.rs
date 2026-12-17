@@ -1,7 +1,11 @@
 #![allow(clippy::disallowed_methods)]
 
+#[path = "support/upstream.rs"]
+mod upstream;
+use upstream::{alias_response, spawn_mock_dns_with};
+
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{
     LowerName, Name, RData, Record, RecordType,
     rdata::{A, SOA},
@@ -13,6 +17,8 @@ use hickory_server::net::{DnsError, NetError};
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions, ZoneHandler};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
@@ -31,67 +37,31 @@ async fn forward_has_metrics_label() {
 }
 
 #[tokio::test]
-async fn forward_resolves_known_domain() {
-    let authority = ForwardAuthority::new(
-        vec!["8.8.8.8:53".parse().expect("valid upstream")],
-        1024,
-        Duration::from_secs(30),
-        Duration::from_secs(600),
-    )
-    .await
-    .expect("failed to create ForwardAuthority");
-
-    let name = LowerName::from(Name::from_str("www.google.com.").unwrap());
-    let result = authority
-        .lookup(&name, RecordType::A, None, LookupOptions::default())
-        .await;
-
-    match result {
-        LookupControlFlow::Break(Ok(_)) => {
-            // Success: resolved
-        }
-        _ => panic!("Expected successful lookup, got non-success result"),
+async fn forward_without_cache_asks_the_configured_upstream_each_time() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let upstream = spawn_mock_dns_with(ResponseCode::NoError, move |reply, query| {
+        count.fetch_add(1, Ordering::Relaxed);
+        reply.add_answer(Record::from_rdata(
+            query.name().clone(),
+            60,
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+        ));
+        true
+    })
+    .await;
+    let authority =
+        ForwardAuthority::new(vec![upstream], 0, Duration::ZERO, Duration::from_secs(60))
+            .await
+            .unwrap();
+    let name = LowerName::from(Name::from_ascii("www.example.com.").unwrap());
+    for expected in 1..=2 {
+        let result = authority
+            .lookup(&name, RecordType::A, None, LookupOptions::default())
+            .await;
+        assert!(matches!(result, LookupControlFlow::Break(Ok(_))));
+        assert_eq!(calls.load(Ordering::Relaxed), expected);
     }
-}
-
-/// Spawn a UDP DNS server that answers every query with `rcode`, with
-/// `decorate` applied to the response before encoding.
-async fn spawn_mock_dns_with(
-    rcode: ResponseCode,
-    decorate: impl Fn(&mut Message, &Query) + Send + 'static,
-) -> SocketAddr {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("failed to bind mock DNS socket");
-    let addr = socket.local_addr().expect("failed to read mock DNS addr");
-
-    tokio::spawn(async move {
-        let mut buf = [0u8; 1500];
-        loop {
-            let Ok((n, src)) = socket.recv_from(&mut buf).await else {
-                break;
-            };
-            let Ok(request) = Message::from_vec(&buf[..n]) else {
-                continue;
-            };
-            let Some(query) = request.queries.first().cloned() else {
-                continue;
-            };
-
-            let mut response =
-                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
-            response.metadata.recursion_desired = request.metadata.recursion_desired;
-            response.metadata.recursion_available = true;
-            response.metadata.response_code = rcode;
-            decorate(&mut response, &query);
-            response.add_query(query);
-
-            let bytes = response.to_vec().expect("failed to encode mock response");
-            let _ = socket.send_to(&bytes, src).await;
-        }
-    });
-
-    addr
 }
 
 /// Spawn a UDP DNS server that answers every query with `rcode` and,
@@ -105,6 +75,7 @@ async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) ->
                 RData::A(A(ip)),
             ));
         }
+        true
     })
     .await
 }
@@ -271,24 +242,7 @@ async fn forward_transport_failure_is_a_provisional_servfail() {
         .port();
     drop(probe);
 
-    let mut server = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    server
-        .connections
-        .first_mut()
-        .expect("udp nameserver has a connection")
-        .port = closed_port;
-    let mut builder = Resolver::builder_with_config(
-        ResolverConfig::from_name_servers(vec![server]),
-        TokioRuntimeProvider::default(),
-    );
-    let options = builder.options_mut();
-    options.timeout = Duration::from_millis(250);
-    options.attempts = 1;
-    let authority = ForwardAuthority::from_resolver(
-        builder.build().expect("failed to build test resolver"),
-        1,
-        Duration::from_secs(60),
-    );
+    let authority = short_timeout_forward(closed_port);
 
     let name = LowerName::from(Name::from_str("unreachable.test.").unwrap());
     let result = authority
@@ -363,6 +317,7 @@ async fn spawn_mock_dns_soa(
                 soa_minimum,
             )),
         ));
+        true
     })
     .await
 }
@@ -409,4 +364,121 @@ async fn forward_nodata_soa_is_clamped_the_same_way() {
     };
     assert_eq!(no_records.response_code, ResponseCode::NoError);
     assert_eq!(no_records.negative_ttl, Some(60));
+}
+
+fn short_timeout_forward(port: u16) -> ForwardAuthority {
+    let mut server = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    server
+        .connections
+        .first_mut()
+        .expect("udp nameserver has a connection")
+        .port = port;
+    let mut builder = Resolver::builder_with_config(
+        ResolverConfig::from_name_servers(vec![server]),
+        TokioRuntimeProvider::default(),
+    );
+    let options = builder.options_mut();
+    options.timeout = Duration::from_millis(250);
+    options.attempts = 1;
+    ForwardAuthority::from_resolver(
+        builder.build().expect("failed to build test resolver"),
+        1,
+        Duration::from_secs(60),
+    )
+}
+
+#[tokio::test]
+async fn forward_uses_resolver_negatives_without_probing_aliases() {
+    for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let upstream = spawn_mock_dns_with(ResponseCode::NoError, move |reply, q| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if q.query_type() != RecordType::A {
+                reply.metadata.response_code = ResponseCode::ServFail;
+                return true;
+            }
+            alias_response(reply, q, 2);
+            if reply.answers.is_empty() {
+                reply.metadata.response_code = code;
+            }
+            true
+        })
+        .await;
+        let auth = forward_to(upstream).await;
+        let name = LowerName::from(Name::from_ascii("n0.example.com.").unwrap());
+        for _ in 0..2 {
+            let result = auth
+                .lookup(&name, RecordType::A, None, LookupOptions::default())
+                .await;
+            let LookupControlFlow::Break(Err(LookupError::NetError(NetError::Dns(
+                DnsError::NoRecordsFound(negative),
+            )))) = result
+            else {
+                panic!("expected resolver negative: {result}");
+            };
+            assert_eq!(negative.response_code, code);
+            assert_eq!(negative.soa.unwrap().ttl, 60);
+            // Hickory resolves n0, n1 and n2 once. No extra CNAME queries.
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn forward_preserves_inline_positive_and_explicit_cname() {
+    use hickory_server::zone_handler::AuthLookup;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let upstream = spawn_mock_dns_with(ResponseCode::NoError, move |reply, q| {
+        count.fetch_add(1, Ordering::Relaxed);
+        alias_response(reply, q, 1);
+        if q.query_type() == RecordType::A {
+            reply.add_answer(Record::from_rdata(
+                Name::from_ascii("n1.example.com.").unwrap(),
+                30,
+                RData::A(A(Ipv4Addr::LOCALHOST)),
+            ));
+        }
+        true
+    })
+    .await;
+    let auth = forward_to(upstream).await;
+    let name = LowerName::from(Name::from_ascii("n0.example.com.").unwrap());
+    for ty in [RecordType::A, RecordType::CNAME] {
+        let result = auth.lookup(&name, ty, None, LookupOptions::default()).await;
+        let LookupControlFlow::Break(Ok(AuthLookup::Resolved(lookup))) = result else {
+            panic!("expected resolver answer: {result}");
+        };
+        assert_eq!(lookup.answers()[0].record_type(), RecordType::CNAME);
+        assert_eq!(
+            lookup.answers().len(),
+            if ty == RecordType::A { 2 } else { 1 }
+        );
+        assert_eq!(lookup.answers().last().unwrap().record_type(), ty);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn bare_nodata_never_probes_for_a_cname() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let addr = spawn_mock_dns_with(ResponseCode::NoError, move |_, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        true
+    })
+    .await;
+    let auth = forward_to(addr).await;
+    let name = LowerName::from(Name::from_ascii("empty.example.com.").unwrap());
+    for expected in 1..=2 {
+        let result = auth
+            .lookup(&name, RecordType::A, None, LookupOptions::default())
+            .await;
+        assert!(matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::NameExists))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), expected);
+    }
 }

@@ -11,6 +11,7 @@ use hickory_server::zone_handler::{
     AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler, ZoneType,
 };
 use std::time::Duration;
+use tracing::Instrument;
 
 pub struct NativeAuthority {
     resolver: Resolver<TokioRuntimeProvider>,
@@ -84,9 +85,25 @@ impl ZoneHandler for NativeAuthority {
         // name under IDNA/STD3 rules and reject interior underscores such as
         // Nacos' `DEFAULT_GROUP`.
         let query_name = wire_query_name(name);
-        match self.resolver.lookup(query_name, rtype).await {
+        let span = tracing::info_span!(
+            "dns.native",
+            otel.kind = "client",
+            "dns.question.name" = %name,
+            "dns.question.type" = tracing::field::display(rtype),
+            "dns.answers.count" = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        match self
+            .resolver
+            .lookup(query_name, rtype)
+            .instrument(span.clone())
+            .await
+        {
             Ok(lookup) => {
-                if lookup.answers().is_empty() {
+                let answers = lookup.answers().len();
+                span.record("dns.answers.count", answers);
+                span.record("otel.status_code", "OK");
+                if answers == 0 {
                     tracing::debug!(
                         query = %name,
                         qtype = ?rtype,
@@ -99,7 +116,10 @@ impl ZoneHandler for NativeAuthority {
             }
             Err(e) => {
                 let (response_code, lookup_error) = classify_error(&e);
-                if is_negative(response_code) {
+                let negative = is_negative(response_code);
+                span.record("dns.answers.count", 0_u64);
+                span.record("otel.status_code", if negative { "OK" } else { "ERROR" });
+                if negative {
                     tracing::debug!(
                         query = %name,
                         qtype = ?rtype,

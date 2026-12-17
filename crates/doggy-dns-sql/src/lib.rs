@@ -27,3 +27,17 @@ pub use contract::{LookupResult, ZoneMetadata, ZoneSource};
 pub use health::SourceHealth;
 pub use stats::{LazyZoneStats, SnapshotZoneStats, ZoneStats};
 pub use zone::LoadMode;
+
+tokio::task_local! {
+    static ADMIN_REFRESH: ();
+}
+
+/// Bypass lazy cache hits only for the in-process resolution being refreshed.
+/// Normal requests keep reading the old revision until a replacement succeeds.
+pub async fn refresh_lookup<T>(lookup: impl Future<Output = T>) -> T {
+    ADMIN_REFRESH.scope((), lookup).await
+}
+
+fn refreshing() -> bool {
+    ADMIN_REFRESH.try_with(|_| ()).is_ok()
+}

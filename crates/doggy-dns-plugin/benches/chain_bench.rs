@@ -70,8 +70,60 @@ fn bench_authority_chain_nacos_hit(c: &mut Criterion) {
     group.finish();
 }
 
+#[path = "../tests/support/upstream.rs"]
+mod upstream;
+
+fn bench_forward_negative(c: &mut Criterion) {
+    use doggy_dns_plugin::builtin::forward::ForwardAuthority;
+    use hickory_proto::op::ResponseCode;
+    use hickory_server::zone_handler::{LookupControlFlow, LookupOptions, ZoneHandler};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let name = LowerName::from(Name::from_ascii("n0.example.com.").unwrap());
+    let mut group = c.benchmark_group("forward_negative_cached");
+    for threads in 1..=4 {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap();
+        for hops in [0, 1, 2] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let forward = rt.block_on(async {
+                let addr =
+                    upstream::spawn_mock_dns_with(ResponseCode::NoError, move |response, query| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        upstream::alias_response(response, query, hops);
+                        true
+                    })
+                    .await;
+                ForwardAuthority::new(vec![addr], 128, Duration::ZERO, Duration::from_secs(300))
+                    .await
+                    .unwrap()
+            });
+            let lookup = || forward.lookup(&name, RecordType::A, None, LookupOptions::default());
+            let warm = rt.block_on(lookup());
+            assert!(matches!(warm, LookupControlFlow::Break(Err(_))));
+            let cold = requests.load(Ordering::Relaxed);
+            assert_eq!(cold, hops + 1);
+            group.bench_function(BenchmarkId::new(format!("{hops}_hops"), threads), |b| {
+                b.to_async(&rt).iter(lookup);
+            });
+            assert_eq!(
+                requests.load(Ordering::Relaxed),
+                cold,
+                "expected warm cache"
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_forward_negative,
     bench_authority_chain_empty,
     bench_authority_chain_nacos_hit,
 );

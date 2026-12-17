@@ -135,7 +135,7 @@ where
         build_timeout: Duration,
     ) -> Result<Option<LoadedZone>> {
         let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
+        let mut tx = tokio::time::timeout(metadata_timeout, conn.begin()).await??;
         let zone =
             match tokio::time::timeout(metadata_timeout, Reads::new(&mut *tx).load_zone(origin))
                 .await
@@ -166,7 +166,7 @@ where
                 LoadedZone::Snapshot(Box::new(snapshot))
             }
         };
-        tx.commit().await?;
+        tokio::time::timeout(metadata_timeout, tx.commit()).await??;
         Ok(Some(loaded))
     }
 

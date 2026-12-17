@@ -54,19 +54,10 @@ contract:
 - **Failures.** `SERVFAIL` and transport failures stay provisional
   (`Continue(SERVFAIL)`), so a later plugin may still answer; if none does, the
   client gets `SERVFAIL`. They are never negative-cached.
-- **Cache.** Each resolver keeps a Hickory response cache bounded by
-  `cache_size` entries. `min_ttl`/`max_ttl` clamp positive entries and the
-  negative entry (`max_ttl` is also the negative ceiling). The control plane's
-  `flush_cache` reaches the `native`/`forward` caches: `clear` drops entries,
-  `refresh` re-resolves them in process and bypasses the ACL. The synthetic
-  refresh query has no OPT, so an EDNS-shaped XDP entry lives out its own
-  deadline. A `recursive` cache is purged only by `flush_cache` `all = true`
-  (see [recursive](#recursive)).
-- **XDP.** With `[xdp]` on, a resolver's `NoError`/`NXDomain` reply is written
-  to the kernel cache like any other cacheable answer, subject to the shape
-  rules (plain query or one clean OPT) and the 512-byte cap. A positive entry
-  lives `min(smallest answer TTL, xdp.positive_ttl)`; a negative one lives
-  `xdp.negative_ttl`. See [xdp.md](xdp.md).
+- **Cache.** Each resolver maintains its own Hickory cache. See
+  [capacity and TTLs](configuration.md#resolvers-native--forward--recursive)
+  and [flush_cache](../crates/doggy-dns-control/README.md#flush_cache).
+  [XDP](xdp.md#limitations--notes) can cache eligible replies independently.
 - **RRL.** Resolver UDP answers share the same category and aggregate budgets
   as authoritative answers. XDP cache hits are charged in kernel.
 - **Views.** `native`, `forward` and `recursive` ignore the selected view;
@@ -117,6 +108,11 @@ max_ttl = 600                                # also caps the negative entry and 
 #authoritative = true                        # default; false hands negatives on
 ```
 
+- Each question goes through Hickory’s `Resolver::lookup` once. Hickory
+  can follow CNAME targets and retry upstreams. The plugin returns the
+  resolver’s answer or negative verdict without separate CNAME probes.
+  Positive answers can include aliases. A negative can contain the SOA
+  but omit the aliases, even if the upstream sent them.
 - **Point it at a recursive resolver.** Forwarding to an authoritative-only
   BIND (or to anything that does not allow recursion from doggy-dns's address)
   answers `REFUSED`, and a non-SERVFAIL code is final — there is no fallback.
@@ -220,14 +216,9 @@ mounted. Fields and defaults:
   (`pool`, `workerThreads`, `primed`, `lastError`, `lastSuccessAgeSecs`), and
   `/readyz` reports rather than judges. A probe counts against
   `max_inflight_lookups`; a full cap delays the probe instead of failing it.
-- **`flush_cache` coverage.** Hickory's `Recursor` exposes no cache purge, so
-  the plugin keeps the instance behind an `ArcSwap` and rebuilds it on
-  `clear all`; the new instance resets the probe and re-probes. A name-scoped
-  `clear` or `refresh` deliberately leaves this cache alone: entries live out
-  their TTL, and a refresh re-resolves through the existing cache. The layer
-  is therefore not listed in `resolvers_flushed` for a name-scoped call, but
-  it is for `all`. If a name must be re-resolved immediately, use `clear all`
-  (which drops the whole recursive cache).
+- **Cache reset.** Hickory exposes no per-entry purge for `Recursor`.
+  On `clear all` the plugin swaps in a new instance via `ArcSwap` and
+  restarts the readiness probe. Targeted refresh uses the existing cache.
 - **XDP.** Never performs recursion; a miss always reaches userspace.
 
 ## Topologies
@@ -271,14 +262,10 @@ Anti-patterns:
 
 ## Observability and control
 
-- `forward` and `recursive` emit a span per lookup (`dns.forward` /
-  `dns.recursive`); `native` relies on the query log. Attributes, the
+- Each resolver emits a client span per lookup (`dns.native`, `dns.forward`
+  or `dns.recursive`). Negative answers use status `OK`. Attributes, the
   `recursive[<i>]` `/readyz` signal and a dedicated pool's
   `tokio.runtime.name = "recursive"` series are in
   [observability.md](observability.md#traces) and
   [observability.md](observability.md#metrics).
 - Upstream negatives log at `debug`; failures at `warn` with the response code.
-- `flush_cache` applies to the resolver caches (a `recursive` cache only to
-  `clear all`); `set_acl`/`set_rrl`/`reset` apply chain-wide. RRL charges resolver
-  UDP answers under the same budgets as authoritative answers. See
-  [configuration.md](configuration.md#control-plane).

@@ -270,9 +270,7 @@ fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label:
     }
 }
 
-/// A loopback upstream: answers every name except `broken.example.com`
-/// (SERVFAIL) and `missing.example.com` (NXDOMAIN) with a single A record, so
-/// the smoke test can assert a populated `records[]` and a forwarded negative.
+/// Loopback upstream with positive, negative, alias and failure fixtures.
 async fn spawn_mock_upstream() -> std::net::SocketAddr {
     counted_mock_upstream().await.0
 }
@@ -308,7 +306,43 @@ async fn counted_mock_upstream() -> (std::net::SocketAddr, std::sync::Arc<Atomic
                 ResponseCode::NoError
             };
             response.add_query(query.clone());
-            if !broken && !missing {
+            let alias = match name.as_str() {
+                "inline.example.com." => Some("missing.example.com."),
+                "alias.example.com." => Some("middle.example.com."),
+                "middle.example.com." => Some("missing.example.com."),
+                "empty-alias.example.com." => Some("empty.example.com."),
+                _ => None,
+            };
+            if let Some(target) = alias {
+                response.add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    30,
+                    RData::CNAME(hickory_proto::rr::rdata::CNAME(target.parse().unwrap())),
+                ));
+            }
+            if name == "inline.example.com."
+                && query.query_type() == hickory_proto::rr::RecordType::A
+            {
+                response.metadata.response_code = ResponseCode::NXDomain;
+            }
+            if response.metadata.response_code == ResponseCode::NXDomain
+                || name == "empty.example.com."
+            {
+                let zone = hickory_proto::rr::Name::from_ascii("example.com.").unwrap();
+                response.add_authority(Record::from_rdata(
+                    zone.clone(),
+                    60,
+                    RData::SOA(hickory_proto::rr::rdata::SOA::new(
+                        zone.clone(),
+                        zone,
+                        1,
+                        60,
+                        60,
+                        600,
+                        60,
+                    )),
+                ));
+            } else if !broken && alias.is_none() {
                 response.add_answer(Record::from_rdata(
                     query.name().clone(),
                     30,
@@ -707,6 +741,68 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
         "duplicate names must resolve once: {deduped}"
     );
     assert_eq!(entries[0]["name"], "a.example.com.", "{deduped}");
+}
+
+#[tokio::test]
+async fn refresh_limits_pending_queries_and_preserves_input_order() {
+    use tokio::time::timeout;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (path, _config) = write_config_text(
+        "refresh-window",
+        &flush_cache_config(socket.local_addr().unwrap()),
+    );
+    let (_child, lines, _readers) = start_binary(&path);
+    let (_, port) = await_ports(&lines);
+    let session = initialize_session(port).await;
+    let names: Vec<_> = (0..17).map(|i| format!("n{i}.example.com.")).collect();
+    let refresh = call_tool(
+        port,
+        session.as_deref(),
+        "flush_cache",
+        serde_json::json!({"names": names, "record_types": ["A"], "strategy": "refresh"}),
+    );
+    let upstream = async {
+        let mut buf = [0; 1500];
+        let mut pending = Vec::new();
+        for batch in [16, 1] {
+            for _ in 0..batch {
+                let (n, src) = socket.recv_from(&mut buf).await.unwrap();
+                pending.push((Message::from_vec(&buf[..n]).unwrap(), src));
+            }
+            if batch == 16 {
+                // No slot can open until the upstream releases a reply.
+                assert!(
+                    timeout(Duration::from_millis(100), socket.recv_from(&mut buf))
+                        .await
+                        .is_err()
+                );
+            }
+            while let Some((mut response, src)) = pending.pop() {
+                response.metadata.message_type = MessageType::Response;
+                response.metadata.recursion_available = true;
+                response.add_answer(Record::from_rdata(
+                    response.queries[0].name().clone(),
+                    30,
+                    RData::A(A::new(192, 0, 2, 9)),
+                ));
+                socket
+                    .send_to(&response.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(refresh, upstream)
+    })
+    .await
+    .expect("the final pair must run when a slot opens");
+    let entries = result["refreshed"].as_array().unwrap();
+    assert_eq!(entries.len(), names.len());
+    for (entry, name) in entries.iter().zip(names) {
+        assert_eq!(entry["name"], name);
+        assert_eq!(entry["status"], "NOERROR");
+    }
 }
 
 /// The refresh fan-out cap and the empty-name rejection, over the real
@@ -1214,4 +1310,103 @@ slip = 1
     let reply = Message::from_vec(&reply).expect("parse TCP reply");
     assert!(!reply.metadata.truncation);
     assert_eq!(reply.answers.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forwarded_alias_uses_resolver_negative_soa_and_fallback() {
+    let upstream = spawn_mock_upstream().await;
+    for owner in [true, false] {
+        let (path, _cfg) =
+            write_config_text("aliases", &forward_mode_config(upstream, Some(owner)));
+        let (_child, lines, _readers) = start_binary(&path);
+        let (port, _) = await_ports(&lines);
+        for (name, code) in [
+            ("alias.example.com.", ResponseCode::NXDomain),
+            ("inline.example.com.", ResponseCode::NXDomain),
+            ("empty-alias.example.com.", ResponseCode::NoError),
+        ] {
+            for _ in 0..2 {
+                let reply = udp_query(port, name);
+                assert!(!reply.metadata.authoritative && reply.metadata.recursion_available);
+                if owner {
+                    assert_eq!(reply.metadata.response_code, code);
+                    assert!(reply.answers.is_empty(), "{reply:?}");
+                    assert!(matches!(reply.authorities[0].data, RData::SOA(_)));
+                } else {
+                    assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn encrypted_listeners_start_with_default_binary_features() {
+    let (conf, _conf) = write_config_text(
+        "openssl",
+        "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    );
+    let cert = RemoveFileOnDrop(temp_config_path("cert"));
+    let key = RemoveFileOnDrop(temp_config_path("key"));
+    assert!(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-keyout"
+            ])
+            .arg(&key.0)
+            .arg("-config")
+            .arg(conf)
+            .arg("-out")
+            .arg(&cert.0)
+            .output()
+            .expect("openssl req")
+            .status
+            .success()
+    );
+    for section in ["tls", "https"] {
+        let port = dns_port();
+        let mut contents = config(port);
+        let encrypted = std::iter::repeat_with(dns_port)
+            .find(|p| *p != port)
+            .unwrap();
+        contents.push_str(&format!(
+            r#"
+[server.{section}]
+enabled = true
+port = {encrypted}
+cert_path = "{}"
+key_path = "{}"
+"#,
+            cert.0.display(),
+            key.0.display()
+        ));
+        let (path, _cfg) = write_config_text(section, &contents);
+        let (_child, lines, _readers) = start_binary(&path);
+        await_ports(&lines);
+        let out = Command::new("openssl")
+            .args([
+                "s_client",
+                "-connect",
+                &format!("127.0.0.1:{encrypted}"),
+                "-alpn",
+                if section == "https" { "h2" } else { "dot" },
+                "-CAfile",
+            ])
+            .arg(&cert.0)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Verify return code: 0"),
+            "{out:?}"
+        );
+    }
 }

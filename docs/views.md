@@ -19,35 +19,12 @@ flowchart TD
 
 ## Configuration
 
-```toml
-[[views]]
-name = "beijing"
-match_clients = ["10.1.0.0/16", "10.2.0.0/16"]
+[Configure views](configuration.md#views) at startup. Adding, removing or
+renaming a view requires a restart. ACL and RRL changes leave the catalog intact.
 
-[[views]]
-name = "shanghai"
-match_clients = ["10.3.0.0/16"]
-```
-
-- `[[views]]` is startup configuration: views are not read from the database
-  and `set_acl`/`reset` do not touch them, so adding, removing or renaming one
-  needs a restart. A non-empty list requires at least one enabled `sql` plugin.
-- `name` must match `[a-z0-9_-]{1,63}` and be unique; `default` is reserved and
-  at most 4096 views are accepted.
-- `match_clients` takes at least one address or CIDR, in the same syntax as
-  `[acl]`. An `::ffff:a.b.c.d` block is rejected because a source is normalized
-  to IPv4 and the rule could never match, and the same block may not be claimed
-  by two views. The rules across every view are capped at 4096: each request
-  scans the list once, so an unbounded list would cost every query. The cap
-  bounds rules, not the kernel tries' node count: a legal IPv6 catalogue can
-  still exhaust the kernel view tables, which leaves the fast path off
-  (userspace serves every query, as on any other attach failure).
-- A view's id is the FNV-1a 32-bit hash of its name. `0` is reserved for
-  `default`, and a name hashing to `0` or to another view's id is rejected. Ids
-  stay stable when views are added or reordered, so an entry pinned in an XDP
-  map keeps matching its view across a restart.
-- A view has no SOA, serial, `authoritative` or `load_mode` of its own; those
-  stay per zone.
+A view ID is the 32-bit FNV-1a hash of its name. The loader rejects collisions
+and reserves `0` for `default`. Adding or reordering views keeps pinned XDP
+entries associated with the same names.
 
 ## Selection
 
@@ -57,9 +34,6 @@ before the ACL gate, and is fixed for the rest of the request. The longest
 matching prefix wins; a source that matches no rule is `default`. Because
 selection precedes the ACL, even a refused or early-error request's
 `dns.request` span carries the view.
-
-The in-process refresh used by `flush_cache` `strategy = "refresh"` supplies an
-explicit view instead of a source address; omitted means `default`.
 
 ## SQL storage
 
@@ -126,43 +100,21 @@ override rows and its `sql.snapshot.records`/`bytes` count every view.
 
 ## XDP fast path
 
-With `[xdp]` on, the kernel selects the view itself from the same compiled
-catalog: `VIEW_V4`/`VIEW_V6` are LPM tries keyed by the parsed source address,
-where the longest prefix wins and a missing key is `0` (`default`), matching
-`ViewCatalog::select`. An IPv4-mapped IPv6 source is looked up in `VIEW_V4`
-through the same normalization the userspace catalog applies. With no
-`[[views]]`, the runtime config tells the kernel to skip the lookup and key
-`default`, so a deployment without views pays nothing on the cache path. If the
-per-CPU key scratch cannot be read, the packet goes to userspace instead of
-being keyed `default`, so the kernel never guesses a view.
+Before attachment, userspace seeds `VIEW_V4` and `VIEW_V6` from the shared
+catalog. The kernel applies the same longest-prefix and IPv4-mapped rules.
+With no configured views it skips the lookup. If the per-CPU scratch key is
+unavailable, the packet goes to userspace.
 
-The id is folded into `CacheKey.view_id` (`0` = `default`), so a hit never
-crosses views: a client cannot replay another view's reply, and an expired
-entry elects one refresh leader per view. The view ID occupies the former
-trailing padding of `CacheKey`, keeping the key size unchanged.
-
-- Seeding happens before the program is attached, from the same `Arc` catalog
-  the handler selects with, so the kernel id and the userspace verdict for one
-  client cannot disagree. A failed write aborts XDP initialization: the fast
-  path stays off and userspace serves every query.
-- `set_acl` and `set_rrl`/reset rebuild only their own maps and never touch the
-  two view tries.
-- A purge has no view dimension: a per-name purge drops the name's entry in
-  every view and `clear` empties the map. `refresh` names one view (omitted
-  means `default`) and overwrites only that view's entry; the refresh query
-  carries no OPT, so an EDNS-shaped entry lives out its own deadline.
-- Nothing in the SQL path invalidates the kernel cache: a committed change
-  lands after the entry's own deadline, plus one `refresh_lease_secs` lease in
-  `stale` mode. Mechanics: [xdp.md](xdp.md).
+`CacheKey.view_id` isolates hits and refresh leases by view. The rule cap
+limits the userspace scan, but a large IPv6 catalog can still exhaust the
+kernel tries. A failed seed leaves XDP off and userspace serving all queries.
 
 ## Control plane
 
-`flush_cache` accepts `view` only with `strategy = "refresh"`. The value must be
-a declared view name or the explicit `"default"`; omitted means `default`. An
-unknown name, and `view` combined with `clear` or `all`, is `invalid_params`. A
-refresh outcome echoes the view it resolved through; `clear` has no view
-dimension. Refresh covers the SQL lazy caches and the resolver caches; a
-snapshot zone ignores `flush_cache` and waits for its next serial bump.
+[`flush_cache`](../crates/doggy-dns-control/README.md#flush_cache) with `refresh`
+uses the requested view (or `default` when omitted), independent of the synthetic
+query's loopback address. A failed SQL refresh preserves the previous entry.
+`clear` spans every view of the selected names.
 
 ## Observability
 
@@ -173,7 +125,6 @@ metric label.
 
 ## Limits and notes
 
-- Views are static configuration; every change needs a restart.
 - Removing or renaming a view leaves its rows in the database; they stop
   contributing until a view with that name is declared again. A DNSSEC RRset
   under **any** view, declared or not, still refuses the whole zone, so delete
