@@ -182,7 +182,11 @@ diagram leaves out:
   plus four LPM
   tries (allow/deny × IPv4/IPv6). Deny is looked up before allow, matching the
   userspace `deny` → `allow` → `default` order; `::ffff:a.b.c.d` sources use the
-  IPv4 tries. The maps are not pinned: a restart reseeds them from `[acl]`.
+  IPv4 tries. A restart reseeds the unpinned maps from `[acl]`.
+  Under the ACL writer lock, `set_acl` and reset disable the filter with
+  `bypass_cache`, rebuild the tries, then enable the new policy. A failed
+  initial write preserves the previous header. A later failure keeps both
+  families in userspace until a successful sync.
 - **View maps.** `VIEW_V4`/`VIEW_V6` are LPM tries keyed by the parsed source
   address and valued by the view id, seeded from `[[views]]` before attach.
   Selection and normalization: [views.md](views.md#xdp-fast-path). These maps
@@ -244,14 +248,7 @@ diagram leaves out:
   concurrent CPUs can each elect one leader, which bounds the burst at the CPU
   count rather than the query rate. `refresh_mode = "off"` passes every expired
   query, as before.
-- **SQL zones may run with the fast path on.** Nothing in the SQL path
-  invalidates the kernel map, so a committed zone change is answered from the XDP
-  cache until the entry's own deadline — `min(smallest answer TTL, positive_ttl)`
-  for a positive entry, `negative_ttl` for a negative one — after which userspace
-  refreshes it. That is eventual consistency, not immediate: `refresh_mode =
-  "stale"` adds one `refresh_lease_secs` lease, and keeps replaying the old entry
-  for as long as a refresh keeps failing. `flush_cache` with `clear` purges the
-  map at once. See [sql-zones.md](sql-zones.md#xdp-and-sql-zones).
+- For visibility after SQL commits, see [SQL zones](sql-zones.md#xdp-and-sql-zones).
 - A plain query (ARCOUNT=0) or one clean OPT (version 0, no options, DO=0) is
   cacheable. The reply stores the echoed 11-byte OPT and its `FLAG_HAS_OPT`;
   a hit patches the OPT's CLASS to the live client's payload. TSIG, extra
@@ -422,24 +419,11 @@ diagram leaves out:
   so a collision additionally needs two names of the same encoded length; that
   narrows the target but does not close it. Acceptable for a private resolver
   cache, worth knowing before exposing it publicly.
-- **Cache purge via the control plane** — the `flush_cache` MCP tool empties
-  entries without a restart (see
-  [crates/doggy-dns-control/README.md](../crates/doggy-dns-control/README.md#flush_cache)).
-  Per-name purging matches the FNV64 name hash stored in the key, so the
-  astronomically unlikely collision above could also drop another name's
-  entry; entries refill on the next query. A full purge snapshots the map's
-  keys and deletes them best-effort — an entry written after that snapshot
-  survives as a straggler, so run it again if needed; an eviction that races
-  the delete is only the tolerated `NotFound` case, not a straggler. `clear`
-  always runs the resolver layer first so a window miss cannot refill XDP from
-  a stale resolver cache; `refresh` re-resolves through the request pipeline,
-  and a successful answer overwrites the plain-shaped entry — unless it exceeds
-  the 512-byte cache limit, which leaves it uncached and the old entry in place
-  until its TTL expires. The synthetic refresh query carries no OPT, so an
-  EDNS-shaped entry is not overwritten; it lives out its own deadline (or a
-  `stale`-mode lease). A purge has no view dimension (it drops the name in
-  every view); `refresh` names one view and overwrites only that entry. See
-  [views.md](views.md#xdp-fast-path).
+- **[Cache purge](../crates/doggy-dns-control/README.md#flush_cache).**
+  Per-name deletion matches the FNV64 hash, so a collision can evict another
+  name. A full purge snapshots keys and tolerates concurrent evictions
+  (`NotFound`). New keys can survive the sweep. Refresh sends no OPT and
+  leaves the old entry in place if the new reply exceeds 512 bytes.
 - **`cache_size` is fixed when the map is created** — it is applied at load
   time, not resized in place, and a restart reuses the pinned map instead of
   creating a new one. Editing `cache_size` therefore changes nothing until the
@@ -458,18 +442,9 @@ diagram leaves out:
 
 ## Development
 
-```bash
-cargo check --workspace --features xdp          # userspace crate compiles on any OS
-cargo build -p doggy-dns --features xdp         # full binary incl. eBPF build.rs step
-cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none  # eBPF only
-```
-
-The userspace tests, component benches and the root-only integration command are
-in [development.md](development.md#build-test-bench-coverage).
-
-The `cd xdp` line builds the eBPF crate on its own, for inspecting or iterating
-on it; `crates/doggy-dns-xdp` embeds the ELF that its `build.rs` builds under
-`$OUT_DIR/ebpf`, not the one in the `xdp` workspace's target directory.
+See [build and test commands](development.md#build-test-bench-coverage).
+The standalone eBPF build is for inspection. The binary embeds the ELF
+built by `crates/doggy-dns-xdp/build.rs` under `$OUT_DIR/ebpf`.
 
 The BPF map layout (`CacheKey`, `CacheValue`, `XdpStats`, `XdpRuntimeConfig`)
 lives in `xdp/doggy-dns-xdp-abi`, which both the eBPF program and

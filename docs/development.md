@@ -6,6 +6,9 @@ canonical command and CI reference.
 
 ## Build, test, bench, coverage
 
+The Unix runtime smoke tests use the `openssl` command to issue a temporary
+localhost certificate and check both encrypted listeners.
+
 ```bash
 cargo build                                    # Build all crates
 cargo test --workspace                         # Run all tests (some need network)
@@ -59,7 +62,8 @@ cargo build --release --features jemalloc      # jemalloc global allocator
 
 # XDP (optional feature; requires Linux + bpf-linker; see xdp.md for usage)
 cargo build --features xdp                     # Root binary with XDP support
-cd xdp && cargo build --target bpfel-unknown-none --release  # eBPF program
+cargo check --workspace --features xdp
+(cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none)  # eBPF only
 cargo test -p doggy-dns-xdp                    # XDP userspace crate tests
 cargo bench -p doggy-dns-xdp                   # XDP components
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored  # Integration (root)
@@ -98,34 +102,54 @@ DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
 
 Reports: `cobertura.xml` (for CI/Codecov) and `tarpaulin-report.html` (local).
 
+## XDP kernel tests from macOS
+
+The macOS build exercises userspace and a stub. Podman Machine runs a Linux
+kernel that can load and verify eBPF on the container's loopback interface.
+Check `podman machine list` and `podman images` first. Start the machine if
+needed. Use a rootful connection and a trusted development image with stable
+Rust, nightly with rust-src, bpf-linker and cached Cargo dependencies. Docker
+with a BPF-capable Linux VM also works.
+
+From the repository root, run the following in a shell with `XDP_IMAGE` set
+to that image. The archive includes local edits to tracked files. Stage new
+source files first. The container has its own network namespace and build
+directory. Only run trusted code in a privileged container.
+
+```bash
+set -o pipefail
+{ git ls-files -z; if test -f xdp/Cargo.lock; then printf "xdp/Cargo.lock\0"; fi; } |
+  tar --no-xattrs -cf - --null -T - |
+  podman run --rm -i --privileged --network=none "${XDP_IMAGE:?}" sh -ec '
+    export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_OFFLINE=true
+    mkdir /review && cd /review
+    tar -xf -
+    uname -srmo
+    mountpoint -q /sys/fs/bpf || mount -t bpf bpffs /sys/fs/bpf
+    test -w /sys/fs/bpf && test -d /sys/class/net/lo || exit 1
+    bpf-linker --version
+    export CARGO_TARGET_DIR=/review/target
+    cargo test --locked -p doggy-dns-xdp
+    test -n "$(find target/debug/build/doggy-dns-xdp-*/out/ebpf \
+      -name doggy-dns-xdp-ebpf -type f -size +0c -print -quit)"
+    cargo test --locked --no-fail-fast -p doggy-dns-xdp \
+      --test xdp_integration_test --test xdp_acl_test \
+      --test purge_test --test refresh_write_test \
+      -- --ignored --nocapture --test-threads=1
+  '
+```
+
+If offline resolution fails, prepare the image cache for both Cargo
+workspaces. The archive includes the untracked `xdp/Cargo.lock` when present. Check for build warnings about a
+placeholder or stale ELF and verify that all four suites ran nonzero tests.
+This covers the VM kernel and loopback, not physical NIC drivers.
+
 ## Coding standards
 
-- **Clippy**: `cargo clippy --all-features --all-targets -- -D warnings` (all warnings are errors in CI)
-- **Format**: `cargo fmt --all -- --check` enforced in CI; `rustfmt.toml`: edition 2024, max width 100
-- **Edition**: Rust 2024, stable toolchain
-
-### Disallowed APIs (`.clippy.toml`)
-
-| Disallowed | Use Instead | Reason |
-|------------|-------------|--------|
-| `std::env::set_var` / `remove_var` | -- | Data race in multi-threaded context |
-| `std::thread::sleep` | `tokio::time::sleep` | Blocks the async runtime |
-| `.unwrap()` | `.expect("reason")` or `?` | Require descriptive error context |
-| `std::time::Instant` | `tokio::time::Instant` | Consistent with tokio runtime |
-
-`.unwrap()` is allowed in test files via `#![allow(clippy::disallowed_methods)]`.
-
-### Error handling
-
-- Use `anyhow::Result` with `.context()` for descriptive errors
-- Propagate errors with `?`, never silently swallow
-- Validate config at startup (see [configuration.md](configuration.md))
-
-### Immutability
-
-- Cache updates replace the entire `Vec` for a key (never mutate in place)
-- Config structs are `Clone` — new configs are built, not mutated
-- `Arc<DashMap>` for concurrent read-heavy access
+Follow the [enforced coding rules](../AGENTS.md#enforced-coding-rules).
+Use `anyhow::Result` with `.context()` for descriptive errors, propagate
+failures with `?` and [validate configuration](configuration.md#validation)
+at startup.
 
 ## CI pipeline
 
@@ -270,18 +294,16 @@ The generator's output is reproducible: the same `--seed` gives the same
 manifest `sha256`, which is what `scripts/test_generate_sql_zone_fixture.py`
 checks alongside the per-zone counts.
 
-The PostgreSQL/MySQL contract suite is `#[ignore]`d too, so a workspace-wide
-`cargo test --workspace` never needs a database server. The cases are split over
-two files — `sql_multi_backend_test.rs` (7 per backend) and
-`sql_backend_lifecycle_test.rs` (4 per backend) — sharing `tests/common/suite.rs`,
-so each backend runs 11 cases and the pair runs 22 in total; a case without its
-URL set reports a skip locally, while the suite fails under CI where a silently
-skipped case would look like a pass.
-`.github/workflows/sql-backends-ci.yml` starts PostgreSQL 15 and MySQL 8.4
-service containers and runs both `sql_multi_backend_test.rs` and
-`sql_backend_lifecycle_test.rs`;
-`scripts/sql-backends-compose.yml` is the local equivalent (see the command
-list above).
+### SQL backend tests
+
+The [backend commands](#build-test-bench-coverage) run the ignored schema
+and lifecycle suites against PostgreSQL 15 and MySQL 8.4. Use
+[the local compose file](../scripts/sql-backends-compose.yml) or the service
+containers in [SQL CI](../.github/workflows/sql-backends-ci.yml).
+
+An unset `DOGGY_TEST_PG_URL` or `DOGGY_TEST_MYSQL_URL` skips that backend
+locally and fails in CI. The PostgreSQL lifecycle suite also holds table
+locks to test the 30 s startup deadline and a rollback during a mode change.
 
 ### SQL e2e load test
 
@@ -369,7 +391,11 @@ parameterize over `worker_threads` 1..4.
 | `crates/doggy-dns-core/benches/handler_bench.rs` | 9 x 4 | Handler pipeline including Nacos, empty-chain REFUSED, rotation and XDP payload probes |
 | `crates/doggy-dns-core/benches/rrl_bench.rs` | 4 x 4 | Limiter calls across 1–4 concurrent workers sharing one prefix, spreading over 1024, exceeding the rate, or cycling through 65,536 prefixes with a 4096-row cap |
 | `crates/doggy-dns-nacos/benches/nacos_bench.rs` | 2 x 4 + 4 | Authority lookup (hit, miss) x worker_threads 1..4 + service-name extraction hit/miss/dotted and `to_dns_records` |
-| `crates/doggy-dns-plugin/benches/chain_bench.rs` | 2 x 4 | Authority chain (empty, nacos hit) x worker_threads 1..4 |
+| `crates/doggy-dns-plugin/benches/chain_bench.rs` | 5 x 4 | Empty chain, Nacos hit and cached forward NXDOMAIN with 0, 1 or 2 CNAME links |
+
+Run `cargo bench -p doggy-dns-plugin --bench chain_bench -- forward_negative_cached`
+to measure cached resolver negatives. The fixture warms Hickory via loopback UDP
+and checks that timed lookups issue no upstream queries.
 
 ## Key dependencies
 
