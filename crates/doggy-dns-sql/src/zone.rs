@@ -280,12 +280,10 @@ where
         // and the first skipped row of each such name is logged once.
         let mut warned = HashSet::new();
         let mut bytes = 0usize;
-        let (mut names, mut cuts) = self
+        let mut per_view = self
             .load_snapshot_names(zone.id, &origin, views, &mut warned, &mut bytes)
             .await?;
 
-        let mut rrsets: HashMap<u32, HashMap<LowerName, Vec<(RecordType, u32, Vec<Record>)>>> =
-            HashMap::with_capacity(ESTIMATED_VIEWS);
         let mut skipped_soa = HashSet::new();
         let mut record_count = 0usize;
         let sql = render_sql::<DB>(&[
@@ -322,78 +320,37 @@ where
             bytes = bytes.saturating_add(stored.len() + blob.len() + 64);
             let data = rdata::decode(record_type, &blob)
                 .map_err(|_| invalid_zone(&origin, "record rdata"))?;
-            let entry = rrsets
+            let sets = per_view
                 .entry(view_id)
                 .or_default()
+                .rrsets
                 .entry(name.clone())
-                .or_default();
-            // These caps match the lazy source's; only the blast radius differs: a
-            // name over them makes the whole snapshot unbuildable, while the lazy
-            // path fails that one name. The cap is per view here; the merged pair
-            // is capped again in `MergedSnapshotStore::all_rrsets`.
-            if let Some((_, _, records)) = entry
-                .iter_mut()
-                .find(|(stored_type, _, _)| *stored_type == record_type)
-            {
-                if records.len() >= MAX_RECORDS_PER_RRSET {
-                    return Err(invalid_zone(&origin, "records per rrset"));
+                .or_insert_with(|| Vec::with_capacity(1));
+            let record = Record::from_rdata(Name::from(name), ttl, data);
+            // Numeric wire order is shared by typed lookup and full ANY.
+            match sets.binary_search_by_key(&code, |set| u16::from(set.record_type)) {
+                Ok(i) => {
+                    let records = &mut sets[i].records;
+                    if records.len() >= MAX_RECORDS_PER_RRSET {
+                        return Err(invalid_zone(&origin, "records per rrset"));
+                    }
+                    records.push(record);
                 }
-                records.push(Record::from_rdata(Name::from(name.clone()), ttl, data));
-            } else {
-                if entry.len() >= MAX_RRSETS_PER_NAME {
-                    return Err(invalid_zone(&origin, "rrsets per name"));
+                Err(i) => {
+                    if sets.len() >= MAX_RRSETS_PER_NAME {
+                        return Err(invalid_zone(&origin, "rrsets per name"));
+                    }
+                    sets.insert(
+                        i,
+                        SnapshotRrset {
+                            record_type,
+                            records: vec![record],
+                        },
+                    );
                 }
-                entry.push((
-                    record_type,
-                    ttl,
-                    vec![Record::from_rdata(Name::from(name), ttl, data)],
-                ));
             }
             record_count += 1;
         }
-        // Assemble from the union of the three maps' keys: a view that holds only
-        // RRset rows (no `names` row of its own) must not be dropped. `default`
-        // is always present, even when it holds nothing.
-        let mut all: HashSet<u32> = names
-            .keys()
-            .chain(cuts.keys())
-            .chain(rrsets.keys())
-            .copied()
-            .collect();
-        all.insert(DEFAULT_VIEW_ID);
-        let per_view: HashMap<u32, ViewData> = all
-            .into_iter()
-            .map(|view| {
-                let names = names.remove(&view).unwrap_or_default();
-                let cuts = cuts.remove(&view).unwrap_or_default();
-                let rrsets = rrsets
-                    .remove(&view)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, mut rrsets)| {
-                        // Keep ANY and wildcard-ANY order in step with the lazy
-                        // source, which reads types in ascending order.
-                        rrsets.sort_by_key(|(record_type, _, _)| u16::from(*record_type));
-                        let rrsets = rrsets
-                            .into_iter()
-                            .map(|(record_type, _, records)| SnapshotRrset {
-                                record_type,
-                                records: records.into(),
-                            })
-                            .collect();
-                        (name, rrsets)
-                    })
-                    .collect();
-                (
-                    view,
-                    ViewData {
-                        names,
-                        cuts,
-                        rrsets,
-                    },
-                )
-            })
-            .collect();
         Ok(ZoneSnapshot::assemble(zone, per_view, record_count, bytes))
     }
 
@@ -408,14 +365,10 @@ where
         views: &ViewCatalog,
         warned: &mut HashSet<String>,
         bytes: &mut usize,
-    ) -> Result<(
-        HashMap<u32, HashSet<LowerName>>,
-        HashMap<u32, HashSet<LowerName>>,
-    )> {
+    ) -> Result<HashMap<u32, ViewData>> {
         let sql = render_sql::<DB>(&["SELECT view, name, is_cut FROM names WHERE zone_id = ", ""]);
         let mut rows = sqlx::query::<DB>(&sql).bind(zone_id).fetch(&mut *self.conn);
-        let mut names: HashMap<u32, HashSet<LowerName>> = HashMap::with_capacity(ESTIMATED_VIEWS);
-        let mut cuts: HashMap<u32, HashSet<LowerName>> = HashMap::with_capacity(ESTIMATED_VIEWS);
+        let mut per_view = HashMap::<u32, ViewData>::with_capacity(ESTIMATED_VIEWS);
         while let Some(row) = rows.try_next().await? {
             let stored_view: String = row.try_get("view")?;
             let Some(view_id) = stored_view_id(views, origin, &stored_view, warned) else {
@@ -424,12 +377,13 @@ where
             let stored: String = row.try_get("name")?;
             let name = snapshot_name(origin, &stored, "name")?;
             *bytes = bytes.saturating_add(stored.len() + 48);
+            let data = per_view.entry(view_id).or_default();
             if row.try_get::<i64, _>("is_cut")? != 0 {
-                cuts.entry(view_id).or_default().insert(name.clone());
+                data.cuts.insert(name.clone());
             }
-            names.entry(view_id).or_default().insert(name);
+            data.names.insert(name);
         }
-        Ok((names, cuts))
+        Ok(per_view)
     }
 }
 

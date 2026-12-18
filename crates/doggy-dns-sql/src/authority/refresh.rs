@@ -48,6 +48,7 @@ pub(super) struct RefreshFailure {
 /// errors that make the round retry.
 struct MetadataRound {
     pending: Vec<PendingBuild>,
+    new_lazy: Vec<(LowerName, ZoneMetadata)>,
     failure: Option<anyhow::Error>,
 }
 
@@ -116,12 +117,13 @@ where
         // round reports them afterwards so the poll retries the same version.
         let mut failure = round.failure;
         let mut connection_lost = false;
+        let mut reclaim_shares = false;
         let mut builds = round.pending.into_iter();
         while let Some(pending) = builds.next() {
             let origin = pending.origin.clone();
             let serial = pending.serial;
             let previous = pending.previous.clone();
-            let build = self.build_snapshot(conn, pending);
+            let build = self.build_snapshot(conn, pending, &mut reclaim_shares);
             let result = match build_timeout {
                 Some(limit) => match tokio::time::timeout(limit, build).await {
                     Ok(result) => result,
@@ -166,11 +168,8 @@ where
                         // The connection cannot serve the remaining builds; the
                         // source is not healthy until a later round succeeds.
                         self.mark_source_down();
-                        // A dropped flip already advanced its lazy predecessor,
-                        // so record its retry too; without an entry the next
-                        // round cannot tell it from a no-move mode change. An
-                        // ordinary rebuild keeps no backoff: the next round's
-                        // serial check requeues it.
+                        // Apply retry backoff to dropped flips as well.
+                        // Ordinary rebuilds retry on the next serial check.
                         for dropped in builds {
                             if dropped
                                 .previous
@@ -186,6 +185,9 @@ where
                     }
                 }
             }
+        }
+        if reclaim_shares {
+            self.reshard_lazy(Vec::new());
         }
         // A committed metadata round proves the source answered, even when a
         // zone's own data errored: a zone-local error is not an outage. Only a
@@ -241,6 +243,7 @@ where
         };
         let mut round = MetadataRound {
             pending: Vec::new(),
+            new_lazy: Vec::new(),
             failure: None,
         };
 
@@ -374,6 +377,9 @@ where
             self.mark_source_down();
             return Err(error.into());
         }
+        if !round.new_lazy.is_empty() {
+            self.reshard_lazy(std::mem::take(&mut round.new_lazy));
+        }
         Ok(round)
     }
 
@@ -387,13 +393,8 @@ where
                 LoadMode::Lazy => {
                     // A lazy handler has no snapshot build to wait for.
                     self.build_retries.clear_build_retry(origin);
-                    // It was counted as lazy at startup, and this resplit
-                    // already gives it its share.
-                    self.take_startup_unloaded(origin);
-                    // A new lazy zone changes every lazy share: re-split them
-                    // all and build this one directly with its final share.
-                    self.reshard_lazy_with(Some((origin.clone(), metadata)));
-                    info!(zone = %origin, "zone metadata loaded");
+                    round.new_lazy.push((origin.clone(), metadata));
+                    info!(zone = %origin, "queued lazy zone for publication");
                 }
                 LoadMode::Snapshot => {
                     self.queue_build(round, origin, None, metadata.serial());
@@ -445,15 +446,12 @@ where
             return;
         }
         if !advanced {
-            // A flip whose build failed transiently already moved the lazy
-            // predecessor to the new serial, so the retry looks like a mode
-            // change without a move. The pending retry is what tells them
-            // apart; the build itself is still gated by `queue_build`.
-            if metadata.load_mode == LoadMode::Snapshot
-                && handler.as_lazy().is_some()
-                && self
-                    .build_retries
-                    .build_retry_pending(origin, metadata.serial())
+            // The accepted target survives cancellation of the metadata
+            // transaction, even before the build has a retry entry.
+            if order == Some(CmpOrdering::Equal)
+                && handler
+                    .as_lazy()
+                    .is_some_and(|lazy| lazy.snapshot_pending())
             {
                 self.queue_build(round, origin, Some(handler), metadata.serial());
             } else {
@@ -485,8 +483,8 @@ where
             LoadMode::Lazy => {
                 self.build_retries.clear_build_retry(origin);
                 // The flip adds a lazy zone, so every lazy share changes.
-                self.reshard_lazy_with(Some((origin.clone(), metadata)));
-                info!(zone = %origin, "zone load mode switched to lazy");
+                round.new_lazy.push((origin.clone(), metadata));
+                info!(zone = %origin, "queued switch to lazy mode");
             }
             LoadMode::Snapshot => {
                 // The lazy handler keeps the new metadata if the build never
@@ -508,6 +506,7 @@ where
         &self,
         conn: &mut DB::Connection,
         pending: PendingBuild,
+        reclaim_shares: &mut bool,
     ) -> BuildOutcome {
         let origin = &pending.origin;
         let mut tx = match conn.begin().await {
@@ -597,9 +596,7 @@ where
                     // was never counted and leaves the lazy handlers alone.
                     let was_startup_unloaded = self.take_startup_unloaded(origin);
                     self.install_snapshot(origin, snapshot);
-                    if flipped_from_lazy || was_startup_unloaded {
-                        self.reshard_lazy();
-                    }
+                    *reclaim_shares |= flipped_from_lazy || was_startup_unloaded;
                     info!(
                         zone = %origin,
                         serial,

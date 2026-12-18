@@ -350,17 +350,15 @@ impl SqlBackend for sqlx::MySql {
         })
     }
 
-    /// MySQL is not read-only by default, so every connection is put in
-    /// read-only session mode: the source only reads, and this is what keeps a
-    /// bug from writing. The session setting is the whole statement, so no
-    /// value is interpolated.
+    /// The SOA serial, cuts and records must share one snapshot even when
+    /// the server defaults to READ COMMITTED.
     // Same reason as the SQLite impl: the caller needs a `Send` future.
     #[allow(clippy::manual_async_fn)]
     fn configure_connection(
         conn: &mut Self::Connection,
     ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send {
         async move {
-            sqlx::query("SET SESSION TRANSACTION READ ONLY")
+            sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 .execute(&mut *conn)
                 .await?;
             Ok(())
@@ -384,5 +382,28 @@ impl SqlBackend for sqlx::MySql {
             .fetch_one(&mut *conn)
             .await?;
         Ok(enabled == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs MySQL"]
+    async fn mysql_reader_overrides_read_committed() -> Result<()> {
+        let url = std::env::var("DOGGY_TEST_MYSQL_URL")?;
+        let options = sqlx::MySql::connect_options(&url)?;
+        let mut conn = sqlx::MySqlConnection::connect_with(&options).await?;
+        sqlx::query("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE")
+            .execute(&mut conn)
+            .await?;
+        sqlx::MySql::configure_connection(&mut conn).await?;
+        let isolation: String = sqlx::query_scalar("SELECT @@session.transaction_isolation")
+            .fetch_one(&mut conn)
+            .await?;
+        assert_eq!(isolation, "REPEATABLE-READ");
+        assert!(sqlx::MySql::session_read_only(&mut conn).await?);
+        Ok(())
     }
 }

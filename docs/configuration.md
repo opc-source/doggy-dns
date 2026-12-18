@@ -322,22 +322,25 @@ burst of one reply per CPU and refill at the fractional per-CPU rate.
 | `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path, a SQLite URL with no database path before `?`/`#` (a query-only DSN), or one that asks for TLS. Opened read-only |
 | `zones` | optional | Pre-filter: only database zones whose origin is listed are served. Omit (or `[]`) to serve every zone in the database. The database's `zones` table remains the authority; a listed origin with no row is ignored with one `warn` |
 | `authoritative` | `true` | Plugin-level default, used only for a configured zone whose metadata is not loaded (database unavailable at startup). Once loaded, each zone's own `zones.authoritative` column decides; see "Non-authoritative overlay zones" |
-| `metadata_refresh_interval_secs` | 5 | How often the change signal is polled: `PRAGMA data_version` on SQLite, a manifest `SELECT` of every served zone's serial/mode on PostgreSQL/MySQL. A change re-reads every zone's SOA, cut list and DNSSEC state; a signed zone's handler is dropped, and a snapshot zone whose serial moved is rebuilt |
+| `metadata_refresh_interval_secs` | 5 | Polling interval for the [database change signal](sql-zones.md#the-writers-contract). A change triggers a [metadata round](architecture.md#metadata-and-refresh) |
 | `query_timeout_secs` | 3 | Bound on one lookup source read, including the retry after a serial change. A metadata round gets 30 s and a snapshot build 300 s; both are internal, not configurable |
 | `max_connections` | 4 | Read pool size. The refresh task opens one extra dedicated connection for the change probe |
-| `max_inflight_lookups` | 256 | Plugin total, split across the lazy zones (see below). A client lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued. Admin refresh may wait for a permit within the query deadline |
-| `cache_size` | 65536 | Entries, plugin total, split across the lazy zones (see below). The default comes from the resolver field, so a multi-zone plugin should set it |
-| `max_cache_bytes` | 268435456 | Bytes, plugin total, split across the lazy zones (same shares) |
-| `max_stale_secs` | 3600 | Upper bound on serving an expired entry when the database is healthy but a refresh fails. During a confirmed source outage the bound is suspended and cached entries keep serving; see [sql-zones.md](sql-zones.md#availability-during-a-source-outage) |
+| `max_inflight_lookups` | 256 | Plugin total. A client lookup over a zone's share is refused with `SERVFAIL` (counted as `rejectedInflight`), not queued. Admin refresh may wait for a permit within the query deadline |
+| `cache_size` | 65536 | Entries per plugin. Multi-zone plugins share this budget |
+| `max_cache_bytes` | 268435456 | Bytes per plugin |
+| `max_stale_secs` | 3600 | Maximum age past expiry for fallback after a failed lookup. Suspended during a [confirmed outage](sql-zones.md#availability-during-a-source-outage) |
 | `min_cache_ttl_secs` | 0 | Floor on a positive or referral entry's lifetime |
 | `negative_cache_ttl_secs` | unset | Cap on `NXDOMAIN`/`NODATA`: the negative TTL is `min(cap, SOA TTL, SOA MINIMUM)`, applied to both the wire SOA and the cache entry. Unset means the SOA's own values bound it |
 | `any` | `"minimal"` | How `QTYPE=ANY` is answered at an existing name: `"minimal"` returns one synthesized `HINFO` (`RFC8482`, empty OS, TTL 300), and a CNAME still answers ANY, so a small query cannot expand every RRset; `"full"` expands every RRset at the name (still under the per-lookup caps). A missing name stays `NXDOMAIN` either way |
 
-The three cache/in-flight totals are split evenly across the lazy zones (at
-least one unit each). A snapshot zone takes no share, a zone not loaded at
-startup counts as lazy, and adding a lazy zone at runtime (or a lazy/snapshot
-flip) re-splits every share and rebuilds those handlers, restarting their
-caches, epochs and per-zone counters. A deleted zone's tombstone keeps no share.
+Lazy zones split `cache_size`, `max_cache_bytes` and `max_inflight_lookups`
+evenly, with a minimum of one unit each. Unloaded startup zones count as
+lazy. Snapshots and tombstones take no share.
+
+Each redistribution resets lazy caches, epochs and per-zone counters.
+A mixed round can do this twice, once at metadata commit for additions
+and switches to lazy, then once after successful switches to snapshot.
+Deletion alone leaves other caches intact.
 
 SQL rejects the Nacos fields `nameservers`, `server_addr`, `namespace`,
 `group` and `service_pattern`, and the resolver fields `upstream`, `min_ttl`

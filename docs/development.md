@@ -49,7 +49,7 @@ podman compose -f scripts/sql-backends-compose.yml up -d
 #       -p 3306:3306 mysql:8.4
 DOGGY_TEST_PG_URL=postgres://doggy:doggy@127.0.0.1:5432/doggy \
 DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
-    cargo test -p doggy-dns-sql --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture
+    cargo test -p doggy-dns-sql --lib --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture
 podman compose -f scripts/sql-backends-compose.yml down -v
 # Direct containers keep the per-run test schemas/databases until removed:
 #   podman rm -f doggy-sql-pg doggy-sql-mysql

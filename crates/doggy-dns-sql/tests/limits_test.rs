@@ -4,7 +4,7 @@
 //! `ANY` and 32 additional-section targets.
 
 use doggy_dns_basic::AnyPolicy;
-use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
@@ -115,12 +115,21 @@ async fn lazy_any_is_servfail(url: &str, name: &str) -> bool {
 
 #[tokio::test]
 async fn a_name_allows_128_rrsets_and_refuses_129() {
+    check_rrset_limit("many.example.com.", 0).await;
+}
+
+#[tokio::test]
+async fn apex_soa_counts_towards_the_rrset_limit() {
+    check_rrset_limit("example.com.", 1).await;
+}
+
+async fn check_rrset_limit(name: &str, synthesized: u16) {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone = insert_zone(&mut conn, "example.com.", 1).await;
-    let name = "many.example.com.";
+    let extra = 0x3080u16 - synthesized;
     insert_name(&mut conn, zone, name, false).await;
-    for code in 0x3000..0x3080u16 {
+    for code in 0x3000..extra {
         let record_type = RecordType::from(code);
         insert_rrset(
             &mut conn,
@@ -152,7 +161,7 @@ async fn a_name_allows_128_rrsets_and_refuses_129() {
         .expect("snapshot answer at the RRset cap");
     assert_eq!(answer_count(fast), 128);
 
-    let record_type = RecordType::from(0x3080u16);
+    let record_type = RecordType::from(extra);
     insert_rrset(
         &mut conn,
         zone,
@@ -177,22 +186,92 @@ async fn a_name_allows_128_rrsets_and_refuses_129() {
         "the lazy handler answers SERVFAIL over the RRset cap"
     );
     match source.snapshot(&origin).await {
-        Ok(_) => panic!("a 129th RRset must fail the snapshot build"),
-        Err(error) => assert!(is_invalid_zone(&error), "{error:#}"),
+        Ok(Some(snapshot)) if synthesized == 1 => {
+            // The stored sets fit. Only the expanded answer is over budget.
+            assert!(
+                snapshot
+                    .answer(&FULL_ANY, DEFAULT_VIEW_ID, &query, RecordType::ANY)
+                    .await
+                    .is_err_and(|e| e.to_string().contains("more than 128 RRsets"))
+            );
+        }
+        Ok(_) => panic!("a 129th stored RRset must fail the snapshot build"),
+        Err(error) => assert!(synthesized == 0 && is_invalid_zone(&error), "{error:#}"),
     }
     conn.close().await.expect("close writer");
 }
 
 #[tokio::test]
+async fn apex_rrset_limit_applies_after_view_overrides() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let apex = "example.com.";
+    let zone = insert_zone(&mut conn, apex, 1).await;
+    insert_name(&mut conn, zone, apex, false).await;
+    insert_name_in(&mut conn, zone, "city", apex, false).await;
+    for code in 0x3000..0x307fu16 {
+        let ty = RecordType::from(code);
+        insert_rrset(&mut conn, zone, apex, ty, 60, &[unknown(ty)]).await;
+    }
+    let views = Arc::new(
+        ViewCatalog::compile(&[ViewConfig {
+            name: "city".into(),
+            match_clients: vec!["10.1.0.0/16".into()],
+        }])
+        .expect("view"),
+    );
+    let city = views.id("city").expect("city");
+    let src = SqlZoneSource::connect(&db.url(), 2, FULL_ANY, views).expect("source");
+    let origin = lower(apex);
+    for (code, fits) in [(0x3000u16, true), (0x307f, false)] {
+        let ty = RecordType::from(code);
+        insert_rrset_in(&mut conn, zone, "city", apex, ty, 42, &[unknown(ty)]).await;
+        let snapshot = src.snapshot(&origin).await.expect("build").expect("zone");
+        for view in [DEFAULT_VIEW_ID, city] {
+            let lazy = src
+                .lookup(&origin, view, &origin, RecordType::ANY)
+                .await
+                .map(|v| v.response);
+            let fast = snapshot
+                .answer(&FULL_ANY, view, &origin, RecordType::ANY)
+                .await;
+            for result in [lazy, fast] {
+                if fits || view == DEFAULT_VIEW_ID {
+                    assert_eq!(answer_count(result.expect("127 types and SOA")), 128);
+                } else {
+                    assert!(result.is_err_and(|e| e.to_string().contains("more than 128 RRsets")));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn full_any_allows_4096_records_and_refuses_4097() {
+    check_full_any_limit("full.example.com.", 0).await;
+}
+
+#[tokio::test]
+async fn apex_soa_counts_towards_the_full_any_limit() {
+    check_full_any_limit("example.com.", 1).await;
+}
+
+async fn check_full_any_limit(name: &str, synthesized: usize) {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone = insert_zone(&mut conn, "example.com.", 1).await;
-    let name = "full.example.com.";
     insert_name(&mut conn, zone, name, false).await;
-    for code in 0x4000..0x4004u16 {
+    for code in 0x4000..0x4003u16 {
         insert_repeated_rrset(&mut conn, zone, name, RecordType::from(code), 1024).await;
     }
+    insert_repeated_rrset(
+        &mut conn,
+        zone,
+        name,
+        RecordType::from(0x4003u16),
+        1024 - synthesized,
+    )
+    .await;
 
     let source = source(&db.url(), FULL_ANY);
     let origin = lower("example.com.");
@@ -339,4 +418,29 @@ async fn additional_targets_stop_at_32() {
         );
     }
     conn.close().await.expect("close writer");
+}
+
+#[tokio::test]
+async fn typed_and_full_any_enforce_the_same_rrset_limit() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    let name = "large.example.com.";
+    let ty = RecordType::from(0x3000u16);
+    insert_name(&mut conn, zone, name, false).await;
+    insert_repeated_rrset(&mut conn, zone, name, ty, 1025).await;
+    let source = source(&db.url(), FULL_ANY);
+    let origin = lower("example.com.");
+    for query in [ty, RecordType::ANY] {
+        let result = source
+            .lookup(&origin, DEFAULT_VIEW_ID, &lower(name), query)
+            .await;
+        assert!(result.is_err_and(|e| e.to_string().contains("more than 1024 records")));
+    }
+    assert!(
+        source
+            .snapshot(&origin)
+            .await
+            .is_err_and(|e| is_invalid_zone(&e))
+    );
 }

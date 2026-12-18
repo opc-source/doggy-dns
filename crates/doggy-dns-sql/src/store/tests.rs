@@ -1,5 +1,5 @@
 use super::SqlStore;
-use crate::limits::MAX_ANY_RECORDS;
+use crate::query::ZoneStore;
 use crate::rdata;
 use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
 use hickory_proto::rr::rdata::A;
@@ -55,9 +55,7 @@ async fn insert_rrset(
         .expect("insert record");
 }
 
-/// MySQL's READ COMMITTED isolation can empty the view's rrset between the
-/// rrset query and the record load. The full-`ANY` read must fall back to
-/// `default`'s same type, and omit a type that is empty on both sides.
+/// Typed and full ANY reads must agree when either view loses its records.
 #[tokio::test]
 async fn an_emptied_view_rrset_falls_back_to_default_under_any() {
     let mut conn = memory_db().await;
@@ -82,46 +80,30 @@ async fn an_emptied_view_rrset_falls_back_to_default_under_any() {
     )
     .await;
 
-    let selected = {
-        let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city");
-        let rrsets = store.load_all_rrsets(&name).await.expect("load rrsets");
-        assert_eq!(rrsets.len(), 1);
-        assert_eq!(rrsets[0].2, 2, "the view's rrset is selected");
-        rrsets
-    };
-
-    sqlx::query("DELETE FROM records WHERE rrset_id = 2")
-        .execute(&mut conn)
-        .await
-        .expect("empty the view rrset");
-    let out = {
-        let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city");
-        store
-            .load_any_rrsets(&name, &name, selected.clone(), MAX_ANY_RECORDS)
+    for (remove, expected) in [
+        (0, Some(Ipv4Addr::new(10, 0, 0, 1))),
+        (2, Some(Ipv4Addr::new(192, 0, 2, 1))),
+        (1, None),
+    ] {
+        sqlx::query("DELETE FROM records WHERE rrset_id = ?")
+            .bind(remove)
+            .execute(&mut conn)
             .await
-            .expect("load the ANY rrsets")
-    };
-    assert_eq!(out.len(), 1, "the emptied view rrset falls back");
-    assert_eq!(out[0].0, RecordType::A);
-    assert_eq!(out[0].1.len(), 1);
-    assert!(
-        matches!(out[0].1[0].data, RData::A(A(ip)) if ip == Ipv4Addr::new(192, 0, 2, 1)),
-        "the fallback record is default's"
-    );
-
-    sqlx::query("DELETE FROM records WHERE rrset_id = 1")
-        .execute(&mut conn)
-        .await
-        .expect("empty the default rrset");
-    let out = {
+            .expect("remove records");
         let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city");
-        store
-            .load_any_rrsets(&name, &name, selected, MAX_ANY_RECORDS)
+        let typed = store
+            .rrset(&name, &name, RecordType::A)
             .await
-            .expect("load the ANY rrsets")
-    };
-    assert!(
-        out.is_empty(),
-        "a type empty on both sides is omitted, not an empty entry"
-    );
+            .expect("typed lookup");
+        let all = store.all_rrsets(&name, &name).await.expect("ANY");
+        assert_eq!(typed.is_some(), expected.is_some());
+        assert_eq!(typed.unwrap_or_default(), all);
+        match expected {
+            Some(ip) => {
+                assert_eq!(all.len(), 1);
+                assert_eq!(all[0].data, RData::A(A(ip)));
+            }
+            None => assert!(all.is_empty()),
+        }
+    }
 }

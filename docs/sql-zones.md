@@ -5,37 +5,35 @@ limits, and [answer construction](architecture.md#answer-construction) for looku
 
 ## Read-only access
 
-SQLite: the file is opened read-only, so `?mode=ro` is redundant and `?mode=rwc`
-cannot make it write. PostgreSQL: every connection sets
-`default_transaction_read_only=on` and `repeatable read`. MySQL: every pooled
-**and the dedicated refresh** connection runs `SET SESSION TRANSACTION READ
-ONLY`. On both, the session setting is a second line of defence, not the
-guarantee — grant the account only `SELECT` and it is the grant, not the
-session, that bounds what a bug can do: a rejected write reports 25006 on
-PostgreSQL and 1792 on MySQL 8.4, DDL included. No TLS backend is compiled in,
-so a `database_url` that asks for TLS (`sslmode=`/`ssl-mode=` set to anything
-but the backend's off spelling — `disable` on PostgreSQL, `disabled` on MySQL —
-or a certificate/root/key parameter) is rejected when the config is parsed
-rather than silently downgraded to cleartext. sqlx also seeds PostgreSQL's
-options from libpq's `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`
-before the URL is applied; the forced disable still wins, and a TLS-requesting
-value is logged once when the source is built. For SQLite in WAL mode the reader
-still writes the `-shm` file, so that file needs write permission — or
-checkpoint the WAL / use a rollback journal.
+SQLite opens the file read-only even with `?mode=rwc`. In WAL mode the
+reader needs write access to `-shm`. Alternatively, checkpoint the WAL and
+use a rollback journal.
 
-`query_timeout_secs` is a client-side bound only: no `statement_timeout` is
-set, so a read the client abandoned keeps running — and its PostgreSQL
-repeatable-read snapshot or MySQL purge point stays open — until that
-connection is discarded.
+PostgreSQL and MySQL use read-only `REPEATABLE READ` transactions on both
+pooled and dedicated refresh connections. Each transaction sees one snapshot
+of the serial, cuts and records even if the server defaults to `READ COMMITTED`.
+
+Grant the account only `SELECT` on both servers. The read-only session
+setting adds a second safeguard.
+
+The service rejects TLS requests in `database_url`, including certificate
+or key parameters. Omit the mode or use `sslmode=disable` for PostgreSQL
+and `ssl-mode=disabled` for MySQL. PostgreSQL connections also override
+`PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` and log a warning
+at source creation if those settings request TLS.
+
+The client deadline
+(`query_timeout_secs`) does not set a server-side statement timeout. A query
+can keep its snapshot open after the client stops waiting.
 
 ## Provisioning and backup
 
 The service never creates or migrates the schema: apply
 `crates/doggy-dns-sql/schema.sql` for SQLite,
 `crates/doggy-dns-sql/schema.postgres.sql` for PostgreSQL or
-`crates/doggy-dns-sql/schema.mysql.sql` for MySQL before starting it. This
-project supports MySQL 8.4 LTS only, while MySQL's `CHECK` enforcement itself
-begins at 8.0.16. For SQLite, back up with the backup API or checkpoint the WAL
+`crates/doggy-dns-sql/schema.mysql.sql` for MySQL before starting it.
+
+For SQLite, back up with the backup API or checkpoint the WAL
 first (`PRAGMA wal_checkpoint(TRUNCATE)`); a copy of `zones.db` alone can miss
 pages still in `-wal`. PostgreSQL/MySQL backup is the operator's normal
 tooling. Deleting a `zones` row decommissions the zone: its handler is dropped
@@ -51,39 +49,30 @@ zone's previous metadata and logs a warning, while startup aborts.
 Commit each change with a forward serial increment, including changes to
 `zones.authoritative` and `load_mode`. Use unsigned 32-bit serials and steps
 smaller than 2^31 (RFC 1982). A rollback or a step of exactly 2^31 leaves the
-previous metadata in service.
+previous metadata in service. PostgreSQL and MySQL poll the `zones` manifest.
+SQLite detects commits via `PRAGMA data_version`, but snapshot replacement
+still requires a serial advance.
 
-- *Write no DNSSEC RRsets.* A zone holding `DS`/`RRSIG`/`NSEC`/`DNSKEY`/`NSEC3`/
-  `NSEC3PARAM` rows in any view is refused at load. A lazy zone re-checks whenever a
-  DNSSEC/`ANY` lookup reaches the source, so a cache miss answers `SERVFAIL`
-  while the rows exist; a cached answer keeps serving until it is evicted (a
-  failed refresh may serve it as stale for up to `max_stale_secs`). A
-  snapshot zone reads only memory, but every metadata round checks DNSSEC and
-  drops a signed zone's handler even without a serial bump (a signature commit
-  moves SQLite's `data_version`; PostgreSQL/MySQL still need the polled manifest
-  to change); a later build also refuses the signed zone (`SERVFAIL`). Old
-  snapshot data is not retroactively signed.
+- *Write no DNSSEC RRsets.* `DS`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3` or
+  `NSEC3PARAM` in any view prevent loading the zone. Each metadata round
+  drops signed handlers even at an unchanged serial. Until then, installed
+  snapshots and cached answers can still serve. Lazy DNSSEC and `ANY` reads
+  that reach SQL check again and fail with `SERVFAIL` on a miss.
 - *Store canonical names.* `zones.name`, `names.name` and `rrsets.name` must be
   lowercase and dot-terminated (the schema `CHECK` enforces it; lookups bind
   `LowerName`).
 - *Stay inside the per-lookup caps.* 128 RRsets per name, 1024 records per RRset
-  and 32 glue targets; a `full` `ANY` is additionally capped at 4096 records,
-  past which the query answers `SERVFAIL`.
-- *Keep the serial as the change signal.* On PostgreSQL/MySQL the poll reads
-  only the `zones` rows, so a data change with an unchanged serial is not
-  detected; SQLite's `data_version` sees the commit and runs a metadata round,
-  but a snapshot zone still rebuilds only when the serial moves.
+  and 32 glue targets. A full `ANY` allows 4096 records. At the apex the
+  synthesized SOA uses one RRset and one record, leaving room for 127
+  RRsets and 4095 records after merging views. Exceeding either limit
+  makes the full `ANY` return `SERVFAIL`.
+- For view-specific rows, follow the [view writer rules](views.md#writer-contract).
 
-A lazy lookup can see a newer serial before the poller does. It rechecks
-delegation against that read. A rollback fails the lookup unless the retired
-generation can supply a positive answer or referral. A serial advance retires
-the current generation for every view.
-
-## Views
-
-Store shared records in `default` and only overrides or additions in other
-views. The [SQL storage guide](views.md#sql-storage) covers keys, merged reads
-and the writer contract. SOA and serial belong to the zone.
+Before the next poll, a lazy read can already observe a change. For example,
+an AAAA lookup that discovers a deletion invalidates the cached A address
+for that name and view. Other names and views keep their entries until the
+poll retires the generation. See [lazy cache consistency](architecture.md#lazy-cache-consistency)
+for delegation changes and concurrent reads.
 
 ## Availability during a source outage
 
@@ -97,6 +86,9 @@ only that zone.
 | Healthy, entry beyond that limit | The first query attempts a fresh read. Failure returns `SERVFAIL`. |
 | Confirmed down | Suspend the age limit. Serve the current entry or a retired positive or referral without waiting for SQL. Otherwise return `SERVFAIL`. |
 
+If the source goes down while a client waits for a failed read, that same
+request can use the answer still in cache. A concurrent purge or replacement
+takes effect before fallback. An explicit refresh still reports failure.
 Recovery restores the age limit. Both generations share the entry and byte
 budgets. Retired negatives never answer because the update may have added
 the name or type.
@@ -110,6 +102,8 @@ plus temporary storage during rebuilds. Check `sql.snapshot.records`,
 `sql.snapshot.bytes` and `/readyz` for the installed footprint.
 
 A lazy-to-snapshot switch publishes the new metadata before building.
+If the metadata round stops before the build starts, the next round can
+retry the accepted switch without another serial bump.
 The snapshot must match or advance that serial. A rollback or an ambiguous
 step leaves the lazy handler in service. Replacing an existing snapshot
 requires a forward move.
@@ -117,8 +111,7 @@ requires a forward move.
 Failed rebuilds retain the last snapshot and increment `sql.snapshot.build_failures`.
 Retries back off per serial from 30 s to 300 s. Other zones proceed unless a
 build times out or loses its connection. A failed begin or commit marks the
-source down. The [DNSSEC rule](#the-writers-contract) also applies during
-metadata rounds, even without a serial change.
+source down.
 
 ## Startup
 

@@ -55,7 +55,10 @@ never a copy of the baseline.
 
 ### Merged read
 
-One lookup binds `view IN (V, 'default')` and merges in the same transaction:
+Lazy reads select the winning RRsets and load their records in one statement
+per typed or full `ANY` lookup. Snapshots sort RRsets by numeric type
+at build time and merge them on read. Both preserve record order within a type and apply the
+[full ANY limits](sql-zones.md#the-writers-contract) after merging.
 
 | Method | Rule |
 |--------|------|
@@ -68,16 +71,12 @@ One lookup binds `view IN (V, 'default')` and merges in the same transaction:
 `V = default` reads one row set. An RRset row with no records is treated as
 absent, so it cannot blank out `default`; the `default` row answers instead.
 Negatives follow the union: `NXDOMAIN` only when neither view holds the name,
-`NODATA` when either does but neither has the requested type. The negative SOA
-and its TTL come only from the `zones` row, so every view answers with the same
-SOA and serial.
+`NODATA` when either does but neither has the requested type.
 
-The lazy and snapshot stores merge identically; a snapshot keeps only the
-override rows and its `sql.snapshot.records`/`bytes` count every view.
+Snapshot metrics
+`sql.snapshot.records` and `sql.snapshot.bytes` include all stored views.
 
 ### Writer contract
-
-`default` is the baseline; a view row only adds or overrides.
 
 - No tombstone: a view cannot delete a `default` name or type. To withhold a
   record, change `default`, or move the client to a different zone.
