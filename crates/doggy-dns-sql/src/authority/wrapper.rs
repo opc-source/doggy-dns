@@ -8,6 +8,7 @@ use crate::source::{SourceInner, SqlZoneSource};
 use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
+use doggy_dns_plugin::explain::AuthorityExplain;
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
@@ -179,6 +180,15 @@ impl AuthorityHandler for SqlAuthority {
 
     fn is_authoritative_for(&self, name: &LowerName) -> bool {
         on_inner!(self, inner => inner.is_authoritative_for(name))
+    }
+
+    async fn explain(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) -> Option<AuthorityExplain> {
+        on_inner!(self, inner => inner.explain_route(name, record_type, view).await)
     }
 }
 

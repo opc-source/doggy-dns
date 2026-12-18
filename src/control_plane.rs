@@ -5,6 +5,7 @@ use doggy_dns_control::acl_control::{
     AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState,
 };
 use doggy_dns_control::cache_control::CacheAdmin;
+use doggy_dns_control::explain_control::ExplainAdmin;
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
@@ -274,12 +275,14 @@ fn to_acl_state(status: AclStatus) -> AclState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_control_plane(
     config: &DoggyDnsConfig,
     config_content: &str,
     live: Arc<LiveState>,
     log_level: LogLevelHandle,
     cache_admin: Arc<dyn CacheAdmin>,
+    explain_admin: Arc<dyn ExplainAdmin>,
     acl_admin: Arc<dyn AclAdmin>,
     rrl_admin: Arc<dyn RrlAdmin>,
 ) -> Option<doggy_dns_control::ControlPlaneHandle> {
@@ -288,7 +291,8 @@ pub(crate) fn start_control_plane(
     }
 
     // The token is the only guard `/mcp` has, and every mutating tool is
-    // reachable through it: `set_acl` can switch filtering off outright and
+    // reachable through it: `set_acl` can switch filtering off outright,
+    // `explain_query` with `resolve = true` bypasses ACL/RRL, and
     // `get_runtime_status`/`get_config` read the policy and the redacted
     // configuration. A token-less listener is a supported (local-only) setup, so
     // this warns rather than refusing to start.
@@ -303,28 +307,35 @@ pub(crate) fn start_control_plane(
             listen_addr = %config.control.listen_addr,
             port = config.control.port,
             "control plane serves /mcp without [control].token: any client that can reach \
-             this port can call set_acl or set_rrl, disable the listener ACL/RRL and read the \
-             policies and configuration; set a token unless the port is reachable only by \
-             trusted operators"
+             this port can call set_acl or set_rrl, disable the listener ACL/RRL, call \
+             explain_query with resolve=true to bypass ACL/RRL, and read the policies and \
+             configuration; set a token unless the port is reachable only by trusted \
+             operators"
         );
     }
 
-    let state = Arc::new(doggy_dns_control::build_state(
-        // The control plane reports this hostname as its identity; the OTel
-        // resource derives the same value for `host.name`.
-        doggy_dns_observability::detect_hostname(),
-        env!("CARGO_PKG_VERSION").to_string(),
-        doggy_dns_core::config::net::socket_addr(&config.server.listen_addr, config.server.port)
+    let state = Arc::new(
+        doggy_dns_control::build_state(
+            // The control plane reports this hostname as its identity; the OTel
+            // resource derives the same value for `host.name`.
+            doggy_dns_observability::detect_hostname(),
+            env!("CARGO_PKG_VERSION").to_string(),
+            doggy_dns_core::config::net::socket_addr(
+                &config.server.listen_addr,
+                config.server.port,
+            )
             .map(|addr| addr.to_string())
             .unwrap_or_else(|_| format!("{}:{}", config.server.listen_addr, config.server.port)),
-        doggy_dns_control::state::McpState::enabled_protocols(config),
-        doggy_dns_control::snapshots_from(&config.plugins),
-        config_content,
-        Arc::new(ObservabilityLogs(log_level)),
-        cache_admin,
-        acl_admin,
-        rrl_admin,
-    ));
+            doggy_dns_control::state::McpState::enabled_protocols(config),
+            doggy_dns_control::snapshots_from(&config.plugins),
+            config_content,
+            Arc::new(ObservabilityLogs(log_level)),
+            cache_admin,
+            acl_admin,
+            rrl_admin,
+        )
+        .with_explain_control(explain_admin),
+    );
 
     let control_config = config.control.clone();
 

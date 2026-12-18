@@ -4,12 +4,17 @@
 //! ACL admission and RRL, `response` for wire/XDP shaping, `rotation` for answer
 //! order, `refresh` for the in-process resolution path.
 
+mod explain;
 mod refresh;
 mod response;
 mod rotation;
 mod security;
 mod xdp_payload;
 
+pub use explain::{
+    ExplainAcl, ExplainCache, ExplainOutcome, ExplainQuery, ExplainResolution, ExplainResult,
+    ExplainRoute, ExplainRouteDetail, ExplainSql,
+};
 pub use refresh::{Resolution, SharedHandler, resolve_in_process};
 pub use rotation::AnswerRotation;
 
@@ -45,9 +50,9 @@ struct QueryContext<'a> {
     /// Only the error path still uses it; successful responses derive AA/RA
     /// from their `AuthorityResponse` variant.
     authoritative: bool,
-    /// False only on the in-process admin path (`flush_cache` refresh), which
-    /// must not be charged by RRL: it is the server's own resolution, not
-    /// client traffic.
+    /// False only on the in-process admin path (`flush_cache` refresh and
+    /// `explain_query(resolve = true)`), which must not be charged by RRL: it
+    /// is the server's own resolution, not client traffic.
     client_traffic: bool,
     /// The view the client selected (`0` for `default`). It is logged with the
     /// outcome and stamped onto the outcome once in `dispatch`, so the XDP
@@ -144,8 +149,9 @@ impl DoggyDnsHandler {
     }
 
     /// The id of the view named `name`, or `None` when no such view exists.
-    /// The admin refresh path resolves a name to an id once here, so an unknown
-    /// name is visible to the caller instead of silently serving `default`.
+    /// The admin resolution path (refresh and explain) resolves a name to an
+    /// id once here, so an unknown name is visible to the caller instead of
+    /// silently serving `default`.
     pub fn view_id(&self, name: &str) -> Option<u32> {
         self.views.id(name)
     }
@@ -225,43 +231,35 @@ impl RequestHandler for DoggyDnsHandler {
         request: &Request,
         response_handle: R,
     ) -> ResponseInfo {
-        self.dispatch(request, response_handle, true, None).await
+        self.dispatch(request, response_handle, None).await
     }
 }
 
-impl DoggyDnsHandler {
-    /// One request through the pipeline without the client policy.
-    ///
-    /// This is the internal admin path: `flush_cache`'s refresh builds a
-    /// synthetic request from loopback and would otherwise be refused (or
-    /// dropped) by a deny-by-default listener, and would count as a client
-    /// denial. Middleware, the authority chain, emit and the XDP payload all
-    /// still run, so a refresh is a real resolution — only the ACL is skipped.
-    ///
-    /// `view_override` replaces the source's view when the caller names one:
-    /// the synthetic request comes from loopback, so the real client's region
-    /// cannot be recovered from its source address.
-    pub(crate) async fn handle_request_internal<R: ResponseHandler>(
-        &self,
-        request: &Request,
-        response_handle: R,
-        view_override: Option<u32>,
-    ) -> ResponseInfo {
-        self.dispatch(request, response_handle, false, view_override)
-            .await
-    }
+/// Per-call context of the in-process admin path: `flush_cache` refresh and
+/// explain's active resolution build a synthetic loopback request that would
+/// otherwise be refused/dropped and counted by a deny-by-default listener.
+/// Its presence bypasses the listener ACL and records the answering chain
+/// entry; middleware, the authority chain, emit and the XDP payload all still
+/// run, so an admin resolution is a real resolution.
+#[derive(Clone, Copy)]
+pub(crate) struct InternalCall<'a> {
+    pub view_override: Option<u32>,
+    pub observer: &'a refresh::ResolutionObserver,
+}
 
-    /// The request pipeline. `enforce_acl` is false only for the in-process
-    /// admin path, which is not client traffic.
+impl DoggyDnsHandler {
+    /// The request pipeline. `internal = None` is client traffic; `Some`
+    /// bypasses the listener ACL because the in-process admin path is not a
+    /// client request.
     async fn dispatch<R: ResponseHandler>(
         &self,
         request: &Request,
         mut response_handle: R,
-        enforce_acl: bool,
-        view_override: Option<u32>,
+        internal: Option<InternalCall<'_>>,
     ) -> ResponseInfo {
         let start = Instant::now();
         let request_id = request.metadata.id;
+        let enforce_acl = internal.is_none();
 
         let span = tracing::info_span!(
             "dns.request",
@@ -286,14 +284,16 @@ impl DoggyDnsHandler {
             // The view is fixed once, here: the source address (or the admin
             // override) picks it before any gate looks at the request, so the
             // chain and every log line report the same view.
-            let view = view_override.unwrap_or_else(|| self.views.select(request.src().ip()));
+            let view = internal
+                .and_then(|call| call.view_override)
+                .unwrap_or_else(|| self.views.select(request.src().ip()));
             span_for_body.record("dns.view", tracing::field::display(self.views.name(view)));
 
             // The client policy is the outermost gate: a denied request is
             // answered (or dropped) before anything else looks at it, so an
             // unsupported opcode cannot get a NOTIMP that tells the denied
             // client the server is listening. The in-process admin path skips
-            // it: refresh traffic does not come from a client.
+            // it: admin traffic does not come from a client.
             if enforce_acl
                 && let Some(info) = self
                     .apply_acl(request, &mut response_handle, &span_for_body, start)
@@ -426,6 +426,10 @@ impl DoggyDnsHandler {
                 .resolve(query_name, query_type, Some(&request_info), view)
                 .instrument(resolve_span.clone())
                 .await;
+
+            if let Some(call) = internal {
+                call.observer.record(resolve_result.handler_name.clone());
+            }
 
             resolve_span.record(
                 "dns.authority",

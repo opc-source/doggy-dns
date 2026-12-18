@@ -239,6 +239,22 @@ impl BoundedCache {
         self.map.get(key).cloned()
     }
 
+    /// Non-promoting `question`: same slot fallback as `question`, but an
+    /// LRU peek so diagnostics never change eviction order.
+    pub(super) fn peek_question(&self, key: &CacheKey) -> Option<(Slot, CachedEntry)> {
+        if let Some(entry) = self.peek(key) {
+            return Some((key.slot, entry));
+        }
+        if !matches!(key.slot, Slot::Typed(_)) {
+            return None;
+        }
+        let shared = CacheKey {
+            owner: key.owner.clone(),
+            slot: Slot::NxDomain,
+        };
+        self.peek(&shared).map(|entry| (Slot::NxDomain, entry))
+    }
+
     /// Read without promoting the key in the LRU: a retired entry served as a
     /// fallback must not crowd out the current generation.
     pub(crate) fn peek(&self, key: &CacheKey) -> Option<CachedEntry> {

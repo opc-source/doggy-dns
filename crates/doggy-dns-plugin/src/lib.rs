@@ -2,6 +2,7 @@ pub mod authority;
 pub mod authority_chain;
 pub mod builtin;
 pub mod cache_purge;
+pub mod explain;
 pub mod naming;
 pub mod plugin;
 pub mod registry;

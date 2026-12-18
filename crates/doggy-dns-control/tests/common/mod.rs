@@ -11,6 +11,11 @@ use chrono::Utc;
 use doggy_dns_control::cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
 };
+use doggy_dns_control::explain_control::{
+    AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,
+    QueryOutcome, ResolutionOutcome, ResultOutcome, RouteDetailOutcome, RouteOutcome, SqlOutcome,
+    XdpOutcome,
+};
 use doggy_dns_control::live::LiveState;
 use doggy_dns_control::server::FlushStrategy;
 use doggy_dns_control::state::McpState;
@@ -199,6 +204,71 @@ impl CacheAdmin for FakeCaches {
             xdp_entries_removed: (strategy == FlushStrategy::Clear).then_some(0),
             resolvers_flushed: vec!["fake".to_string()],
             refreshed,
+        })
+    }
+}
+
+/// Records `explain_query` requests and returns a canned nested SQL result.
+pub struct FakeExplain {
+    pub calls: Mutex<Vec<ExplainRequest>>,
+}
+
+impl FakeExplain {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ExplainAdmin for FakeExplain {
+    async fn explain(&self, request: ExplainRequest) -> Result<ExplainOutcome, ExplainAdminError> {
+        self.calls.lock().unwrap().push(request.clone());
+        if request.name == "bad" {
+            return Err(ExplainAdminError::Invalid("invalid name `bad`".into()));
+        }
+        Ok(ExplainOutcome {
+            query: QueryOutcome {
+                name: "api.example.com.".into(),
+                record_type: request.record_type,
+                client_ip: request.client_ip,
+            },
+            view: "internal".into(),
+            acl: AclOutcome {
+                decision: "allow",
+                action: None,
+            },
+            xdp: XdpOutcome { enabled: true },
+            route: Some(RouteOutcome {
+                plugin: "sql[0]".into(),
+                kind: "sql",
+                matched_zone: Some("example.com.".into()),
+                authoritative: Some(true),
+                detail: RouteDetailOutcome::Sql {
+                    sql: SqlOutcome {
+                        mode: Some("lazy"),
+                        cache: Some(CacheOutcome {
+                            state: "hit",
+                            remaining_ttl_secs: Some(25),
+                        }),
+                        soa_serial: Some(2026121801),
+                        result: Some(ResultOutcome {
+                            status: "NOERROR".into(),
+                            aa: 1,
+                            ra: 0,
+                        }),
+                    },
+                },
+            }),
+            resolution: request.resolve.then(|| ResolutionOutcome {
+                status: "NOERROR".into(),
+                aa: 1,
+                ra: 0,
+                answered_by: Some("sql[0]".into()),
+                answers: 1,
+            }),
+            reason: None,
         })
     }
 }

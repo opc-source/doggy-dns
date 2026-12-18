@@ -32,6 +32,16 @@ pub fn response_code_name(code: ResponseCode) -> Cow<'static, str> {
     Cow::Borrowed(name)
 }
 
+/// The status name operators see: `NODATA` when NOERROR carries no answer,
+/// otherwise the RFC mnemonic.
+pub fn response_status_name(code: ResponseCode, has_answers: bool) -> Cow<'static, str> {
+    if code == ResponseCode::NoError && !has_answers {
+        Cow::Borrowed("NODATA")
+    } else {
+        response_code_name(code)
+    }
+}
+
 /// The record-type spelling `dns.question.type` carries.
 ///
 /// Every named variant except `ZERO` is static, so the types a query actually

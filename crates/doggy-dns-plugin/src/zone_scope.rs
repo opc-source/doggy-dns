@@ -6,6 +6,7 @@
 //! reaching it. An empty set is the resolver's "every name" spelling.
 
 use crate::authority::AuthorityHandler;
+use crate::explain::AuthorityExplain;
 use crate::response::AuthorityResponse;
 use async_trait::async_trait;
 use hickory_proto::rr::{LowerName, RecordType};
@@ -86,5 +87,25 @@ impl AuthorityHandler for ZoneScopedAuthority {
 
     fn is_authoritative_for(&self, name: &LowerName) -> bool {
         self.zones.contains(name) && self.inner.is_authoritative_for(name)
+    }
+
+    async fn explain(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) -> Option<AuthorityExplain> {
+        if !self.zones.contains(name) {
+            return None;
+        }
+        let mut explain = self
+            .inner
+            .explain(name, record_type, view)
+            .await
+            .unwrap_or_else(|| AuthorityExplain::unsupported(Some(self.inner.is_authoritative())));
+        if explain.matched_zone.is_none() {
+            explain.matched_zone = self.zones.longest_match(name).cloned();
+        }
+        Some(explain)
     }
 }

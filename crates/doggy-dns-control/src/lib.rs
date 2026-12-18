@@ -6,6 +6,7 @@
 pub mod acl_control;
 mod admin;
 pub mod cache_control;
+pub mod explain_control;
 pub mod live;
 pub mod log_control;
 pub mod redact;
@@ -18,6 +19,11 @@ pub use acl_control::{AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy,
 pub use cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES,
     RefreshedName,
+};
+pub use explain_control::{
+    AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,
+    QueryOutcome, ResolutionOutcome, ResultOutcome, RouteDetailOutcome, RouteOutcome, SqlOutcome,
+    UnsupportedExplain, UnsupportedOutcome, XdpOutcome,
 };
 pub use log_control::{LogLevelAdmin, LogLevelState};
 pub use rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};

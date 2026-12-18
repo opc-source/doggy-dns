@@ -1,5 +1,6 @@
 //! Plugin-level authority contract and the hickory adapter.
 
+use crate::explain::AuthorityExplain;
 use crate::response::AuthorityResponse;
 use async_trait::async_trait;
 use hickory_proto::op::{Message, ResponseCode};
@@ -46,6 +47,15 @@ pub trait AuthorityHandler: Send + Sync {
     /// default would misreport the zone that actually failed.
     fn is_authoritative_for(&self, _name: &LowerName) -> bool {
         self.is_authoritative()
+    }
+
+    async fn explain(
+        &self,
+        _name: &LowerName,
+        _record_type: RecordType,
+        _view: u32,
+    ) -> Option<AuthorityExplain> {
+        None
     }
 }
 
@@ -373,5 +383,19 @@ impl AuthorityHandler for ZoneAuthority {
 
     fn is_recursive(&self) -> bool {
         matches!(self.kind, Kind::External { .. })
+    }
+
+    async fn explain(
+        &self,
+        _name: &LowerName,
+        _record_type: RecordType,
+        _view: u32,
+    ) -> Option<AuthorityExplain> {
+        let authoritative = match &self.kind {
+            Kind::Authoritative { .. } => true,
+            Kind::Overlay => false,
+            Kind::External { owns_negatives } => *owns_negatives,
+        };
+        Some(AuthorityExplain::unsupported(Some(authoritative)))
     }
 }

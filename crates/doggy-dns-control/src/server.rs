@@ -13,6 +13,7 @@ use crate::PluginSnapshot;
 use crate::cache_control::{
     CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES, RefreshedName,
 };
+use crate::explain_control::{ExplainAdminError, ExplainRequest};
 use crate::live::LiveState;
 use crate::state::McpState;
 
@@ -186,9 +187,26 @@ mod args {
         #[serde(default)]
         pub reset: bool,
     }
+
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct ExplainQueryArgs {
+        /// Query name, normalized to a canonical FQDN.
+        pub name: String,
+        /// Record type such as `A`, `AAAA` or `TXT`.
+        #[serde(rename = "type")]
+        pub record_type: String,
+        /// Simulated client address used for view and ACL selection.
+        pub client_ip: String,
+        /// Perform a real admin resolution and populate `resolution`.
+        #[serde(default)]
+        pub resolve: bool,
+    }
 }
 
-pub use args::{FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs, SetRrlArgs};
+pub use args::{
+    ExplainQueryArgs, FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs, SetRrlArgs,
+};
 
 impl DoggyMcpServer {
     pub fn new(state: Arc<McpState>, live: Arc<LiveState>) -> Self {
@@ -491,6 +509,41 @@ impl DoggyMcpServer {
             CacheAdminError::Internal(message) => ErrorData::internal_error(message, None),
         })?;
         json_text(&FlushCacheResponse::from_outcome(&outcome))
+    }
+
+    #[tool(
+        name = "explain_query",
+        description = "Explain how a hypothetical DNS query is handled: view, ACL, first matching plugin/zone and SQL cache detail. Read-only by default; resolve=true performs a real admin resolution and may write caches.",
+        annotations(
+            title = "Explain DNS query handling",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn explain_query(
+        &self,
+        Parameters(args): Parameters<ExplainQueryArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let request = ExplainRequest {
+            name: args.name,
+            record_type: args.record_type,
+            client_ip: args.client_ip,
+            resolve: args.resolve,
+        };
+        let outcome =
+            self.state
+                .explain_control
+                .explain(request)
+                .await
+                .map_err(|error| match error {
+                    ExplainAdminError::Invalid(message) => ErrorData::invalid_params(message, None),
+                    ExplainAdminError::Internal(message) => {
+                        ErrorData::internal_error(message, None)
+                    }
+                })?;
+        json_text(&outcome)
     }
 }
 

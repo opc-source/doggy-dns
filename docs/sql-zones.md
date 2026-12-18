@@ -113,6 +113,10 @@ Retries back off per serial from 30 s to 300 s. Other zones proceed unless a
 build times out or loses its connection. A failed begin or commit marks the
 source down.
 
+The MCP [`explain_query`](../crates/doggy-dns-control/README.md#explain_query)
+tool peeks the lazy cache without promoting LRU entries or changing counters
+and can read snapshot zones in memory without counting lookups.
+
 ## Startup
 
 The initial `zones` enumeration has a 30 s deadline. On failure the poller

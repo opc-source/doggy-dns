@@ -4,13 +4,15 @@ use std::sync::Arc;
 use doggy_dns_basic::DoggyDnsConfig;
 
 use crate::acl_control::AclAdmin;
+use crate::explain_control::{ExplainAdmin, UnsupportedExplain};
 use crate::rrl_control::RrlAdmin;
 use crate::{CacheAdmin, ConfigSnapshot, LogLevelAdmin, PluginSnapshot};
 
 /// Snapshot of a doggy-dns instance's startup state, plus the live log-filter
 /// control the `set_log_level` tool operates on, the cache purge the
-/// `flush_cache` tool calls, and the runtime ACL/RRL policies the `set_acl`
-/// and `set_rrl` tools replace.
+/// `flush_cache` tool calls, the runtime ACL/RRL policies the `set_acl`
+/// and `set_rrl` tools replace, and the read-only diagnosis the
+/// `explain_query` tool runs.
 #[derive(Clone)]
 pub struct McpState {
     pub instance_id: String,
@@ -26,6 +28,7 @@ pub struct McpState {
     pub cache_control: Arc<dyn CacheAdmin>,
     pub acl_control: Arc<dyn AclAdmin>,
     pub rrl_control: Arc<dyn RrlAdmin>,
+    pub explain_control: Arc<dyn ExplainAdmin>,
 }
 
 impl McpState {
@@ -75,6 +78,12 @@ impl McpState {
             cache_control,
             acl_control,
             rrl_control,
+            explain_control: Arc::new(UnsupportedExplain),
         }
+    }
+
+    pub fn with_explain_control(mut self, explain_control: Arc<dyn ExplainAdmin>) -> Self {
+        self.explain_control = explain_control;
+        self
     }
 }

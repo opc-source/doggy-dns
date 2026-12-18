@@ -10,6 +10,7 @@ pub mod authority;
 mod backend;
 mod contract;
 pub mod error;
+mod explain;
 mod health;
 pub mod lazy;
 pub(crate) mod limits;
