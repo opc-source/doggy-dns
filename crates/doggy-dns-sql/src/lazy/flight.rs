@@ -5,12 +5,20 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchError {
+    Unavailable,
+    InvalidReferral,
+    Superseded,
+}
+
+pub(super) type FlightResult = Result<(super::cache::CachedValue, u32), FetchError>;
+
 #[derive(Clone)]
-pub(crate) enum FlightState {
+enum FlightState {
     Queued,
     Running,
-    Succeeded(super::cache::CachedValue, u64),
-    Failed,
+    Complete(FlightResult),
 }
 
 pub(crate) struct Flights<K> {
@@ -70,6 +78,10 @@ pub(crate) struct Flight<K: Eq + Hash> {
 }
 
 impl<K: Eq + Hash + Clone> Flight<K> {
+    pub(super) fn key(&self) -> &K {
+        &self.key
+    }
+
     pub(crate) fn is_leader(&self) -> bool {
         self.leader
     }
@@ -85,17 +97,24 @@ impl<K: Eq + Hash + Clone> Flight<K> {
         }
     }
 
-    pub(crate) async fn wait(&mut self) -> FlightState {
+    pub(super) async fn wait(&mut self) -> FlightResult {
         // Admission wakes queued followers but only completion supplies a result.
-        self.receiver
-            .wait_for(|state| matches!(state, FlightState::Succeeded(..) | FlightState::Failed))
+        match self
+            .receiver
+            .wait_for(|state| matches!(state, FlightState::Complete(_)))
             .await
-            .map_or(FlightState::Failed, |state| state.clone())
+        {
+            Ok(state) => match &*state {
+                FlightState::Complete(result) => result.clone(),
+                _ => unreachable!("wait_for only returns completed flights"),
+            },
+            Err(_) => Err(FetchError::Unavailable),
+        }
     }
 
-    pub(crate) fn finish(mut self, state: FlightState) {
+    pub(super) fn finish(mut self, result: FlightResult) {
         self.finished = true;
-        self.remove_and_signal(state);
+        self.remove_and_signal(FlightState::Complete(result));
     }
 
     fn remove_and_signal(&self, state: FlightState) {

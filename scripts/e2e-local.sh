@@ -68,7 +68,7 @@ run_sql() {
     DOGGY_TEST_PG_URL=postgres://doggy:doggy@127.0.0.1:5432/doggy \
     DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
         cargo test -p doggy-dns-sql \
-        --test sql_multi_backend_test --test sql_backend_lifecycle_test \
+        --lib --test sql_multi_backend_test --test sql_backend_lifecycle_test \
         -- --ignored --nocapture
 }
 

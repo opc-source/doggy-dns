@@ -2,33 +2,77 @@
 
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::{LowerName, RData, Record, RecordType};
+use hickory_proto::rr::{LowerName, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, NameEncoding};
 use lru::LruCache;
-use std::sync::Arc;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum CacheKey {
-    Positive {
-        view: u32,
-        name: LowerName,
-        qtype: RecordType,
-    },
-    NxDomain {
-        view: u32,
-        name: LowerName,
-    },
-    NoData {
-        view: u32,
-        name: LowerName,
-        qtype: RecordType,
-    },
-    Referral {
-        view: u32,
-        cut: LowerName,
-    },
+pub(super) struct Owner {
+    pub epoch: u64,
+    pub view: u32,
+    pub name: LowerName,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Slot {
+    Typed(RecordType),
+    NxDomain,
+    Referral,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct CacheKey {
+    pub owner: Owner,
+    pub slot: Slot,
+}
+
+#[derive(Default)]
+struct OwnerState {
+    readers: usize,
+    serial: Option<SerialNumber>,
+    slots: BTreeMap<Slot, u64>,
+}
+
+impl OwnerState {
+    // Independent types at the same serial may arrive in either order.
+    // A shared negative conflicts with every type for that name.
+    fn can_replace(&self, slot: Slot, observed: Option<u64>) -> bool {
+        if slot == Slot::NxDomain {
+            return self
+                .slots
+                .values()
+                .all(|revision| Some(*revision) == observed);
+        }
+        self.slots
+            .get(&slot)
+            .or_else(|| self.slots.get(&Slot::NxDomain))
+            .is_none_or(|revision| Some(*revision) == observed)
+    }
+}
+
+// Keep the version through eviction while another read can still publish.
+// Cancellation and errors release the reservation without holding a lock across SQL.
+pub(super) struct PendingRead<'a> {
+    cache: &'a Mutex<BoundedCache>,
+    pub(super) owner: Owner,
+    pub(super) floor: Option<SerialNumber>,
+}
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().expect("cache lock poisoned");
+        if let Some(state) = cache.owners.get_mut(&self.owner) {
+            state.readers -= 1;
+            if state.readers == 0 && state.slots.is_empty() {
+                cache.owners.remove(&self.owner);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -53,6 +97,15 @@ pub(crate) enum CachedValue {
 }
 
 impl CachedValue {
+    fn cut(&self) -> Option<LowerName> {
+        match self {
+            Self::Referral { authorities, .. } => {
+                authorities.first().map(|ns| LowerName::new(&ns.name))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn to_response(&self) -> AuthorityResponse {
         match self {
             Self::Positive {
@@ -119,13 +172,10 @@ pub(crate) struct CachedEntry {
     pub(crate) next_attempt_at: Instant,
     /// Consecutive refresh failures since the entry was last refreshed.
     pub(crate) failures: u8,
-    /// The epoch captured when the serial was validated: `peek` drops entries
-    /// left behind by an epoch bump, including one that raced the write.
-    pub(crate) epoch: u64,
 }
 
 impl CachedEntry {
-    pub(crate) fn new(value: CachedValue, ttl: Duration, now: Instant, epoch: u64) -> Self {
+    pub(crate) fn new(value: CachedValue, ttl: Duration, now: Instant) -> Self {
         let bytes = value.bytes();
         Self {
             revision: 0,
@@ -135,7 +185,6 @@ impl CachedEntry {
             refresh_at: now + ttl * 4 / 5,
             next_attempt_at: now,
             failures: 0,
-            epoch,
         }
     }
 
@@ -144,9 +193,17 @@ impl CachedEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Commit {
+    // Valid results can be shared even if they exceed the LRU budget.
+    Accepted,
+    Superseded,
+}
+
 pub(crate) struct BoundedCache {
     map: LruCache<CacheKey, CachedEntry>,
     revision: u64,
+    owners: HashMap<Owner, OwnerState>,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -157,10 +214,25 @@ impl BoundedCache {
         Self {
             map: LruCache::unbounded(),
             revision: 0,
+            owners: HashMap::new(),
             bytes: 0,
             max_entries,
             max_bytes,
         }
+    }
+
+    pub(super) fn question(&mut self, key: &CacheKey) -> Option<(Slot, CachedEntry)> {
+        if let Some(entry) = self.get(key) {
+            return Some((key.slot, entry));
+        }
+        if !matches!(key.slot, Slot::Typed(_)) {
+            return None;
+        }
+        let shared = CacheKey {
+            owner: key.owner.clone(),
+            slot: Slot::NxDomain,
+        };
+        self.get(&shared).map(|entry| (Slot::NxDomain, entry))
     }
 
     pub(crate) fn get(&mut self, key: &CacheKey) -> Option<CachedEntry> {
@@ -173,11 +245,49 @@ impl BoundedCache {
         self.map.peek(key).cloned()
     }
 
-    /// Drop every entry older than `min_epoch`, keeping the current generation
-    /// and the one generation retired immediately before it.
-    pub(crate) fn retain_epoch(&mut self, min_epoch: u64) {
-        self.map.retain(|_, entry| entry.epoch >= min_epoch);
-        self.bytes = self.map.iter().map(|(_, entry)| entry.bytes).sum();
+    pub(super) fn begin_read(cache: &Mutex<Self>, owner: Owner) -> PendingRead<'_> {
+        let mut locked = cache.lock().expect("cache lock poisoned");
+        let state = locked.owners.entry(owner.clone()).or_default();
+        state.readers += 1;
+        PendingRead {
+            cache,
+            owner,
+            floor: state.serial,
+        }
+    }
+
+    /// Retired referrals are looked up by the NS owner, even if the old
+    /// routing table still used a descendant's typed question.
+    pub(super) fn retire(&mut self, epoch: u64) {
+        let mut moves = Vec::new();
+        self.retain(|key, value| {
+            if key.owner.epoch == epoch
+                && let Some(cut) = value.cut()
+                && (key.slot != Slot::Referral || key.owner.name != cut)
+            {
+                moves.push((key.clone(), cut));
+            }
+            key.owner.epoch >= epoch
+        });
+        for (key, cut) in moves {
+            // A newer move to the same owner can already have displaced this key.
+            let Some(entry) = self.map.pop(&key) else {
+                continue;
+            };
+            let serial = self.owners[&key.owner]
+                .serial
+                .expect("resident entry has a serial");
+            self.bytes -= entry.bytes;
+            Self::forget(&mut self.owners, &key);
+            let target = CacheKey {
+                owner: Owner {
+                    name: cut,
+                    ..key.owner
+                },
+                slot: Slot::Referral,
+            };
+            self.commit(target, serial.get(), None, Some(entry));
+        }
     }
 
     pub(crate) fn current_mut(
@@ -190,77 +300,117 @@ impl BoundedCache {
             .filter(|entry| entry.revision == revision)
     }
 
-    /// A sibling refresh may already have consumed the shared NXDOMAIN.
-    /// Only discard typed verdicts that predate it, never a newer refresh.
-    pub(crate) fn consume_nxdomain(
+    /// The caller holds the routing epoch guard. All verdicts for this name
+    /// share one SOA version, even when the observed LRU key has disappeared.
+    pub(super) fn commit(
         &mut self,
-        keys: &[CacheKey; 3],
-        epoch: u64,
-        revision: u64,
-    ) -> bool {
-        if keys.iter().any(|key| {
-            self.map
-                .peek(key)
-                .is_some_and(|entry| entry.epoch == epoch && entry.revision > revision)
-        }) {
-            return false;
-        }
-        for key in keys {
-            if self.map.peek(key).is_some_and(|entry| entry.epoch == epoch) {
-                self.remove(key);
+        key: CacheKey,
+        serial: u32,
+        observed: Option<u64>,
+        entry: Option<CachedEntry>,
+    ) -> Commit {
+        let version = SerialNumber::new(serial);
+        let state = self.owners.entry(key.owner.clone()).or_default();
+        if let Some(latest) = state.serial {
+            let invalidate = match version.partial_cmp(&latest) {
+                None | Some(Ordering::Less) => return Commit::Superseded,
+                Some(Ordering::Greater) => true,
+                Some(Ordering::Equal) => {
+                    if !state.can_replace(key.slot, observed) {
+                        return Commit::Superseded;
+                    }
+                    key.slot == Slot::NxDomain || state.slots.contains_key(&Slot::NxDomain)
+                }
+            };
+            if invalidate {
+                for slot in std::mem::take(&mut state.slots).into_keys() {
+                    let old = CacheKey {
+                        owner: key.owner.clone(),
+                        slot,
+                    };
+                    if let Some(old) = self.map.pop(&old) {
+                        self.bytes -= old.bytes;
+                    }
+                }
             }
         }
-        true
-    }
-
-    pub(crate) fn remove_if_current(&mut self, key: &CacheKey, revision: u64) -> bool {
-        if self.current_mut(key, revision).is_none() {
-            return false;
-        }
-        self.remove(key);
-        true
-    }
-
-    pub(crate) fn insert(&mut self, key: CacheKey, mut entry: CachedEntry) {
-        if entry.bytes > self.max_bytes {
-            self.remove(&key);
-            return;
-        }
-        // Two refreshes can complete in the same clock tick and zone epoch.
+        state.serial = Some(version);
+        let Some(mut entry) = entry.filter(|e| e.bytes <= self.max_bytes) else {
+            if let Some(old) = self.map.pop(&key) {
+                self.bytes -= old.bytes;
+            }
+            Self::forget(&mut self.owners, &key);
+            return Commit::Accepted;
+        };
         self.revision = self.revision.wrapping_add(1);
+        state.slots.insert(key.slot, self.revision);
         entry.revision = self.revision;
         self.bytes += entry.bytes;
-        if let Some((_, replaced)) = self.map.push(key, entry) {
-            self.bytes = self.bytes.saturating_sub(replaced.bytes);
+        if let Some((_, old)) = self.map.push(key, entry) {
+            self.bytes -= old.bytes;
         }
         while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some((_, evicted)) = self.map.pop_lru() else {
+            let Some((key, old)) = self.map.pop_lru() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            self.bytes -= old.bytes;
+            Self::forget(&mut self.owners, &key);
+        }
+        Commit::Accepted
+    }
+
+    pub(super) fn still_current(&self, owner: &Owner, serial: u32) -> bool {
+        self.owners
+            .get(owner)
+            .and_then(|state| state.serial)
+            .is_none_or(|latest| SerialNumber::new(serial) >= latest)
+    }
+
+    fn forget(owners: &mut HashMap<Owner, OwnerState>, key: &CacheKey) {
+        if let Some(state) = owners.get_mut(&key.owner) {
+            state.slots.remove(&key.slot);
+            if state.readers == 0 && state.slots.is_empty() {
+                owners.remove(&key.owner);
+            }
         }
     }
 
-    pub(crate) fn remove(&mut self, key: &CacheKey) {
-        if let Some(removed) = self.map.pop(key) {
-            self.bytes = self.bytes.saturating_sub(removed.bytes);
-        }
+    fn retain(&mut self, mut keep: impl FnMut(&CacheKey, &CachedValue) -> bool) {
+        self.map.retain(|key, entry| {
+            if keep(key, &entry.value) {
+                return true;
+            }
+            self.bytes -= entry.bytes;
+            Self::forget(&mut self.owners, key);
+            false
+        });
     }
 
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        // Old readers can still release their reservations after a purge.
+        self.owners.retain(|_, state| {
+            state.slots.clear();
+            state.readers != 0
+        });
         self.bytes = 0;
     }
 
     pub(crate) fn clear_name(&mut self, name: &LowerName, types: &[RecordType]) {
-        self.map.retain(|key, _| !key_matches(key, name, types));
-        self.bytes = self.map.iter().map(|(_, entry)| entry.bytes).sum();
+        self.retain(|key, value| {
+            if key_matches(&key.owner, key.slot, name, types) {
+                return false;
+            }
+            // A referral discovered before the next poll can be keyed by a
+            // descendant. Purging the actual cut must reach it as well.
+            value.cut().as_ref() != Some(name)
+        });
     }
 
     pub(crate) fn stats_for_epoch(&self, epoch: u64) -> (usize, usize) {
         self.map
             .iter()
-            .filter(|(_, entry)| entry.epoch == epoch)
+            .filter(|(key, _)| key.owner.epoch == epoch)
             .fold((0, 0), |(entries, bytes), (_, entry)| {
                 (entries + 1, bytes + entry.bytes)
             })
@@ -280,17 +430,11 @@ impl BoundedCache {
 /// an empty `types` means every type at that name. The view is deliberately
 /// ignored: a purge has no view dimension, so it clears the name in every
 /// view at once (spec §8.4).
-fn key_matches(key: &CacheKey, name: &LowerName, types: &[RecordType]) -> bool {
-    match key {
-        // A name under a cut shares the cut's referral entry.
-        CacheKey::Referral { cut, .. } => cut.zone_of(name),
-        CacheKey::NxDomain { name: qname, .. } => qname == name,
-        CacheKey::Positive {
-            name: qname, qtype, ..
-        }
-        | CacheKey::NoData {
-            name: qname, qtype, ..
-        } => qname == name && (types.is_empty() || types.contains(qtype)),
+fn key_matches(owner: &Owner, slot: Slot, name: &LowerName, types: &[RecordType]) -> bool {
+    match slot {
+        Slot::Referral => owner.name.zone_of(name),
+        Slot::NxDomain => &owner.name == name,
+        Slot::Typed(ty) => &owner.name == name && (types.is_empty() || types.contains(&ty)),
     }
 }
 
@@ -321,3 +465,6 @@ fn rdata_bytes(data: &RData) -> usize {
 pub(crate) fn min_ttl(records: &[Record]) -> Option<u32> {
     records.iter().map(|record| record.ttl).min()
 }
+
+#[cfg(test)]
+mod tests;

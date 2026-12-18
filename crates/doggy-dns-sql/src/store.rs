@@ -2,11 +2,12 @@
 
 use crate::backend::{SqlBackend, render_sql};
 use crate::error::invalid_zone;
-use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
-use crate::query::{ZoneStore, ensure_any_record_cap};
+use crate::limits::{MAX_ANY_RECORDS, MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
+use crate::query::{ZoneStore, ensure_any_limits};
 use crate::rdata;
 use anyhow::Result;
 use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
+use futures_util::TryStreamExt;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Row, Type};
 use tracing::warn;
@@ -16,11 +17,7 @@ use tracing::warn;
 pub(crate) struct SqlStore<'a, DB: SqlBackend> {
     conn: &'a mut DB::Connection,
     zone_id: i64,
-    /// Only for warnings and data-error classification; the row itself stays
-    /// borrowed by `answer`.
     origin: &'a LowerName,
-    /// The view every read is bound to. `default` is the baseline each read
-    /// falls back to, so the `default` view binds the same name twice.
     view: &'a str,
 }
 
@@ -100,218 +97,91 @@ where
         Ok(found.is_some())
     }
 
-    /// The `rrsets` row for one type at one name, the selected view's row
-    /// winning over `default`'s. A stored `SOA` RRset is never returned: the
-    /// `zones` row is the only SOA source (spec §6.4), so a stray row must not
-    /// shadow the synthesized apex record. A row with no records is excluded for
-    /// the same reason [`Self::load_all_rrsets`] excludes one: it carries no
-    /// data, so answering from it would hide default's records behind an empty
-    /// answer, and a row empty on both sides stays absent (NODATA) instead.
-    async fn load_rrset(
-        &mut self,
-        name: &LowerName,
-        record_type: RecordType,
-    ) -> Result<Option<(i64, u32)>> {
-        let view = self.view;
-        self.load_rrset_in(name, record_type, view).await
-    }
-
-    /// [`Self::load_rrset`] bound to an explicit view, so the record-level
-    /// fallback below can ask `default` directly.
-    async fn load_rrset_in(
-        &mut self,
-        name: &LowerName,
-        record_type: RecordType,
-        view: &str,
-    ) -> Result<Option<(i64, u32)>> {
-        let zone_origin = self.origin;
-        let key = name.to_ascii();
-        let code = i64::from(u16::from(record_type));
-        let sql = render_sql::<DB>(&[
-            "SELECT r.view, r.id, r.ttl FROM rrsets r WHERE r.zone_id = ",
-            " AND r.view IN (",
-            ", 'default') AND r.name = ",
-            " AND r.record_type = ",
-            " AND EXISTS (SELECT 1 FROM records c WHERE c.rrset_id = r.id)",
-        ]);
-        let rows = sqlx::query::<DB>(&sql)
-            .bind(self.zone_id)
-            .bind(view)
-            .bind(key.as_str())
-            .bind(code)
-            .fetch_all(&mut *self.conn)
-            .await?;
-        // At most two rows: the view's and default's. The first one stored wins
-        // unless the view's own row shows up, which then replaces it.
-        let mut found = None;
-        for row in rows {
-            let stored: String = row.try_get("view")?;
-            let candidate = (
-                row.try_get("id")?,
-                u32::try_from(row.try_get::<i64, _>("ttl")?)
-                    .map_err(|_| invalid_zone(zone_origin, "rrset ttl"))?,
-            );
-            if stored == view {
-                found = Some(candidate);
-                break;
-            }
-            found.get_or_insert(candidate);
-        }
-        let Some(found) = found else {
-            return Ok(None);
-        };
-        if record_type == RecordType::SOA {
-            warn!(
-                zone = %zone_origin,
-                name = %name,
-                "ignoring a stored SOA rrset; the zones row is the source"
-            );
-            return Ok(None);
-        }
-        Ok(Some(found))
-    }
-
-    /// Every `(type, ttl, rrset id)` at one name, for an `ANY` query, merged by
-    /// type with the selected view winning over `default`. A stored `SOA` RRset
-    /// is excluded for the same reason [`Self::load_rrset`] ignores one (the
-    /// apex SOA comes from the `zones` row), and a row with no records is
-    /// excluded because it carries no data. Both filters are in SQL so the
-    /// RRset cap counts exactly the RRsets a snapshot keeps.
-    async fn load_all_rrsets(&mut self, name: &LowerName) -> Result<Vec<(RecordType, u32, i64)>> {
-        let zone_origin = self.origin;
-        let key = name.to_ascii();
-        let soa = i64::from(u16::from(RecordType::SOA));
-        // Two views, so at most two rows per type; one past the cap is still
-        // enough to detect an over-cap name after the merge.
-        let cap = i64::try_from(2 * (MAX_RRSETS_PER_NAME + 1)).expect("rrset cap fits i64");
-        let sql = render_sql::<DB>(&[
-            "SELECT r.view, r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
-            " AND r.view IN (",
-            ", 'default') AND r.name = ",
-            " AND r.record_type != ",
-            " AND EXISTS (SELECT 1 FROM records c WHERE c.rrset_id = r.id) \
-             ORDER BY r.record_type LIMIT ",
-            "",
-        ]);
-        let rows = sqlx::query::<DB>(&sql)
-            .bind(self.zone_id)
-            .bind(self.view)
-            .bind(key.as_str())
-            .bind(soa)
-            .bind(cap)
-            .fetch_all(&mut *self.conn)
-            .await?;
-        let mut merged: std::collections::BTreeMap<u16, (RecordType, u32, i64)> =
-            std::collections::BTreeMap::new();
-        for row in rows {
-            let stored: String = row.try_get("view")?;
-            let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
-                .map_err(|_| invalid_zone(zone_origin, "rrset type"))?;
-            let entry = (
-                RecordType::from(code),
-                u32::try_from(row.try_get::<i64, _>("ttl")?)
-                    .map_err(|_| invalid_zone(zone_origin, "rrset ttl"))?,
-                row.try_get("id")?,
-            );
-            if stored == self.view {
-                merged.insert(code, entry);
-            } else {
-                merged.entry(code).or_insert(entry);
-            }
-        }
-        anyhow::ensure!(
-            merged.len() <= MAX_RRSETS_PER_NAME,
-            "{name} holds more than {MAX_RRSETS_PER_NAME} RRsets"
-        );
-        let mut out = Vec::with_capacity(merged.len());
-        out.extend(merged.into_values());
-        Ok(out)
-    }
-
+    /// Select the winning nonempty RRset and its records in one statement.
+    /// A separate record read can see a different commit under READ COMMITTED.
     async fn load_records(
         &mut self,
-        rrset_id: i64,
-        name: &LowerName,
-        ttl: u32,
-        record_type: RecordType,
+        lookup: &LowerName,
+        owner: &LowerName,
+        ty: Option<RecordType>,
     ) -> Result<Vec<Record>> {
-        let owner = Name::from(name.clone());
-        let cap = i64::try_from(MAX_RECORDS_PER_RRSET + 1).expect("record cap fits i64");
-        let sql = render_sql::<DB>(&[
-            "SELECT rdata FROM records WHERE rrset_id = ",
-            " ORDER BY ordinal LIMIT ",
-            "",
-        ]);
-        let rows = sqlx::query::<DB>(&sql)
-            .bind(rrset_id)
-            .bind(cap)
-            .fetch_all(&mut *self.conn)
-            .await?;
-        anyhow::ensure!(
-            rows.len() <= MAX_RECORDS_PER_RRSET,
-            "rrset {rrset_id} holds more than {MAX_RECORDS_PER_RRSET} records"
-        );
-        let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
+        let name = lookup.to_ascii();
+        let (predicate, code, cap) = match ty {
+            Some(ty) => (" AND r.record_type = ", ty, MAX_RECORDS_PER_RRSET),
+            None => (" AND r.record_type <> ", RecordType::SOA, MAX_ANY_RECORDS),
+        };
+        let baseline = self.view == DEFAULT_VIEW_NAME;
+        let sql = if baseline {
+            render_sql::<DB>(&[
+                "SELECT r.record_type, r.ttl, c.rdata FROM rrsets r \
+                 JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                " AND r.name = ",
+                predicate,
+                " AND r.view = ",
+                " ORDER BY r.record_type, c.ordinal LIMIT ",
+                "",
+            ])
+        } else {
+            // Bound the name lookup before ordering. Otherwise SQLite can
+            // scan the entire zone in type order for a merged ANY.
+            render_sql::<DB>(&[
+                "SELECT s.record_type, s.ttl, c.rdata FROM (\
+                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                " AND r.name = ",
+                predicate,
+                " AND r.view IN (",
+                ", 'default') AND (r.view <> 'default' OR NOT EXISTS (\
+                    SELECT 1 FROM rrsets v JOIN records d ON d.rrset_id = v.id \
+                    WHERE v.zone_id = r.zone_id AND v.name = r.name \
+                    AND v.record_type = r.record_type AND v.view = ",
+                ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT ",
+                ") s JOIN records c ON c.rrset_id = s.id ORDER BY s.record_type, c.ordinal LIMIT ",
+                "",
+            ])
+        };
+        let mut query = sqlx::query::<DB>(&sql)
+            .bind(self.zone_id)
+            .bind(name.as_str())
+            .bind(i64::from(u16::from(code)))
+            .bind(self.view);
+        if !baseline {
+            query = query
+                .bind(self.view)
+                .bind(i64::try_from(MAX_RRSETS_PER_NAME + 1)?);
+        }
+        let mut rows = query.bind(i64::try_from(cap + 1)?).fetch(&mut *self.conn);
+        let mut records = Vec::new();
+        let mut previous = None;
+        let apex = ty.is_none() && lookup == self.origin;
+        let mut sets = 0;
+        let mut in_set = 0;
+        while let Some(row) = rows.try_next().await? {
+            if ty == Some(RecordType::SOA) {
+                warn!(zone = %self.origin, name = %lookup, "ignoring a stored SOA rrset; the zones row is the source");
+                break;
+            }
+            let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
+                .map_err(|_| invalid_zone(self.origin, "rrset type"))?;
+            if previous != Some(code) {
+                previous = Some(code);
+                in_set = 0;
+                sets += 1;
+            }
+            in_set += 1;
+            anyhow::ensure!(
+                in_set <= MAX_RECORDS_PER_RRSET,
+                "rrset at {lookup} holds more than {MAX_RECORDS_PER_RRSET} records"
+            );
+            if ty.is_none() {
+                ensure_any_limits(owner, sets, records.len() + 1, apex)?;
+            }
+            let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
+                .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
             let blob: Vec<u8> = row.try_get("rdata")?;
-            let data = rdata::decode(record_type, &blob)?;
-            records.push(Record::from_rdata(owner.clone(), ttl, data));
+            let data = rdata::decode(RecordType::from(code), &blob)?;
+            records.push(Record::from_rdata(Name::from(owner.clone()), ttl, data));
         }
         Ok(records)
-    }
-
-    /// `default`'s records for one type when the selected view's rrset came
-    /// back empty. `None` for the `default` view and for a type that is empty
-    /// on both sides.
-    async fn load_default_records(
-        &mut self,
-        lookup: &LowerName,
-        owner: &LowerName,
-        record_type: RecordType,
-    ) -> Result<Option<Vec<Record>>> {
-        if self.view == DEFAULT_VIEW_NAME {
-            return Ok(None);
-        }
-        let Some((rrset_id, ttl)) = self
-            .load_rrset_in(lookup, record_type, DEFAULT_VIEW_NAME)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let records = self.load_records(rrset_id, owner, ttl, record_type).await?;
-        Ok((!records.is_empty()).then_some(records))
-    }
-
-    /// Load every RRset of one full-`ANY` answer, enforcing the cumulative
-    /// record cap as each RRset is read so an oversized name stops before the
-    /// rest of the rows are loaded. A view rrset that a concurrent replace
-    /// emptied falls back to `default`'s same type, and a type empty on both
-    /// sides is omitted rather than emitted as an empty entry.
-    async fn load_any_rrsets(
-        &mut self,
-        lookup: &LowerName,
-        owner: &LowerName,
-        rrsets: Vec<(RecordType, u32, i64)>,
-        record_cap: usize,
-    ) -> Result<Vec<(RecordType, Vec<Record>)>> {
-        let mut out = Vec::with_capacity(rrsets.len());
-        let mut loaded = 0usize;
-        for (record_type, ttl, rrset_id) in rrsets {
-            let mut records = self.load_records(rrset_id, owner, ttl, record_type).await?;
-            if records.is_empty() {
-                records = self
-                    .load_default_records(lookup, owner, record_type)
-                    .await?
-                    .unwrap_or_default();
-            }
-            if records.is_empty() {
-                continue;
-            }
-            loaded += records.len();
-            ensure_any_record_cap(owner, loaded, record_cap)?;
-            out.push((record_type, records));
-        }
-        Ok(out)
     }
 }
 
@@ -344,32 +214,12 @@ where
         owner: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<Vec<Record>>> {
-        let Some((rrset_id, ttl)) = self.load_rrset(lookup, record_type).await? else {
-            return Ok(None);
-        };
-        let records = self.load_records(rrset_id, owner, ttl, record_type).await?;
-        if !records.is_empty() {
-            return Ok(Some(records));
-        }
-        // `load_rrset` keeps only an rrset that has a record (`EXISTS`), and
-        // SQLite and PostgreSQL read both statements from one snapshot. MySQL
-        // honours the session isolation (which may be READ COMMITTED), so a
-        // concurrent record replace can empty the selected view's rrset here.
-        // The probe treats a record-less row as absent and answers from
-        // `default`, so this read must fall back to it as well instead of
-        // hiding default's records behind a NODATA.
-        self.load_default_records(lookup, owner, record_type).await
+        let records = self.load_records(lookup, owner, Some(record_type)).await?;
+        Ok((!records.is_empty()).then_some(records))
     }
 
-    async fn all_rrsets(
-        &mut self,
-        lookup: &LowerName,
-        owner: &LowerName,
-        record_cap: usize,
-    ) -> Result<Vec<(RecordType, Vec<Record>)>> {
-        let rrsets = self.load_all_rrsets(lookup).await?;
-        self.load_any_rrsets(lookup, owner, rrsets, record_cap)
-            .await
+    async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {
+        self.load_records(lookup, owner, None).await
     }
 
     async fn has_dnssec(&mut self) -> Result<bool> {

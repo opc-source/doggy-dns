@@ -639,8 +639,11 @@ async fn any_full_merges_the_view_and_default_types() {
         CITY,
         "merge.example.com.",
         RecordType::A,
-        60,
-        &[RData::A(A(Ipv4Addr::new(10, 0, 0, 30)))],
+        42,
+        &[
+            RData::A(A(Ipv4Addr::new(10, 0, 0, 30))),
+            RData::A(A(Ipv4Addr::new(10, 0, 0, 10))),
+        ],
     )
     .await;
     drop(conn);
@@ -649,10 +652,14 @@ async fn any_full_merges_the_view_and_default_types() {
     let city = city_of(&views);
     let full = authority_with(&db.url(), Arc::clone(&views), AnyPolicy::Full).await;
 
+    let records = answer_records(lookup(&full, city, "merge.example.com.", RecordType::ANY).await);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].data, RData::A(A(Ipv4Addr::new(10, 0, 0, 30))));
+    assert_eq!(records[1].data, RData::A(A(Ipv4Addr::new(10, 0, 0, 10))));
+    assert!(matches!(records[2].data, RData::TXT(_)));
     assert_eq!(
-        answer_types(lookup(&full, city, "merge.example.com.", RecordType::ANY).await),
-        vec![RecordType::A, RecordType::TXT],
-        "the full ANY answer merges the view's A with the default TXT"
+        [records[0].ttl, records[1].ttl, records[2].ttl],
+        [42, 42, 60]
     );
     assert_eq!(
         answer_types(

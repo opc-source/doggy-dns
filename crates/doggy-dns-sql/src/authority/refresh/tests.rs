@@ -54,3 +54,60 @@ fn flip_build_must_match_or_advance_the_already_published_serial() {
     assert!(flip_serial_allowed(8, 9));
     assert!(flip_serial_allowed(u32::MAX, 0));
 }
+
+#[tokio::test]
+async fn lazy_budgets_are_redistributed_once_per_changed_phase() -> anyhow::Result<()> {
+    use super::Inner;
+    use crate::source::GenericSource;
+    use doggy_dns_basic::view::ViewCatalog;
+    use sqlx::{Connection, Executor, Sqlite, SqliteConnection};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let url = "sqlite:file:lazy-batches?mode=memory&cache=shared";
+    let mut conn = SqliteConnection::connect(url).await?;
+    conn.execute(include_str!("../../../schema.sql")).await?;
+    let views = Arc::new(ViewCatalog::empty());
+    let source = GenericSource::<Sqlite>::connect(url, 1, Default::default(), views.clone())?;
+    let authority = Inner::build(
+        Arc::new(source),
+        vec![],
+        Default::default(),
+        views,
+        Default::default(),
+        true,
+    )
+    .await?;
+    let count = || authority.lazy_redistributions.swap(0, Ordering::Relaxed);
+    let insert = "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial,
+                  soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl)
+                  VALUES (?, 'ns.test.', 'admin.test.', 1, 3600, 600, 86400, 60, 60)";
+    for origin in ["a.test.", "b.test.", "c.test.", "d.test.", "keep.test."] {
+        sqlx::query(insert).bind(origin).execute(&mut conn).await?;
+    }
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(count(), 1, "batch addition");
+
+    conn.execute(
+        "UPDATE zones SET load_mode='snapshot', soa_serial=2 WHERE name IN ('a.test.', 'b.test.')",
+    )
+    .await?;
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(count(), 1, "both snapshots return their shares together");
+
+    conn.execute(
+        "UPDATE zones SET load_mode=CASE load_mode WHEN 'lazy' THEN 'snapshot' ELSE 'lazy' END,
+                  soa_serial=3 WHERE name <> 'keep.test.'",
+    )
+    .await?;
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(count(), 2, "one redistribution per direction");
+
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(count(), 0, "unchanged round");
+    conn.execute("DELETE FROM zones WHERE name='a.test.'")
+        .await?;
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(count(), 0, "deletion alone");
+    Ok(())
+}

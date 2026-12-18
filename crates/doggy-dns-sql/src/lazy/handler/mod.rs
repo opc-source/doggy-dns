@@ -3,7 +3,7 @@
 mod fetch;
 mod resolve;
 
-use super::cache::{BoundedCache, CacheKey, CachedValue, min_ttl};
+use super::cache::{BoundedCache, CacheKey, CachedValue, Owner, Slot, min_ttl};
 use super::config::LazyZoneConfig;
 use super::flight::Flights;
 use crate::health::SourceHealth;
@@ -34,10 +34,39 @@ pub struct LazyZoneHandler {
 /// Delegation and the version used to validate it must come from one read.
 #[derive(Clone, Copy)]
 struct Route {
+    delegated: bool,
     view: u32,
     serial: u32,
     authoritative: bool,
     epoch: u64,
+}
+
+impl Route {
+    fn owner(self, name: &LowerName) -> Owner {
+        Owner {
+            epoch: self.epoch,
+            view: self.view,
+            name: name.clone(),
+        }
+    }
+
+    fn question(self, name: &LowerName, ty: RecordType) -> CacheKey {
+        self.key(
+            name,
+            if self.delegated {
+                Slot::Referral
+            } else {
+                Slot::Typed(ty)
+            },
+        )
+    }
+
+    fn key(self, name: &LowerName, slot: Slot) -> CacheKey {
+        CacheKey {
+            owner: self.owner(name),
+            slot,
+        }
+    }
 }
 
 struct Inner {
@@ -51,7 +80,9 @@ struct Inner {
     health: Arc<SourceHealth>,
     state: RwLock<State>,
     cache: Mutex<BoundedCache>,
-    flights: Flights<FlightKey>,
+    // Deduplicate by source query. A routed delegation reads NS at the cut,
+    // and refreshing a shared NXDOMAIN still depends on the requested type.
+    flights: Flights<(Owner, RecordType)>,
     permits: Semaphore,
     stats: Stats,
 }
@@ -68,23 +99,6 @@ struct Stats {
     failures: AtomicU64,
     rejected_stale: AtomicU64,
     rejected_inflight: AtomicU64,
-}
-
-/// What one singleflight deduplicates: a query, or the NS lookup at a cut. The
-/// epoch isolates lookups across metadata changes and full purges.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum FlightKey {
-    Query {
-        epoch: u64,
-        view: u32,
-        name: LowerName,
-        qtype: RecordType,
-    },
-    Referral {
-        epoch: u64,
-        view: u32,
-        cut: LowerName,
-    },
 }
 
 struct State {
@@ -223,6 +237,16 @@ impl LazyZoneHandler {
             .clone()
     }
 
+    pub(crate) fn snapshot_pending(&self) -> bool {
+        self.inner
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .metadata
+            .load_mode
+            == crate::LoadMode::Snapshot
+    }
+
     /// Apply refreshed metadata. Returns the `(old, new)` serial pair when the
     /// epoch advanced (and the previous generation was retired). Rollbacks and
     /// the RFC 1982 half-range keep the old metadata.
@@ -241,14 +265,10 @@ impl LazyZoneHandler {
                 state.epoch += 1;
                 state.retired_epoch = Some(old_epoch);
                 state.loaded_at = Instant::now();
+                // A reader of the new route must see the matching retired keys.
+                let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
                 drop(state);
-                // Keep exactly one generation: the one just retired. Anything
-                // older is dropped so repeated updates cannot grow the cache.
-                self.inner
-                    .cache
-                    .lock()
-                    .expect("cache lock poisoned")
-                    .retain_epoch(old_epoch);
+                cache.retire(old_epoch);
                 Some((old, new))
             }
             Some(CmpOrdering::Equal) => {
@@ -292,6 +312,7 @@ impl LazyZoneHandler {
         );
         (
             Route {
+                delegated: cut.is_some(),
                 view,
                 serial: state.metadata.serial(),
                 authoritative: state.metadata.authoritative,
@@ -325,7 +346,7 @@ impl LazyZoneHandler {
 fn cached_form(
     name: &LowerName,
     record_type: RecordType,
-    view: u32,
+    route: Route,
     response: &AuthorityResponse,
 ) -> Option<(CacheKey, CachedValue, Option<u32>)> {
     match response {
@@ -333,11 +354,7 @@ fn cached_form(
             answers,
             additionals,
         } => Some((
-            CacheKey::Positive {
-                view,
-                name: name.clone(),
-                qtype: record_type,
-            },
+            route.key(name, Slot::Typed(record_type)),
             CachedValue::Positive {
                 answers: Arc::clone(answers),
                 additionals: Arc::clone(additionals),
@@ -349,16 +366,9 @@ fn cached_form(
         )),
         AuthorityResponse::Negative { response_code, soa } => {
             let key = if *response_code == ResponseCode::NXDomain {
-                CacheKey::NxDomain {
-                    view,
-                    name: name.clone(),
-                }
+                route.key(name, Slot::NxDomain)
             } else {
-                CacheKey::NoData {
-                    view,
-                    name: name.clone(),
-                    qtype: record_type,
-                }
+                route.key(name, Slot::Typed(record_type))
             };
             Some((
                 key,
@@ -374,11 +384,7 @@ fn cached_form(
             answers,
             soa,
         } => Some((
-            CacheKey::NoData {
-                view,
-                name: name.clone(),
-                qtype: record_type,
-            },
+            route.key(name, Slot::Typed(record_type)),
             CachedValue::ChainedNegative {
                 response_code: *response_code,
                 answers: Arc::clone(answers),
@@ -390,13 +396,10 @@ fn cached_form(
             authorities,
             additionals,
         } => Some((
-            CacheKey::Referral {
-                view,
-                cut: authorities
-                    .first()
-                    .map(|ns| LowerName::new(&ns.name))
-                    .unwrap_or_else(|| name.clone()),
-            },
+            // The route determines which questions may share this result.
+            // A newly discovered delegation must replace the queried name's
+            // old answer before metadata starts routing by the cut.
+            route.question(name, record_type),
             CachedValue::Referral {
                 authorities: Arc::clone(authorities),
                 additionals: Arc::clone(additionals),
@@ -457,11 +460,9 @@ impl CachePurge for LazyZoneHandler {
         // Bumping the epoch makes a fetch that was already in flight store its
         // result under a dead epoch (`store_response` drops it), so a purge
         // cannot be undone by a lookup that started before it.
-        {
-            let mut state = self.inner.state.write().expect("state lock poisoned");
-            state.epoch += 1;
-            state.retired_epoch = None;
-        }
+        let mut state = self.inner.state.write().expect("state lock poisoned");
+        state.epoch += 1;
+        state.retired_epoch = None;
         self.inner
             .cache
             .lock()

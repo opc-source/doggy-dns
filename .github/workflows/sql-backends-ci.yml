@@ -68,4 +68,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run backend suites
-        run: cargo test -p doggy-dns-sql --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture
+        run: cargo test -p doggy-dns-sql --lib --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture

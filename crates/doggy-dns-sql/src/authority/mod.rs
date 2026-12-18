@@ -77,6 +77,8 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// entries that no row backs.
     provisional: AtomicBool,
     zones: RwLock<HashMap<LowerName, Arc<ZoneHandler>>>,
+    #[cfg(test)]
+    lazy_redistributions: AtomicU64,
     /// The plugin-level budgets divided across the zones served lazily at
     /// startup (a zone whose mode could not be read counts as lazy). Snapshot
     /// handlers only read the negative-TTL/ANY fields from it; a lazy zone
@@ -288,6 +290,8 @@ where
             set_known: AtomicBool::new(set_known),
             provisional: AtomicBool::new(provisional),
             zones: RwLock::new(HashMap::with_capacity(origins.len())),
+            #[cfg(test)]
+            lazy_redistributions: AtomicU64::new(0),
             zone_config: config.split(lazy_zones),
             base_config: config,
             startup_unloaded: RwLock::new(unloaded),
@@ -301,7 +305,13 @@ where
         for (origin, zone) in loaded {
             match zone {
                 LoadedZone::Lazy(metadata) => {
-                    authority.install_lazy(&origin, *metadata, authority.zone_config.clone())
+                    let handler =
+                        authority.lazy_handler(&origin, *metadata, authority.zone_config.clone());
+                    authority
+                        .zones
+                        .write()
+                        .expect("zones lock")
+                        .insert(origin, handler);
                 }
                 LoadedZone::Snapshot(snapshot) => {
                     let (serial, records, bytes) =
@@ -333,10 +343,12 @@ where
         Ok(authority)
     }
 
-    /// Build a lazy handler and install it. The one construction site, so
-    /// startup and the refresh round cannot drift apart. `config` is the
-    /// already-split per-zone share.
-    fn install_lazy(&self, origin: &LowerName, metadata: ZoneMetadata, config: LazyZoneConfig) {
+    fn lazy_handler(
+        &self,
+        origin: &LowerName,
+        metadata: ZoneMetadata,
+        config: LazyZoneConfig,
+    ) -> Arc<ZoneHandler> {
         let handler = LazyZoneHandler::new(
             origin.clone(),
             self.source.clone(),
@@ -345,26 +357,7 @@ where
             Arc::clone(&self.source_health),
             Arc::clone(&self.views),
         );
-        self.zones
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                origin.clone(),
-                Arc::new(ZoneHandler::Lazy(Arc::new(handler))),
-            );
-        self.blocked
-            .write()
-            .expect("blocked zones lock")
-            .remove(origin);
-    }
-
-    /// Re-split the plugin-level budgets over the lazy zones now loaded and
-    /// rebuild every lazy handler with its new share. Snapshot zones take no
-    /// share, and tombstones are not lazy zones. Dropping the handlers also
-    /// drops their caches, which is the documented cost of an added lazy zone
-    /// or a mode flip.
-    fn reshard_lazy(&self) {
-        self.reshard_lazy_with(None);
+        Arc::new(ZoneHandler::Lazy(Arc::new(handler)))
     }
 
     /// Whether `origin` was counted as a lazy-but-unloaded startup zone and is
@@ -376,30 +369,35 @@ where
             .remove(origin)
     }
 
-    /// `extra` is a lazy zone about to be installed for the first time, so it
-    /// is built once with its final share instead of being installed and then
-    /// rebuilt by the re-split.
-    fn reshard_lazy_with(&self, extra: Option<(LowerName, ZoneMetadata)>) {
-        let mut entries: Vec<(LowerName, ZoneMetadata)> = {
-            let zones = self
-                .zones
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            zones
-                .iter()
-                .filter_map(|(origin, handler)| {
-                    handler
-                        .as_lazy()
-                        .map(|lazy| (origin.clone(), lazy.metadata_clone()))
-                })
-                .collect()
-        };
-        if let Some(extra) = extra {
-            entries.push(extra);
+    /// Include all additions and flips to lazy before dividing the budgets.
+    fn reshard_lazy(&self, extra: Vec<(LowerName, ZoneMetadata)>) {
+        #[cfg(test)]
+        self.lazy_redistributions.fetch_add(1, Ordering::Relaxed);
+        // Prepare replacements off the routing write lock. Drop the old
+        // caches after publication so readers never wait for LRU cleanup.
+        let mut next = self.zones.read().expect("zones lock").clone();
+        let lazy_count = next.values().filter(|handler| handler.is_lazy()).count();
+        let share = self.base_config.split(lazy_count + extra.len());
+        for (origin, handler) in &mut next {
+            if let Some(lazy) = handler.as_lazy() {
+                *handler = self.lazy_handler(origin, lazy.metadata_clone(), share.clone());
+            }
         }
-        let share = self.base_config.split(entries.len());
-        for (origin, metadata) in entries {
-            self.install_lazy(&origin, metadata, share.clone());
+        next.reserve(extra.len());
+        let mut added = Vec::with_capacity(extra.len());
+        for (origin, metadata) in extra {
+            let handler = self.lazy_handler(&origin, metadata, share.clone());
+            added.push(origin.clone());
+            next.insert(origin, handler);
+        }
+        std::mem::swap(&mut *self.zones.write().expect("zones lock"), &mut next);
+        if !added.is_empty() {
+            let mut unloaded = self.startup_unloaded.write().expect("unloaded zones lock");
+            let mut blocked = self.blocked.write().expect("blocked zones lock");
+            for origin in added {
+                unloaded.remove(&origin);
+                blocked.remove(&origin);
+            }
         }
     }
 }

@@ -396,6 +396,56 @@ async fn a_filter_entry_added_later_is_served_after_the_next_refresh() {
 }
 
 #[tokio::test]
+async fn batch_additions_split_the_final_lazy_set_without_deleted_origins() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    insert_zone(&mut conn, "keep.test.", 1).await;
+    insert_zone(&mut conn, "zzz.test.", 1).await;
+    let flip = insert_zone(&mut conn, "flip.test.", 1).await;
+    set_load_mode(&mut conn, flip, "snapshot").await;
+    let authority = build(
+        &db.url(),
+        &[],
+        LazyZoneConfig {
+            cache_size: 16,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut active = vec![String::from("keep.test."), String::from("flip.test.")];
+    for index in 0..6 {
+        let origin = format!("add{index}.test.");
+        insert_zone(&mut conn, &origin, 1).await;
+        active.push(origin);
+    }
+    set_load_mode(&mut conn, flip, "lazy").await;
+    set_serial(&mut conn, "flip.test.", 2).await;
+    sqlx::query("DELETE FROM zones WHERE name = 'zzz.test.'")
+        .execute(&mut conn)
+        .await
+        .expect("delete last origin");
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("refresh batch");
+
+    for origin in &active {
+        for label in ["a", "b", "c"] {
+            query(&authority, &format!("{label}.{origin}"), RecordType::A).await;
+        }
+        assert_eq!(stats_of(&authority, origin).entries, 2, "{origin}");
+    }
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("unchanged round");
+    for origin in &active {
+        assert_eq!(stats_of(&authority, origin).entries, 2, "{origin}");
+    }
+}
+
+#[tokio::test]
 async fn a_mode_flip_reshards_the_remaining_lazy_zones() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
@@ -2491,4 +2541,183 @@ async fn a_zone_missing_after_enumeration_blocks_even_an_overlay_at_startup() {
         query(&authority, "www.example.com.", RecordType::A).await,
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
     ));
+}
+
+#[tokio::test]
+async fn refresh_race_cancelled_metadata_round_keeps_snapshot_flip_retryable() {
+    use std::task::Poll;
+
+    let db = TempDb::new().await;
+    let (mut conn, zone) = single_a_zone(&db).await;
+    insert_zone(&mut conn, "zzz.test.", 1).await;
+    let authority = build(&db.url(), &[], LazyZoneConfig::default()).await;
+    set_load_mode(&mut conn, zone, "snapshot").await;
+    set_serial(&mut conn, "example.com.", 2).await;
+    {
+        // Model the metadata deadline by dropping the future at its first
+        // suspension after the lazy handler has accepted the flip serial.
+        let mut reader = writer(&db.url()).await;
+        let mut round = std::pin::pin!(authority.refresh_metadata_sqlite(&mut reader));
+        std::future::poll_fn(|cx| {
+            let step = round.as_mut().poll(cx);
+            let current = zone_stats(&authority, "example.com.");
+            if let Poll::Ready(result) = step {
+                result.expect("complete metadata round");
+                return Poll::Ready(());
+            }
+            if current.serial() == 2 && current.mode() == LoadMode::Lazy {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+    // Give a normal build retry its full backoff without delaying SQLite.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("retry metadata");
+    let restored = zone_stats(&authority, "example.com.");
+    assert_eq!(
+        (restored.mode(), restored.serial()),
+        (LoadMode::Snapshot, 2)
+    );
+}
+
+async fn refresh_new_delegation(db: &TempDb, health: Arc<SourceHealth>) -> Arc<SqlAuthority> {
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    let host = "ns.child.example.com.";
+    insert_a(&mut conn, zone, host, Ipv4Addr::new(192, 0, 2, 4)).await;
+    let authority = build_with_health(
+        &db.url(),
+        &["example.com."],
+        LazyZoneConfig::default(),
+        health,
+    )
+    .await;
+    assert!(matches!(
+        query(&authority, host, RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+    let mut tx = conn.begin().await.expect("tx");
+    insert_name(&mut tx, zone, "child.example.com.", true).await;
+    insert_rrset(
+        &mut tx,
+        zone,
+        "child.example.com.",
+        RecordType::NS,
+        60,
+        &[RData::NS(NS(Name::from_str(host).expect("ns")))],
+    )
+    .await;
+    set_serial(&mut tx, "example.com.", 2).await;
+    tx.commit().await.expect("commit");
+    let fresh = doggy_dns_sql::refresh_lookup(query(&authority, host, RecordType::A)).await;
+    assert!(matches!(
+        fresh,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+    ));
+    authority
+}
+
+#[tokio::test]
+async fn refresh_replaces_parent_data_before_the_delegation_poll() {
+    let db = TempDb::new().await;
+    let authority = refresh_new_delegation(&db, Arc::new(SourceHealth::default())).await;
+    let host = "ns.child.example.com.";
+    let hits = stats_of(&authority, "example.com.").hits;
+    assert!(matches!(
+        query(&authority, host, RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+    ));
+    assert_eq!(stats_of(&authority, "example.com.").hits, hits + 1);
+    CachePurge::clear_name(
+        authority.as_ref(),
+        &Name::from_str("child.example.com.").expect("cut"),
+        &[RecordType::NS],
+    );
+    assert_eq!(stats_of(&authority, "example.com.").entries, 0);
+}
+
+#[tokio::test]
+async fn retired_cut_survives_the_metadata_poll() {
+    let db = TempDb::new().await;
+    let health = Arc::new(SourceHealth::default());
+    let authority = refresh_new_delegation(&db, Arc::clone(&health)).await;
+    let mut conn = writer(&db.url()).await;
+    authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("metadata");
+    assert_eq!(stats_of(&authority, "example.com.").retired_entries, 1);
+    health.mark_down();
+    for host in ["ns.child.example.com.", "other.child.example.com."] {
+        assert!(matches!(
+            query(&authority, host, RecordType::A).await,
+            LookupControlFlow::Break(Ok(AuthorityResponse::Referral { .. }))
+        ));
+    }
+    assert_eq!(stats_of(&authority, "example.com.").retired_hits, 2);
+    CachePurge::clear_name(
+        authority.as_ref(),
+        &Name::from_str("child.example.com.").expect("cut"),
+        &[RecordType::NS],
+    );
+    assert_eq!(stats_of(&authority, "example.com.").entries, 0);
+    assert!(matches!(
+        query(&authority, "ns.child.example.com.", RecordType::A).await,
+        LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+    ));
+}
+
+#[tokio::test]
+async fn later_lookup_cannot_serve_a_known_rollback() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 7).await;
+    let authority = build(&db.url(), &["example.com."], LazyZoneConfig::default()).await;
+    let host = "www.example.com.";
+    let mut tx = conn.begin().await.expect("begin");
+    insert_a(&mut tx, zone, host, Ipv4Addr::new(192, 0, 2, 4)).await;
+    set_serial(&mut tx, "example.com.", 9).await;
+    tx.commit().await.expect("commit");
+    assert!(matches!(
+        query(&authority, host, RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+    // Simulate reading a lagging replica before the metadata poll.
+    let mut tx = conn.begin().await.expect("begin rollback");
+    for table in ["records", "rrsets", "names"] {
+        sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *tx)
+            .await
+            .expect("empty fixture");
+    }
+    set_serial(&mut tx, "example.com.", 8).await;
+    tx.commit().await.expect("commit rollback");
+    for later in [
+        query(&authority, host, RecordType::AAAA).await,
+        doggy_dns_sql::refresh_lookup(query(&authority, host, RecordType::A)).await,
+    ] {
+        assert!(matches!(
+            later,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+    }
+    assert!(matches!(
+        query(&authority, host, RecordType::A).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+
+    set_serial(&mut conn, "example.com.", 10).await;
+    for ty in [RecordType::AAAA, RecordType::A] {
+        assert_eq!(
+            response_code(query(&authority, host, ty).await),
+            ResponseCode::NXDomain
+        );
+    }
 }

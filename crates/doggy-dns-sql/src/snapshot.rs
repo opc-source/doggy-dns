@@ -4,10 +4,7 @@
 //! read by the plugin-level refresh task when the zone is built or its serial
 //! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
 
-use crate::limits::MAX_RRSETS_PER_NAME;
-use crate::query::{
-    SqlSourceConfig, ZoneStore, answer, ensure_any_record_cap, nearest_cut, route_cut,
-};
+use crate::query::{SqlSourceConfig, ZoneStore, answer, ensure_any_limits, nearest_cut, route_cut};
 use crate::zone::ZoneRow;
 use crate::{LoadMode, SnapshotZoneStats};
 use anyhow::Result;
@@ -40,6 +37,7 @@ pub struct ZoneSnapshot {
 
 /// One view's rows within a snapshot. Its names and cuts are the union partners
 /// of `default`'s; its RRsets shadow `default`'s per type.
+#[derive(Default)]
 pub(crate) struct ViewData {
     pub(crate) names: HashSet<LowerName>,
     pub(crate) cuts: HashSet<LowerName>,
@@ -48,35 +46,39 @@ pub(crate) struct ViewData {
 
 pub(crate) struct SnapshotRrset {
     pub(crate) record_type: RecordType,
-    pub(crate) records: Arc<[Record]>,
+    pub(crate) records: Vec<Record>,
 }
 
 /// The selected view's rows layered over `default`'s. Every read tries the view
 /// first and falls back to `default`; cuts and names are unions, because a view
 /// adds to `default` rather than replacing it.
 struct MergedSnapshotStore<'a> {
-    view: &'a ViewData,
+    origin: &'a LowerName,
+    view: Option<&'a ViewData>,
     default: &'a ViewData,
 }
 
-fn rrset_at<'a>(
-    data: &'a ViewData,
-    lookup: &LowerName,
-    record_type: RecordType,
-) -> Option<&'a SnapshotRrset> {
-    data.rrsets
-        .get(lookup)?
-        .iter()
-        .find(|rrset| rrset.record_type == record_type && !rrset.records.is_empty())
+impl ViewData {
+    fn sets(&self, name: &LowerName) -> &[SnapshotRrset] {
+        self.rrsets.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    fn rrset(&self, name: &LowerName, ty: RecordType) -> Option<&SnapshotRrset> {
+        let sets = self.sets(name);
+        let index = sets
+            .binary_search_by_key(&u16::from(ty), |set| u16::from(set.record_type))
+            .ok()?;
+        Some(&sets[index])
+    }
 }
 
 impl ZoneStore for MergedSnapshotStore<'_> {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool> {
-        Ok(self.view.cuts.contains(name) || self.default.cuts.contains(name))
+        Ok(self.view.is_some_and(|v| v.cuts.contains(name)) || self.default.cuts.contains(name))
     }
 
     async fn names_has(&mut self, name: &LowerName) -> Result<bool> {
-        Ok(self.view.names.contains(name) || self.default.names.contains(name))
+        Ok(self.view.is_some_and(|v| v.names.contains(name)) || self.default.names.contains(name))
     }
 
     async fn rrset(
@@ -85,60 +87,46 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         owner: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<Vec<Record>>> {
-        let Some(rrset) = rrset_at(self.view, lookup, record_type)
-            .or_else(|| rrset_at(self.default, lookup, record_type))
+        let Some(set) = self
+            .view
+            .and_then(|v| v.rrset(lookup, record_type))
+            .or_else(|| self.default.rrset(lookup, record_type))
         else {
             return Ok(None);
         };
         let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
-        Ok(Some(copied_records(rrset, rewritten.as_ref())))
+        Ok(Some(copied_records(set, rewritten.as_ref()).collect()))
     }
 
-    async fn all_rrsets(
-        &mut self,
-        lookup: &LowerName,
-        owner: &LowerName,
-        record_cap: usize,
-    ) -> Result<Vec<(RecordType, Vec<Record>)>> {
+    async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {
         let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
-        let mut seen = HashSet::with_capacity(8);
-        let mut chosen = Vec::with_capacity(8);
-        for rrset in self.view.rrsets.get(lookup).map_or(&[][..], Vec::as_slice) {
-            if rrset.records.is_empty() {
-                continue;
-            }
-            seen.insert(rrset.record_type);
-            chosen.push((rrset.record_type, rrset));
+        // Both slices are sorted at build time. Equal types consume both
+        // heads and emit only the override, preserving each RRset's order.
+        let mut overrides = self
+            .view
+            .map_or(&[][..], |v| v.sets(lookup))
+            .iter()
+            .peekable();
+        let mut defaults = self.default.sets(lookup).iter().peekable();
+        let mut out = Vec::new();
+        let apex = lookup == self.origin;
+        let mut count = 0;
+        loop {
+            let next = match (overrides.peek(), defaults.peek()) {
+                (Some(a), Some(b)) if u16::from(a.record_type) <= u16::from(b.record_type) => {
+                    if a.record_type == b.record_type {
+                        defaults.next();
+                    }
+                    overrides.next()
+                }
+                (_, Some(_)) => defaults.next(),
+                _ => overrides.next(),
+            };
+            let Some(set) = next else { break };
+            count += 1;
+            ensure_any_limits(owner, count, out.len() + set.records.len(), apex)?;
+            out.extend(copied_records(set, rewritten.as_ref()));
         }
-        for rrset in self
-            .default
-            .rrsets
-            .get(lookup)
-            .map_or(&[][..], Vec::as_slice)
-        {
-            if rrset.records.is_empty() {
-                continue;
-            }
-            if seen.insert(rrset.record_type) {
-                chosen.push((rrset.record_type, rrset));
-            }
-        }
-        // The merged set is the name's real RRset count. It can exceed what one
-        // view holds — the build caps each view, not the pair — so the documented
-        // per-name cap is applied here, exactly where the lazy source applies it
-        // after its own merge.
-        anyhow::ensure!(
-            chosen.len() <= MAX_RRSETS_PER_NAME,
-            "{lookup} holds more than {MAX_RRSETS_PER_NAME} RRsets in the merged view"
-        );
-        let mut out = Vec::with_capacity(chosen.len());
-        let mut loaded = 0usize;
-        for (record_type, rrset) in chosen {
-            loaded += rrset.records.len();
-            ensure_any_record_cap(owner, loaded, record_cap)?;
-            out.push((record_type, copied_records(rrset, rewritten.as_ref())));
-        }
-        out.sort_by_key(|(record_type, _)| u16::from(*record_type));
         Ok(out)
     }
 
@@ -154,15 +142,14 @@ impl ZoneStore for MergedSnapshotStore<'_> {
 
 /// Copy one stored RRset onto the wire owner. `rewritten` is `None` when the
 /// lookup name is already the owner; a wildcard synthesis passes the qname.
-fn copied_records(rrset: &SnapshotRrset, rewritten: Option<&Name>) -> Vec<Record> {
-    rrset
-        .records
-        .iter()
-        .map(|record| match rewritten {
-            Some(owner) => Record::from_rdata(owner.clone(), record.ttl, record.data.clone()),
-            None => record.clone(),
-        })
-        .collect()
+fn copied_records<'a>(
+    rrset: &'a SnapshotRrset,
+    rewritten: Option<&'a Name>,
+) -> impl Iterator<Item = Record> + 'a {
+    rrset.records.iter().map(move |record| match rewritten {
+        Some(owner) => Record::from_rdata(owner.clone(), record.ttl, record.data.clone()),
+        None => record.clone(),
+    })
 }
 
 impl ZoneSnapshot {
@@ -200,11 +187,7 @@ impl ZoneSnapshot {
         records: usize,
         bytes: usize,
     ) -> Self {
-        views.entry(DEFAULT_VIEW_ID).or_insert_with(|| ViewData {
-            names: HashSet::new(),
-            cuts: HashSet::new(),
-            rrsets: HashMap::new(),
-        });
+        views.entry(DEFAULT_VIEW_ID).or_default();
         Self {
             zone,
             views,
@@ -226,8 +209,13 @@ impl ZoneSnapshot {
             .expect("assemble inserts the default view");
         // An id the configuration never assigned (or a stale one) answers from
         // `default`, exactly as [`crate::source::GenericSource`] maps it.
-        let view_data = self.views.get(&view).unwrap_or(default);
+        let view_data = if view == DEFAULT_VIEW_ID {
+            None
+        } else {
+            self.views.get(&view)
+        };
         let mut store = MergedSnapshotStore {
+            origin: &self.zone.origin_lower,
             view: view_data,
             default,
         };
@@ -236,7 +224,7 @@ impl ZoneSnapshot {
         // must route too or a delegated name would look like the parent's. A
         // default cut applies to every view; a view's own cuts are added on top.
         if let Some(cut) = nearest_cut(
-            Some(&view_data.cuts),
+            view_data.map(|v| &v.cuts),
             Some(&default.cuts),
             &self.zone.origin_lower,
             name,

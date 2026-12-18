@@ -1,7 +1,9 @@
 //! The answer algorithm shared by the lazy and snapshot stores.
 
 use crate::error::SignedZoneError;
-use crate::limits::{MAX_ADDITIONAL_TARGETS, MAX_ANY_RECORDS, MAX_CNAME_LINKS};
+use crate::limits::{
+    MAX_ADDITIONAL_TARGETS, MAX_ANY_RECORDS, MAX_CNAME_LINKS, MAX_RRSETS_PER_NAME,
+};
 use crate::zone::ZoneRow;
 use anyhow::{Context, Result};
 use doggy_dns_basic::{AnyPolicy, MINIMAL_ANY_TTL};
@@ -36,15 +38,8 @@ pub(crate) trait ZoneStore: Send {
         owner: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<Vec<Record>>>;
-    /// Every RRset at `lookup` for a full `ANY`, owned by `owner`. `record_cap`
-    /// is enforced cumulatively while the records load, so an oversized answer
-    /// stops before the remaining RRsets are read.
-    async fn all_rrsets(
-        &mut self,
-        lookup: &LowerName,
-        owner: &LowerName,
-        record_cap: usize,
-    ) -> Result<Vec<(RecordType, Vec<Record>)>>;
+    /// Full ANY in numeric type and ordinal order, capped as records load.
+    async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>>;
     async fn has_dnssec(&mut self) -> Result<bool>;
 }
 
@@ -271,8 +266,7 @@ async fn wildcard_synthesis<S: ZoneStore>(
                 cname_target: None,
             }));
         }
-        let rrsets = store.all_rrsets(&wildcard, qname, MAX_ANY_RECORDS).await?;
-        let answers = collect_any(rrsets);
+        let answers = store.all_rrsets(&wildcard, qname).await?;
         return Ok(Some(WildcardMatch {
             answers,
             cname_target: None,
@@ -382,35 +376,6 @@ async fn chase_chain<S: ZoneStore>(
     })
 }
 
-/// Every RRset at `lookup_name` (a `ANY` query), owned by `owner` so a wildcard
-/// answer is rewritten to the qname. No RRset at all is NODATA.
-///
-/// `ANY` at the apex carries the SOA synthesized from the `zones` row first: the
-/// apex always exists, so it is never NODATA, and the SOA is not an `rrsets` row
-/// this source reads.
-async fn all_rrsets_at<S: ZoneStore>(
-    store: &mut S,
-    config: &SqlSourceConfig,
-    zone: &ZoneRow,
-    lookup_name: &LowerName,
-    owner: &LowerName,
-) -> Result<AuthorityResponse> {
-    let rrsets = store
-        .all_rrsets(lookup_name, owner, MAX_ANY_RECORDS)
-        .await?;
-    let at_apex = lookup_name == &zone.origin_lower;
-    if rrsets.is_empty() && !at_apex {
-        return Ok(negative(config, zone, ResponseCode::NoError));
-    }
-    let mut answers = if at_apex {
-        vec![apex_soa(zone)]
-    } else {
-        Vec::new()
-    };
-    answers.extend(collect_any(rrsets));
-    positive_answer(store, zone, answers).await
-}
-
 /// The `ANY` answer at a name that exists: the full expansion, or the RFC 8482
 /// minimal `HINFO` — which keeps one small query from expanding the whole name
 /// while still giving a client something cacheable, so it is not retried
@@ -422,7 +387,13 @@ async fn any_answer<S: ZoneStore>(
     name: &LowerName,
 ) -> Result<AuthorityResponse> {
     if config.any == AnyPolicy::Full {
-        return all_rrsets_at(store, config, zone, name, name).await;
+        let mut answers = store.all_rrsets(name, name).await?;
+        if name == &zone.origin_lower {
+            answers.insert(0, apex_soa(zone));
+        } else if answers.is_empty() {
+            return Ok(negative(config, zone, ResponseCode::NoError));
+        }
+        return positive_answer(store, zone, answers).await;
     }
     // RFC 8482 §4.2 only synthesizes the HINFO when the name has no CNAME; a
     // CNAME answers every qtype, ANY included.
@@ -443,28 +414,23 @@ fn minimal_any_record(qname: &LowerName) -> Record {
     )
 }
 
-/// Reject a full-`ANY` answer that crossed the record cap while its RRsets were
-/// loaded. Both stores check every RRset as they load it, so an oversized name
-/// stops before the remaining rows are read.
-pub(crate) fn ensure_any_record_cap(
+/// Charge the synthesized SOA as one set and one record before copying more rows.
+pub(crate) fn ensure_any_limits(
     label: &LowerName,
-    loaded: usize,
-    record_cap: usize,
+    sets: usize,
+    records: usize,
+    apex: bool,
 ) -> Result<()> {
+    let soa = usize::from(apex);
     anyhow::ensure!(
-        loaded <= record_cap,
-        "ANY answer at {label} exceeds {record_cap} records"
+        sets + soa <= MAX_RRSETS_PER_NAME,
+        "{label} holds more than {MAX_RRSETS_PER_NAME} RRsets"
+    );
+    anyhow::ensure!(
+        records + soa <= MAX_ANY_RECORDS,
+        "ANY answer at {label} exceeds {MAX_ANY_RECORDS} records"
     );
     Ok(())
-}
-
-/// Flatten every RRset at one name into the answer records.
-fn collect_any(rrsets: Vec<(RecordType, Vec<Record>)>) -> Vec<Record> {
-    let mut answers = Vec::with_capacity(16);
-    for (_, records) in rrsets {
-        answers.extend(records);
-    }
-    answers
 }
 
 /// The apex SOA the `zones` row holds, at the row's own TTL.

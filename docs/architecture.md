@@ -84,27 +84,45 @@ SqlAuthority::lookup(name, type, view)
    └─ source down → current entry, retired positive/referral, or SERVFAIL
 ```
 
-The lazy handler captures the serial, authority mode and cache epoch under
-the same read lock as the delegation decision. A newer serial in the source
-transaction triggers a fresh check of the merged delegation path, even when
-a metadata poll completed between routing and fetching. A change of authority mode fails the read until metadata
-catches up. Metadata changes and full purges isolate new flights from pending
-queries and referral refreshes in the previous epoch.
+### Lazy cache consistency
 
-An admin refresh can queue for a zone permit. A client miss for that key
-fails fast while the refresh is queued. Once admitted, a single lookup
-can serve both clients and admin callers, even if the result exceeds the
-LRU byte budget. Oversized entries do not evict other names.
+The handler captures the delegation, serial, authority mode and epoch under
+one read lock. A full purge or metadata change isolates pending lookups from
+new ones. If SQL returns a newer serial than routing saw, the lookup rechecks
+the delegation path even if a poll has since caught up. An authority mode
+change blocks the read until metadata catches up.
 
-When A and AAAA refresh the same NXDOMAIN, the first result consumes the
-shared entry. Each refresh removes older NODATA and positive entries for
-its own type under the same cache lock, including entries hidden by the
-NXDOMAIN. A newer verdict for that question in the same epoch and view
-blocks replacement. Failure backoff applies only to the observed revision.
+Only a known cut shares a referral across its subtree. A newly discovered
+referral replaces the original question's cache entry in that view. Clearing
+the cut removes these entries too. Before publishing new routes, retirement
+moves referrals to their NS owner per view, preserves expiry and resolves
+duplicates by SOA serial.
+
+The LRU and per-name index share one lock, released before SQL I/O. Within
+an epoch and view, the index retains a name's serial until both its last
+entry and its last pending read are gone. Eviction therefore cannot let a
+slow read overwrite newer data.
+
+- A newer serial invalidates all older types at that name. At equal serials,
+  positive answers and NODATA occupy one slot per type. NXDOMAIN occupies
+  the whole name. A conflicting refresh must match the observed revision.
+- A read checks the name's serial at admission and zone metadata at completion.
+  A sibling that overtakes it can prevent publication even when the original
+  caller can still use the result.
+- Followers recheck the epoch and serial on wakeup. They can use a fresh
+  entry or retry once within the original deadline. A failed retry returns
+  SERVFAIL. Only a cold miss can fall back to retired data, after rechecking
+  the current generation. See [outage behavior](sql-zones.md#availability-during-a-source-outage).
+
+Clients fail fast while an admin refresh waits for a permit. Once admitted,
+the lookup can serve both, even when its result exceeds the byte budget.
+Oversized results bypass the LRU without evicting other names.
 
 ### Answer construction
 
-1. A delegation returns NS and in-zone glue. At the cut, the parent answers
+1. A delegation returns NS and in-zone glue. If a lazy NS lookup at a cut
+   produces a non-referral, the leader and followers return SERVFAIL before
+   any cache write. At the cut, the parent answers
    `DS` with NODATA from metadata. See [DNSSEC restrictions](sql-zones.md#the-writers-contract).
 2. Synthesize apex SOA from `zones`. Ignore stored SOA RRsets with a warning.
 3. Apply the [ANY policy](configuration.md#sql-zones). A full apex answer
@@ -133,8 +151,8 @@ transaction. Per-zone backoff allows other builds to proceed. A retry deadline
 can trigger a round even without a new database change.
 
 A serial advance retires the current lazy generation across all views.
-The next advance discards that retired generation. See [outage behavior](sql-zones.md#availability-during-a-source-outage)
-and [kernel cache visibility](sql-zones.md#xdp-and-sql-zones).
+The next advance discards that retired generation.
+[Kernel entries](sql-zones.md#xdp-and-sql-zones) have a separate lifetime.
 
 ## Nacos integration
 

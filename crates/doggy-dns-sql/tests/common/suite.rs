@@ -320,7 +320,7 @@ macro_rules! contract_tests {
                     .expect("compile catalog"),
                 );
                 let city = views.id("city").expect("the catalog declares city");
-                let authority = build_authority_with_views(db.url(), views).await;
+                let authority = build_authority_with_views(db.url(), Arc::clone(&views)).await;
 
                 assert_eq!(
                     answer_ip_in(&authority, city, "www.example.com.").await,
@@ -342,6 +342,25 @@ macro_rules! contract_tests {
                     Some(default_aaaa),
                     "default serves its own AAAA unchanged"
                 );
+
+                let config = SqlSourceConfig {
+                    any: doggy_dns_basic::AnyPolicy::Full,
+                    ..SqlSourceConfig::default()
+                };
+                let source = SqlZoneSource::connect(db.url(), 2, config, views).expect("source");
+                let origin = lower("example.com.");
+                let name = lower("www.example.com.");
+                let snapshot = source.snapshot(&origin).await.expect("build").expect("zone");
+                for (view, ip) in [(city, Ipv4Addr::new(10,0,0,1)), (DEFAULT_VIEW_ID, Ipv4Addr::new(192,0,2,1))] {
+                    let lazy = source.lookup(&origin, view, &name, RecordType::ANY).await.expect("lazy ANY");
+                    let fast = snapshot.answer(&config, view, &name, RecordType::ANY).await.expect("snapshot ANY");
+                    for response in [lazy.response, fast] {
+                        let AuthorityResponse::Answer { answers, .. } = response else { panic!("expected full ANY") };
+                        assert_eq!(answers.len(), 2);
+                        assert_eq!(answers[0].data, RData::A(A(ip)));
+                        assert!(matches!(answers[1].data, RData::AAAA(addr) if addr.0 == default_aaaa));
+                    }
+                }
             }
 
             #[tokio::test]
