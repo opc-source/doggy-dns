@@ -44,6 +44,7 @@ enabled = false
 
 # Plugins are evaluated in order. First Break wins; Continue is a fallback.
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = false
 server_addr = "127.0.0.1:8848"
@@ -64,6 +65,7 @@ max_ttl = 6
 # Optional: zones read from a SQL database (SQLite/PostgreSQL/MySQL). See
 # "SQL zones" below.
 #[[plugins]]
+#name = "catalog"
 #kind = "sql"
 #enabled = false
 # Pick one DSN: SQLite (opened read-only), PostgreSQL, or MySQL 8.4 LTS.
@@ -76,6 +78,7 @@ max_ttl = 6
 # See the SQL zones table below for cache, TTL and concurrency settings.
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 #zones = ["corp.internal."]   # optional; omit to match every name
@@ -85,6 +88,7 @@ max_ttl = 300             # seconds, default 300
 authoritative = false     # forward below owns NXDOMAIN/NODATA; a negative is looked up twice
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8:53", "1.1.1.1:53"]   # IP or IP:port; port defaults to 53
@@ -96,6 +100,7 @@ max_ttl = 600             # also caps the negative cache entry TTL and the emitt
 
 # Optional: iterative resolution from the root servers.
 #[[plugins]]
+#name = "iterative"
 #kind = "recursive"
 #enabled = false
 #roots = "/usr/share/dns/root.hints"   # IANA root hints from dns-root-data; required
@@ -177,6 +182,13 @@ interfaces. `server.port` must be nonzero because UDP, TCP and XDP share the
 configured port. `control.port = 0` lets the OS select a management port.
 TLS and HTTPS reuse `[server].listen_addr` with their own port.
 
+Give every `[[plugins]]` entry a unique, nonblank `name`, including disabled
+entries. Names are case-sensitive and remain stable when entries move.
+For example, `name = "fallback"` on a forward resolver produces the authority
+label `forward[fallback]` in logs, metrics, diagnostics and cache results.
+Use stable names to keep metric series bounded. When upgrading, add names to
+existing configurations and update dashboards that used numeric indices.
+
 Enable at least one `[[plugins]]` entry. A query skipped by every entry
 returns `REFUSED`. See [overlay policy](#non-authoritative-overlay-zones).
 
@@ -187,6 +199,37 @@ non-empty list; `sql` uses it only as a pre-filter over the database set. Zone
 names are trailing-dot FQDNs, canonicalized to lowercase, and exact duplicate
 owner zones are rejected (SQL checks only the configured filter entries). Each
 label is letters, digits and `-` (no `_`, `*`, or edge hyphens).
+
+## Local reload
+
+Replace the local TOML file atomically and send `kill -HUP <pid>`. The daemon
+reads the path supplied at startup, expands environment references and
+validates the entire file. Check the log for `configuration reload applied`,
+`unchanged` or `rejected`. An invalid, unbuildable or unsupported change
+leaves the previous configuration active, including its MCP representation.
+Fix the file before restarting. There is no automatic file watcher.
+
+| Change | Effect |
+|---|---|
+| Plugin order | Reuse named instances and their caches in the new order |
+| `server.rotate_answers`, `middleware.logging` | Replace the query policy and keep the rotation cursor |
+| Native and forward entries | Add, remove, enable, disable or replace them. Changes to upstream, TTL bounds or cache size replace only the affected resolver |
+| Resolver `zones` or `authoritative` | Update routing and negative handling while keeping the resolver |
+| Nacos `zones`, `authoritative`, `nameservers`, `max_ttl` | Keep the naming client, subscriptions and backoff |
+| SQL `metadata_refresh_interval_secs` | Adjust the existing poller from its last completion, preserving connections, caches and zone state |
+
+Renaming an active plugin counts as removal and addition. Active SQL, Nacos
+and recursive backends must keep their names and kinds. Other changes to
+these backends, views, listeners, logging format, ACL/RRL file policies,
+observability, control and XDP settings require restart. Existing runtime
+overrides survive reload. Local reload is disabled with `remote_config.enabled`.
+Remote configuration delivery is still reserved.
+
+A query in progress may finish with the old chain. XDP entries, including
+late writes from those queries, keep their normal TTL and stale behavior.
+Repeated refresh failures may retain stale answers indefinitely. To remove
+old entries promptly, let earlier queries finish and use
+[`flush_cache`](../crates/doggy-dns-control/README.md#flush_cache).
 
 ## CPU affinity
 
@@ -431,6 +474,11 @@ no response cache. For `authoritative = false` on a resolver, see
 
 ## Nacos subscription
 
+Every `kind = "nacos"` entry requires explicit `server_addr`, `namespace` and
+`group`, even when disabled. Startup and SIGHUP reject missing, empty or
+whitespace-only values after environment expansion. To use the public namespace
+and default group, set `namespace = "public"` and `group = "DEFAULT_GROUP"`.
+
 The bundled client (nacos-sdk 0.9.0-beta) requires a Nacos server of at least
 2.3.0.
 
@@ -496,10 +544,9 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
 `[remote_config]` is reserved. Enabling it validates `server_addr` and
 `data_id`, but the running server does not load updates from Nacos.
 
-Parse-time strictness: unknown top-level keys and unknown keys inside `[acl]`,
-`[rrl]`, `[[plugins]]` and `[[views]]` entries are rejected, so a misspelled
-section (for example `[[view]]`) fails to load instead of being silently
-ignored.
+Startup and reload reject unknown fields in all configuration sections.
+A typo such as `server.rotate_answer` rejects the entire candidate and leaves
+the running generation unchanged.
 
 ## Control plane
 

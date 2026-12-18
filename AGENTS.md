@@ -68,6 +68,8 @@ docs together. Keep implementation details in the linked guides.
 
 ### Chain and response model
 
+- Every plugin, including a disabled one, requires a unique, case-sensitive,
+  nonblank `name`. Use `kind[name]` for authority and control-plane labels.
 - Plugins are evaluated in `[[plugins]]` order. Each entry is first matched
   against its `zones` set (label suffix; empty means every name for a resolver);
   a name outside it is `Skip`, never a side effect of the entry. The first
@@ -109,6 +111,8 @@ docs together. Keep implementation details in the linked guides.
 
 ### Nacos zone owner
 
+- Every Nacos plugin, including a disabled entry, requires explicit nonblank
+  `server_addr`, `namespace` and `group`. The client and MCP use the configured values.
 - Match the longest zone suffix. Everything above it is the service name.
   Group and namespace are client settings. Use the SDK naming cache without
   a separate instance table. Serve A/AAAA, with apex SOA/NS from config.
@@ -314,9 +318,16 @@ targeted tests, fixtures, coverage, feature builds and platform requirements.
 
 `doggy-dns-basic` loads and validates `config/doggy-dns.toml`. Core re-exports
 `config`. Follow the [field and validation rules](docs/configuration.md#validation).
+Reject unknown fields at every configuration level.
 Require an enabled plugin and validate ACL/RRL even when disabled. Expand
 `${ENV_VAR}` before deserialization everywhere. Missing variables are fatal.
 MCP `get_config` returns normalized, redacted TOML from the unexpanded file.
+
+Local [SIGHUP reload](docs/configuration.md#local-reload) publishes one snapshot
+for new requests and query-facing MCP calls. Reject the whole candidate on
+validation, construction or unsupported changes. Preserve unaffected plugin
+resources, ACL/RRL overrides, rotation cursor and XDP cache. Reschedule SQL
+polls from the last completion without interrupting the current round.
 
 ## Test Conventions
 

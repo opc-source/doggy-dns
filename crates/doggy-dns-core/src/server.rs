@@ -1,5 +1,5 @@
 use crate::config::net::socket_addr;
-use crate::config::{DoggyDnsConfig, HttpsConfig, TlsConfig};
+use crate::config::{HttpsConfig, ServerConfig, TlsConfig};
 use crate::reuseport;
 use anyhow::{Context, Result};
 use hickory_server::Server;
@@ -9,16 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub async fn build_server<H: RequestHandler>(
-    config: &DoggyDnsConfig,
+    config: &ServerConfig,
     handler: H,
 ) -> Result<Server<H>> {
-    config.server.validate_port()?;
+    config.validate_port()?;
     let mut server = Server::new(handler);
 
-    let addr = socket_addr(&config.server.listen_addr, config.server.port)
-        .context("invalid server listen address")?;
+    let addr =
+        socket_addr(&config.listen_addr, config.port).context("invalid server listen address")?;
 
-    let udp_count = config.server.reuseport_listen_num as usize;
+    let udp_count = config.reuseport_listen_num as usize;
 
     // UDP — `reuseport_listen_num` sockets, every one of them armed with
     // `SO_REUSEPORT`. The option is what lets a restart overlap its predecessor
@@ -39,19 +39,19 @@ pub async fn build_server<H: RequestHandler>(
     // the address in the group, and a lone plain listener would hold the port
     // against its successor just as firmly as against any other process.
     let tcp_listener = reuseport::bind_tcp(addr).await?;
-    let tcp_timeout = Duration::from_secs(config.server.tcp_timeout);
+    let tcp_timeout = Duration::from_secs(config.tcp_timeout);
     server.register_listener(tcp_listener, tcp_timeout, 32);
     tracing::info!("listening on TCP {}", addr);
 
     // TLS (DoT)
-    if let Some(tls_config) = &config.server.tls
+    if let Some(tls_config) = &config.tls
         && tls_config.enabled
     {
         register_tls(&mut server, config, tls_config).await?;
     }
 
     // HTTPS (DoH)
-    if let Some(https_config) = &config.server.https
+    if let Some(https_config) = &config.https
         && https_config.enabled
     {
         register_https(&mut server, config, https_config).await?;
@@ -62,16 +62,16 @@ pub async fn build_server<H: RequestHandler>(
 
 async fn register_tls<H: RequestHandler>(
     server: &mut Server<H>,
-    config: &DoggyDnsConfig,
+    config: &ServerConfig,
     tls_config: &TlsConfig,
 ) -> Result<()> {
-    let tls_addr = socket_addr(&config.server.listen_addr, tls_config.port)
-        .context("invalid TLS listen address")?;
+    let tls_addr =
+        socket_addr(&config.listen_addr, tls_config.port).context("invalid TLS listen address")?;
 
     let tls_server_config = load_rustls_config(&tls_config.cert_path, &tls_config.key_path, "TLS")?;
 
     let listener = reuseport::bind_tcp(tls_addr).await?;
-    let timeout = Duration::from_secs(config.server.tcp_timeout);
+    let timeout = Duration::from_secs(config.tcp_timeout);
 
     server.register_tls_listener_with_tls_config(listener, timeout, Arc::new(tls_server_config))?;
 
@@ -81,10 +81,10 @@ async fn register_tls<H: RequestHandler>(
 
 async fn register_https<H: RequestHandler>(
     server: &mut Server<H>,
-    config: &DoggyDnsConfig,
+    config: &ServerConfig,
     https_config: &HttpsConfig,
 ) -> Result<()> {
-    let https_addr = socket_addr(&config.server.listen_addr, https_config.port)
+    let https_addr = socket_addr(&config.listen_addr, https_config.port)
         .context("invalid HTTPS listen address")?;
 
     let mut tls_config =
@@ -92,7 +92,7 @@ async fn register_https<H: RequestHandler>(
     tls_config.alpn_protocols = vec![b"h2".to_vec()];
 
     let listener = reuseport::bind_tcp(https_addr).await?;
-    let timeout = Duration::from_secs(config.server.tcp_timeout);
+    let timeout = Duration::from_secs(config.tcp_timeout);
 
     server.register_https_listener_with_tls_config(
         listener,

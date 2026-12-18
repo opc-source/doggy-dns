@@ -21,6 +21,7 @@ logging = true
 enabled = false
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8:53", "1.1.1.1:53"]

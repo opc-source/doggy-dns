@@ -525,6 +525,7 @@ port = {control_port}
 endpoints = ["readyz", "healthz"]
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 enabled = true
 database_url = {json.dumps(url)}

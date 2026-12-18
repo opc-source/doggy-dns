@@ -4,8 +4,6 @@ use crate::sql_metrics::SqlSnapshotStore;
 use doggy_dns_control::acl_control::{
     AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState,
 };
-use doggy_dns_control::cache_control::CacheAdmin;
-use doggy_dns_control::explain_control::ExplainAdmin;
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
@@ -25,7 +23,7 @@ use std::sync::Arc;
 
 /// Register the live runtime signals the control plane reports: one per
 /// Nacos plugin (its watcher's plugin-wide subscription count, keyed by the
-/// plugin label `nacos[<index>]`), one per `sql` plugin (its collector-held
+/// plugin label `nacos[<name>]`), one per `sql` plugin (its collector-held
 /// snapshot), plus the XDP attach state. Forward/native upstream health is
 /// deliberately not probed here — active upstream checks are a separate
 /// concern.
@@ -46,9 +44,6 @@ pub(crate) fn build_live_state(
     if let Some(store) = sql {
         for label in store.labels() {
             let store = Arc::clone(store);
-            // The label is the plugin's chain name, `sql[<index>]` or
-            // `sql[<index>][<origins>]`; it is registered as-is because it is
-            // already unique per plugin.
             live.register_sql(label.clone(), move || {
                 store
                     .get(&label)
@@ -278,11 +273,9 @@ fn to_acl_state(status: AclStatus) -> AclState {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_control_plane(
     config: &DoggyDnsConfig,
-    config_content: &str,
+    current: doggy_dns_control::state::CurrentTools,
     live: Arc<LiveState>,
     log_level: LogLevelHandle,
-    cache_admin: Arc<dyn CacheAdmin>,
-    explain_admin: Arc<dyn ExplainAdmin>,
     acl_admin: Arc<dyn AclAdmin>,
     rrl_admin: Arc<dyn RrlAdmin>,
 ) -> Option<doggy_dns_control::ControlPlaneHandle> {
@@ -314,28 +307,20 @@ pub(crate) fn start_control_plane(
         );
     }
 
-    let state = Arc::new(
-        doggy_dns_control::build_state(
-            // The control plane reports this hostname as its identity; the OTel
-            // resource derives the same value for `host.name`.
-            doggy_dns_observability::detect_hostname(),
-            env!("CARGO_PKG_VERSION").to_string(),
-            doggy_dns_core::config::net::socket_addr(
-                &config.server.listen_addr,
-                config.server.port,
-            )
+    let state = Arc::new(doggy_dns_control::build_state(
+        // The control plane reports this hostname as its identity; the OTel
+        // resource derives the same value for `host.name`.
+        doggy_dns_observability::detect_hostname(),
+        env!("CARGO_PKG_VERSION").to_string(),
+        doggy_dns_core::config::net::socket_addr(&config.server.listen_addr, config.server.port)
             .map(|addr| addr.to_string())
             .unwrap_or_else(|_| format!("{}:{}", config.server.listen_addr, config.server.port)),
-            doggy_dns_control::state::McpState::enabled_protocols(config),
-            doggy_dns_control::snapshots_from(&config.plugins),
-            config_content,
-            Arc::new(ObservabilityLogs(log_level)),
-            cache_admin,
-            acl_admin,
-            rrl_admin,
-        )
-        .with_explain_control(explain_admin),
-    );
+        doggy_dns_control::state::McpState::enabled_protocols(config),
+        current,
+        Arc::new(ObservabilityLogs(log_level)),
+        acl_admin,
+        rrl_admin,
+    ));
 
     let control_config = config.control.clone();
 

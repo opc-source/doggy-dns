@@ -83,8 +83,10 @@ duration_secs = 10
 frequency_hz = 99
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = false
+# All three connection settings are required even when disabled.
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
@@ -106,6 +108,7 @@ max_ttl = 6
 # Read-only access, the serials the writer must keep and the cache/model rules:
 # docs/sql-zones.md.
 #[[plugins]]
+#name = "catalog"
 #kind = "sql"
 #enabled = false
 # Pick one DSN: SQLite (opened read-only), PostgreSQL, or MySQL 8.4 LTS.
@@ -132,6 +135,7 @@ max_ttl = 6
 #negative_cache_ttl_secs = 300        # cap on NXDOMAIN/NODATA TTL and entry; unset = no cap
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 cache_size = 65536
@@ -142,6 +146,7 @@ max_ttl = 300
 authoritative = false
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8:53", "1.1.1.1:53"]
@@ -154,6 +159,7 @@ max_ttl = 600
 # iteratively from the root servers instead of forwarding, for names no earlier
 # plugin owns. Needs egress to the roots on UDP/TCP 53 and a root hints file.
 #[[plugins]]
+#name = "iterative"
 #kind = "recursive"
 #enabled = false
 #zones = ["."]                         # optional scope; empty means every name

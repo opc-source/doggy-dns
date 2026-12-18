@@ -33,6 +33,7 @@ default = "allow"        # a public authoritative listener admits everyone
 action = "refuse"        # add deny = ["203.0.113.0/24"] as needed
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 enabled = true
 database_url = "${DOGGY_DB_URL}"   # grant this role SELECT only

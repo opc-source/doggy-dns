@@ -209,6 +209,7 @@ worker_threads = 2
 enabled = false
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["127.0.0.1:15354"]

@@ -5,11 +5,10 @@
 //! registration (`Server::register_socket`), so the server future is spawned
 //! here rather than built elsewhere and awaited here.
 
+use crate::reload::Runtime;
 use anyhow::{Context, Result};
-use doggy_dns_core::config::DoggyDnsConfig;
-use doggy_dns_core::handler::{DoggyDnsHandler, SharedHandler};
+use doggy_dns_core::config::ServerConfig;
 use doggy_dns_core::server::build_server;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -25,7 +24,7 @@ pub(crate) struct ServerHandle {
 
 /// Build the DNS runtime. Its workers are named `doggy-dns-worker-{id}` and,
 /// when `cpu_affinity` is configured, pinned by that id.
-pub(crate) fn build_runtime(config: &DoggyDnsConfig) -> Result<tokio::runtime::Runtime> {
+pub(crate) fn build_runtime(config: &ServerConfig) -> Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     let next_worker = AtomicUsize::new(0);
     builder
@@ -34,17 +33,14 @@ pub(crate) fn build_runtime(config: &DoggyDnsConfig) -> Result<tokio::runtime::R
             let id = next_worker.fetch_add(1, Ordering::Relaxed);
             format!("{WORKER_THREAD_PREFIX}{id}")
         })
-        .worker_threads(config.server.worker_threads);
+        .worker_threads(config.worker_threads);
 
-    if let Some(affinity) = &config.server.cpu_affinity {
+    if let Some(affinity) = &config.cpu_affinity {
         configure_cpu_affinity(&mut builder, affinity)?;
     }
 
     let runtime = builder.build().context("failed to build the dns runtime")?;
-    tracing::info!(
-        worker_threads = config.server.worker_threads,
-        "dns runtime built"
-    );
+    tracing::info!(worker_threads = config.worker_threads, "dns runtime built");
     Ok(runtime)
 }
 
@@ -52,8 +48,8 @@ pub(crate) fn build_runtime(config: &DoggyDnsConfig) -> Result<tokio::runtime::R
 /// so a bind failure is still a startup error.
 pub(crate) async fn start_server(
     dns_handle: &tokio::runtime::Handle,
-    config: DoggyDnsConfig,
-    handler: Arc<DoggyDnsHandler>,
+    config: ServerConfig,
+    handler: Runtime,
 ) -> Result<ServerHandle> {
     let (started_tx, started_rx) = oneshot::channel::<Result<()>>();
     let (done_tx, done_rx) = mpsc::channel::<Result<()>>(1);
@@ -74,13 +70,13 @@ pub(crate) async fn start_server(
 }
 
 async fn serve(
-    config: DoggyDnsConfig,
-    handler: Arc<DoggyDnsHandler>,
+    config: ServerConfig,
+    handler: Runtime,
     started: oneshot::Sender<Result<()>>,
     done: mpsc::Sender<Result<()>>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut server = match build_server(&config, SharedHandler::new(handler)).await {
+    let mut server = match build_server(&config, handler).await {
         Ok(server) => server,
         Err(error) => {
             let _ = started.send(Err(error));

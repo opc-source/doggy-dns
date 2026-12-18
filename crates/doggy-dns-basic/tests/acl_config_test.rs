@@ -9,6 +9,7 @@ listen_addr = "127.0.0.1"
 port = 15353
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;

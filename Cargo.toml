@@ -49,6 +49,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 default = []
 
 [dependencies]
+arc-swap = { workspace = true }
 doggy-dns-core = { path = "crates/doggy-dns-core" }
 doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
 doggy-dns-nacos = { path = "crates/doggy-dns-nacos" }

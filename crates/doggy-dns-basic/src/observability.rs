@@ -37,8 +37,8 @@ pub fn validate_otlp_base_url(name: &str, value: &str) -> anyhow::Result<()> {
 /// handled by an OTel Collector or Vector in front of the final backend.
 /// Every field is optional: a missing one takes the value `Default` gives, so
 /// `impl Default` below is the single source for all of them.
-#[derive(Clone, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct ObservabilityConfig {
     pub enabled: bool,
     pub backend: ObservabilityBackend,
@@ -153,7 +153,8 @@ pub enum MetricsTemporality {
     Delta,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct BasicAuthConfig {
     pub username: String,
     pub password: String,
@@ -168,8 +169,8 @@ impl fmt::Debug for BasicAuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogsConfig {
     pub enabled: bool,
     /// Startup level for both log outputs. `RUST_LOG` takes precedence when it parses.
@@ -190,8 +191,8 @@ impl Default for LogsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct MetricsConfig {
     pub enabled: bool,
     pub interval_secs: u64,
@@ -215,8 +216,8 @@ impl Default for MetricsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct TracesConfig {
     pub enabled: bool,
     pub sample_ratio: f64,
@@ -240,8 +241,8 @@ impl Default for TracesConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProfilesConfig {
     pub enabled: bool,
     pub interval_secs: u64,

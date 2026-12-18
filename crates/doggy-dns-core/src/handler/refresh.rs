@@ -1,4 +1,4 @@
-//! Shared handler handle and the in-process resolution that `flush_cache`
+//! In-process resolution that `flush_cache`
 //! refresh and `explain_query(resolve = true)` use.
 
 use super::{DoggyDnsHandler, InternalCall};
@@ -9,43 +9,13 @@ use hickory_proto::rr::{Name, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::NetError;
 use hickory_server::net::xfer::Protocol;
-use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use hickory_server::server::{Request, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponse;
 use std::borrow::Cow;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-
-/// A handler shared between the DNS runtime and later callers (refresh and explain).
-///
-/// hickory has no blanket `RequestHandler` impl for smart pointers, and the
-/// orphan rule rules out `impl RequestHandler for Arc<DoggyDnsHandler>` here —
-/// neither the trait nor `Arc` is local, and `Arc` is not a fundamental type, so
-/// the handler inside it does not make the impl legal. This newtype is local, so
-/// it can carry the shared handle to `build_server` and delegate every request
-/// to the one `DoggyDnsHandler` both sides hold.
-#[derive(Clone)]
-pub struct SharedHandler(Arc<DoggyDnsHandler>);
-
-impl SharedHandler {
-    pub fn new(handler: Arc<DoggyDnsHandler>) -> Self {
-        Self(handler)
-    }
-}
-
-#[async_trait]
-impl RequestHandler for SharedHandler {
-    async fn handle_request<R: ResponseHandler, T: hickory_server::net::runtime::Time>(
-        &self,
-        request: &Request,
-        response_handle: R,
-    ) -> ResponseInfo {
-        self.0
-            .handle_request::<R, T>(request, response_handle)
-            .await
-    }
-}
 
 /// What one in-process resolution produced.
 #[derive(Debug)]

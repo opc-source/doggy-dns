@@ -152,6 +152,7 @@ port = 53
 fn redacts_database_url_credentials() {
     let input = r#"
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite://user:secret@host/db"
 zones = ["example.com."]

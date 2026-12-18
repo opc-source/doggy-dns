@@ -70,14 +70,17 @@ Returns the instance's identity, version, uptime, and enabled protocols.
 
 ### `list_plugins`
 
-Returns all configured DNS authority plugins in evaluation order. Each
+Returns all configured DNS authority plugins in evaluation order. The stable
+`name` identifies a plugin across reloads. Each
 `details.authoritative` is the effective mode: for `nacos` one plugin-level mode
 covering every configured zone, `sql`'s plugin-level default (a loaded zone's
 own mode is reported per zone in the live signal), and for
 `native`/`forward`/`recursive` whether their negative answer is final (all
 default to true). `details.zones`
 is the configured match list; an empty array means every name for a resolver,
-no pre-filter for `sql`, and is never empty for `nacos`.
+no pre-filter for `sql`, and is never empty for enabled `nacos` plugins.
+Every `nacos` entry reports the explicitly configured `serverAddr`, `namespace`
+and `group`, including disabled entries.
 
 **Input:** `{}` (no arguments)
 
@@ -87,6 +90,7 @@ no pre-filter for `sql`, and is never empty for `nacos`.
 {
   "plugins": [
     {
+      "name": "services",
       "order": 0,
       "kind": "nacos",
       "enabled": true,
@@ -101,6 +105,7 @@ no pre-filter for `sql`, and is never empty for `nacos`.
       }
     },
     {
+      "name": "fallback",
       "order": 1,
       "kind": "forward",
       "enabled": true,
@@ -120,9 +125,9 @@ no pre-filter for `sql`, and is never empty for `nacos`.
 ### `get_config`
 
 Returns the doggy-dns configuration as a normalized TOML rendering with
-sensitive values redacted. The raw, unexpanded file content is captured once by
-`load_config` at startup and parsed through `toml::Value` when the MCP state is
-built; the tool never touches the filesystem per call. Comments and ordering
+sensitive values redacted. The daemon captures the unexpanded file at
+startup and on each accepted local reload. This tool reads that snapshot
+without touching the filesystem. Comments and ordering
 are not preserved, and expanded secrets never leave the process.
 
 The tool recursively masks `password`, `token`, `secret`, `authorization`,
@@ -170,10 +175,10 @@ filters logs or refuses clients. One signal per registered source:
 ```json
 {
   "signals": {
-    "nacos[0]": {
+    "nacos[services]": {
       "subscribedServices": 42
     },
-    "sql[0][example.com.]": {
+    "sql[catalog]": {
       "configured": 1,
       "loaded": 1,
       "refreshFailures": 0,
@@ -229,15 +234,12 @@ filters logs or refuses clients. One signal per registered source:
 ```
 
 One Nacos signal is registered per plugin under its chain label
-`nacos[<index>]`; the watcher is shared by every configured zone, so
+`nacos[<name>]`; the watcher is shared by every configured zone, so
 `subscribedServices` counts the names doggy-dns has subscribed across all of
 that plugin's zones. Instance data lives in the Nacos client's cache, so the
 control plane reports no cache size or push timestamp. A `sql` signal is
 registered by the binary per SQL plugin
-under that plugin's chain name, `sql[<index>]` when it has no filter or
-`sql[<index>][<origins>]` when it does: the `[[plugins]]`
-index keeps two plugins listing the same origins apart, and no extra prefix is
-added. It is rendered from the collector's last snapshot (one per
+under its chain name `sql[<name>]`, independent of the configured origins. It is rendered from the collector's last snapshot (one per
 `observability.metrics.interval_secs`), which the `sql.*` metrics use too, so
 the probe never walks the zone map and both surfaces agree. Its zones are
 sorted by origin; a configured zone that has not loaded — the database has not
@@ -300,7 +302,7 @@ A SQL lazy hit:
   "acl": { "decision": "allow", "action": null },
   "xdp": { "enabled": true },
   "route": {
-    "plugin": "sql[0]",
+    "plugin": "sql[catalog]",
     "kind": "sql",
     "matched_zone": "example.com.",
     "authoritative": true,
@@ -435,11 +437,11 @@ concurrently per call, with normal logging, metrics and answer rotation.
 **Output:** snake_case, unlike the camelCase bodies of the other tools.
 
 ```json
-{"strategy":"clear","record_types":["A","AAAA"],"xdp":{"entries_removed":12},"resolvers":["native[0]","forward[0][8.8.8.8:53]"],"refreshed":[]}
+{"strategy":"clear","record_types":["A","AAAA"],"xdp":{"entries_removed":12},"resolvers":["native[system]","forward[fallback]"],"refreshed":[]}
 ```
 
 ```json
-{"strategy":"refresh","view":"default","record_types":["A","AAAA"],"xdp":null,"resolvers":["native[0]"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
+{"strategy":"refresh","view":"default","record_types":["A","AAAA"],"xdp":null,"resolvers":["native[system]"],"refreshed":[{"name":"a.example.com.","record_type":"A","status":"NOERROR","answers":1,"records":[{"name":"a.example.com.","record_type":"A","ttl":30,"data":"192.0.2.7"}]}]}
 ```
 
 - `resolvers` lists layers cleared, including SQL lazy only for `clear`.
@@ -594,7 +596,7 @@ anything beyond trusted operators can reach the port.
 The following JSON field names are part of the stable contract and must not be renamed:
 
 - `get_status` → `instanceId`, `host`, `version`, `pid`, `uptimeSeconds`, `startedAt`, `listenAddr`, `protocols`, `status`
-- `list_plugins` → `plugins[].order`, `kind`, `enabled`, `details`
+- `list_plugins` → `plugins[].name`, `order`, `kind`, `enabled`, `details`
 - `get_config` → `format`, `content`, `redactedKeys`
 - `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`, `acl.policy`,
   `acl.denied`, `acl.dropped`, `rrl.policy`, `rrl.candidates`, `rrl.exempt`, `rrl.overLimit`, `rrl.dropped`,

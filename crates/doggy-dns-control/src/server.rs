@@ -95,7 +95,7 @@ struct ErrorDetail<'a> {
     message: &'a str,
 }
 
-/// Body returned when the config could not be captured at startup.
+/// Body returned when the config could not be captured.
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     error: ErrorDetail<'a>,
@@ -261,7 +261,7 @@ impl DoggyMcpServer {
     )]
     pub async fn list_plugins(&self) -> Result<CallToolResult, ErrorData> {
         let body = PluginsResponse {
-            plugins: &self.state.plugins,
+            plugins: &(self.state.current)().plugins,
         };
         json_text(&body)
     }
@@ -278,7 +278,7 @@ impl DoggyMcpServer {
         )
     )]
     pub async fn get_config(&self) -> Result<CallToolResult, ErrorData> {
-        match &self.state.config {
+        match &(self.state.current)().config {
             ConfigSnapshot::Redacted {
                 content,
                 redacted_keys,
@@ -480,7 +480,7 @@ impl DoggyMcpServer {
                         None,
                     ));
                 }
-                self.state.cache_control.flush_all().await
+                (self.state.current)().cache_control.flush_all().await
             }
             (Some(names), false) => {
                 if names.is_empty() {
@@ -498,7 +498,7 @@ impl DoggyMcpServer {
                         None,
                     ));
                 }
-                self.state
+                (self.state.current)()
                     .cache_control
                     .flush_names(&names, &record_types, args.strategy, args.view.as_deref())
                     .await
@@ -532,17 +532,14 @@ impl DoggyMcpServer {
             client_ip: args.client_ip,
             resolve: args.resolve,
         };
-        let outcome =
-            self.state
-                .explain_control
-                .explain(request)
-                .await
-                .map_err(|error| match error {
-                    ExplainAdminError::Invalid(message) => ErrorData::invalid_params(message, None),
-                    ExplainAdminError::Internal(message) => {
-                        ErrorData::internal_error(message, None)
-                    }
-                })?;
+        let outcome = (self.state.current)()
+            .explain_control
+            .explain(request)
+            .await
+            .map_err(|error| match error {
+                ExplainAdminError::Invalid(message) => ErrorData::invalid_params(message, None),
+                ExplainAdminError::Internal(message) => ErrorData::internal_error(message, None),
+            })?;
         json_text(&outcome)
     }
 }

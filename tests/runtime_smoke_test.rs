@@ -36,6 +36,7 @@ port = 0
 endpoints = ["healthz"]
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["127.0.0.1:9"]
 "#
@@ -67,6 +68,7 @@ port = 0
 endpoints = ["healthz"]
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["{upstream}"]
 {mode}"#
@@ -95,6 +97,7 @@ port = 0
 endpoints = ["healthz"]
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["{upstream}"]
 zones = ["corp.test."]
@@ -145,6 +148,7 @@ port = 0
 endpoints = ["mcp"]
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["{upstream}"]
 "#
@@ -177,6 +181,7 @@ endpoints = ["mcp"]
 enabled = false
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["127.0.0.1:9"]
 "#
@@ -210,6 +215,7 @@ default = "deny"
 allow = []
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["{upstream}"]
 "#
@@ -547,7 +553,7 @@ async fn flush_cache_tool_reports_every_strategy_over_mcp() {
     let session = initialize_session(port).await;
     let session = session.as_deref();
 
-    let forward = format!("forward[0][{upstream}]");
+    let forward = "forward[fallback]";
 
     let flushed = call_tool(
         port,
@@ -1409,4 +1415,170 @@ key_path = "{}"
             "{out:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_publishes_dns_and_mcp_together_and_reuses_named_resolvers() {
+    let (first, first_calls) = counted_mock_upstream().await;
+    let (second, second_calls) = counted_mock_upstream().await;
+    let original = flush_cache_config(first);
+    let (path, _file) = write_config_text("reload", &original);
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, port) = await_ports(&lines);
+    let session = initialize_session(port).await;
+    let session = session.as_deref();
+    let reload = |text: &str, expected: &str| reload_file(&path, &child, &lines, text, expected);
+    let query = || assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+    query();
+    let before = first_calls.load(Ordering::Relaxed);
+    assert!(before > 0);
+    let (base, fallback) = original.split_once("[[plugins]]").expect("fixture plugin");
+    let other = format!("[[plugins]]\nname='other'\nkind='forward'\nupstream=['{second}']\n");
+    let reordered = format!("{base}{other}[[plugins]]{fallback}");
+    reload(&reordered, "applied");
+    query();
+    assert!(second_calls.load(Ordering::Relaxed) > 0);
+    let list = call_tool(port, session, "list_plugins", serde_json::json!({})).await;
+    assert_eq!(list["plugins"][0]["name"], "other");
+    let route = call_tool(
+        port,
+        session,
+        "explain_query",
+        serde_json::json!({
+            "name":"cached.example.com.", "type":"A", "client_ip":"127.0.0.1", "resolve":false
+        }),
+    )
+    .await;
+    assert_eq!(route["route"]["plugin"], "forward[other]", "{route}");
+    reload(&reordered, "unchanged");
+    let active = call_tool(port, session, "get_config", serde_json::json!({})).await;
+    assert!(active["content"].as_str().expect("toml").contains("other"));
+    reload(&format!("{original}{other}"), "applied");
+    query();
+    assert_eq!(
+        first_calls.load(Ordering::Relaxed),
+        before,
+        "reordered resolver retained its warm cache"
+    );
+
+    reload(
+        &reordered.replace("worker_threads = 1", "worker_threads = 2"),
+        "rejected",
+    );
+    reload(
+        &reordered.replace("name='other'", "name='fallback'"),
+        "rejected",
+    );
+    reload(
+        &reordered.replace(
+            "worker_threads = 1",
+            "worker_threads = 1\nrotate_answer = false",
+        ),
+        "rejected",
+    );
+    reload(
+        &format!(
+            "{reordered}\n[[plugins]]\nname='registry'\nkind='nacos'\nenabled=false\nserver_addr='127.0.0.1:8848'\nnamespace='public'\n"
+        ),
+        "rejected",
+    );
+    reload("invalid = [", "rejected");
+    let list = call_tool(port, session, "list_plugins", serde_json::json!({})).await;
+    assert_eq!(list["plugins"][0]["name"], "fallback");
+    query();
+    assert_eq!(first_calls.load(Ordering::Relaxed), before);
+    let flushed = call_tool(
+        port,
+        session,
+        "flush_cache",
+        serde_json::json!({"all":true}),
+    )
+    .await;
+    assert_eq!(
+        flushed["resolvers"],
+        serde_json::json!(["forward[fallback]", "forward[other]"])
+    );
+    reload(
+        &original.replace(&first.to_string(), &second.to_string()),
+        "applied",
+    );
+    let before = second_calls.load(Ordering::Relaxed);
+    query();
+    assert!(second_calls.load(Ordering::Relaxed) > before);
+}
+
+fn reload_file(
+    path: &Path,
+    child: &KillOnDrop,
+    lines: &mpsc::Receiver<String>,
+    text: &str,
+    expected: &str,
+) {
+    let (replacement, _guard) = write_config_text("candidate", text);
+    std::fs::rename(replacement, path).expect("atomically replace config");
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.0.id().to_string()])
+            .status()
+            .expect("signal test binary")
+            .success()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let line = lines
+            .recv_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .expect("reload outcome");
+        if line.contains("configuration reload") {
+            assert!(line.contains(expected), "{line}");
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_does_not_cancel_a_query_using_the_retired_chain() {
+    let old = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("old upstream");
+    let addr = old.local_addr().expect("address");
+    let next = spawn_mock_upstream().await;
+    let original = flush_cache_config(addr);
+    // Resolving this symlink permanently at startup would miss the replacement.
+    let (target, _file) = write_config_text("reload-inflight", &original);
+    let path = temp_config_path("reload-link");
+    let _link = RemoveFileOnDrop(path.clone());
+    std::os::unix::fs::symlink(target, &path).expect("link startup config");
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, _) = await_ports(&lines);
+
+    let pending = tokio::task::spawn_blocking(move || udp_query(dns, "pending.example.com."));
+    let mut buf = [0; 1500];
+    let (len, src) = tokio::time::timeout(Duration::from_secs(5), old.recv_from(&mut buf))
+        .await
+        .expect("first request reached old resolver")
+        .expect("receive");
+    let request = Message::from_vec(&buf[..len]).expect("DNS request");
+    let changed = original.replace(&addr.to_string(), &next.to_string());
+    reload_file(&path, &child, &lines, &changed, "applied");
+    assert_eq!(udp_query(dns, "new.example.com.").answers.len(), 1);
+    let mut reply = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+    reply.metadata.recursion_available = true;
+    let query = request.queries[0].clone();
+    reply.add_answer(Record::from_rdata(
+        query.name().clone(),
+        30,
+        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 88))),
+    ));
+    reply.add_query(query);
+    old.send_to(&reply.to_vec().expect("response"), src)
+        .await
+        .expect("release old request");
+    let answer = pending.await.expect("old query completed");
+    assert_eq!(answer.answers[0].data.to_string(), "192.0.2.88");
+    assert_eq!(
+        udp_query(dns, "pending.example.com.").answers[0]
+            .data
+            .to_string(),
+        "192.0.2.9"
+    );
 }

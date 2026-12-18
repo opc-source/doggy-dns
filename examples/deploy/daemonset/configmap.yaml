@@ -33,6 +33,7 @@ data:
     # rather than degrading. Point DOGGY_NACOS_ADDR at your server first, then
     # flip this to true.
     [[plugins]]
+    name = "services"
     kind = "nacos"
     enabled = false
     server_addr = "${DOGGY_NACOS_ADDR}"
@@ -49,6 +50,7 @@ data:
     # Resolver caches are entry-bounded only (`max_cache_bytes` is a SQL knob),
     # so keep this below the pod's 256Mi limit.
     [[plugins]]
+    name = "fallback"
     kind = "forward"
     enabled = true
     upstream = ["${DOGGY_UPSTREAM}"]
@@ -89,6 +91,7 @@ data:
     # Same as the userspace config: off until DOGGY_NACOS_ADDR points at a
     # reachable server, because an unreachable one fails startup.
     [[plugins]]
+    name = "services"
     kind = "nacos"
     enabled = false
     server_addr = "${DOGGY_NACOS_ADDR}"
@@ -99,6 +102,7 @@ data:
 
     # Same entry-only cache bound as the userspace block above.
     [[plugins]]
+    name = "fallback"
     kind = "forward"
     enabled = true
     upstream = ["${DOGGY_UPSTREAM}"]

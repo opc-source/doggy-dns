@@ -111,6 +111,7 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// When the change probe last answered; `None` while it never has. Its age
     /// is the poller's liveness signal, independent of writes.
     last_poll: RwLock<Option<Instant>>,
+    poll_interval: tokio::sync::watch::Sender<Duration>,
     /// Snapshot builds that failed for one target serial. The next attempt is
     /// delayed, so a zone that cannot build (over its budget, or a busy
     /// connection) does not rebuild every poll and starve the zones after it.
@@ -300,6 +301,7 @@ where
             default_authoritative,
             refresh_failures: AtomicU64::new(0),
             last_poll: RwLock::new(None),
+            poll_interval: tokio::sync::watch::channel(Duration::ZERO).0,
             build_retries: BuildRetries::new(),
         };
         for (origin, zone) in loaded {

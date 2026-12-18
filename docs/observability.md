@@ -299,7 +299,7 @@ runtime's tasks are not represented. A `recursive` plugin with
 `tokio.runtime.name = "recursive"`, and every such pool shares that one label,
 so two recursive plugins are indistinguishable there (use `/readyz` to tell
 them apart). A plugin without `worker_threads` adds no series: it runs on the
-`dns` runtime. A recursive entry appears as `recursive[<index>]` in
+`dns` runtime. A recursive entry appears as `recursive[<name>]` in
 `dns.authority` (the same label `/readyz` uses); recursion adds no metric
 *names* of its own.
 
@@ -358,7 +358,7 @@ high-cardinality on a deployment with many zones, which is why per-zone output
 can be turned off.
 
 `/readyz` (and the MCP `get_runtime_status`) reports each `recursive` plugin
-under `recursive[<index>]`: `pool`
+under `recursive[<name>]`: `pool`
 (`shared` when it runs on the DNS runtime, `dedicated` with its own threads),
 `workerThreads`, `primed` (the root-reachability probe last succeeded),
 `lastError` and `lastSuccessAgeSecs`. The probe re-runs after `clear all`; it is

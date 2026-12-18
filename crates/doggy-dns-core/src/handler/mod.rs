@@ -15,7 +15,7 @@ pub use explain::{
     ExplainAcl, ExplainCache, ExplainOutcome, ExplainQuery, ExplainResolution, ExplainResult,
     ExplainRoute, ExplainRouteDetail, ExplainSql,
 };
-pub use refresh::{Resolution, SharedHandler, resolve_in_process};
+pub use refresh::{Resolution, resolve_in_process};
 pub use rotation::AnswerRotation;
 
 use crate::security::{Acl, Rrl};

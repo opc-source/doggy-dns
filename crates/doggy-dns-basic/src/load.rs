@@ -2,19 +2,22 @@
 
 use crate::DoggyDnsConfig;
 
-/// Load and validate config from a TOML file path.
-///
-/// String values may reference the environment as `${NAME}`; references are
-/// expanded before deserialisation and a missing variable aborts startup.
-///
-/// Returns the parsed config together with the raw file content, so
-/// consumers (e.g. the MCP `get_config` tool) never need to re-read the
-/// file from disk. The raw content is returned *unexpanded*, keeping secrets
-/// out of the MCP response.
-pub fn load_config(path: &str) -> anyhow::Result<(DoggyDnsConfig, String)> {
-    let content = std::fs::read_to_string(path)?;
-    let config = parse_config(&content)?;
-    Ok((config, content))
+use std::path::PathBuf;
+
+/// One read of a local file. Keep its original path (including symlinks)
+/// so an atomic file replacement is visible on the next SIGHUP.
+/// Neither the unexpanded TOML nor the parsed credentials belong in Debug.
+pub struct LoadedConfig {
+    pub path: PathBuf,
+    pub config: DoggyDnsConfig,
+    pub raw: String,
+}
+
+pub fn load_config(path: impl Into<PathBuf>) -> anyhow::Result<LoadedConfig> {
+    let path = path.into();
+    let raw = std::fs::read_to_string(&path)?;
+    let config = parse_config(&raw)?;
+    Ok(LoadedConfig { path, config, raw })
 }
 
 /// Parse, expand `${ENV_VAR}` references, and validate TOML content.

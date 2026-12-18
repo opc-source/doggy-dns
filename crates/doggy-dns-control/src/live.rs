@@ -10,7 +10,7 @@ type Probe = dyn Fn() -> Value + Send + Sync;
 
 /// Standard signal shape for one Nacos plugin. One watcher is shared by all
 /// zones of that plugin, so the count is plugin-wide and the signal is keyed
-/// once per plugin (`nacos[<index>]`), not once per zone.
+/// once per plugin (`nacos[<name>]`), not once per zone.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NacosSignal {
@@ -160,7 +160,7 @@ impl LiveState {
     }
 
     /// Register a named live signal. Names should be stable and unique per
-    /// plugin or subsystem (e.g. `nacos[<index>]`, `sql[<index>]`, `xdp`).
+    /// plugin or subsystem (e.g. `nacos[<name>]`, `sql[<name>]`, `xdp`).
     pub fn register(
         &mut self,
         name: impl Into<String>,
@@ -170,7 +170,7 @@ impl LiveState {
     }
 
     /// Signal for one Nacos plugin, keyed by its chain label
-    /// (`nacos[<index>]`): `{"subscribedServices": n}`.
+    /// (`nacos[<name>]`): `{"subscribedServices": n}`.
     ///
     /// The instance data lives in the Nacos client's cache, so this is the only
     /// thing doggy-dns knows about a plugin: how many names it subscribed. The
@@ -201,8 +201,7 @@ impl LiveState {
 
     /// Signal for one `sql` plugin: `{"zones": [...]}`.
     ///
-    /// The caller passes the plugin's chain name (`sql[<index>]` or
-    /// `sql[<index>][<origins>]`), which is unique per plugin and deliberately
+    /// The caller passes the plugin's chain name (`sql[<name>]`), which is unique per plugin and deliberately
     /// not namespaced further.
     pub fn register_sql(
         &mut self,
@@ -215,7 +214,7 @@ impl LiveState {
     }
 
     /// Signal for one `recursive` plugin, keyed by its chain label
-    /// (`recursive[<index>]`).
+    /// (`recursive[<name>]`).
     pub fn register_recursive(
         &mut self,
         name: impl Into<String>,

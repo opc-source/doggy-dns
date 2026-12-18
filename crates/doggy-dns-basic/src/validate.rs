@@ -158,7 +158,20 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
     );
 
     let mut owner_zones: HashSet<String> = HashSet::with_capacity(plugins.len() * 4);
+    let mut names = HashSet::with_capacity(plugins.len());
     for (index, plugin) in plugins.iter().enumerate() {
+        anyhow::ensure!(
+            !plugin.name.trim().is_empty(),
+            "plugins[{index}].name must not be blank"
+        );
+        anyhow::ensure!(
+            names.insert(&plugin.name),
+            "plugins[{index}].name '{}' is already in use",
+            plugin.name
+        );
+        if plugin.kind == PluginKind::Nacos {
+            plugin.nacos_connection(index)?;
+        }
         if !plugin.enabled {
             continue;
         }
@@ -177,18 +190,6 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
         );
         match plugin.kind {
             PluginKind::Nacos => {
-                for (field, value) in [
-                    ("server_addr", &plugin.server_addr),
-                    ("namespace", &plugin.namespace),
-                    ("group", &plugin.group),
-                ] {
-                    anyhow::ensure!(
-                        value
-                            .as_deref()
-                            .is_some_and(|value| !value.trim().is_empty()),
-                        "{label}.{field} is required for an enabled nacos plugin"
-                    );
-                }
                 reject_fields(
                     &label,
                     &[

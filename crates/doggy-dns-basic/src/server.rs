@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub listen_addr: String,
     pub port: u16,
@@ -60,7 +61,8 @@ fn default_reuseport_listen_num() -> u16 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -74,7 +76,8 @@ fn default_tls_port() -> u16 {
     853
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct HttpsConfig {
     #[serde(default)]
     pub enabled: bool,

@@ -409,6 +409,7 @@ logging = true
 enabled = false
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["{upstream}"]

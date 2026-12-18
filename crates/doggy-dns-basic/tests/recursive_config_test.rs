@@ -10,6 +10,7 @@ listen_addr = "127.0.0.1"
 port = 15353
 
 [[plugins]]
+name = "iterative"
 kind = "recursive"
 enabled = true
 roots = "/usr/share/dns/root.hints"
@@ -108,6 +109,7 @@ listen_addr = "127.0.0.1"
 port = 15353
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 enabled = true
 {base}{field} = {value}

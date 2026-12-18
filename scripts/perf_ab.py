@@ -321,6 +321,7 @@ attach_mode = "auto"
 pin_path = "{pin_path}"
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["127.0.0.1:{upstream_port}"]
