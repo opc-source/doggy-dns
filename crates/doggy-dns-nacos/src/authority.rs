@@ -4,6 +4,7 @@ use crate::mapping::{service_name_from_name, to_dns_records};
 use crate::watcher::CachedInstance;
 use async_trait::async_trait;
 use doggy_dns_plugin::authority::AuthorityHandler;
+use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail};
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use doggy_dns_plugin::zone_scope::ZoneSet;
 use hickory_proto::op::ResponseCode;
@@ -198,6 +199,21 @@ impl<C: ServiceCatalog + 'static> AuthorityHandler for NacosAuthority<C> {
 
     fn is_authoritative_for(&self, name: &LowerName) -> bool {
         self.authoritative && self.zones.contains(name)
+    }
+
+    async fn explain(
+        &self,
+        name: &LowerName,
+        _record_type: RecordType,
+        _view: u32,
+    ) -> Option<AuthorityExplain> {
+        let origin = self.zones.longest_match(name)?;
+        Some(AuthorityExplain {
+            matched_zone: Some(origin.clone()),
+            authoritative: Some(self.authoritative),
+            detail: ExplainDetail::Unsupported,
+            reason: Some("plugin_not_inspectable"),
+        })
     }
 }
 

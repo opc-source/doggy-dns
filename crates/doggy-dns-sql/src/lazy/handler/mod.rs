@@ -1,5 +1,6 @@
 //! Lazy single-zone handler: cache, singleflight and source refresh.
 
+mod explain;
 mod fetch;
 mod resolve;
 

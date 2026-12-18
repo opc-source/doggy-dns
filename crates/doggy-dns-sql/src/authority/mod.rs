@@ -414,6 +414,45 @@ impl<DB: SqlBackend> Inner<DB> {
                 .contains(origin)
     }
 
+    async fn explain_route(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) -> Option<doggy_dns_plugin::explain::AuthorityExplain> {
+        use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail, SqlExplain};
+        if !self.set_known.load(Ordering::Relaxed) {
+            return Some(AuthorityExplain {
+                matched_zone: None,
+                authoritative: Some(self.default_authoritative),
+                detail: ExplainDetail::Sql(SqlExplain::empty()),
+                reason: Some("zone_set_unknown"),
+            });
+        }
+        let origin = self.owner(name)?;
+        let Some(handler) = self.handler(&origin) else {
+            let tombstoned = self
+                .blocked
+                .read()
+                .expect("blocked zones lock")
+                .contains(&origin);
+            return Some(AuthorityExplain {
+                matched_zone: Some(origin.clone()),
+                authoritative: Some(self.unloaded_authoritative(&origin)),
+                detail: ExplainDetail::Sql(SqlExplain::empty()),
+                reason: Some(if tombstoned {
+                    "zone_tombstoned"
+                } else {
+                    "zone_not_loaded"
+                }),
+            });
+        };
+        match handler.as_ref() {
+            ZoneHandler::Lazy(lazy) => lazy.explain_read_only(name, record_type, view),
+            ZoneHandler::Snapshot(snapshot) => snapshot.explain(name, record_type, view).await,
+        }
+    }
+
     fn install_snapshot(&self, origin: &LowerName, snapshot: ZoneSnapshot) {
         let handler = SnapshotZoneHandler::new(
             snapshot,

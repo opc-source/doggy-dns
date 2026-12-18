@@ -118,6 +118,21 @@ impl AuthorityChain {
         }
     }
 
+    /// Read-only routing explain for the first chain entry that claims `name`.
+    pub async fn explain(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) -> Option<(Arc<str>, crate::explain::AuthorityExplain)> {
+        for entry in &self.handlers {
+            if let Some(explain) = entry.handler.explain(name, record_type, view).await {
+                return Some((Arc::clone(&entry.name), explain));
+            }
+        }
+        None
+    }
+
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
     }

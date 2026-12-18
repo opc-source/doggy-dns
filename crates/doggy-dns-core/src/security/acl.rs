@@ -114,11 +114,7 @@ impl Acl {
 
     /// Decides one client. A refusal or drop is counted; an allow is not.
     pub fn check(&self, ip: IpAddr) -> AclDecision {
-        if !self.enabled.load(Ordering::Acquire) {
-            return AclDecision::Allow;
-        }
-        let effective = self.effective.load();
-        let decision = effective.compiled.decide(ip);
+        let decision = self.peek(ip);
         match decision {
             AclDecision::Allow => {}
             AclDecision::Refuse => {
@@ -129,6 +125,15 @@ impl Acl {
             }
         }
         decision
+    }
+
+    /// Decide one client without recording a denial. Diagnostics only: the
+    /// query path must keep using `check` so ACL counters stay truthful.
+    pub fn peek(&self, ip: IpAddr) -> AclDecision {
+        if !self.enabled.load(Ordering::Acquire) {
+            return AclDecision::Allow;
+        }
+        self.effective.load().compiled.decide(ip)
     }
 
     /// Publishes `effective` as the policy in force. The policy is stored

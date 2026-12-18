@@ -11,6 +11,7 @@ use anyhow::Result;
 use doggy_dns_basic::view::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
+use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail, SqlExplain};
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
@@ -301,6 +302,34 @@ impl SnapshotZoneHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot
             .clone()
+    }
+
+    pub(crate) async fn explain(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) -> Option<AuthorityExplain> {
+        if !self.origin.zone_of(name) {
+            return None;
+        }
+        let snapshot = self.current();
+        let authoritative = snapshot.authoritative();
+        let (result, reason) = match snapshot.answer(&self.config, view, name, record_type).await {
+            Ok(response) => crate::explain::classify_response(&response, authoritative),
+            Err(_) => (None, Some("lookup_error")),
+        };
+        Some(AuthorityExplain {
+            matched_zone: Some(self.origin.clone()),
+            authoritative: Some(authoritative),
+            detail: ExplainDetail::Sql(SqlExplain {
+                mode: Some("snapshot"),
+                cache: None,
+                soa_serial: Some(snapshot.serial()),
+                result,
+            }),
+            reason,
+        })
     }
 
     pub fn stats_with_age(&self) -> (SnapshotZoneStats, Duration) {
