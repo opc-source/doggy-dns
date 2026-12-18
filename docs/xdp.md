@@ -424,6 +424,9 @@ diagram leaves out:
   name. A full purge snapshots keys and tolerates concurrent evictions
   (`NotFound`). New keys can survive the sweep. Refresh sends no OPT and
   leaves the old entry in place if the new reply exceeds 512 bytes.
+- **Query diagnosis does not inspect the kernel map** — [`explain_query`](../crates/doggy-dns-control/README.md#explain_query)
+  reports only whether XDP is enabled (`xdp.enabled`), never the kernel cache
+  contents or hit/miss state.
 - **`cache_size` is fixed when the map is created** — it is applied at load
   time, not resized in place, and a restart reuses the pinned map instead of
   creating a new one. Editing `cache_size` therefore changes nothing until the

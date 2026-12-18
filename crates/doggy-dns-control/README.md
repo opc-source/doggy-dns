@@ -1,8 +1,9 @@
 # doggy-dns-control
 
 Node-side service control plane for doggy-dns: one HTTP listener exposing the
-MCP (Model Context Protocol) endpoint — introspection tools plus four runtime
-controls — and plain health probes backed by live runtime signals.
+MCP (Model Context Protocol) endpoint — introspection tools, the `explain_query`
+diagnostic and four runtime controls — and plain health probes backed by live
+runtime signals.
 
 ## Overview
 
@@ -265,6 +266,108 @@ carries both blocks. The `details` object of a `sql` plugin in
 wired in; the flag is fixed after startup because dropping the manager detaches
 the program.
 
+### `explain_query`
+
+Diagnoses how one hypothetical IN/QUERY would be handled: the view selected
+from `client_ip`, the ACL verdict, whether XDP is enabled, the first matching
+chain entry and, for SQL plugins, its cache state and SOA serial. Read-only by
+default; `resolve = true` also performs a real admin resolution.
+
+**Input:** `name`, `type` and `client_ip` are required; `resolve` is optional
+and defaults to `false`.
+
+```json
+{"name":"api.example.com.","type":"A","client_ip":"10.0.1.20"}
+```
+
+```json
+{"name":"api.example.com.","type":"A","client_ip":"10.0.1.20","resolve":true}
+```
+
+Names are normalized to a lowercase FQDN as in `flush_cache`, and `client_ip`
+is normalized like a query source (IPv4-mapped addresses become IPv4). There is
+no `view` override: the view comes only from `client_ip`. `AXFR`/`IXFR`, an
+empty or malformed name, type or IP, an unknown field or a non-boolean
+`resolve` fail with `invalid_params` before any state changes.
+
+**Output:** nested snake_case, unlike the camelCase bodies of the other tools.
+A SQL lazy hit:
+
+```json
+{
+  "query": { "name": "api.example.com.", "type": "A", "client_ip": "10.0.1.20" },
+  "view": "internal",
+  "acl": { "decision": "allow", "action": null },
+  "xdp": { "enabled": true },
+  "route": {
+    "plugin": "sql[0]",
+    "kind": "sql",
+    "matched_zone": "example.com.",
+    "authoritative": true,
+    "sql": {
+      "mode": "lazy",
+      "cache": { "state": "hit", "remaining_ttl_secs": 25 },
+      "soa_serial": 2026121801,
+      "result": { "status": "NOERROR", "aa": 1, "ra": 0 }
+    }
+  },
+  "resolution": null,
+  "reason": null
+}
+```
+
+- `view` is the selected view name (`default` when no rule matches), chosen
+  from `client_ip` through the same catalog as query dispatch.
+- `acl.decision` is `allow` or `deny`; `acl.action` is `null` when allowed and
+  `refuse` or `drop` when denied: `refuse` sends the real request a `REFUSED`
+  reply and `drop` discards it silently.
+- `xdp.enabled` reports only whether the XDP fast path was enabled at startup;
+  the kernel cache is never inspected.
+- `route` is the first matching chain entry, or `null` when the ACL denies the
+  client or no entry matches. `plugin` is the chain label (the labels
+  `flush_cache` and `get_runtime_status` report) and `kind` is the plugin kind;
+  `matched_zone` is the matched origin (`null` for a resolver with empty
+  `zones` or an unknown SQL zone set); `authoritative` is the entry's effective
+  mode (`null` when undeterminable).
+- `mode`, `cache`, `soa_serial` and `result` are SQL-only. `cache.state` is
+  `hit` (with `remaining_ttl_secs`, rounded down), `stale` or `miss` for lazy
+  zones and `null` for snapshot zones; `result` is filled only when read-only
+  state determines it (`status`, `aa` and `ra` as 0/1). Other kinds emit their
+  own `route.<kind>` object with no cache detail, for example
+  `{"forward": {"cache_inspectable": false, "reason": "plugin_not_inspectable"}}`;
+  that `plugin_not_inspectable` reason stays nested there and never moves to
+  the top-level `reason`.
+- `resolution` is `null` unless `resolve = true`; then it carries `status`,
+  `aa`, `ra`, `answered_by` (the answering chain label, `null` when every
+  entry skipped) and `answers` (answer-section record count). A resolution
+  failure such as `SERVFAIL` appears in `resolution.status` and does not fail
+  the tool call. `route` still shows the pre-resolution read-only verdict.
+- Top-level `reason` explains a `null` route or SQL detail, and is `null`
+  otherwise — including on an ACL denial, whose verdict is already in `acl`.
+  Values: `no_matching_plugin`, `zone_not_loaded`, `zone_tombstoned` (also
+  used when a zone is refused for signed rows, since both are held in the same
+  blocked set), `zone_set_unknown`, `cache_miss`, `cache_stale`,
+  `overlay_negative_skip`, `lookup_error`. `plugin_not_inspectable` is never a
+  top-level reason: it appears only as `route.<kind>.reason`.
+
+**Read-only guarantees** (`resolve = false`, the default):
+
+- No ACL, RRL, SQL or XDP counters change; the SQL lazy cache is peeked
+  without promoting LRU order, and snapshot zones are read from the published
+  snapshot without counting lookups.
+- No cache is written, no upstream or database is contacted, no background
+  refresh is started, and XDP kernel maps are never read.
+- Middleware does not run and no request span or metric is produced.
+- An ACL denial short-circuits: `route` is `null`, top-level `reason` is
+  `null`, `action` is `refuse` (a `REFUSED` reply) or `drop` (silent discard),
+  and the denial is not counted.
+
+**`resolve = true`** runs once through the admin resolution path, bypassing
+ACL and RRL, through the view selected from `client_ip`. It may populate
+plugin caches and overwrite cacheable plain XDP replies, and it fills
+`resolution`. With an ACL denial the resolution still runs while `route`
+stays `null`. Normal logging, metrics and answer rotation apply.
+
 ### `set_log_level`
 
 Replaces or restores the process's log filters (see
@@ -480,10 +583,11 @@ that terminates the `Host` elsewhere.
 A listener that serves `mcp` with no token logs one startup `warn`, because the
 token is the only guard on the mutating tools: any client that can reach the port
 can call `set_acl` (a single `{"policy":{"enabled":false}}` disables filtering),
-`set_log_level` and `flush_cache`, and can read the ACL policy and the redacted
-configuration. The server still starts — a token-less loopback port is a
-supported local setup — so set a token whenever anything beyond trusted operators
-can reach the port.
+`set_rrl`, `set_log_level`, `flush_cache` and `explain_query` (with
+`resolve = true`, which bypasses ACL/RRL and may populate caches), and can read
+the ACL policy and the redacted configuration. The server still starts — a
+token-less loopback port is a supported local setup — so set a token whenever
+anything beyond trusted operators can reach the port.
 
 ## Contract Stability
 
@@ -495,6 +599,14 @@ The following JSON field names are part of the stable contract and must not be r
 - `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`, `acl.policy`,
   `acl.denied`, `acl.dropped`, `rrl.policy`, `rrl.candidates`, `rrl.exempt`, `rrl.overLimit`, `rrl.dropped`,
   `rrl.truncated`, `rrl.logged`
+- `explain_query` → `query.name`, `query.type`, `query.client_ip`, `view`,
+  `acl.decision`, `acl.action`, `xdp.enabled`, `route.plugin`, `route.kind`,
+  `route.matched_zone`, `route.authoritative`, `route.sql.mode`,
+  `route.sql.cache.state`, `route.sql.cache.remaining_ttl_secs`,
+  `route.sql.soa_serial`, `route.sql.result.status`, `route.sql.result.aa`,
+  `route.sql.result.ra`, per-kind `route.<kind>.cache_inspectable`,
+  `route.<kind>.reason`, `resolution.status`, `resolution.aa`,
+  `resolution.ra`, `resolution.answered_by`, `resolution.answers`, `reason`
 - `GET /readyz` → `signals`
 - `set_log_level` → `stdout`, `otlp`
 - `set_acl` → `policy.enabled`, `policy.default`, `policy.allow`, `policy.deny`,
@@ -532,13 +644,16 @@ curl -s http://127.0.0.1:19090/mcp \
 
 ## Mutating Surface
 
-`set_log_level`, `flush_cache`, `set_acl` and `set_rrl` change process state:
-the first replaces the in-memory log filters, the second drops or refills
-response-cache entries, and the last two swap the in-memory ACL and RRL
-policies (plus their kernel maps when `[xdp]` is on). All four declare
-`readOnlyHint = false`, `destructiveHint = false` and `idempotentHint = true`;
-the other four tools declare `readOnlyHint = true`. `flush_cache` does not touch
-the Nacos naming cache. None of the four modifies configuration on disk,
-restarts services or performs a destructive action — purged entries refill from
-the next query, and an ACL/RRL change is undone by `"reset": true` or a
-restart.
+`set_log_level`, `flush_cache`, `set_acl`, `set_rrl` and `explain_query`
+change process state: the first replaces the in-memory log filters, the second
+drops or refills response-cache entries, the third and fourth swap the
+in-memory ACL and RRL policies (plus their kernel maps when `[xdp]` is on), and
+`explain_query` with `resolve = true` may populate plugin caches and overwrite
+cacheable plain XDP replies even though its default call is read-only. All
+five declare `readOnlyHint = false`, `destructiveHint = false` and
+`idempotentHint = true`; the other four tools declare `readOnlyHint = true`.
+`flush_cache` does not touch the Nacos naming cache. None of the five modifies
+configuration on disk, restarts services or performs a destructive action —
+purged entries refill from the next query, an ACL/RRL change is undone by
+`"reset": true` or a restart, and a resolved explanation leaves no state that
+is not refilled or replaced by ordinary queries.

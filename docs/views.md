@@ -115,6 +115,10 @@ uses the requested view (or `default` when omitted), independent of the syntheti
 query's loopback address. A failed SQL refresh preserves the previous entry.
 `clear` spans every view of the selected names.
 
+[`explain_query`](../crates/doggy-dns-control/README.md#explain_query) selects
+the view from `client_ip` with the same catalog and reports it as `view`; it
+never reads the XDP view maps.
+
 ## Observability
 
 `dns.view` is a span attribute on `dns.request` and `dns.resolve`, holding the

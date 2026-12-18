@@ -255,6 +255,13 @@ docs together. Keep implementation details in the linked guides.
   the selected view. Overwrite cacheable plain XDP replies only.
   EDNS entries expire independently. Both operations leave SQL snapshots
   and the Nacos naming cache untouched.
+- `explain_query` selects the view from `client_ip`, evaluates ACL read-only and
+  reports the first matching chain entry. Read-only mode touches no counters,
+  caches, LRU order, database/upstream or XDP map and only details `sql` plugins
+  (other kinds report `cache_inspectable = false`). `resolve = true` uses the
+  admin resolution path (bypasses ACL/RRL, may write caches/XDP) and returns a
+  separate `resolution`. Output is nested snake_case; see
+  [control README](crates/doggy-dns-control/README.md#explain_query).
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
