@@ -120,12 +120,17 @@ logging = true
 # native answers upstream NXDOMAIN/NODATA by default; set authoritative = false
 # to hand them to a later plugin (with none, unknown names answer REFUSED).
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 ```
 
 Full reference (TLS/HTTPS, observability, Nacos, remote config, MCP):
 [docs/configuration.md](docs/configuration.md).
+
+Every plugin now requires a unique `name`, including disabled entries. To
+apply supported changes without rebinding DNS sockets, see
+[local reload](docs/configuration.md#local-reload).
 
 ## Quick Start
 

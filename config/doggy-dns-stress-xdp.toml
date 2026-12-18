@@ -11,6 +11,7 @@ positive_ttl = 300
 negative_ttl = 300
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 # scripts/ci_dnsperf.py starts the local fixture for each arm.

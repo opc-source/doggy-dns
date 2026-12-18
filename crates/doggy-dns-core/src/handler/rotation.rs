@@ -22,14 +22,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Debug)]
 pub struct AnswerRotation {
     enabled: bool,
-    cursor: AtomicUsize,
+    cursor: std::sync::Arc<AtomicUsize>,
 }
 
 impl AnswerRotation {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            cursor: AtomicUsize::new(0),
+            cursor: Default::default(),
+        }
+    }
+
+    /// Keep the process cursor when publishing a new response policy.
+    pub fn with_enabled(&self, enabled: bool) -> Self {
+        Self {
+            enabled,
+            cursor: self.cursor.clone(),
         }
     }
 

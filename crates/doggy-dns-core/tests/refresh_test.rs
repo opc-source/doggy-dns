@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, SharedHandler, resolve_in_process};
+use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, resolve_in_process};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_testutil::external_authority;
@@ -9,7 +9,6 @@ use hickory_proto::rr::{
     Name, RData, Record, RecordType,
     rdata::{A, NS},
 };
-use hickory_server::server::RequestHandler;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -125,18 +124,4 @@ async fn resolve_in_process_reports_servfail() {
     assert_eq!(resolution.rcode, ResponseCode::ServFail);
     assert!(resolution.answers.is_empty());
     assert_eq!(resolution.status(), "SERVFAIL");
-}
-
-#[test]
-fn shared_handler_implements_request_handler() {
-    fn assert_handler<H: RequestHandler>(_: &H) {}
-    let handler = Arc::new(DoggyDnsHandler::new(
-        Vec::new(),
-        Arc::new(AuthorityChain::new(Vec::new())),
-        false,
-        AnswerRotation::new(false),
-    ));
-    // The orphan rule forbids `impl RequestHandler for Arc<DoggyDnsHandler>`
-    // here, so the shared handle reaches the server through a local newtype.
-    assert_handler(&SharedHandler::new(handler));
 }

@@ -27,7 +27,7 @@ use serde::Deserialize;
 
 pub use acl::{AclAction, AclConfig, AclDecision, AclDefault, Cidr, CompiledAcl};
 pub use control::{CONTROL_ENDPOINTS, ControlConfig};
-pub use load::load_config;
+pub use load::{LoadedConfig, load_config};
 pub use middleware::MiddlewareConfig;
 pub use observability::{
     BasicAuthConfig, LogsConfig, MetricsConfig, MetricsTemporality, OTLP_SIGNAL_PATHS,
@@ -35,8 +35,7 @@ pub use observability::{
     validate_otlp_base_url,
 };
 pub use plugin::{
-    AnyPolicy, MINIMAL_ANY_TTL, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE,
-    NACOS_DEFAULT_SERVER_ADDR, PLUGIN_DEFAULT_CACHE_SIZE, PLUGIN_DEFAULT_MAX_TTL,
+    AnyPolicy, MINIMAL_ANY_TTL, PLUGIN_DEFAULT_CACHE_SIZE, PLUGIN_DEFAULT_MAX_TTL,
     PLUGIN_DEFAULT_MIN_TTL, PLUGIN_DEFAULT_NACOS_TTL, PluginConfig, PluginKind,
     RECURSIVE_DEFAULT_MAX_INFLIGHT_LOOKUPS, SQL_DEFAULT_MAX_CACHE_BYTES,
     SQL_DEFAULT_MAX_CONNECTIONS, SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS, SQL_DEFAULT_MAX_STALE_SECS,
@@ -51,7 +50,7 @@ pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};
 pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
 pub use zone::normalize_zone_name;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DoggyDnsConfig {
     pub server: ServerConfig,

@@ -75,6 +75,7 @@ port = 0
 endpoints = ["readyz"]
 
 [[plugins]]
+name = "iterative"
 kind = "recursive"
 enabled = true
 roots = "{}"
@@ -141,7 +142,7 @@ worker_threads = 2
         "unexpected status: {status}"
     );
     let snapshot: serde_json::Value = serde_json::from_str(&body).expect("/readyz is JSON");
-    let signal = &snapshot["signals"]["recursive[0]"];
+    let signal = &snapshot["signals"]["recursive[iterative]"];
     assert_eq!(signal["pool"], "dedicated", "{snapshot}");
     assert_eq!(signal["workerThreads"], 2, "{snapshot}");
     assert_eq!(

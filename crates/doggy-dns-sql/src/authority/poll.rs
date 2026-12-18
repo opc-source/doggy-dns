@@ -44,6 +44,8 @@ where
     /// instead of waiting for an unrelated write. A build held back by its
     /// backoff gets a round at the deadline, whether or not the probe moved.
     pub fn spawn_refresh(self: &Arc<Self>, interval: Duration) -> JoinHandle<()> {
+        self.poll_interval.send_replace(interval);
+        let mut schedule = self.poll_interval.subscribe();
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             // Every failed or stalled step drops the same live flag, and the task
@@ -126,8 +128,7 @@ where
                             if redial {
                                 break;
                             }
-                            tokio::time::sleep(interval).await;
-                            if weak.upgrade().is_none() {
+                            if !wait_for_poll(&mut schedule).await || weak.upgrade().is_none() {
                                 return;
                             }
                         }
@@ -139,8 +140,7 @@ where
                 }
                 // One pause per redial, so a persistent failure cannot spin the
                 // loop as fast as it can open connections.
-                tokio::time::sleep(interval).await;
-                if weak.upgrade().is_none() {
+                if !wait_for_poll(&mut schedule).await || weak.upgrade().is_none() {
                     return;
                 }
             }
@@ -185,5 +185,38 @@ where
             );
         }
         round
+    }
+}
+
+/// Both the normal poll and the redial delay are measured from completion.
+/// Reloading repeatedly must not postpone a due probe indefinitely.
+async fn wait_for_poll(schedule: &mut tokio::sync::watch::Receiver<Duration>) -> bool {
+    let finished = Instant::now();
+    loop {
+        let due = finished + *schedule.borrow_and_update();
+        match tokio::time::timeout_at(due, schedule.changed()).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_changes_keep_the_original_completion_time() {
+        let (tx, mut rx) = tokio::sync::watch::channel(Duration::from_secs(10));
+        let started = Instant::now();
+        let wait = tokio::spawn(async move { wait_for_poll(&mut rx).await });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        tx.send_replace(Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(!wait.is_finished());
+        tx.send_replace(Duration::from_secs(5));
+        assert!(wait.await.expect("poll task"));
+        assert_eq!(started.elapsed(), Duration::from_secs(12));
     }
 }

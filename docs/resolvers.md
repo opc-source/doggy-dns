@@ -76,6 +76,7 @@ restart.
 
 ```toml
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 cache_size = 4096         # entries, default 65536
@@ -99,6 +100,7 @@ same port. Hickory's name-server pool fails over across the list.
 
 ```toml
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["10.0.0.53:53", "10.0.0.54:53"]   # at least one; prefer two
@@ -212,7 +214,7 @@ mounted. Fields and defaults:
   bound, each recursive plugin resolves `. NS` once and retries with backoff
   (1 s doubling to a 60 s cap) until it succeeds. It does not shorten the first
   client lookup: `ns_pool_for_name` starts at the TLD, so the root answer is
-  not reused. The state is reported as `/readyz`'s `recursive[<i>]` block
+  not reused. The state is reported as `/readyz`'s `recursive[<name>]` block
   (`pool`, `workerThreads`, `primed`, `lastError`, `lastSuccessAgeSecs`), and
   `/readyz` reports rather than judges. A probe counts against
   `max_inflight_lookups`; a full cap delays the probe instead of failing it.
@@ -264,7 +266,7 @@ Anti-patterns:
 
 - Each resolver emits a client span per lookup (`dns.native`, `dns.forward`
   or `dns.recursive`). Negative answers use status `OK`. Attributes, the
-  `recursive[<i>]` `/readyz` signal and a dedicated pool's
+  `recursive[<name>]` `/readyz` signal and a dedicated pool's
   `tokio.runtime.name = "recursive"` series are in
   [observability.md](observability.md#traces) and
   [observability.md](observability.md#metrics).

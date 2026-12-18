@@ -276,6 +276,7 @@ impl ExplainAdmin for FakeExplain {
 /// The one forward plugin the fixtures list.
 pub fn forward_plugins() -> Vec<PluginSnapshot> {
     vec![PluginSnapshot {
+        name: "services".into(),
         order: 0,
         kind: "forward".into(),
         enabled: true,

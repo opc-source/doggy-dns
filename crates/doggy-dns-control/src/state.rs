@@ -8,11 +8,18 @@ use crate::explain_control::{ExplainAdmin, UnsupportedExplain};
 use crate::rrl_control::RrlAdmin;
 use crate::{CacheAdmin, ConfigSnapshot, LogLevelAdmin, PluginSnapshot};
 
-/// Snapshot of a doggy-dns instance's startup state, plus the live log-filter
-/// control the `set_log_level` tool operates on, the cache purge the
-/// `flush_cache` tool calls, the runtime ACL/RRL policies the `set_acl`
-/// and `set_rrl` tools replace, and the read-only diagnosis the
-/// `explain_query` tool runs.
+/// A single MCP call pins its plugin list, redacted file and query adapters
+/// to the same version that the DNS listener can select.
+#[derive(Clone)]
+pub struct RuntimeTools {
+    pub plugins: Vec<PluginSnapshot>,
+    pub config: ConfigSnapshot,
+    pub cache_control: Arc<dyn CacheAdmin>,
+    pub explain_control: Arc<dyn ExplainAdmin>,
+}
+
+pub type CurrentTools = Arc<dyn Fn() -> Arc<RuntimeTools> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct McpState {
     pub instance_id: String,
@@ -22,13 +29,10 @@ pub struct McpState {
     pub started_at: DateTime<Utc>,
     pub listen_addr: String,
     pub protocols: Vec<String>,
-    pub plugins: Vec<PluginSnapshot>,
-    pub config: ConfigSnapshot,
+    pub current: CurrentTools,
     pub log_control: Arc<dyn LogLevelAdmin>,
-    pub cache_control: Arc<dyn CacheAdmin>,
     pub acl_control: Arc<dyn AclAdmin>,
     pub rrl_control: Arc<dyn RrlAdmin>,
-    pub explain_control: Arc<dyn ExplainAdmin>,
 }
 
 impl McpState {
@@ -62,28 +66,35 @@ impl McpState {
         acl_control: Arc<dyn AclAdmin>,
         rrl_control: Arc<dyn RrlAdmin>,
     ) -> Self {
-        let instance_id = format!("{host}-{pid}");
-        let config = ConfigSnapshot::capture(config_content);
+        let tools = Arc::new(RuntimeTools {
+            plugins,
+            config: ConfigSnapshot::capture(config_content),
+            cache_control,
+            explain_control: Arc::new(UnsupportedExplain),
+        });
         Self {
-            instance_id,
+            instance_id: format!("{host}-{pid}"),
             host,
             pid,
             version,
             started_at,
             listen_addr,
             protocols,
-            plugins,
-            config,
+            current: Arc::new(move || tools.clone()),
             log_control,
-            cache_control,
             acl_control,
             rrl_control,
-            explain_control: Arc::new(UnsupportedExplain),
         }
     }
 
     pub fn with_explain_control(mut self, explain_control: Arc<dyn ExplainAdmin>) -> Self {
-        self.explain_control = explain_control;
+        let current = self.current;
+        self.current = Arc::new(move || {
+            Arc::new(RuntimeTools {
+                explain_control: explain_control.clone(),
+                ..(*current()).clone()
+            })
+        });
         self
     }
 }

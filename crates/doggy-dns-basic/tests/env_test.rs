@@ -56,6 +56,7 @@ basic_auth = { username = "root", password = "${PASS}" }
 headers = { authorization = "Bearer ${TOKEN}" }
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 server_addr = "${NACOS_ADDR}"
 "#,

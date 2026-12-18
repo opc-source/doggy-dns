@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
-use doggy_dns_core::config::{DoggyDnsConfig, ViewCatalog, load_config};
-use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
-use doggy_dns_core::middleware::logging::LoggingMiddleware;
+use doggy_dns_core::config::{LoadedConfig, ViewCatalog, load_config};
+use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_observability::Observability;
 use doggy_dns_plugin::Middleware;
 use std::sync::Arc;
@@ -13,6 +12,7 @@ mod control_plane;
 mod dns;
 mod explain_admin;
 mod plugins;
+mod reload;
 mod sql_metrics;
 
 /// XDP fast-path wiring, chosen per platform/feature so `async_main` stays
@@ -62,10 +62,11 @@ fn main() -> Result<()> {
     let config_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "config/doggy-dns.toml".to_string());
-    let (config, config_content) =
+    let loaded =
         load_config(&config_path).context(format!("failed to load config from {}", config_path))?;
 
-    let mut telemetry = Observability::init(&config, config.middleware.log_format.as_deref())
+    let config = &loaded.config;
+    let mut telemetry = Observability::init(config, config.middleware.log_format.as_deref())
         .context("failed to initialize observability")?;
 
     tracing::info!("doggy-dns starting...");
@@ -92,6 +93,7 @@ fn main() -> Result<()> {
     for (i, plugin) in config.plugins.iter().enumerate() {
         tracing::info!(
             index = i,
+            name = %plugin.name,
             kind = ?plugin.kind,
             enabled = plugin.enabled,
             "plugin configured"
@@ -100,7 +102,7 @@ fn main() -> Result<()> {
 
     // The DNS sockets are bound and served on the DNS runtime's workers; the
     // management runtime on this thread carries everything else.
-    let dns_runtime = dns::build_runtime(&config)?;
+    let dns_runtime = dns::build_runtime(&config.server)?;
     let dns_handle = dns_runtime.handle();
 
     let management = tokio::runtime::Builder::new_current_thread()
@@ -112,12 +114,7 @@ fn main() -> Result<()> {
     // Runtime gauges are registered in `async_main`, once the authority chain
     // has revealed any dedicated recursive pools.
 
-    let result = management.block_on(async_main(
-        config,
-        &config_content,
-        &mut telemetry,
-        dns_handle,
-    ));
+    let result = management.block_on(async_main(loaded, &mut telemetry, dns_handle));
 
     // A clean drain ends with every DNS task finished; a forced exit or an
     // error cancels whatever is still running instead of waiting for it.
@@ -198,33 +195,31 @@ impl BackgroundTasks {
 /// Returns whether the DNS drain finished inside `shutdown_timeout`. `false`
 /// means `main` must not wait for the DNS runtime.
 async fn async_main(
-    config: DoggyDnsConfig,
-    config_content: &str,
+    loaded: LoadedConfig,
     telemetry: &mut Observability,
     dns_handle: &tokio::runtime::Handle,
 ) -> Result<bool> {
     let mut tasks = BackgroundTasks::default();
-    let result = async_main_inner(config, config_content, telemetry, dns_handle, &mut tasks).await;
+    let result = async_main_inner(loaded, telemetry, dns_handle, &mut tasks).await;
     tasks.finish().await;
     result
 }
 
 async fn async_main_inner(
-    config: DoggyDnsConfig,
-    config_content: &str,
+    loaded: LoadedConfig,
     telemetry: &mut Observability,
     dns_handle: &tokio::runtime::Handle,
     tasks: &mut BackgroundTasks,
 ) -> Result<bool> {
+    let config = &loaded.config;
+    // Queue reloads received during backend initialization.
+    let mut hup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
     // Profiles need a Tokio runtime for their HTTP exporter.
     telemetry.spawn_profiles();
 
     // Build the middleware chain. At most three with XDP on (logging, metrics,
     // the XDP cache writer), at most two without.
     let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::with_capacity(4);
-    if config.middleware.logging {
-        middlewares.push(Arc::new(LoggingMiddleware));
-    }
     if let Some(metrics) = telemetry.metrics_middleware() {
         middlewares.push(metrics);
     }
@@ -237,7 +232,7 @@ async fn async_main_inner(
     // Initialize the XDP fast path (Linux + `xdp` feature; a stub elsewhere).
     // The handle owns the manager, which must stay alive for the server
     // lifetime — dropping it detaches the XDP program from the interface.
-    let mut xdp = xdp::init(&config, &mut middlewares, &views);
+    let mut xdp = xdp::init(config, &mut middlewares, &views);
 
     tasks.xdp_task = xdp::start_stats(
         &mut xdp,
@@ -248,14 +243,13 @@ async fn async_main_inner(
     // Build authority chain from plugins. The watchers stay alive for the
     // control plane's live signals, the cache handles go to the flush_cache
     // admin, and the SQL authorities move into the snapshot collector.
-    let plugins::AuthorityBuild {
-        watchers,
-        sql,
-        chain,
-        caches,
-        runtimes,
-        recursive,
-    } = plugins::build_authority_chain(&config, &views, dns_handle).await?;
+    let mut build =
+        plugins::build_authority_chain(config, plugins::Resources::new(), &views, dns_handle)
+            .await?;
+    let watchers = std::mem::take(&mut build.watchers);
+    let sql = std::mem::take(&mut build.sql);
+    let recursive = std::mem::take(&mut build.recursive);
+    let runtimes = std::mem::take(&mut build.runtimes);
     {
         let mut runtime_refs: Vec<(&tokio::runtime::Handle, &'static str)> =
             Vec::with_capacity(1 + runtimes.len());
@@ -304,19 +298,17 @@ async fn async_main_inner(
         rrl.attach_kernel(sink);
     }
 
-    // Create handler. It is shared: the DNS runtime serves it, and refresh
-    // resolves through the same instance later.
-    let handler = Arc::new(
-        DoggyDnsHandler::with_acl(
-            middlewares,
-            Arc::new(chain),
-            xdp.enabled(),
-            acl.clone(),
-            AnswerRotation::new(config.server.rotate_answers),
-        )
-        .with_rrl(rrl.clone())
-        .with_views(Arc::clone(&views)),
-    );
+    let factory = reload::Factory {
+        middleware: middlewares,
+        acl: acl.clone(),
+        rrl: rrl.clone(),
+        views,
+        xdp_enabled: xdp.enabled(),
+        purge: xdp.take_cache_purge(),
+        rotation: AnswerRotation::new(config.server.rotate_answers),
+    };
+    let mut coordinator = reload::Coordinator::new(factory, loaded, build);
+    let config = coordinator.config();
 
     // The kernel answers a cache hit without asking userspace again, so the
     // record order frozen into the cached reply is the one every hit replays
@@ -348,7 +340,12 @@ async fn async_main_inner(
     let dns::ServerHandle {
         stop: server_stop,
         mut done,
-    } = dns::start_server(dns_handle, config.clone(), handler.clone()).await?;
+    } = dns::start_server(
+        dns_handle,
+        config.server.clone(),
+        coordinator.runtime.clone(),
+    )
+    .await?;
 
     tracing::info!("doggy-dns is ready");
 
@@ -369,16 +366,12 @@ async fn async_main_inner(
     // process has not released it yet (non-fatal either way). The XDP
     // attach flag is fixed after startup — the manager lives as long as this
     // function and dropping it detaches the program.
-    let cache_admin =
-        cache_admin::build_cache_admin(xdp.take_cache_purge(), caches, handler.clone());
-    let explain_admin = explain_admin::build_explain_admin(handler.clone());
+    let runtime = coordinator.runtime.clone();
     tasks.mcp_handle = control_plane::start_control_plane(
-        &config,
-        config_content,
+        config,
+        Arc::new(move || runtime.tools()),
         live,
         telemetry.log_level(),
-        cache_admin,
-        explain_admin,
         control_plane::acl_admin(acl.clone()),
         control_plane::rrl_admin(rrl.clone()),
     );
@@ -391,6 +384,13 @@ async fn async_main_inner(
         .expect("failed to register SIGTERM handler");
 
     tokio::select! {
+        _ = async {
+            while hup.recv().await.is_some() {
+                if let Err(error) = coordinator.reload(dns_handle).await {
+                    tracing::warn!(%error, "configuration reload rejected");
+                }
+            }
+        } => anyhow::bail!("SIGHUP listener stopped"),
         _ = signal::ctrl_c() => tracing::info!("received SIGINT, shutting down..."),
         _ = sigterm.recv() => tracing::info!("received SIGTERM, shutting down..."),
         result = done.recv() => {
@@ -416,7 +416,7 @@ async fn async_main_inner(
         Err(_) => {
             tracing::warn!(
                 "shutdown drain timed out after {}s, forcing exit",
-                config.server.shutdown_timeout
+                shutdown_timeout.as_secs()
             );
             false
         }

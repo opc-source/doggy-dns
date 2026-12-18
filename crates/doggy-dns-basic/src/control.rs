@@ -4,8 +4,8 @@ use serde::Deserialize;
 /// introspection protocol and plain health endpoints for probes.
 /// The centralized admin UI lives in the separate doggy-dns-console project,
 /// which consumes these endpoints.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct ControlConfig {
     pub enabled: bool,
     pub listen_addr: String,

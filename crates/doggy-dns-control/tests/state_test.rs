@@ -68,28 +68,36 @@ fn state_preserves_protocols_and_listen_addr() {
 fn snapshots_from_applies_kind_defaults_and_order() {
     let toml_str = r#"
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = false
+server_addr = "registry.internal:8848"
+namespace = "production"
+group = "DNS"
 nameservers = ["ns1.example.com."]
 zones = ["Nacos.Local."]
 authoritative = false
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 upstream = ["8.8.8.8:53"]
 max_ttl = 600
 
 [[plugins]]
+name = "system"
 kind = "native"
 authoritative = false
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite://user:secret@host/db"
 zones = ["example.com."]
 negative_cache_ttl_secs = 30
 
 [[plugins]]
+name = "iterative"
 kind = "recursive"
 roots = "/usr/share/dns/root.hints"
 zones = ["Recursive.Local."]
@@ -103,6 +111,7 @@ authoritative = false
     let snapshots = doggy_dns_control::snapshots_from(&parsed.plugins);
 
     assert_eq!(snapshots.len(), 5);
+    assert_eq!(snapshots[0].name, "services");
     assert_eq!(snapshots[0].order, 0);
     assert_eq!(snapshots[0].kind, "nacos");
     assert!(!snapshots[0].enabled);
@@ -120,9 +129,9 @@ authoritative = false
         "nacos details keys"
     );
     assert_eq!(snapshots[0].details["authoritative"], false);
-    assert_eq!(snapshots[0].details["serverAddr"], "127.0.0.1:8848");
-    assert_eq!(snapshots[0].details["namespace"], "public");
-    assert_eq!(snapshots[0].details["group"], "DEFAULT_GROUP");
+    assert_eq!(snapshots[0].details["serverAddr"], "registry.internal:8848");
+    assert_eq!(snapshots[0].details["namespace"], "production");
+    assert_eq!(snapshots[0].details["group"], "DNS");
     assert_eq!(
         snapshots[0].details["zones"][0], "nacos.local.",
         "the snapshot reports canonical zones"

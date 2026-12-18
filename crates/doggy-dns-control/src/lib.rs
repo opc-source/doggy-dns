@@ -32,23 +32,21 @@ pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retryi
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use doggy_dns_basic::{
-    NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE, NACOS_DEFAULT_SERVER_ADDR, PluginConfig,
-    PluginKind, normalize_zone_name,
-};
+use doggy_dns_basic::{PluginConfig, PluginKind, normalize_zone_name};
 
 pub use doggy_dns_basic::ControlConfig;
 
 /// Snapshot of a single plugin for the MCP `list_plugins` tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginSnapshot {
+    pub name: String,
     pub order: usize,
     pub kind: String,
     pub enabled: bool,
     pub details: serde_json::Value,
 }
 
-/// Redacted config captured once at startup, or the error that prevented it.
+/// Redacted config for one published snapshot, or the error that prevented it.
 #[derive(Debug, Clone)]
 pub enum ConfigSnapshot {
     Redacted {
@@ -98,10 +96,10 @@ pub fn snapshots_from(plugins: &[PluginConfig]) -> Vec<PluginSnapshot> {
 /// envelopes that serialize in declaration order.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct NacosDetails {
-    server_addr: String,
-    namespace: String,
-    group: String,
+struct NacosDetails<'a> {
+    server_addr: Option<&'a str>,
+    namespace: Option<&'a str>,
+    group: Option<&'a str>,
     zones: Vec<String>,
     nameservers: Vec<String>,
     max_ttl: u32,
@@ -173,8 +171,8 @@ struct RecursiveDetails {
 /// Untagged so `details` stays a plain object with exactly the kind's keys.
 #[derive(Serialize)]
 #[serde(untagged)]
-enum PluginDetails {
-    Nacos(NacosDetails),
+enum PluginDetails<'a> {
+    Nacos(NacosDetails<'a>),
     Native(NativeDetails),
     Forward(ForwardDetails),
     Sql(SqlDetails),
@@ -187,21 +185,9 @@ impl PluginSnapshot {
         let zones = canonical_zones(&p.zones);
         let details = match p.kind {
             PluginKind::Nacos => PluginDetails::Nacos(NacosDetails {
-                server_addr: p
-                    .server_addr
-                    .as_deref()
-                    .unwrap_or(NACOS_DEFAULT_SERVER_ADDR)
-                    .to_string(),
-                namespace: p
-                    .namespace
-                    .as_deref()
-                    .unwrap_or(NACOS_DEFAULT_NAMESPACE)
-                    .to_string(),
-                group: p
-                    .group
-                    .as_deref()
-                    .unwrap_or(NACOS_DEFAULT_GROUP)
-                    .to_string(),
+                server_addr: p.server_addr.as_deref(),
+                namespace: p.namespace.as_deref(),
+                group: p.group.as_deref(),
                 zones,
                 nameservers: p.nameservers.clone(),
                 max_ttl: p.nacos_ttl(),
@@ -252,6 +238,7 @@ impl PluginSnapshot {
         };
         Self {
             order,
+            name: p.name.clone(),
             kind,
             enabled: p.enabled,
             details: serde_json::to_value(details).expect("plugin details are serializable"),
@@ -279,25 +266,23 @@ pub fn build_state(
     version: String,
     listen_addr: String,
     protocols: Vec<String>,
-    plugins: Vec<PluginSnapshot>,
-    config_content: &str,
+    current: state::CurrentTools,
     log_control: Arc<dyn LogLevelAdmin>,
-    cache_control: Arc<dyn CacheAdmin>,
     acl_control: Arc<dyn AclAdmin>,
     rrl_control: Arc<dyn RrlAdmin>,
 ) -> state::McpState {
-    state::McpState::from_parts(
+    let pid = std::process::id();
+    state::McpState {
+        instance_id: format!("{host}-{pid}"),
         host,
-        std::process::id(),
+        pid,
         version,
-        chrono::Utc::now(),
+        started_at: chrono::Utc::now(),
         listen_addr,
         protocols,
-        plugins,
-        config_content,
+        current,
         log_control,
-        cache_control,
         acl_control,
         rrl_control,
-    )
+    }
 }

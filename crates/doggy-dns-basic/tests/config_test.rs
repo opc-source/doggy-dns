@@ -29,6 +29,7 @@ key_path = "/path/to/key.pem"
 logging = true
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = true
 server_addr = "127.0.0.1:8848"
@@ -38,6 +39,7 @@ zones = ["nacos.local."]
 max_ttl = 6
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 cache_size = 256
@@ -45,6 +47,7 @@ min_ttl = 10
 max_ttl = 300
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8:53", "1.1.1.1:53"]
@@ -148,6 +151,7 @@ enabled = true
 port = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#,
@@ -202,6 +206,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "unknown_plugin"
 enabled = true
 "#;
@@ -389,6 +394,7 @@ cert_path = "/nonexistent/cert.pem"
 key_path = "/nonexistent/key.pem"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -440,6 +446,7 @@ duration_secs = 15
 frequency_hz = 199
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -543,6 +550,7 @@ enabled = false
 enabled = false
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -567,6 +575,7 @@ endpoint = "http://127.0.0.1:5080/api/default"
 sample_ratio = 1.5
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -588,6 +597,7 @@ enabled = true
 endpoint = "http://127.0.0.1:5080/api/default/v1/logs"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -615,6 +625,7 @@ endpoint = "http://127.0.0.1:5080/api/default"
 level = "verbose"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -641,6 +652,7 @@ interval_secs = 10
 duration_secs = 20
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -666,6 +678,7 @@ max_queue_size = 128
 max_export_batch_size = 256
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -708,6 +721,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///var/lib/doggy-dns/secret-zones.db"
 zones = ["example.com."]
@@ -732,6 +746,7 @@ enabled = true
 endpoint = "http://127.0.0.1:5080/api/default?token=secret"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -804,6 +819,7 @@ enabled = true
 cache_size = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -824,6 +840,7 @@ enabled = true
 positive_ttl = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -844,6 +861,7 @@ enabled = true
 negative_ttl = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -901,6 +919,7 @@ refresh_mode = "stale"
 refresh_lease_secs = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -922,6 +941,7 @@ refresh_mode = "stale"
 refresh_lease_secs = 3601
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -943,6 +963,7 @@ refresh_mode = "off"
 refresh_lease_secs = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -962,6 +983,7 @@ enabled = true
 pin_path = "/tmp/dns_cache"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -986,6 +1008,7 @@ enabled = true
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache.v1"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -1009,6 +1032,7 @@ enabled = false
 cache_size = 0
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -1069,6 +1093,7 @@ listen_addr = "{listen_addr}"
 port = 19090
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#
@@ -1132,6 +1157,7 @@ listen_addr = "not an ip"
 port = 19090
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -1155,6 +1181,7 @@ enabled = true
 endpoints = {endpoints}
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#
@@ -1197,6 +1224,7 @@ enabled = false
 endpoints = []
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
@@ -1233,6 +1261,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = false
 "#,
@@ -1244,20 +1273,30 @@ enabled = false
 }
 
 #[test]
-fn validate_nacos_requires_connection_fields() {
-    let err = validation_error(
-        r#"
-[server]
-listen_addr = "0.0.0.0"
-port = 53
-
-[[plugins]]
-kind = "nacos"
-enabled = true
-server_addr = "127.0.0.1:8848"
-"#,
-    );
-    assert!(err.contains("namespace"), "unexpected error: {err}");
+fn validate_nacos_requires_connection_fields_even_when_disabled() {
+    for enabled in [true, false] {
+        let mut raw = nacos_plugin("").replace("enabled = true", &format!("enabled = {enabled}"));
+        raw.push_str("\n[[plugins]]\nname='system'\nkind='native'\n");
+        let valid: DoggyDnsConfig = toml::from_str(&raw).expect("parse Nacos config");
+        validate_config(&valid).expect("all connection fields supplied");
+        for field in ["server_addr", "namespace", "group"] {
+            let line = raw
+                .lines()
+                .find(|line| line.starts_with(field))
+                .expect("fixture field");
+            for replacement in [
+                String::new(),
+                format!("{field} = ''"),
+                format!("{field} = '   '"),
+            ] {
+                let err = validation_error(&raw.replace(line, &replacement));
+                assert!(
+                    err.contains(&format!("plugins[0] (nacos).{field}")),
+                    "{err}"
+                );
+            }
+        }
+    }
 }
 
 /// One enabled nacos plugin with the fields validation requires, plus `extra`
@@ -1270,6 +1309,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = true
 server_addr = "127.0.0.1:8848"
@@ -1327,6 +1367,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = true
 server_addr = "127.0.0.1:8848"
@@ -1346,6 +1387,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = true
 server_addr = "127.0.0.1:8848"
@@ -1366,6 +1408,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = true
 server_addr = "127.0.0.1:8848"
@@ -1374,6 +1417,7 @@ group = "DEFAULT_GROUP"
 zones = ["Nacos.Local."]
 
 [[plugins]]
+name = "services-second"
 kind = "nacos"
 enabled = true
 server_addr = "127.0.0.1:8849"
@@ -1429,6 +1473,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 enabled = true
 {extra}
@@ -1455,6 +1500,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#,
@@ -1477,6 +1523,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///var/lib/doggy-dns/zones.db"
 zones = ["example.com."]
@@ -1503,6 +1550,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 enabled = true
 {extra}authoritative = {value}
@@ -1528,6 +1576,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 "#,
@@ -1545,6 +1594,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = []
@@ -1562,6 +1612,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["dns.google"]
@@ -1578,6 +1629,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8", "1.1.1.1:5353", "2001:4860:4860::8888", "[2001:4860:4860::8844]:53"]
@@ -1601,6 +1653,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 enabled = true
 {extra}{zones}"#
@@ -1620,6 +1673,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 zones = ["example.com"]
@@ -1641,6 +1695,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 min_ttl = 300
@@ -1664,13 +1719,17 @@ port = 15353
 service_name = "${PATH}"
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#,
     )
     .unwrap();
 
-    let (config, raw) = load_config(path.to_str().unwrap()).unwrap();
+    let loaded = load_config(&path).unwrap();
+    assert_eq!(loaded.path, path);
+    let config = loaded.config;
+    let raw = loaded.raw;
     std::fs::remove_file(&path).ok();
 
     let expected = std::env::var("PATH").unwrap();
@@ -1685,23 +1744,28 @@ enabled = true
 }
 
 #[test]
-fn validate_skips_disabled_plugin_fields() {
+fn validate_skips_disabled_plugin_zones() {
     let toml_str = r#"
 [server]
 listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = false
+server_addr = "127.0.0.1:8848"
+namespace = "public"
+group = "DEFAULT_GROUP"
 zones = ["not a zone"]
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).expect("parse failed");
-    validate_config(&config).expect("disabled plugin fields should not be validated");
+    validate_config(&config).expect("disabled plugin zones should not be validated");
 }
 
 #[test]
@@ -1785,8 +1849,9 @@ fn container_default_config_loads_with_no_environment() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../examples/deploy/container-default.toml"
     );
-    let (config, _raw) =
-        load_config(path).expect("the container's baked config must load as shipped");
+    let config = load_config(path)
+        .expect("the container's baked config must load as shipped")
+        .config;
     validate_config(&config).expect("the container's baked config must pass validation as shipped");
     assert!(
         config
@@ -1837,7 +1902,7 @@ fn centralized_authoritative_example_config_validates() {
 fn plugin_kind_as_str_matches_the_config_spelling() {
     for spelled in ["nacos", "native", "forward", "sql", "recursive"] {
         let config: doggy_dns_basic::PluginConfig =
-            toml::from_str(&format!("kind = '{spelled}'")).expect("kind parses");
+            toml::from_str(&format!("name = 'test'\nkind = '{spelled}'")).expect("kind parses");
         assert_eq!(config.kind.as_str(), spelled);
     }
 }
@@ -1850,6 +1915,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
 zones = ["example.com.", "corp.internal."]
@@ -1867,6 +1933,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
 zones = ["example.com."]
@@ -1891,6 +1958,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
@@ -1918,6 +1986,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 enabled = true
 {extra}
@@ -1940,6 +2009,7 @@ fn sql_requires_a_database_url_but_zones_are_optional() {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 zones = ["example.com."]
 "#;
@@ -1952,6 +2022,7 @@ zones = ["example.com."]
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 "#;
@@ -1967,6 +2038,7 @@ fn sql_plugin_config(url: &str) -> DoggyDnsConfig {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "{url}"
 zones = ["example.com."]
@@ -2108,6 +2180,7 @@ fn sql_rejects_duplicate_zones_and_nacos_fields() {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com.", "Example.com"]
@@ -2120,6 +2193,7 @@ zones = ["example.com.", "Example.com"]
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
@@ -2137,6 +2211,7 @@ fn sql_rejects_apex_nameservers_and_invalid_zones() {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
@@ -2156,6 +2231,7 @@ nameservers = ["ns1.example.com."]
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["{zone}"]
@@ -2185,6 +2261,7 @@ fn sql_rejects_zero_valued_limits_but_allows_zero_min_cache_ttl() {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
@@ -2201,6 +2278,7 @@ zones = ["example.com."]
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
@@ -2248,6 +2326,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 {base}{field} = {value}
 "#
@@ -2286,6 +2365,7 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "test"
 kind = "{kind}"
 {base}{field} = {value}
 "#
@@ -2311,6 +2391,7 @@ fn sql_rejects_timing_fields_above_u32_max() {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
@@ -2333,11 +2414,13 @@ listen_addr = "0.0.0.0"
 port = 53
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "sqlite:///tmp/a.db"
 zones = ["example.com."]
 
 [[plugins]]
+name = "catalog-second"
 kind = "sql"
 database_url = "sqlite:///tmp/b.db"
 zones = ["example.com."]
@@ -2354,6 +2437,7 @@ fn sql_rejects_a_whitespace_only_database_url() {
 listen_addr = "0.0.0.0"
 port = 53
 [[plugins]]
+name = "catalog"
 kind = "sql"
 database_url = "   "
 zones = ["example.com."]
@@ -2365,11 +2449,15 @@ zones = ["example.com."]
 
 #[test]
 fn sql_kind_owns_its_zone() {
-    let nacos: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'nacos'").unwrap();
-    let sql: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'sql'").unwrap();
-    let native: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'native'").unwrap();
-    let forward: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'forward'").unwrap();
-    let recursive: doggy_dns_basic::PluginConfig = toml::from_str("kind = 'recursive'").unwrap();
+    let nacos: doggy_dns_basic::PluginConfig =
+        toml::from_str("name = 'test'\nkind = 'nacos'").unwrap();
+    let sql: doggy_dns_basic::PluginConfig = toml::from_str("name = 'test'\nkind = 'sql'").unwrap();
+    let native: doggy_dns_basic::PluginConfig =
+        toml::from_str("name = 'test'\nkind = 'native'").unwrap();
+    let forward: doggy_dns_basic::PluginConfig =
+        toml::from_str("name = 'test'\nkind = 'forward'").unwrap();
+    let recursive: doggy_dns_basic::PluginConfig =
+        toml::from_str("name = 'test'\nkind = 'recursive'").unwrap();
     assert!(nacos.kind.owns_zone());
     assert!(sql.kind.owns_zone());
     assert!(!native.kind.owns_zone());
@@ -2540,6 +2628,7 @@ enabled = false
 {line}
 
 [[plugins]]
+name = "system"
 kind = "native"
 enabled = true
 "#
@@ -2590,6 +2679,7 @@ name = "city"
 match_clients = ["10.1.0.0/16", "10.2.0.7"]
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 enabled = true
 database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
@@ -2638,6 +2728,7 @@ name = "city"
 match_clients = ["10.1.0.0/16"]
 
 [[plugins]]
+name = "fallback"
 kind = "forward"
 enabled = true
 upstream = ["8.8.8.8:53"]
@@ -2661,6 +2752,7 @@ name = "city"
 match_clients = ["::ffff:10.0.0.0/104"]
 
 [[plugins]]
+name = "catalog"
 kind = "sql"
 enabled = true
 database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
@@ -2671,4 +2763,50 @@ zones = ["example.com."]
         err.contains("`city` match_clients[0]"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn plugin_names_are_required_and_unique_including_disabled_entries() {
+    let parse = |fields: &str| -> anyhow::Result<()> {
+        let config: DoggyDnsConfig = toml::from_str(&format!(
+            "[server]\nlisten_addr='127.0.0.1'\nport=53\n[[plugins]]\nname='local'\nkind='native'\n[[plugins]]\nkind='forward'\nenabled=false\n{fields}"
+        ))?;
+        validate_config(&config)
+    };
+    for fields in ["", "name='  '", "name='local'"] {
+        assert!(
+            parse(fields)
+                .expect_err("invalid identity")
+                .to_string()
+                .contains("name")
+        );
+    }
+    parse("name='Local'").expect("names are case sensitive");
+}
+
+#[test]
+fn misspelled_fields_cannot_silently_reset_settings() {
+    for section in [
+        "server",
+        "middleware",
+        "control",
+        "remote_config",
+        "xdp",
+        "observability",
+        "observability.logs",
+        "server.tls",
+        "server.https",
+    ] {
+        let extra = if section == "server" {
+            String::new()
+        } else {
+            format!("[{section}]")
+        };
+        let raw = format!("[server]\nlisten_addr='127.0.0.1'\nport=53\n{extra}\nmisspelled=true");
+        let err = toml::from_str::<DoggyDnsConfig>(&raw).expect_err(section);
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{section}: {err}"
+        );
+    }
 }

@@ -41,8 +41,8 @@ impl fmt::Display for XdpRefreshMode {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct XdpConfig {
     pub enabled: bool,
     pub interface: String,

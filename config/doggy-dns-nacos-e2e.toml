@@ -17,6 +17,7 @@ worker_threads = 1
 logging = false
 
 [[plugins]]
+name = "services"
 kind = "nacos"
 enabled = true
 server_addr = "${DOGGY_NACOS_ADDR}"

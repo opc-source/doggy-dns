@@ -21,6 +21,16 @@ The separate `xdp/` workspace builds `doggy-dns-xdp-ebpf` for
 `bpfel-unknown-none` and shares the `no_std` map layouts in `doggy-dns-xdp-abi`
 with userspace.
 
+## Local configuration publication
+
+The management task serializes [SIGHUP reloads](configuration.md#local-reload).
+It prepares the chain against an index of named resources and publishes the
+handler and MCP adapters through one `ArcSwap`. Each DNS message pins a handler
+before dispatch. A cache flush or query explanation holds its selected
+adapters until completion. Existing calls release old resources naturally.
+SQL interval changes wake the existing poller after publication. A reload
+does not replace the listener, ACL/RRL state, view catalog or XDP manager.
+
 ## Request flow
 
 1. **Dispatch.** Select the [view](#views) once from the source address.

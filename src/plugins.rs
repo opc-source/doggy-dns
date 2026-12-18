@@ -4,8 +4,7 @@ use anyhow::{Context, Result};
 use doggy_dns_control::live::LiveState;
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{
-    DoggyDnsConfig, NACOS_DEFAULT_GROUP, NACOS_DEFAULT_NAMESPACE, NACOS_DEFAULT_SERVER_ADDR,
-    PluginConfig, PluginKind, ViewCatalog, normalize_zone_name,
+    DoggyDnsConfig, PluginConfig, PluginKind, ViewCatalog, normalize_zone_name,
 };
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::{NacosServiceWatcher, ServiceFilter};
@@ -51,40 +50,39 @@ fn zone_scoped(entry: Arc<dyn AuthorityHandler>, zones: ZoneSet) -> Arc<dyn Auth
     }
 }
 
-/// Register one resolver-backed authority: wrap it as an external handler
-/// (`AA`/`RA` from `authoritative`), scope it to `zones`, and hand the cache
-/// admin the same instance.
-fn add_resolver_entry<T>(
-    handlers: &mut Vec<(String, Arc<dyn AuthorityHandler>)>,
-    caches: &mut Vec<(String, Arc<dyn CachePurge>)>,
-    name: String,
-    authority: Arc<T>,
-    zones: ZoneSet,
-    authoritative: bool,
-) where
-    T: ZoneHandler + CachePurge + Send + Sync + 'static,
-{
-    let handler: Arc<dyn ZoneHandler> = authority.clone();
-    let cache: Arc<dyn CachePurge> = authority;
-    let entry: Arc<dyn AuthorityHandler> = Arc::new(ZoneAuthority::external_with_authoritative(
-        handler,
-        authoritative,
-    ));
-    handlers.push((name.clone(), zone_scoped(entry, zones)));
-    caches.push((name, cache));
+/// Long-lived plugin resources. Routing wrappers are built from these for
+/// each chain, without replacing the client or its cache.
+#[derive(Clone)]
+pub(crate) enum Resource {
+    Nacos(Arc<NacosServiceWatcher>),
+    Sql(Arc<SqlAuthority>),
+    Resolver {
+        handler: Arc<dyn ZoneHandler>,
+        cache: Arc<dyn CachePurge>,
+    },
 }
+
+impl Resource {
+    fn resolver<T: ZoneHandler + CachePurge + Send + Sync + 'static>(instance: T) -> Self {
+        let handler = Arc::new(instance);
+        Self::Resolver {
+            cache: handler.clone(),
+            handler,
+        }
+    }
+}
+
+pub(crate) type Resources = std::collections::HashMap<String, Resource>;
 
 /// Everything `build_authority_chain` produces, kept together because the
 /// handler, the live state and the cache admin each take a different part.
 pub(crate) struct AuthorityBuild {
-    /// Each Nacos plugin's watcher under its chain label `nacos[<index>]`.
+    pub(crate) resources: Resources,
+    /// Each Nacos plugin's watcher under its chain label `nacos[<name>]`.
     /// One watcher serves every zone of that plugin, so the live signal it
     /// feeds is keyed once per plugin and reports plugin-wide counts.
     pub(crate) watchers: Vec<(String, Arc<NacosServiceWatcher>)>,
-    /// Each `sql` plugin's authority under its `sql[<index>]` (no filter) or
-    /// `sql[<index>][<origins>]` label, so the control plane can read the
-    /// per-zone stats under a name unique to that plugin even when two list the
-    /// same origins.
+    /// SQL authorities keyed by their stable chain labels.
     pub(crate) sql: Vec<(String, Arc<SqlAuthority>)>,
     pub(crate) chain: AuthorityChain,
     pub(crate) caches: Vec<(String, Arc<dyn CachePurge>)>,
@@ -150,6 +148,7 @@ fn recursive_signal(authority: &RecursiveAuthority) -> doggy_dns_control::live::
 /// recursive plugin reuses.
 pub(crate) async fn build_authority_chain(
     config: &DoggyDnsConfig,
+    mut resources: Resources,
     views: &Arc<ViewCatalog>,
     dns_handle: &tokio::runtime::Handle,
 ) -> Result<AuthorityBuild> {
@@ -178,19 +177,151 @@ pub(crate) async fn build_authority_chain(
             continue;
         }
 
-        match plugin.kind {
-            PluginKind::Nacos => {
-                let addr = plugin
-                    .server_addr
-                    .as_deref()
-                    .unwrap_or(NACOS_DEFAULT_SERVER_ADDR);
-                let ns = plugin
-                    .namespace
-                    .as_deref()
-                    .unwrap_or(NACOS_DEFAULT_NAMESPACE);
-                let grp = plugin.group.as_deref().unwrap_or(NACOS_DEFAULT_GROUP);
-                let filter = ServiceFilter::from_config(plugin.service_pattern.as_deref())
-                    .context(format!("plugins[{i}].service_pattern"))?;
+        let name = format!("{}[{}]", plugin.kind.as_str(), plugin.name);
+        let resource = if let Some(existing) = resources.get(&plugin.name) {
+            existing.clone()
+        } else {
+            let new = match plugin.kind {
+                PluginKind::Nacos => {
+                    let (server_addr, namespace, group) = plugin.nacos_connection(i)?;
+                    let filter = ServiceFilter::from_config(plugin.service_pattern.as_deref())
+                        .context(format!("plugins[{i}].service_pattern"))?;
+                    Resource::Nacos(Arc::new(
+                        NacosServiceWatcher::new(server_addr, namespace, group, filter).await?,
+                    ))
+                }
+                PluginKind::Native => Resource::resolver(
+                    NativeAuthority::new(
+                        plugin.cache_size() as u64,
+                        Duration::from_secs(plugin.min_ttl() as u64),
+                        Duration::from_secs(plugin.max_ttl() as u64),
+                    )
+                    .await?,
+                ),
+                PluginKind::Forward => {
+                    let addrs = plugin
+                        .upstream
+                        .as_ref()
+                        .context("missing forward upstream")?
+                        .iter()
+                        .map(|value| parse_upstream(value))
+                        .collect::<Result<Vec<_>>>()?;
+                    Resource::resolver(
+                        ForwardAuthority::new(
+                            addrs,
+                            plugin.cache_size() as u64,
+                            Duration::from_secs(plugin.min_ttl() as u64),
+                            Duration::from_secs(plugin.max_ttl() as u64),
+                        )
+                        .await?,
+                    )
+                }
+                PluginKind::Sql => {
+                    let url = plugin.database_url.as_deref().unwrap_or_default();
+                    let tuning = plugin.sql_tuning();
+                    let any = plugin.any.unwrap_or_default();
+                    let source = Arc::new(
+                        SqlZoneSource::connect(
+                            url,
+                            tuning.max_connections,
+                            SqlSourceConfig {
+                                negative_ttl_cap: tuning.negative_cache_ttl_secs,
+                                any,
+                            },
+                            Arc::clone(views),
+                        )
+                        .with_context(|| format!("plugins[{i}].database_url"))?,
+                    );
+                    let backend = source.backend();
+                    let origins = parse_zone_list(i, plugin)?;
+                    let config = LazyZoneConfig {
+                        cache_size: tuning.cache_size as usize,
+                        max_cache_bytes: tuning.max_cache_bytes as usize,
+                        max_inflight_lookups: tuning.max_inflight_lookups,
+                        query_timeout: Duration::from_secs(tuning.query_timeout_secs),
+                        max_stale: Duration::from_secs(tuning.max_stale_secs),
+                        min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
+                        negative_ttl_cap: tuning.negative_cache_ttl_secs,
+                        any,
+                    };
+                    let source_health = Arc::new(SourceHealth::default());
+                    let authority = Arc::new(
+                        SqlAuthority::build(
+                            source,
+                            origins,
+                            config,
+                            Arc::clone(views),
+                            source_health,
+                            plugin.authoritative,
+                        )
+                        .await
+                        .with_context(|| format!("plugins[{i}]"))?,
+                    );
+                    // Nobody joins this handle: the task holds a `Weak` and stops
+                    // once the authority is dropped.
+                    drop(
+                        authority.spawn_refresh(Duration::from_secs(
+                            tuning.metadata_refresh_interval_secs,
+                        )),
+                    );
+                    tracing::info!(plugin = %name, backend = backend.as_str(), "loaded plugin");
+                    Resource::Sql(authority)
+                }
+                PluginKind::Recursive => {
+                    #[cfg(feature = "recursor")]
+                    {
+                        let config = RecursiveConfig {
+                            label: name.clone(),
+                            roots_path: std::path::PathBuf::from(
+                                plugin.roots.as_deref().unwrap_or_default(),
+                            ),
+                            cache_size: plugin.cache_size() as u64,
+                            min_ttl: Duration::from_secs(u64::from(plugin.min_ttl())),
+                            max_ttl: Duration::from_secs(u64::from(plugin.max_ttl())),
+                            case_randomization: plugin.case_randomization(),
+                            max_inflight: plugin.max_inflight_lookups(),
+                        };
+                        // A dedicated pool never touches the DNS runtime, so only the
+                        // shared mode reads `dns_handle`.
+                        let executor = match plugin.worker_threads {
+                            Some(threads) => RecursionExecutor::Dedicated(
+                                RecursionPool::new(threads)
+                                    .with_context(|| format!("plugins[{i}].worker_threads"))?,
+                            ),
+                            None => RecursionExecutor::Shared(dns_handle.clone()),
+                        };
+                        let authority = Arc::new(
+                            RecursiveAuthority::new(config, executor)
+                                .with_context(|| format!("plugins[{i}].roots"))?,
+                        );
+                        // One `recursive` label for every dedicated pool, so two
+                        // recursors' gauge series are indistinguishable.
+                        if let Some((handle, _)) = authority.dedicated() {
+                            runtimes.push((handle.clone(), "recursive"));
+                        }
+                        recursive.push(RecursivePlugin {
+                            name: name.clone(),
+                            authority: authority.clone(),
+                        });
+                        Resource::Resolver {
+                            handler: authority.clone(),
+                            cache: authority,
+                        }
+                    }
+                    #[cfg(not(feature = "recursor"))]
+                    {
+                        anyhow::bail!(
+                            "plugins[{i}]: this binary was built without the `recursor` feature; \
+                         rebuild with `--features recursor`"
+                        );
+                    }
+                }
+            };
+            resources.insert(plugin.name.clone(), new.clone());
+            new
+        };
+        match resource {
+            Resource::Nacos(watcher) => {
                 let nameservers = plugin
                     .nameservers
                     .iter()
@@ -208,9 +339,6 @@ pub(crate) async fn build_authority_chain(
                     .collect::<Result<Vec<_>>>()?;
                 let zones = parse_zone_list(i, plugin)?;
 
-                let watcher = Arc::new(NacosServiceWatcher::new(addr, ns, grp, filter).await?);
-
-                let name = format!("nacos[{i}]");
                 // One watcher serves every zone of this plugin, so it is
                 // registered once under the plugin label: the subscribed count
                 // is plugin-wide and must not be repeated under a per-zone key.
@@ -225,206 +353,31 @@ pub(crate) async fn build_authority_chain(
                 tracing::info!(
                     plugin = %name,
                     zones = plugin.zones.len(),
-                    addr = addr,
                     nameservers = plugin.nameservers.len(),
                     authoritative = plugin.authoritative,
                     "loaded plugin"
                 );
             }
-            PluginKind::Native => {
-                let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
-                let authority = Arc::new(
-                    NativeAuthority::new(
-                        plugin.cache_size() as u64,
-                        Duration::from_secs(plugin.min_ttl() as u64),
-                        Duration::from_secs(plugin.max_ttl() as u64),
-                    )
-                    .await?,
-                );
-                let name = format!("native[{i}]");
-                tracing::info!(
-                    plugin = %name,
-                    zones = plugin.zones.len(),
-                    authoritative = plugin.authoritative,
-                    "loaded plugin"
-                );
-                add_resolver_entry(
-                    &mut handlers,
-                    &mut caches,
-                    name,
-                    authority,
-                    zones,
-                    plugin.authoritative,
-                );
-            }
-            PluginKind::Forward => {
-                // Config validation rejects a missing or empty `upstream`, so
-                // reaching here without one is a builder/validation mismatch
-                // rather than a cue to pick a public resolver on the operator's
-                // behalf.
-                let Some(values) = &plugin.upstream else {
-                    anyhow::bail!(
-                        "plugins[{i}].upstream is required for a forward plugin; list one or \
-                         more IP or IP:port servers"
-                    );
-                };
-                let addrs = values
-                    .iter()
-                    .map(|value| {
-                        parse_upstream(value).with_context(|| format!("plugins[{i}].upstream"))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let configured = values.join(",");
-                let name = format!("forward[{i}][{configured}]");
-                let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
-                let authority = Arc::new(
-                    ForwardAuthority::new(
-                        addrs,
-                        plugin.cache_size() as u64,
-                        Duration::from_secs(plugin.min_ttl() as u64),
-                        Duration::from_secs(plugin.max_ttl() as u64),
-                    )
-                    .await?,
-                );
-                tracing::info!(
-                    plugin = %name,
-                    zones = plugin.zones.len(),
-                    authoritative = plugin.authoritative,
-                    "loaded plugin"
-                );
-                add_resolver_entry(
-                    &mut handlers,
-                    &mut caches,
-                    name,
-                    authority,
-                    zones,
-                    plugin.authoritative,
-                );
-            }
-            PluginKind::Sql => {
-                let url = plugin.database_url.as_deref().unwrap_or_default();
-                let tuning = plugin.sql_tuning();
-                let any = plugin.any.unwrap_or_default();
-                let source = Arc::new(
-                    SqlZoneSource::connect(
-                        url,
-                        tuning.max_connections,
-                        SqlSourceConfig {
-                            negative_ttl_cap: tuning.negative_cache_ttl_secs,
-                            any,
-                        },
-                        Arc::clone(views),
-                    )
-                    .with_context(|| format!("plugins[{i}].database_url"))?,
-                );
-                let backend = source.backend();
-                let origins = parse_zone_list(i, plugin)?;
-                let config = LazyZoneConfig {
-                    cache_size: tuning.cache_size as usize,
-                    max_cache_bytes: tuning.max_cache_bytes as usize,
-                    max_inflight_lookups: tuning.max_inflight_lookups,
-                    query_timeout: Duration::from_secs(tuning.query_timeout_secs),
-                    max_stale: Duration::from_secs(tuning.max_stale_secs),
-                    min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
-                    negative_ttl_cap: tuning.negative_cache_ttl_secs,
-                    any,
-                };
-                let source_health = Arc::new(SourceHealth::default());
-                // The plugin index is part of the label: two plugins listing the
-                // same origins would otherwise collide in `LiveState`, and the
-                // signal would render as `sql.sql[...]`.
-                let name = if plugin.zones.is_empty() {
-                    format!("sql[{i}]")
-                } else {
-                    format!("sql[{i}][{}]", plugin.zones.join(","))
-                };
-                let authority = Arc::new(
-                    SqlAuthority::build(
-                        source,
-                        origins,
-                        config,
-                        Arc::clone(views),
-                        source_health,
-                        plugin.authoritative,
-                    )
-                    .await
-                    .with_context(|| format!("plugins[{i}]"))?,
-                );
-                // Nobody joins this handle: the task holds a `Weak` and stops
-                // once the authority is dropped.
-                drop(
-                    authority
-                        .spawn_refresh(Duration::from_secs(tuning.metadata_refresh_interval_secs)),
-                );
-                tracing::info!(plugin = %name, backend = backend.as_str(), "loaded plugin");
+            Resource::Sql(authority) => {
                 handlers.push((name.clone(), authority.clone()));
                 sql.push((name.clone(), Arc::clone(&authority)));
                 caches.push((name, authority));
             }
-            PluginKind::Recursive => {
-                #[cfg(feature = "recursor")]
-                {
-                    let name = format!("recursive[{i}]");
-                    let config = RecursiveConfig {
-                        label: name.clone(),
-                        roots_path: std::path::PathBuf::from(
-                            plugin.roots.as_deref().unwrap_or_default(),
-                        ),
-                        cache_size: plugin.cache_size() as u64,
-                        min_ttl: Duration::from_secs(u64::from(plugin.min_ttl())),
-                        max_ttl: Duration::from_secs(u64::from(plugin.max_ttl())),
-                        case_randomization: plugin.case_randomization(),
-                        max_inflight: plugin.max_inflight_lookups(),
-                    };
-                    // A dedicated pool never touches the DNS runtime, so only the
-                    // shared mode reads `dns_handle`.
-                    let executor = match plugin.worker_threads {
-                        Some(threads) => RecursionExecutor::Dedicated(
-                            RecursionPool::new(threads)
-                                .with_context(|| format!("plugins[{i}].worker_threads"))?,
-                        ),
-                        None => RecursionExecutor::Shared(dns_handle.clone()),
-                    };
-                    let authority = Arc::new(
-                        RecursiveAuthority::new(config, executor)
-                            .with_context(|| format!("plugins[{i}].roots"))?,
-                    );
-                    let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
-                    tracing::info!(
-                        plugin = %name,
-                        zones = plugin.zones.len(),
-                        authoritative = plugin.authoritative,
-                        worker_threads = ?plugin.worker_threads,
-                        "loaded plugin"
-                    );
-                    // One `recursive` label for every dedicated pool, so two
-                    // recursors' gauge series are indistinguishable.
-                    if let Some((handle, _)) = authority.dedicated() {
-                        runtimes.push((handle.clone(), "recursive"));
-                    }
-                    add_resolver_entry(
-                        &mut handlers,
-                        &mut caches,
-                        name.clone(),
-                        Arc::clone(&authority),
-                        zones,
-                        plugin.authoritative,
-                    );
-                    recursive.push(RecursivePlugin { name, authority });
-                }
-                #[cfg(not(feature = "recursor"))]
-                {
-                    anyhow::bail!(
-                        "plugins[{i}]: this binary was built without the `recursor` feature; \
-                         rebuild with `--features recursor`"
-                    );
-                }
+            Resource::Resolver { handler, cache } => {
+                let zones = ZoneSet::new(parse_zone_list(i, plugin)?);
+                let entry = Arc::new(ZoneAuthority::external_with_authoritative(
+                    handler,
+                    plugin.authoritative,
+                ));
+                handlers.push((name.clone(), zone_scoped(entry, zones)));
+                caches.push((name, cache));
             }
         }
     }
 
     tracing::info!(chain_length = handlers.len(), "authority chain built");
     Ok(AuthorityBuild {
+        resources,
         watchers,
         sql,
         chain: AuthorityChain::new(handlers),

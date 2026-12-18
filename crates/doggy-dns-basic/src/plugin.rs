@@ -1,12 +1,5 @@
 use serde::Deserialize;
 
-/// Defaults a Nacos plugin falls back to when a field is omitted. Validation
-/// requires the fields for an enabled plugin, so these also fill the control
-/// plane's read-only snapshot.
-pub const NACOS_DEFAULT_SERVER_ADDR: &str = "127.0.0.1:8848";
-pub const NACOS_DEFAULT_NAMESPACE: &str = "public";
-pub const NACOS_DEFAULT_GROUP: &str = "DEFAULT_GROUP";
-
 /// Record TTL for a Nacos zone when `[[plugins]].max_ttl` is omitted. A
 /// registry answer is synthesized, so there is no upstream TTL to clamp;
 /// the resolver ceiling's much longer default would keep a removed instance
@@ -115,12 +108,14 @@ impl PluginKind {
     }
 }
 
-/// Flat plugin config. Each field is optional; only the fields relevant
+/// Flat plugin config. Every entry requires a name and kind. Only fields relevant
 /// to the plugin's `kind` are used. Unknown keys fail deserialisation, and a
 /// field that belongs to another kind is rejected by validation.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfig {
+    /// Stable, case-sensitive identity across chain reordering.
+    pub name: String,
     pub kind: PluginKind,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
@@ -185,6 +180,26 @@ pub struct PluginConfig {
 }
 
 impl PluginConfig {
+    /// Required Nacos settings in the order accepted by the naming client.
+    pub fn nacos_connection(&self, index: usize) -> anyhow::Result<(&str, &str, &str)> {
+        fn required<'a>(
+            index: usize,
+            field: &str,
+            value: Option<&'a str>,
+        ) -> anyhow::Result<&'a str> {
+            value.filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "plugins[{index}] (nacos).{field} is required and must not be blank"
+                )
+            })
+        }
+        Ok((
+            required(index, "server_addr", self.server_addr.as_deref())?,
+            required(index, "namespace", self.namespace.as_deref())?,
+            required(index, "group", self.group.as_deref())?,
+        ))
+    }
+
     /// Effective SQL tuning: the configured value or its default.
     pub fn sql_tuning(&self) -> SqlTuning {
         SqlTuning {
@@ -247,6 +262,7 @@ impl std::fmt::Debug for PluginConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PluginConfig")
+            .field("name", &self.name)
             .field("kind", &self.kind)
             .field("enabled", &self.enabled)
             .field("authoritative", &self.authoritative)

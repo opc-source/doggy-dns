@@ -391,6 +391,7 @@ port = {control_port}
 endpoints = ["readyz", "healthz"]
 {views_section}
 [[plugins]]
+name = "catalog"
 kind = "sql"
 enabled = true
 database_url = {json.dumps("sqlite://" + str(fixture))}

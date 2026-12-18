@@ -123,6 +123,13 @@ impl SqlAuthority {
         on_inner!(self, inner => inner.spawn_refresh(interval))
     }
 
+    /// Reschedule the next probe without interrupting a transaction or
+    /// discarding the dedicated connection's change signal.
+    pub fn set_refresh_interval_secs(&self, seconds: std::num::NonZeroU32) {
+        let interval = Duration::from_secs(seconds.get().into());
+        on_inner!(self, inner => inner.poll_interval.send_replace(interval));
+    }
+
     /// The SQLite-only refresh helper used by the SQLite suites.
     pub async fn refresh_metadata_sqlite(
         &self,
