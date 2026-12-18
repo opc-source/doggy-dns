@@ -133,7 +133,7 @@ async fn tools_declare_annotations() {
         test_live(),
     );
     let tools = server.tool_declarations();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert!(names.contains(&"get_status"));
@@ -144,12 +144,13 @@ async fn tools_declare_annotations() {
     assert!(names.contains(&"flush_cache"));
     assert!(names.contains(&"set_acl"));
     assert!(names.contains(&"set_rrl"));
+    assert!(names.contains(&"explain_query"));
 
     for tool in &tools {
         let annotations = tool.annotations.as_ref().unwrap();
         let mutating = matches!(
             tool.name.as_ref(),
-            "set_log_level" | "flush_cache" | "set_acl" | "set_rrl"
+            "set_log_level" | "flush_cache" | "set_acl" | "set_rrl" | "explain_query"
         );
         assert_eq!(
             annotations.read_only_hint,

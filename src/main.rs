@@ -11,6 +11,7 @@ use tokio::signal;
 mod cache_admin;
 mod control_plane;
 mod dns;
+mod explain_admin;
 mod plugins;
 mod sql_metrics;
 
@@ -370,12 +371,14 @@ async fn async_main_inner(
     // function and dropping it detaches the program.
     let cache_admin =
         cache_admin::build_cache_admin(xdp.take_cache_purge(), caches, handler.clone());
+    let explain_admin = explain_admin::build_explain_admin(handler.clone());
     tasks.mcp_handle = control_plane::start_control_plane(
         &config,
         config_content,
         live,
         telemetry.log_level(),
         cache_admin,
+        explain_admin,
         control_plane::acl_admin(acl.clone()),
         control_plane::rrl_admin(rrl.clone()),
     );

@@ -138,7 +138,7 @@ async fn lists_tools_and_calls_status() {
     let body = resp.text().await.unwrap();
     let json: serde_json::Value = parse_sse_or_json(&body);
     let tools = json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"get_status"));
@@ -149,12 +149,13 @@ async fn lists_tools_and_calls_status() {
     assert!(names.contains(&"flush_cache"));
     assert!(names.contains(&"set_acl"));
     assert!(names.contains(&"set_rrl"));
+    assert!(names.contains(&"explain_query"));
 
     for tool in tools {
         let annotations = tool["annotations"].as_object().unwrap();
         let mutating = matches!(
             tool["name"].as_str(),
-            Some("set_log_level" | "flush_cache" | "set_acl" | "set_rrl")
+            Some("explain_query" | "set_log_level" | "flush_cache" | "set_acl" | "set_rrl")
         );
         assert_eq!(annotations["readOnlyHint"], !mutating);
         assert_eq!(annotations["destructiveHint"], false);
