@@ -8,9 +8,11 @@
 
 use crate::acl::Cidr;
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// The implicit baseline view, used when no rule matches.
 pub const DEFAULT_VIEW_NAME: &str = "default";
@@ -160,6 +162,74 @@ impl ViewCatalog {
 
     pub fn rules(&self) -> impl Iterator<Item = (&Cidr, u32)> {
         self.rules.iter().map(|rule| (&rule.cidr, rule.id))
+    }
+
+    /// Whether both catalogs declare the same view names with the same ids.
+    /// A `match_clients`-only change keeps this true, so SQL data and cached
+    /// rows stay valid.
+    pub fn same_declarations(&self, other: &ViewCatalog) -> bool {
+        self.by_name == other.by_name
+    }
+
+    /// Keep every historical id-to-name mapping, rejecting a name whose id
+    /// would be reinterpreted as a different one already present in a pinned
+    /// kernel map or an in-flight lookup.
+    pub fn extend_history(&mut self, previous: &ViewCatalog) -> Result<()> {
+        for (id, old_name) in &previous.by_id {
+            match self.by_id.get(id) {
+                Some(current) if current != old_name => bail!(
+                    "view `{}` reuses id {id} previously assigned to `{old_name}`; rename it",
+                    current
+                ),
+                Some(_) => {}
+                None => {
+                    self.by_id.insert(*id, old_name.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared swappable view policy. Every query path reads one whole catalog
+/// snapshot, and a reload publishes the new catalog atomically.
+#[derive(Clone, Debug)]
+pub struct ViewPolicy(Arc<ArcSwap<ViewCatalog>>);
+
+impl From<Arc<ViewCatalog>> for ViewPolicy {
+    fn from(catalog: Arc<ViewCatalog>) -> Self {
+        Self::new(catalog)
+    }
+}
+
+impl ViewPolicy {
+    pub fn new(catalog: Arc<ViewCatalog>) -> Self {
+        Self(Arc::new(ArcSwap::from(catalog)))
+    }
+
+    pub fn empty() -> Self {
+        Self::new(Arc::new(ViewCatalog::empty()))
+    }
+
+    pub fn load(&self) -> Arc<ViewCatalog> {
+        self.0.load_full()
+    }
+
+    pub fn replace(&self, mut catalog: ViewCatalog) -> Result<()> {
+        let previous = self.load();
+        catalog.extend_history(&previous)?;
+        self.0.store(Arc::new(catalog));
+        Ok(())
+    }
+
+    /// Store a catalog whose history was already merged and validated during
+    /// prepare. This cannot fail and completes the reload commit.
+    pub fn replace_validated(&self, catalog: Arc<ViewCatalog>) {
+        self.0.store(catalog);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.load().is_empty()
     }
 }
 

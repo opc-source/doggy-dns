@@ -1519,3 +1519,33 @@ async fn failed_udp_sends_report_servfail_without_cache_payload_or_second_charge
         assert_eq!(rrl.status().candidates, 2);
     }
 }
+
+#[test]
+fn baseline_update_preserves_override_and_reset_uses_the_latest_baseline() {
+    let startup = RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        ..RrlConfig::default()
+    };
+    let rrl = Rrl::new(startup).expect("valid rrl");
+    let override_policy = RrlConfig {
+        enabled: false,
+        ..RrlConfig::default()
+    };
+    rrl.set(override_policy.clone()).expect("valid override");
+    let new_baseline = RrlConfig {
+        enabled: true,
+        positive_per_second: 5,
+        ..RrlConfig::default()
+    };
+    rrl.writer()
+        .replace_baseline(new_baseline.clone())
+        .expect("valid baseline");
+    assert_eq!(
+        rrl.status().config,
+        override_policy,
+        "an active override remains effective when the baseline changes"
+    );
+    rrl.reset();
+    assert_eq!(rrl.status().config, new_baseline);
+}

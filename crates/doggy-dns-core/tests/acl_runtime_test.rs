@@ -165,3 +165,30 @@ fn concurrent_writers_leave_the_flag_matching_the_policy() {
         }
     }
 }
+
+#[test]
+fn baseline_update_preserves_override_and_reset_uses_the_latest_baseline() {
+    let startup = policy(AclDefault::Deny, &["10.0.0.0/8"], &[]);
+    let acl = Acl::new(startup).expect("valid ACL");
+    let override_policy = policy(AclDefault::Allow, &[], &[]);
+    acl.set(override_policy.clone()).expect("valid override");
+
+    let new_baseline = policy(AclDefault::Deny, &["192.0.2.0/24"], &[]);
+    acl.apply_baseline(new_baseline.clone())
+        .expect("valid baseline");
+    assert_eq!(
+        acl.status().config,
+        override_policy,
+        "an active override remains effective when the baseline changes"
+    );
+    assert_eq!(acl.check(ip("203.0.113.1")), AclDecision::Allow);
+
+    acl.reset();
+    assert_eq!(
+        acl.status().config,
+        new_baseline,
+        "reset restores the latest configured baseline, not the startup one"
+    );
+    assert_eq!(acl.check(ip("192.0.2.5")), AclDecision::Allow);
+    assert_eq!(acl.check(ip("10.0.0.1")), AclDecision::Refuse);
+}

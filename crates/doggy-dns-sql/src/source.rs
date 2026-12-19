@@ -11,7 +11,7 @@ use crate::zone::Reads;
 use crate::{LoadMode, LookupResult, ZoneMetadata, ZoneSource};
 use anyhow::Result;
 use async_trait::async_trait;
-use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_basic::view::{ViewCatalog, ViewPolicy};
 use hickory_proto::rr::{LowerName, RecordType};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ColumnIndex, Connection, Decode, Encode, Executor, IntoArguments, Pool, Type};
@@ -44,7 +44,7 @@ pub(crate) struct GenericSource<DB: SqlBackend> {
     config: SqlSourceConfig,
     /// The process-wide view policy. A lookup's view id is mapped to the view
     /// name the rows are written under; an unknown id is `default`.
-    views: Arc<ViewCatalog>,
+    views: ViewPolicy,
 }
 
 impl<DB> GenericSource<DB>
@@ -66,7 +66,7 @@ where
         url: &str,
         max_connections: u32,
         config: SqlSourceConfig,
-        views: Arc<ViewCatalog>,
+        views: impl Into<ViewPolicy>,
     ) -> Result<Self> {
         let options = DB::connect_options(url)?;
         // Lazy pool: a temporarily unreachable database must not abort startup;
@@ -79,7 +79,7 @@ where
             pool,
             options,
             config,
-            views,
+            views: views.into(),
         })
     }
 
@@ -110,7 +110,8 @@ where
     ) -> Result<Option<ZoneMetadata>> {
         // The zone row supplies the SOA, the serial and the zone's mode
         // (`authoritative`); the cuts come with it from the same snapshot.
-        Reads::new(conn).metadata(origin, &self.views).await
+        let views = self.views.load();
+        Reads::new(conn).metadata(origin, &views).await
     }
 
     /// Every zone origin the database holds, read on the caller's connection so
@@ -146,11 +147,12 @@ where
         let Some(zone) = zone else {
             return Ok(None);
         };
+        let views = self.views.load();
         let loaded = match zone.load_mode {
             LoadMode::Lazy => {
                 let metadata = tokio::time::timeout(
                     metadata_timeout,
-                    Reads::new(&mut *tx).metadata_for(origin, zone, &self.views),
+                    Reads::new(&mut *tx).metadata_for(origin, zone, &views),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("zone metadata read timed out"))??;
@@ -159,7 +161,7 @@ where
             LoadMode::Snapshot => {
                 let snapshot = tokio::time::timeout(
                     build_timeout,
-                    Reads::new(&mut *tx).build_snapshot(zone, &self.views),
+                    Reads::new(&mut *tx).build_snapshot(zone, &views),
                 )
                 .await
                 .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
@@ -173,6 +175,30 @@ where
     /// One zone's metadata in its own read transaction. A test helper: startup
     /// and refresh read through [`Self::load`] and [`Self::metadata_on`]
     /// instead: a snapshot zone needs its row and data from one transaction.
+    pub(crate) async fn metadata_for_views(
+        &self,
+        origin: &LowerName,
+        views: &ViewCatalog,
+    ) -> Result<Option<ZoneMetadata>> {
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin().await?;
+        let metadata = Reads::new(&mut *tx).metadata(origin, views).await?;
+        tx.commit().await?;
+        Ok(metadata)
+    }
+
+    pub(crate) async fn snapshot_for_views(
+        &self,
+        origin: &LowerName,
+        views: &ViewCatalog,
+    ) -> Result<Option<ZoneSnapshot>> {
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin().await?;
+        let snapshot = self.snapshot_on_with(&mut tx, origin, views).await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+
     pub(crate) async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
         let mut conn = self.pool.acquire().await?;
         // The zone row and its cuts must come from one snapshot: a cut list read
@@ -201,11 +227,21 @@ where
         conn: &mut DB::Connection,
         origin: &LowerName,
     ) -> Result<Option<ZoneSnapshot>> {
+        let views = self.views.load();
+        self.snapshot_on_with(conn, origin, &views).await
+    }
+
+    async fn snapshot_on_with(
+        &self,
+        conn: &mut DB::Connection,
+        origin: &LowerName,
+        views: &ViewCatalog,
+    ) -> Result<Option<ZoneSnapshot>> {
         let mut reads = Reads::new(conn);
         let Some(zone) = reads.load_zone(origin).await? else {
             return Ok(None);
         };
-        Ok(Some(reads.build_snapshot(zone, &self.views).await?))
+        Ok(Some(reads.build_snapshot(zone, views).await?))
     }
 }
 
@@ -244,7 +280,8 @@ where
         record_type: RecordType,
         route: Option<(u32, bool)>,
     ) -> anyhow::Result<LookupResult> {
-        let view_name = self.views.name(view);
+        let views = self.views.load();
+        let view_name = views.name(view);
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
         let Some(zone) = Reads::new(&mut *tx).load_zone(origin).await? else {
@@ -335,31 +372,30 @@ impl SqlZoneSource {
         config: SqlSourceConfig,
         views: Arc<ViewCatalog>,
     ) -> Result<Self> {
+        Self::connect_with_policy(url, max_connections, config, ViewPolicy::new(views))
+    }
+
+    pub fn connect_with_policy(
+        url: &str,
+        max_connections: u32,
+        config: SqlSourceConfig,
+        views: impl Into<ViewPolicy>,
+    ) -> Result<Self> {
         match Backend::from_url(url)? {
-            Backend::Sqlite => connect_inner!(
-                url,
-                max_connections,
-                config,
-                Arc::clone(&views),
-                Sqlite,
-                sqlx::Sqlite
-            ),
+            Backend::Sqlite => {
+                connect_inner!(url, max_connections, config, views, Sqlite, sqlx::Sqlite)
+            }
             Backend::Postgres => connect_inner!(
                 url,
                 max_connections,
                 config,
-                Arc::clone(&views),
+                views,
                 Postgres,
                 sqlx::Postgres
             ),
-            Backend::MySql => connect_inner!(
-                url,
-                max_connections,
-                config,
-                Arc::clone(&views),
-                MySql,
-                sqlx::MySql
-            ),
+            Backend::MySql => {
+                connect_inner!(url, max_connections, config, views, MySql, sqlx::MySql)
+            }
         }
     }
 

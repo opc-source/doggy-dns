@@ -1,0 +1,304 @@
+//! Shared reload status plus the MCP adapter that forwards reload requests to
+//! the single management loop.
+
+use crate::kernel::KernelPort;
+use anyhow::Result;
+use async_trait::async_trait;
+use doggy_dns_control::reload_control::{
+    LoadedFrom, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
+};
+use doggy_dns_core::config::Source;
+use doggy_dns_observability::ConfigMetrics;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+type DeliveryProbe = Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>;
+
+pub(crate) struct ReloadState {
+    inner: Mutex<ReloadStatus>,
+    kernel: Option<Arc<dyn KernelPort>>,
+    persisted_probe: Mutex<Option<DeliveryProbe>>,
+    metrics: Mutex<Option<Arc<ConfigMetrics>>>,
+    started: Mutex<Option<tokio::time::Instant>>,
+    last_persist_failures: AtomicU64,
+    lkg_since: Mutex<Option<u64>>,
+}
+
+impl ReloadState {
+    pub(crate) fn new(
+        source: Source,
+        loaded_from: LoadedFrom,
+        kernel: Option<Arc<dyn KernelPort>>,
+    ) -> Arc<Self> {
+        let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
+        Arc::new(Self {
+            inner: Mutex::new(ReloadStatus {
+                source,
+                loaded_from,
+                generation: 1,
+                last_result: Some("applied".to_string()),
+                last_applied: now,
+                persisted: matches!(source, Source::Local),
+                ..ReloadStatus::default()
+            }),
+            kernel,
+            persisted_probe: Mutex::new(None),
+            metrics: Mutex::new(None),
+            started: Mutex::new(None),
+            last_persist_failures: AtomicU64::new(0),
+            lkg_since: Mutex::new(
+                matches!(loaded_from, LoadedFrom::Lkg)
+                    .then_some(now)
+                    .flatten(),
+            ),
+        })
+    }
+
+    pub(crate) fn set_persisted_probe(&self, probe: DeliveryProbe) {
+        *self
+            .persisted_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe);
+    }
+
+    pub(crate) fn attach_metrics(&self, metrics: Arc<ConfigMetrics>) {
+        *self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics);
+        let status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.sync_metrics(None, &status);
+    }
+
+    fn delivery(&self) -> Option<(bool, bool, bool, bool, u64)> {
+        let guard = self
+            .persisted_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|probe| probe())
+    }
+
+    fn sync_metrics(
+        &self,
+        result: Option<&'static str>,
+        status: &ReloadStatus,
+    ) -> Option<(bool, bool, bool, bool, u64)> {
+        let delivery = self.delivery();
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(metrics) = metrics else {
+            return delivery;
+        };
+        if let Some(result) = result {
+            let elapsed_ms = self
+                .started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            metrics.record_reload(result, elapsed_ms);
+        }
+        if let Some((_, _, _, _, failures)) = delivery {
+            let previous = self.last_persist_failures.swap(failures, Ordering::Relaxed);
+            if failures > previous {
+                metrics.record_persist_failures(failures - previous);
+            }
+        }
+        let remote_available = delivery.map(|delivery| delivery.1);
+        let lkg_active = delivery
+            .map(|delivery| delivery.2)
+            .unwrap_or(matches!(status.loaded_from, LoadedFrom::Lkg));
+        let lkg_age = if lkg_active {
+            let mut since = self
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let start = *since.get_or_insert_with(|| {
+                u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0)
+            });
+            let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0);
+            Some(now.saturating_sub(start) as f64)
+        } else {
+            *self
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            None
+        };
+        metrics.update_state(status.generation, remote_available, lkg_active, lkg_age);
+        delivery
+    }
+
+    pub(crate) fn snapshot(&self) -> ReloadStatus {
+        let mut status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let delivery = self.sync_metrics(None, &status);
+        if let Some(kernel) = &self.kernel {
+            status.kernel_pending = kernel.pending();
+        }
+        if let Some((persisted, _, _, _, _)) = delivery {
+            status.persisted = persisted;
+        }
+        status
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
+    pub(crate) fn record_started(&self) {
+        *self
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
+        let mut status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.in_progress = true;
+        status.last_error = None;
+    }
+
+    pub(crate) fn record_applied(&self) -> u64 {
+        let mut status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.in_progress = false;
+        status.last_result = Some("applied".to_string());
+        status.last_applied = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
+        status.last_error = None;
+        status.generation += 1;
+        let generation = status.generation;
+        let snapshot = status.clone();
+        drop(status);
+        self.sync_metrics(Some("applied"), &snapshot);
+        generation
+    }
+
+    pub(crate) fn record_unchanged(&self) {
+        let snapshot = {
+            let mut status = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.in_progress = false;
+            status.last_result = Some("unchanged".to_string());
+            status.last_error = None;
+            status.clone()
+        };
+        self.sync_metrics(Some("unchanged"), &snapshot);
+    }
+
+    pub(crate) fn record_error(&self, result: &str, message: String) {
+        let snapshot = {
+            let mut status = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.in_progress = false;
+            status.last_result = Some(result.to_string());
+            status.last_error = Some(message);
+            status.clone()
+        };
+        let metric_result = match result {
+            "applied" => "applied",
+            "unchanged" => "unchanged",
+            "restart_required" => "restart_required",
+            "failed" => "failed",
+            _ => "rejected",
+        };
+        self.sync_metrics(Some(metric_result), &snapshot);
+    }
+
+    pub(crate) fn record_remote_success(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_remote_success =
+            u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
+    }
+
+    pub(crate) fn set_loaded_from(&self, loaded_from: LoadedFrom) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded_from = loaded_from;
+    }
+
+    pub(crate) fn set_override(&self, field: &str, active: bool) -> u64 {
+        let mut status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        status.overrides.retain(|name| name != field);
+        if active {
+            status.overrides.push(field.to_string());
+            status.overrides.sort();
+        }
+        status.generation += 1;
+        let generation = status.generation;
+        let snapshot = status.clone();
+        drop(status);
+        self.sync_metrics(None, &snapshot);
+        generation
+    }
+}
+
+pub(crate) struct ReloadRequest {
+    pub(crate) dry_run: bool,
+    pub(crate) expected_generation: Option<u64>,
+    pub(crate) reply: oneshot::Sender<Result<ReloadOutcome, ReloadAdminError>>,
+}
+
+pub(crate) struct ReloadAdminHandle {
+    state: Arc<ReloadState>,
+    requests: mpsc::Sender<ReloadRequest>,
+}
+
+impl ReloadAdminHandle {
+    pub(crate) fn new(state: Arc<ReloadState>, requests: mpsc::Sender<ReloadRequest>) -> Self {
+        Self { state, requests }
+    }
+}
+
+#[async_trait]
+impl ReloadAdmin for ReloadAdminHandle {
+    async fn reload_config(
+        &self,
+        dry_run: bool,
+        expected_generation: Option<u64>,
+    ) -> Result<ReloadOutcome, ReloadAdminError> {
+        let (reply, response) = oneshot::channel();
+        self.requests
+            .send(ReloadRequest {
+                dry_run,
+                expected_generation,
+                reply,
+            })
+            .await
+            .map_err(|_| ReloadAdminError::Internal("reload loop is not running".to_string()))?;
+        response
+            .await
+            .map_err(|_| ReloadAdminError::Internal("reload request was cancelled".to_string()))?
+    }
+
+    fn reload_status(&self) -> ReloadStatus {
+        self.state.snapshot()
+    }
+}

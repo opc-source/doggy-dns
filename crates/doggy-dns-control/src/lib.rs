@@ -10,6 +10,7 @@ pub mod explain_control;
 pub mod live;
 pub mod log_control;
 pub mod redact;
+pub mod reload_control;
 pub mod rrl_control;
 pub mod server;
 pub mod state;
@@ -26,6 +27,10 @@ pub use explain_control::{
     UnsupportedExplain, UnsupportedOutcome, XdpOutcome,
 };
 pub use log_control::{LogLevelAdmin, LogLevelState};
+pub use reload_control::{
+    LoadedFrom, PlannedChange, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
+    UnsupportedReload,
+};
 pub use rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retrying};
 
@@ -284,5 +289,6 @@ pub fn build_state(
         log_control,
         acl_control,
         rrl_control,
+        reload_control: Arc::new(crate::reload_control::UnsupportedReload),
     }
 }

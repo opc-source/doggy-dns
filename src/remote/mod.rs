@@ -4,8 +4,9 @@ mod lkg;
 use crate::reload::ReloadError;
 use anyhow::{Context, Result, anyhow};
 use doggy_dns_control::live::{ConfigSignal, LiveState};
+use doggy_dns_control::reload_control::LoadedFrom;
 use doggy_dns_core::config::remote::MAX_RUNTIME_BYTES;
-use doggy_dns_core::config::{Bootstrap, LoadedConfig, StartupFile};
+use doggy_dns_core::config::{Bootstrap, LoadedConfig, Source, StartupFile};
 use doggy_dns_nacos::config_watcher::NacosConfigWatcher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,6 +152,47 @@ async fn restore_lkg(
 }
 
 impl Remote {
+    pub(crate) fn loaded_from(&self) -> LoadedFrom {
+        if self.status.borrow().lkg {
+            LoadedFrom::Lkg
+        } else {
+            LoadedFrom::Nacos
+        }
+    }
+
+    pub(crate) fn persisted_probe(
+        &self,
+    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>> {
+        let writer = self.writer.as_ref()?;
+        let persisted = writer.persisted.clone();
+        let failures = writer.failures.clone();
+        let status = self.status.subscribe();
+        Some(Box::new(move || {
+            let status = *status.borrow();
+            (
+                persisted.load(Ordering::Acquire) == status.revision,
+                status.available,
+                status.lkg,
+                status.rejected,
+                failures.load(Ordering::Relaxed),
+            )
+        }))
+    }
+
+    pub(crate) async fn dry_run_candidate(&self) -> Result<LoadedConfig, ReloadError> {
+        let observed = match self.updates_rx.borrow().clone() {
+            Some(content) => content,
+            None => read_config(&self.client)
+                .await
+                .map_err(|error| ReloadError::failed(error.context("Nacos read failed")))?,
+        };
+        compose(self.bootstrap.clone(), observed)
+            .await
+            .map_err(ReloadError::failed)?
+            .context("invalid Nacos runtime configuration")
+            .map_err(ReloadError::rejected)
+    }
+
     /// Called only after the DNS sockets have bound. Never re-date a recovered LKG.
     pub fn start(&mut self, live: &mut LiveState) -> JoinHandle<()> {
         let (writer, task) = lkg::Writer::start(self.store.clone());
@@ -159,7 +201,7 @@ impl Remote {
         live.register_config(move || {
             let s = *status.borrow();
             ConfigSignal {
-                source: "nacos".to_string(),
+                source: Source::Nacos.as_str().to_string(),
                 available: s.available,
                 lkg_active: s.lkg,
                 rejected: s.rejected,
@@ -223,7 +265,7 @@ impl Remote {
         notified: Option<Arc<str>>,
         coordinator: &mut crate::reload::Coordinator,
         dns: &tokio::runtime::Handle,
-    ) -> Result<(), ReloadError> {
+    ) -> Result<bool, ReloadError> {
         if !self.subscribed {
             let updates = self.updates_tx.clone();
             let watched = tokio::time::timeout(
@@ -248,6 +290,7 @@ impl Remote {
             }
         }
         let mut notified = notified;
+        let mut updated = false;
         loop {
             let observed = match notified.take() {
                 Some(content) if content != self.accepted => content,
@@ -264,14 +307,15 @@ impl Remote {
             }
             .await
             .inspect_err(|_| self.status.send_modify(|s| s.rejected = true))
-            .map_err(ReloadError::rejected)?;
+            .map_err(ReloadError::classify)?;
 
             if self.read().await? != observed {
                 continue;
             }
-            coordinator.commit(prepared);
+            coordinator.commit(prepared)?;
             self.accepted = observed;
             self.persist();
+            updated = true;
             break;
         }
         self.retry = 0;
@@ -282,7 +326,7 @@ impl Remote {
             s.lkg = false;
             s.rejected = false;
         });
-        Ok(())
+        Ok(updated)
     }
 }
 

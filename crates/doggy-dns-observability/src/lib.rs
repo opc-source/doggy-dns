@@ -1,4 +1,5 @@
 mod auth;
+mod config_metrics;
 mod endpoint;
 mod error_events;
 mod exporter;
@@ -33,6 +34,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{Layer, Registry, fmt};
 
+pub use config_metrics::ConfigMetrics;
 pub use exposure::detect_hostname;
 pub use log_control::{LogLevelHandle, LogLevels};
 pub use metrics::{DnsMetrics, XdpMetrics};
@@ -49,6 +51,7 @@ pub struct Observability {
     metrics: Option<Arc<DnsMetrics>>,
     xdp: Option<Arc<XdpMetrics>>,
     sql: Option<Arc<SqlMetrics>>,
+    config_metrics: Option<Arc<ConfigMetrics>>,
     profile_exporter: Option<profiles::ProfileExporter>,
     profile_task: Option<JoinHandle<()>>,
     profile_stopper: Option<Arc<profiles::ProfileStopper>>,
@@ -71,6 +74,7 @@ impl Observability {
             metrics: None,
             xdp: None,
             sql: None,
+            config_metrics: None,
             profile_exporter: None,
             profile_task: None,
             profile_stopper: None,
@@ -107,11 +111,12 @@ impl Observability {
             }
 
             if config.metrics.enabled {
-                let (provider, meter, metrics, xdp_metrics, sql_metrics) =
+                let (provider, meter, metrics, xdp_metrics, sql_metrics, config_metrics) =
                     metrics::build_meter_provider(config, built_resource.clone(), headers.clone())?;
                 observability.metrics = Some(Arc::new(metrics));
                 observability.xdp = Some(Arc::new(xdp_metrics));
                 observability.sql = Some(Arc::new(sql_metrics));
+                observability.config_metrics = Some(Arc::new(config_metrics));
                 observability.meter_provider = Some(provider);
                 observability.meter = Some(meter);
             }
@@ -161,6 +166,10 @@ impl Observability {
     }
 
     /// Recorder for SQL zone metrics. `None` when OTLP metrics are disabled.
+    pub fn config_metrics(&self) -> Option<Arc<ConfigMetrics>> {
+        self.config_metrics.clone()
+    }
+
     pub fn sql_metrics(&self) -> Option<Arc<SqlMetrics>> {
         self.sql.clone()
     }

@@ -142,7 +142,8 @@ The tool recursively masks `password`, `token`, `secret`, `authorization`,
 {
   "format": "toml",
   "content": "[server]\nlisten_addr = \"0.0.0.0\"\nport = 15353\n...",
-  "redactedKeys": ["observability.basic_auth.password", "observability.headers.stream-name"]
+  "redactedKeys": ["observability.basic_auth.password", "observability.headers.stream-name"],
+  "overrides": ["acl"]
 }
 ```
 
@@ -157,6 +158,29 @@ validation normally prevents this):
   }
 }
 ```
+
+### `reload_config`
+
+Reads the startup configuration source and applies it, or with
+`dry_run = true` validates and returns the field plan without building plugin
+connections, changing kernel maps, writing the Nacos last-known-good file or
+changing the running generation. Arguments: `dry_run` (default `false`) and
+`expected_generation`; a stale expected generation returns `invalid_params`
+before acting. It does not accept a path, URL or TOML body.
+
+**Output:** `result` (`planned`, `applied`, `unchanged`, `rejected`, `failed`
+or `restart_required`), `dryRun`, `generation`, `changes[]` (`plugin`, `kind`,
+`action`, `fields`, `cache`), `restartRequired[]`, and an optional `message`.
+Dry-run validation failures do not update `lastResult`.
+
+### `get_reload_status`
+
+Returns the current reload state: `source`, `loadedFrom`, `generation`,
+`lastResult`, `lastRemoteSuccess`, `lastApplied`, `inProgress`, `persisted`,
+`kernelPending`, `overrides` and `lastError`. The same object is available at
+`/readyz` under `signals.reload`. `generation` starts at 1 and increments for
+each effective configuration publication and each runtime override change;
+unchanged, failed, rejected and dry-run attempts do not increment it.
 
 ### `get_runtime_status`
 
@@ -597,7 +621,11 @@ The following JSON field names are part of the stable contract and must not be r
 
 - `get_status` → `instanceId`, `host`, `version`, `pid`, `uptimeSeconds`, `startedAt`, `listenAddr`, `protocols`, `status`
 - `list_plugins` → `plugins[].name`, `order`, `kind`, `enabled`, `details`
-- `get_config` → `format`, `content`, `redactedKeys`
+- `get_config` → `format`, `content`, `redactedKeys`, `overrides`
+- `reload_config` → `result`, `dryRun`, `generation`, `changes[]`, `restartRequired`, `message`
+- `get_reload_status` → `source`, `loadedFrom`, `generation`, `lastResult`,
+  `lastRemoteSuccess`, `lastApplied`, `inProgress`, `persisted`,
+  `kernelPending`, `overrides`, `lastError`
 - `get_runtime_status` → `signals`, `logs.stdout`, `logs.otlp`, `acl.policy`,
   `acl.denied`, `acl.dropped`, `rrl.policy`, `rrl.candidates`, `rrl.exempt`, `rrl.overLimit`, `rrl.dropped`,
   `rrl.truncated`, `rrl.logged`
@@ -646,14 +674,15 @@ curl -s http://127.0.0.1:19090/mcp \
 
 ## Mutating Surface
 
-`set_log_level`, `flush_cache`, `set_acl`, `set_rrl` and `explain_query`
-change process state: the first replaces the in-memory log filters, the second
-drops or refills response-cache entries, the third and fourth swap the
-in-memory ACL and RRL policies (plus their kernel maps when `[xdp]` is on), and
-`explain_query` with `resolve = true` may populate plugin caches and overwrite
-cacheable plain XDP replies even though its default call is read-only. All
-five declare `readOnlyHint = false`, `destructiveHint = false` and
-`idempotentHint = true`; the other four tools declare `readOnlyHint = true`.
+`set_log_level`, `flush_cache`, `set_acl`, `set_rrl`, `explain_query` and
+`reload_config` change process state: the first replaces the in-memory log
+filters, the second drops or refills response-cache entries, the third and
+fourth swap the in-memory ACL and RRL policies (plus their kernel maps when
+`[xdp]` is on), `explain_query` with `resolve = true` may populate plugin caches
+and overwrite cacheable plain XDP replies, and `reload_config` can publish a new
+configuration unless `dry_run = true`. These six declare
+`readOnlyHint = false`, `destructiveHint = false` and `idempotentHint = true`;
+the other five tools declare `readOnlyHint = true`.
 `flush_cache` does not touch the Nacos naming cache. None of the five modifies
 configuration on disk, restarts services or performs a destructive action —
 purged entries refill from the next query, an ACL/RRL change is undone by

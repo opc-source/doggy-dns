@@ -2,7 +2,7 @@
 
 日期 2026-12-18 · 状态 分阶段实现中 · 设计基线 `90e0b62` · 实现起点 `e198e10`
 
-本文描述目标行为。当前已实现必填且唯一的插件名、本地 SIGHUP、DNS 与 MCP 共用快照、部分字段更新和 SQL 轮询调频。具体可用字段以[本地热加载使用说明](../../configuration.md#local-reload)为准。已实现 [Bootstrap 拆分、Nacos 2.x 配置中心和同源 LKG](../../configuration.md#nacos-runtime-configuration)。ACL、RRL、Views 在线切换和 MCP 主动重载仍待实现。
+本文描述目标行为。当前已实现必填且唯一的插件名、本地 SIGHUP、DNS 与 MCP 共用快照、部分字段更新、SQL 轮询调频，以及 [Bootstrap 拆分、Nacos 2.x 配置中心和同源 LKG](../../configuration.md#nacos-runtime-configuration)。收尾阶段已落地 ACL/RRL/Views 在线切换与内核旁路发布、MCP `reload_config`/`get_reload_status`/`/readyz` 状态和 `dns.config.*` 指标。
 
 实现时允许调整 TOML 和内部接口，不维护旧配置兼容层。每项行为落地时同步更新 [行为契约](../../../AGENTS.md)、回归测试、示例及对应用户文档。
 

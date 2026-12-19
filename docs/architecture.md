@@ -39,6 +39,12 @@ A separate single writer coalesces accepted documents, syncs the temporary
 file, replaces the source-specific LKG atomically and syncs its directory.
 The Nacos Naming SDK cache has no role in this recovery path.
 
+The coordinator also serves `reload_config`, `get_reload_status` and the
+`/readyz` `reload` signal. Requests cross into the single management loop
+through a bounded channel, so MCP triggers, SIGHUP, Nacos notifications and
+shutdown serialize on the same coordinator. A shared generation counter covers
+both baseline publications and runtime overrides.
+
 The coordinator owns the current validated configuration.
 It prepares the chain against an index of named resources and publishes the
 handler and MCP adapters through one `ArcSwap`. Each DNS message pins a handler

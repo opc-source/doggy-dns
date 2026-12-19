@@ -41,9 +41,15 @@ docs together. Keep implementation details in the linked guides.
   budgets start full and active balances survive rate changes. XDP charges
   hits and plain ACL refusals separately per CPU. An effective aggregate rate
   change resets that budget. A window change or re-enable resets both.
-- ACL/RRL updates and resets are runtime only. During kernel sync and after
-  failure, pass affected queries to userspace until success. If the initial
-  bypass write fails, the previous kernel policy stays active. Log failures.
+- Reload updates the configured ACL/RRL baseline while any runtime override
+  stays effective; reset restores the latest baseline, not the startup one.
+  MCP writes and reload commits serialize through the policy writer, and
+  effective policies are re-read under that lock before kernel publication.
+  During kernel sync and after failure, pass affected queries to userspace
+  until success. If an override's initial bypass write fails, the previous
+  kernel policy stays active. For a reload, an initial bypass failure rejects
+  the whole candidate; a map rebuild failure after publication keeps the
+  bypass active and retries the latest version. Log failures.
 
 #### XDP cache
 
@@ -192,10 +198,16 @@ docs together. Keep implementation details in the linked guides.
 
 ### Views
 
-- Startup config `[[views]]` (`name`/`match_clients`) requires an enabled `sql`
-  plugin; `set_acl`/`reset` do not touch it, and a view's id is stable across
-  restarts so a pinned XDP entry keeps matching its view. Fields and rules:
-  [views.md](docs/views.md).
+- Config `[[views]]` (`name`/`match_clients`) requires an enabled `sql`
+  plugin; `set_acl`/`reset` do not touch it. A view's id is a stable name hash
+  and historical ids stay resolvable, so a pinned XDP entry keeps matching its
+  view. Fields and rules: [views.md](docs/views.md).
+- Reload supports `[[views]]` changes: a `match_clients`-only change replaces
+  routing rules without rebuilding SQL data; declaration changes (add, remove
+  or rename) prepare affected SQL metadata and snapshot data before
+  publication, including rows that already exist without a serial bump, then
+  replace the shared catalog and kernel view tries. A new view whose id would
+  reinterpret a historical id is rejected.
 - Selection is once per request, from the source address (IPv4-mapped
   normalized), before the ACL gate; longest prefix wins and no match is
   `default`. The in-process refresh passes an explicit view instead.
@@ -269,8 +281,18 @@ docs together. Keep implementation details in the linked guides.
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
-- Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `sql.*`,
-  `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
+- `reload_config(dry_run, expected_generation?)` reads only the current source,
+  accepts no path/URL/TOML, and returns field-plan/cache/restart details. A dry
+  run validates without constructing connections, changing kernel maps or
+  persisting LKG. A stale expected generation is rejected before acting.
+  `get_reload_status` and `/readyz` under `signals.reload` report source,
+  loadedFrom, generation, lastResult, remote success/applied timestamps,
+  inProgress, persisted, kernelPending, overrides and lastError. Generation
+  starts at 1 and increments on effective baseline publication and runtime
+  override changes only; unchanged, failed, rejected and dry-run attempts keep
+  it. `get_config` includes the effective `overrides` list.
+- Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `dns.config.*`,
+  `sql.*`, `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
 
 ## Build & Test Commands
 
@@ -339,8 +361,9 @@ successful publication. A live failure preserves memory.
 [SIGHUP reload](docs/configuration.md#local-reload) publishes one snapshot
 for new requests and query-facing MCP calls. Reject the whole candidate on
 validation, construction or unsupported changes. Preserve unaffected plugin
-resources, ACL/RRL overrides, rotation cursor and XDP cache. Reschedule SQL
-polls from the last completion without interrupting the current round.
+resources, ACL/RRL overrides, rotation cursor and XDP cache. ACL/RRL/Views
+changes publish through a coordinated kernel bypass. Reschedule SQL polls from
+the last completion without interrupting the current round.
 
 ## Test Conventions
 

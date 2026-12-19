@@ -11,7 +11,7 @@ use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
 use async_trait::async_trait;
-use doggy_dns_basic::view::{DEFAULT_VIEW_NAME, ViewCatalog};
+use doggy_dns_basic::view::{DEFAULT_VIEW_NAME, ViewPolicy};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
@@ -75,7 +75,7 @@ struct Inner {
     source: Arc<dyn ZoneSource>,
     /// The process-wide view policy: a lookup's view id is mapped to the view
     /// name its cut set was read under, and an unknown id is `default`.
-    views: Arc<ViewCatalog>,
+    views: ViewPolicy,
     config: LazyZoneConfig,
     /// Shared by every zone of one SQL plugin; the refresh task moves it.
     health: Arc<SourceHealth>,
@@ -119,7 +119,7 @@ impl LazyZoneHandler {
         metadata: ZoneMetadata,
         config: LazyZoneConfig,
         health: Arc<SourceHealth>,
-        views: Arc<ViewCatalog>,
+        views: impl Into<ViewPolicy>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -129,9 +129,9 @@ impl LazyZoneHandler {
                 stats: Stats::default(),
                 origin,
                 source,
-                views,
                 config,
                 health,
+                views: views.into(),
                 state: RwLock::new(State {
                     metadata,
                     epoch: 0,
@@ -248,6 +248,35 @@ impl LazyZoneHandler {
             == crate::LoadMode::Snapshot
     }
 
+    /// Apply metadata read against a newly published view catalog. A same-serial
+    /// update replaces the cut/name view data without retiring cache entries;
+    /// a forward serial follows the normal epoch rules.
+    pub fn apply_view_metadata(&self, metadata: ZoneMetadata) {
+        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let old = state.metadata.serial();
+        match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
+            Some(CmpOrdering::Greater) => {
+                let new = metadata.serial();
+                let old_epoch = state.epoch;
+                state.metadata = metadata;
+                state.epoch += 1;
+                state.retired_epoch = Some(old_epoch);
+                state.loaded_at = Instant::now();
+                let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+                drop(state);
+                cache.retire(old_epoch);
+                warn!(old, new, "zone epoch advanced after view change");
+            }
+            Some(CmpOrdering::Equal) => {
+                state.metadata = metadata;
+                state.loaded_at = Instant::now();
+            }
+            Some(CmpOrdering::Less) | None => {
+                state.loaded_at = Instant::now();
+            }
+        }
+    }
+
     /// Apply refreshed metadata. Returns the `(old, new)` serial pair when the
     /// epoch advanced (and the previous generation was retired). Rollbacks and
     /// the RFC 1982 half-range keep the old metadata.
@@ -303,7 +332,8 @@ impl LazyZoneHandler {
     /// The closest cut at or above `name`: the selected view's own cut, or
     /// `default`'s (which applies to every view).
     fn route(&self, name: &LowerName, view: u32) -> (Route, Option<LowerName>) {
-        let view_name = self.inner.views.name(view);
+        let views = self.inner.views.load();
+        let view_name = views.name(view);
         let state = self.inner.state.read().expect("state lock poisoned");
         let cut = crate::query::nearest_cut(
             state.metadata.cuts.get(view_name),

@@ -166,7 +166,7 @@ shutdown_timeout = 2
 enabled = true
 listen_addr = "127.0.0.1"
 port = 0
-endpoints = ["mcp"]
+endpoints = ["readyz", "mcp"]
 
 {extra}
 {plugins}
@@ -1201,7 +1201,8 @@ async fn call_tool(
     let text = envelope["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("`{name}` returned no text result: {envelope}"));
-    serde_json::from_str(text).expect("tool result is JSON")
+    serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("tool result is not JSON: {error}: {text}"))
 }
 
 fn control_port_from_log(line: &str) -> Option<u16> {
@@ -1881,3 +1882,284 @@ async fn sighup_unchanged_refreshes_unexpanded_config_without_rebuilding() {
 
 #[path = "runtime/nacos_config.rs"]
 mod nacos_config;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_updates_acl_rrl_baselines_and_keeps_runtime_overrides() {
+    let upstream = spawn_mock_upstream().await;
+    let port = dns_port();
+    let plugins =
+        format!("[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{upstream}']\n");
+    let baseline = "[acl]\nenabled = true\ndefault = 'allow'\ndeny = ['203.0.113.0/24']\naction = 'refuse'\n\
+                    [rrl]\nenabled = true\npositive_per_second = 10\nlog_only = true\n";
+    let next_baseline = "[acl]\nenabled = true\ndefault = 'deny'\nallow = ['10.0.0.0/8']\naction = 'refuse'\n\
+                         [rrl]\nenabled = true\npositive_per_second = 20\nlog_only = true\n";
+    let initial = reload_config(port, &plugins, baseline);
+    let (path, _file) = write_config_text("reload-policy-baseline", &initial);
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let session = session.as_deref();
+
+    let acl_override = serde_json::json!({
+        "enabled": true,
+        "default": "deny",
+        "allow": ["127.0.0.0/8"],
+        "deny": [],
+        "action": "refuse",
+    });
+    let set = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({ "policy": acl_override.clone() }),
+    )
+    .await;
+    assert_policy(&set, &acl_override, "set_acl before reload");
+    let rrl = call_tool(
+        control,
+        session,
+        "set_rrl",
+        serde_json::json!({
+            "policy": { "enabled": true, "positive_per_second": 7, "log_only": true }
+        }),
+    )
+    .await;
+    assert_eq!(rrl["policy"]["positive_per_second"], 7, "{rrl}");
+
+    reload_file(
+        &path,
+        &child,
+        &lines,
+        &reload_config(port, &plugins, next_baseline),
+        "applied",
+    );
+    let status = call_tool(
+        control,
+        session,
+        "get_runtime_status",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_policy(&status["acl"], &acl_override, "ACL override after reload");
+    assert_eq!(
+        status["rrl"]["policy"]["positive_per_second"], 7,
+        "RRL override survives reload: {status}"
+    );
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+
+    let reset_acl = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_policy(
+        &reset_acl,
+        &serde_json::json!({
+            "enabled": true,
+            "default": "deny",
+            "allow": ["10.0.0.0/8"],
+            "deny": [],
+            "action": "refuse",
+        }),
+        "ACL reset uses the reloaded baseline",
+    );
+    let reset_rrl = call_tool(
+        control,
+        session,
+        "set_rrl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_eq!(
+        reset_rrl["policy"]["positive_per_second"], 20,
+        "RRL reset uses the reloaded baseline: {reset_rrl}"
+    );
+    assert_eq!(
+        udp_query(dns, "cached.example.com.").metadata.response_code,
+        ResponseCode::Refused,
+        "the reloaded ACL baseline refuses loopback after reset"
+    );
+}
+
+fn get_readyz(port: u16) -> serde_json::Value {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to /readyz");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("send /readyz request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read /readyz");
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .expect("readyz body");
+    serde_json::from_str(body).expect("readyz json")
+}
+
+fn replace_config(path: &Path, text: &str) {
+    let (replacement, _guard) = write_config_text("mcp-reload-replacement", text);
+    std::fs::rename(replacement, path).expect("atomically replace config");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_and_status_report_generation_plan_and_overrides() {
+    let upstream = spawn_mock_upstream().await;
+    let port = dns_port();
+    let plugins =
+        format!("[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{upstream}']\n");
+    let initial = reload_config(port, &plugins, "");
+    let (path, _file) = write_config_text("mcp-reload", &initial);
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let session = session.as_deref();
+
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["source"], "local", "{status}");
+    assert_eq!(status["loadedFrom"], "file", "{status}");
+    assert_eq!(status["generation"], 1, "{status}");
+    assert_eq!(status["lastResult"], "applied", "{status}");
+    assert!(status["lastApplied"].is_u64(), "{status}");
+    assert_eq!(status["persisted"], true, "{status}");
+    assert_eq!(status["overrides"], serde_json::json!([]), "{status}");
+
+    let unchanged = call_tool(
+        control,
+        session,
+        "reload_config",
+        serde_json::json!({"dry_run": true}),
+    )
+    .await;
+    assert_eq!(unchanged["result"], "unchanged", "{unchanged}");
+    assert_eq!(unchanged["dryRun"], true, "{unchanged}");
+
+    let next = reload_config(
+        port,
+        &format!("{plugins}[[plugins]]\nname='other'\nkind='forward'\nupstream=['{upstream}']\n"),
+        "[acl]\nenabled = true\ndefault = 'allow'\n",
+    );
+    replace_config(&path, &next);
+    let planned = call_tool(
+        control,
+        session,
+        "reload_config",
+        serde_json::json!({"dry_run": true}),
+    )
+    .await;
+    assert_eq!(planned["result"], "planned", "{planned}");
+    assert_eq!(planned["generation"], 1, "{planned}");
+    let changes = planned["changes"].as_array().expect("changes");
+    assert!(
+        changes
+            .iter()
+            .any(|change| change["plugin"] == "other" && change["action"] == "add"),
+        "{planned}"
+    );
+    assert!(
+        changes.iter().any(|change| change["plugin"] == "global"
+            && change["fields"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&serde_json::json!("acl")))),
+        "{planned}"
+    );
+    let list = call_tool(control, session, "list_plugins", serde_json::json!({})).await;
+    assert_eq!(list["plugins"].as_array().map(Vec::len), Some(1));
+
+    let stale = tools_call(
+        control,
+        session,
+        "reload_config",
+        serde_json::json!({"expected_generation": 99}),
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+
+    let applied = call_tool(
+        control,
+        session,
+        "reload_config",
+        serde_json::json!({"expected_generation": 1}),
+    )
+    .await;
+    assert_eq!(applied["result"], "applied", "{applied}");
+    assert_eq!(applied["generation"], 2, "{applied}");
+    let list = call_tool(control, session, "list_plugins", serde_json::json!({})).await;
+    assert_eq!(list["plugins"].as_array().map(Vec::len), Some(2));
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["generation"], 2, "{status}");
+    assert_eq!(status["lastResult"], "applied", "{status}");
+    assert!(status["lastApplied"].is_u64(), "{status}");
+    assert_eq!(status["inProgress"], false, "{status}");
+    assert_eq!(status["kernelPending"], false, "{status}");
+    let ready = get_readyz(control);
+    assert_eq!(ready["signals"]["reload"]["generation"], 2, "{ready}");
+    assert_eq!(
+        ready["signals"]["reload"]["lastResult"], "applied",
+        "{ready}"
+    );
+
+    let unchanged = call_tool(control, session, "reload_config", serde_json::json!({})).await;
+    assert_eq!(unchanged["result"], "unchanged", "{unchanged}");
+    assert_eq!(unchanged["generation"], 2, "{unchanged}");
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["lastResult"], "unchanged", "{status}");
+    assert_eq!(status["generation"], 2, "{status}");
+
+    let acl_override = serde_json::json!({
+        "enabled": true,
+        "default": "allow",
+        "allow": [],
+        "deny": [],
+        "action": "refuse",
+    });
+    let set = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({"policy": acl_override}),
+    )
+    .await;
+    assert_eq!(set["policy"]["enabled"], true);
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["generation"], 3, "{status}");
+    assert_eq!(status["overrides"], serde_json::json!(["acl"]), "{status}");
+    let config = call_tool(control, session, "get_config", serde_json::json!({})).await;
+    assert_eq!(config["overrides"], serde_json::json!(["acl"]), "{config}");
+    call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["generation"], 4, "{status}");
+    assert_eq!(status["overrides"], serde_json::json!([]), "{status}");
+
+    let restart = reload_config(port, &plugins, "");
+    let restart = restart.replace(&format!("port = {port}"), "port = 15353");
+    replace_config(&path, &restart);
+    let dry = call_tool(
+        control,
+        session,
+        "reload_config",
+        serde_json::json!({"dry_run": true}),
+    )
+    .await;
+    assert_eq!(dry["result"], "restart_required", "{dry}");
+    assert!(
+        dry["restartRequired"]
+            .as_array()
+            .is_some_and(|fields| fields.contains(&serde_json::json!("server.port"))),
+        "{dry}"
+    );
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["generation"], 4, "{status}");
+    drop(child);
+}

@@ -233,6 +233,21 @@ single-target OTLP producer. Keep `observability.profiles.enabled = false`.
 
 ## Metrics
 
+### Configuration reload metrics
+
+When OTLP metrics are enabled, configuration publication records low-cardinality
+instruments without version, path, digest, error or service labels:
+
+| Metric | Kind | Meaning |
+|---|---|---|
+| `dns.config.reload` | counter | Reload outcomes, with `dns.config.result` limited to `applied`, `unchanged`, `rejected`, `failed`, `restart_required`, `superseded` |
+| `dns.config.reload.duration` | histogram (ms) | Time spent reading and applying a reload candidate |
+| `dns.config.generation` | gauge | Current accepted generation, including runtime override changes |
+| `dns.config.remote.available` | gauge | Whether the last Nacos remote read succeeded (Nacos source only) |
+| `dns.config.lkg.active` | gauge | Whether the running configuration came from LKG |
+| `dns.config.lkg.age` | gauge (s) | Age of the active LKG configuration |
+| `dns.config.lkg.persist_failures` | counter | Failed LKG writes |
+
 | Metric | Type | Unit | Attributes |
 |--------|------|------|------------|
 | `dns.queries` | counter | `1` | `dns.question.type`, `network.protocol.name`, `dns.response.code`, `dns.authority` |

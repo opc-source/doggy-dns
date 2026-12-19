@@ -35,6 +35,11 @@ impl Xdp {
     pub fn take_rrl_sink(&mut self) -> Option<Arc<dyn doggy_dns_core::security::RrlKernelSink>> {
         None
     }
+
+    /// No fast path, so no coordinated kernel publisher.
+    pub fn take_kernel_port(&mut self) -> Option<Arc<dyn crate::kernel::KernelPort>> {
+        None
+    }
 }
 
 pub fn init(

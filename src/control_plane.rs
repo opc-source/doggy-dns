@@ -1,5 +1,6 @@
 //! Control plane wiring: the live signals it reports and the listener itself.
 
+use crate::reload_admin::ReloadState;
 use crate::sql_metrics::SqlSnapshotStore;
 use doggy_dns_control::acl_control::{
     AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState,
@@ -117,31 +118,35 @@ fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
     }
 }
 
-pub(crate) fn acl_admin(acl: Arc<Acl>) -> Arc<dyn AclAdmin> {
-    Arc::new(CoreAcl(acl))
+pub(crate) fn acl_admin(acl: Arc<Acl>, reload: Arc<ReloadState>) -> Arc<dyn AclAdmin> {
+    Arc::new(CoreAcl { acl, reload })
 }
 
 /// The control plane's view of the query path's policy. Both hold the same
 /// `Arc<Acl>`, so a `set_acl` call takes effect on the next query.
-struct CoreAcl(Arc<Acl>);
+struct CoreAcl {
+    acl: Arc<Acl>,
+    reload: Arc<ReloadState>,
+}
 
 impl AclAdmin for CoreAcl {
     fn current(&self) -> AclState {
-        to_acl_state(self.0.status())
+        to_acl_state(self.acl.status())
     }
 
     fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
         // A policy that does not compile is the caller's mistake, not a server
         // failure, so it maps to `invalid_params` on the MCP side.
-        self.0
+        self.acl
             .set(to_acl_config(policy))
             .map_err(AclAdminError::Invalid)?;
+        self.reload.set_override("acl", true);
         Ok(self.current())
     }
 
     fn reset(&self) -> Result<AclState, AclAdminError> {
-        // The startup policy was compiled at boot, so a reset cannot fail.
-        self.0.reset();
+        self.acl.reset();
+        self.reload.set_override("acl", false);
         Ok(self.current())
     }
 }
@@ -162,28 +167,33 @@ fn to_acl_config(policy: AclPolicy) -> AclConfig {
     }
 }
 
-pub(crate) fn rrl_admin(rrl: Arc<Rrl>) -> Arc<dyn RrlAdmin> {
-    Arc::new(CoreRrl(rrl))
+pub(crate) fn rrl_admin(rrl: Arc<Rrl>, reload: Arc<ReloadState>) -> Arc<dyn RrlAdmin> {
+    Arc::new(CoreRrl { rrl, reload })
 }
 
 /// The control plane's view of the query path's limiter. Both hold the same
 /// `Arc<Rrl>`, so a `set_rrl` call takes effect on the next response.
-struct CoreRrl(Arc<Rrl>);
+struct CoreRrl {
+    rrl: Arc<Rrl>,
+    reload: Arc<ReloadState>,
+}
 
 impl RrlAdmin for CoreRrl {
     fn current(&self) -> RrlState {
-        to_rrl_state(self.0.status())
+        to_rrl_state(self.rrl.status())
     }
 
     fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
-        self.0
+        self.rrl
             .set(to_rrl_config(policy))
             .map_err(RrlAdminError::Invalid)?;
+        self.reload.set_override("rrl", true);
         Ok(self.current())
     }
 
     fn reset(&self) -> Result<RrlState, RrlAdminError> {
-        self.0.reset();
+        self.rrl.reset();
+        self.reload.set_override("rrl", false);
         Ok(self.current())
     }
 }
@@ -276,6 +286,8 @@ pub(crate) fn start_control_plane(
     current: doggy_dns_control::state::CurrentTools,
     live: Arc<LiveState>,
     log_level: LogLevelHandle,
+    reload: Arc<dyn doggy_dns_control::ReloadAdmin>,
+    reload_state: Arc<ReloadState>,
     acl_admin: Arc<dyn AclAdmin>,
     rrl_admin: Arc<dyn RrlAdmin>,
 ) -> Option<doggy_dns_control::ControlPlaneHandle> {
@@ -307,20 +319,29 @@ pub(crate) fn start_control_plane(
         );
     }
 
-    let state = Arc::new(doggy_dns_control::build_state(
-        // The control plane reports this hostname as its identity; the OTel
-        // resource derives the same value for `host.name`.
-        doggy_dns_observability::detect_hostname(),
-        env!("CARGO_PKG_VERSION").to_string(),
-        doggy_dns_core::config::net::socket_addr(&config.server.listen_addr, config.server.port)
+    let state = Arc::new(
+        doggy_dns_control::build_state(
+            // The control plane reports this hostname as its identity; the OTel
+            // resource derives the same value for `host.name`.
+            doggy_dns_observability::detect_hostname(),
+            env!("CARGO_PKG_VERSION").to_string(),
+            doggy_dns_core::config::net::socket_addr(
+                &config.server.listen_addr,
+                config.server.port,
+            )
             .map(|addr| addr.to_string())
             .unwrap_or_else(|_| format!("{}:{}", config.server.listen_addr, config.server.port)),
-        doggy_dns_control::state::McpState::enabled_protocols(config),
-        current,
-        Arc::new(ObservabilityLogs(log_level)),
-        acl_admin,
-        rrl_admin,
-    ));
+            doggy_dns_control::state::McpState::enabled_protocols(config),
+            current,
+            Arc::new(ObservabilityLogs {
+                handle: log_level,
+                reload: reload_state,
+            }),
+            acl_admin,
+            rrl_admin,
+        )
+        .with_reload_control(reload),
+    );
 
     let control_config = config.control.clone();
 
@@ -347,19 +368,26 @@ pub(crate) fn start_control_plane(
 }
 
 /// The control plane's log-filter contract over the observability subscriber.
-struct ObservabilityLogs(LogLevelHandle);
+struct ObservabilityLogs {
+    handle: LogLevelHandle,
+    reload: Arc<ReloadState>,
+}
 
 impl LogLevelAdmin for ObservabilityLogs {
     fn current(&self) -> LogLevelState {
-        to_control(self.0.current())
+        to_control(self.handle.current())
     }
 
     fn set(&self, directives: &str) -> Result<LogLevelState, String> {
-        self.0.set(directives).map(to_control)
+        let state = self.handle.set(directives).map(to_control)?;
+        self.reload.set_override("log_level", true);
+        Ok(state)
     }
 
     fn reset(&self) -> Result<LogLevelState, String> {
-        self.0.reset().map(to_control)
+        let state = self.handle.reset().map(to_control)?;
+        self.reload.set_override("log_level", false);
+        Ok(state)
     }
 }
 
