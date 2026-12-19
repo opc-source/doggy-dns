@@ -134,7 +134,9 @@ docs together. Keep implementation details in the linked guides.
   or server answer backs it; only confirmed names use the client-cache path.
 - Sweep the ledger every 60 s and unsubscribe names idle for 15 min (no query
   touches them), retiring each name while unsubscribe is in flight; a later
-  query confirms and subscribes it again.
+  query confirms and subscribes it again. Skip the sweep until the ledger holds
+  more than a quarter of `max_subscriptions`, and while Nacos is failing (the
+  failure streak is at or past the backoff threshold, until a success resets it).
 - During startup outages use the disk-loaded cache. During backoff, serve
   unsubscribed names from cache or fail fast with `SERVFAIL`. Allow 3 s per
   instance lookup and 50 ms per cache-only read. Three consecutive failures

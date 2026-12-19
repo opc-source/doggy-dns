@@ -90,6 +90,14 @@ impl FailureBackoff {
         self.confirmed.load(Ordering::Relaxed)
     }
 
+    /// True once consecutive failures reached the opening threshold, until a
+    /// confirmed answer resets the streak. Unlike [`Self::is_open`] this does
+    /// not expire with the backoff window, so background work can stay off
+    /// throughout a Nacos outage.
+    pub fn is_failing(&self) -> bool {
+        self.failures.load(Ordering::Relaxed) >= NACOS_FAILURE_THRESHOLD
+    }
+
     /// True while the backoff window covers `now`.
     ///
     /// The window holds for its whole backoff and lifts at its end, which is

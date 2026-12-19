@@ -332,6 +332,21 @@ fn the_lookup_bounds_are_the_documented_constants() {
     assert_eq!(NACOS_SUBSCRIPTION_SWEEP_INTERVAL, Duration::from_secs(60));
 }
 
+#[test]
+fn failure_streak_is_failing_until_a_success() {
+    let backoff = FailureBackoff::new();
+    assert!(!backoff.is_failing());
+    backoff.record_failure(1_700_000_000);
+    backoff.record_failure(1_700_000_001);
+    assert!(!backoff.is_failing());
+    backoff.record_failure(1_700_000_002);
+    assert!(backoff.is_failing());
+    assert!(!backoff.is_open(1_700_000_002 + NACOS_FAILURE_BACKOFF.as_secs() as i64));
+    assert!(backoff.is_failing());
+    backoff.record_success();
+    assert!(!backoff.is_failing());
+}
+
 /// A confirmation that got through proves the remote is answering, so the
 /// window it was opened under is no longer true. Without this, a query that was
 /// already in flight when the window opened would leave the window holding for

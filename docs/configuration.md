@@ -596,9 +596,11 @@ still confirmed against the server for each query but are neither subscribed
 nor read through the client cache; the first refusal logs a warning. A
 probe subscription stays unconfirmed until a cache hit or server answer backs
 it, so a miss does not enter the client-cache path. A background sweep runs
-every 60 s and unsubscribes names not queried for 15 min (removing them from
-the ledger so a later query confirms and subscribes them again). Changing
-`max_subscriptions` requires a restart.
+every 60 s once the ledger holds more than a quarter of `max_subscriptions`,
+and unsubscribes names not queried for 15 min (removing them from the ledger so
+a later query confirms and subscribes them again); it pauses while Nacos is in
+a failure streak at or past the backoff threshold, until a success resets it.
+Changing `max_subscriptions` requires a restart.
 
 `service_pattern` selects which names may reach Nacos. A configured pattern is a
 regex wrapped in whole-name anchors (`order-service` therefore cannot match

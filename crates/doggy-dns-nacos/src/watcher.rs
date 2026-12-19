@@ -207,6 +207,12 @@ impl SubscriptionLedger {
         self.subscribed.len()
     }
 
+    /// Idle eviction runs only after the ledger exceeds a quarter of its cap,
+    /// so a lightly loaded process never churns subscriptions.
+    pub(crate) fn over_sweep_threshold(&self) -> bool {
+        self.subscribed.len() > self.limit / 4
+    }
+
     pub(crate) fn is_in_flight(&self, service: &str) -> bool {
         self.in_flight.contains(service)
     }
@@ -409,6 +415,13 @@ impl NacosServiceWatcher {
     /// unsubscribe finishes; the next query after that confirms and
     /// subscribes the name again.
     async fn sweep_idle_subscriptions(&self) {
+        if self.backoff.is_failing() {
+            tracing::debug!("skipping nacos subscription sweep while the server is failing");
+            return;
+        }
+        if !self.subscriptions.over_sweep_threshold() {
+            return;
+        }
         let now = doggy_dns_basic::time::unix_now_secs();
         let expired = self.subscriptions.take_idle(
             now,
@@ -790,6 +803,17 @@ mod tests {
         ledger.finish_retiring("old");
         ledger.finish_retiring("edge");
         assert!(!ledger.is_retiring("old"));
+    }
+
+    #[test]
+    fn sweep_runs_only_above_a_quarter_of_the_cap() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        for index in 0..2 {
+            ledger.subscribed.insert(format!("svc-{index}"), 10);
+        }
+        assert!(!ledger.over_sweep_threshold());
+        ledger.subscribed.insert("svc-2".to_string(), 10);
+        assert!(ledger.over_sweep_threshold());
     }
 
     #[test]
