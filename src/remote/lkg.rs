@@ -1,5 +1,6 @@
 //! One writer per instance. A pending revision supersedes failed older writes.
 use anyhow::{Context, Result, ensure};
+use doggy_dns_core::config::Source;
 use doggy_dns_core::config::remote::{LKG_FILE_NAME, MAX_RUNTIME_BYTES, NacosConfig};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use tokio::task::JoinHandle;
 pub(super) fn source_id(config: &NacosConfig) -> String {
     let mut hash = Sha256::new();
     for part in [
-        "nacos",
+        Source::Nacos.as_str(),
         &config.namespace,
         &config.group,
         &config.data_id,

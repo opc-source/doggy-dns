@@ -28,7 +28,8 @@ pub use explain_control::{
 };
 pub use log_control::{LogLevelAdmin, LogLevelState};
 pub use reload_control::{
-    PlannedChange, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus, UnsupportedReload,
+    LoadedFrom, PlannedChange, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
+    UnsupportedReload,
 };
 pub use rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retrying};

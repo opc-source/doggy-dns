@@ -2,14 +2,35 @@
 //! and `get_reload_status`.
 
 use async_trait::async_trait;
+use doggy_dns_basic::Source;
 use serde::{Deserialize, Serialize};
 
 /// Point-in-time reload state for this process.
+/// Where the running configuration came from for reload reporting.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LoadedFrom {
+    #[default]
+    File,
+    Nacos,
+    Lkg,
+}
+
+impl LoadedFrom {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Nacos => "nacos",
+            Self::Lkg => "lkg",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReloadStatus {
-    pub source: String,
-    pub loaded_from: String,
+    pub source: Source,
+    pub loaded_from: LoadedFrom,
     pub generation: u64,
     pub last_result: Option<String>,
     pub last_remote_success: Option<u64>,

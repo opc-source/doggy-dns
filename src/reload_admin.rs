@@ -5,8 +5,9 @@ use crate::kernel::KernelPort;
 use anyhow::Result;
 use async_trait::async_trait;
 use doggy_dns_control::reload_control::{
-    ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
+    LoadedFrom, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
 };
+use doggy_dns_core::config::Source;
 use doggy_dns_observability::ConfigMetrics;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,19 +27,19 @@ pub(crate) struct ReloadState {
 
 impl ReloadState {
     pub(crate) fn new(
-        source: &str,
-        loaded_from: &str,
+        source: Source,
+        loaded_from: LoadedFrom,
         kernel: Option<Arc<dyn KernelPort>>,
     ) -> Arc<Self> {
         let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
         Arc::new(Self {
             inner: Mutex::new(ReloadStatus {
-                source: source.to_string(),
-                loaded_from: loaded_from.to_string(),
+                source,
+                loaded_from,
                 generation: 1,
                 last_result: Some("applied".to_string()),
                 last_applied: now,
-                persisted: source == "local",
+                persisted: matches!(source, Source::Local),
                 ..ReloadStatus::default()
             }),
             kernel,
@@ -46,7 +47,11 @@ impl ReloadState {
             metrics: Mutex::new(None),
             started: Mutex::new(None),
             last_persist_failures: AtomicU64::new(0),
-            lkg_since: Mutex::new(if loaded_from == "lkg" { now } else { None }),
+            lkg_since: Mutex::new(
+                matches!(loaded_from, LoadedFrom::Lkg)
+                    .then_some(now)
+                    .flatten(),
+            ),
         })
     }
 
@@ -111,7 +116,7 @@ impl ReloadState {
         let remote_available = delivery.map(|delivery| delivery.1);
         let lkg_active = delivery
             .map(|delivery| delivery.2)
-            .unwrap_or(status.loaded_from == "lkg");
+            .unwrap_or(matches!(status.loaded_from, LoadedFrom::Lkg));
         let lkg_age = if lkg_active {
             let mut since = self
                 .lkg_since
@@ -229,11 +234,11 @@ impl ReloadState {
             u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
     }
 
-    pub(crate) fn set_loaded_from(&self, loaded_from: &str) {
+    pub(crate) fn set_loaded_from(&self, loaded_from: LoadedFrom) {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .loaded_from = loaded_from.to_string();
+            .loaded_from = loaded_from;
     }
 
     pub(crate) fn set_override(&self, field: &str, active: bool) -> u64 {

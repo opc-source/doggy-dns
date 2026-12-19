@@ -4,8 +4,9 @@ mod lkg;
 use crate::reload::ReloadError;
 use anyhow::{Context, Result, anyhow};
 use doggy_dns_control::live::{ConfigSignal, LiveState};
+use doggy_dns_control::reload_control::LoadedFrom;
 use doggy_dns_core::config::remote::MAX_RUNTIME_BYTES;
-use doggy_dns_core::config::{Bootstrap, LoadedConfig, StartupFile};
+use doggy_dns_core::config::{Bootstrap, LoadedConfig, Source, StartupFile};
 use doggy_dns_nacos::config_watcher::NacosConfigWatcher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,11 +152,11 @@ async fn restore_lkg(
 }
 
 impl Remote {
-    pub(crate) fn loaded_from(&self) -> &'static str {
+    pub(crate) fn loaded_from(&self) -> LoadedFrom {
         if self.status.borrow().lkg {
-            "lkg"
+            LoadedFrom::Lkg
         } else {
-            "nacos"
+            LoadedFrom::Nacos
         }
     }
 
@@ -200,7 +201,7 @@ impl Remote {
         live.register_config(move || {
             let s = *status.borrow();
             ConfigSignal {
-                source: "nacos".to_string(),
+                source: Source::Nacos.as_str().to_string(),
                 available: s.available,
                 lkg_active: s.lkg,
                 rejected: s.rejected,
