@@ -36,6 +36,8 @@ impl ReloadState {
                 source: source.to_string(),
                 loaded_from: loaded_from.to_string(),
                 generation: 1,
+                last_result: Some("applied".to_string()),
+                last_applied: now,
                 persisted: source == "local",
                 ..ReloadStatus::default()
             }),
@@ -60,7 +62,12 @@ impl ReloadState {
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics);
-        self.sync_metrics(None);
+        let status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.sync_metrics(None, &status);
     }
 
     fn delivery(&self) -> Option<(bool, bool, bool, bool, u64)> {
@@ -71,19 +78,19 @@ impl ReloadState {
         guard.as_ref().map(|probe| probe())
     }
 
-    fn sync_metrics(&self, result: Option<&'static str>) {
-        let status = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+    fn sync_metrics(
+        &self,
+        result: Option<&'static str>,
+        status: &ReloadStatus,
+    ) -> Option<(bool, bool, bool, bool, u64)> {
+        let delivery = self.delivery();
         let metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let Some(metrics) = metrics else {
-            return;
+            return delivery;
         };
         if let Some(result) = result {
             let elapsed_ms = self
@@ -95,7 +102,6 @@ impl ReloadState {
                 .unwrap_or(0.0);
             metrics.record_reload(result, elapsed_ms);
         }
-        let delivery = self.delivery();
         if let Some((_, _, _, _, failures)) = delivery {
             let previous = self.last_persist_failures.swap(failures, Ordering::Relaxed);
             if failures > previous {
@@ -124,19 +130,20 @@ impl ReloadState {
             None
         };
         metrics.update_state(status.generation, remote_available, lkg_active, lkg_age);
+        delivery
     }
 
     pub(crate) fn snapshot(&self) -> ReloadStatus {
-        self.sync_metrics(None);
         let mut status = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let delivery = self.sync_metrics(None, &status);
         if let Some(kernel) = &self.kernel {
             status.kernel_pending = kernel.pending();
         }
-        if let Some((persisted, _, _, _, _)) = self.delivery() {
+        if let Some((persisted, _, _, _, _)) = delivery {
             status.persisted = persisted;
         }
         status
@@ -173,13 +180,14 @@ impl ReloadState {
         status.last_error = None;
         status.generation += 1;
         let generation = status.generation;
+        let snapshot = status.clone();
         drop(status);
-        self.sync_metrics(Some("applied"));
+        self.sync_metrics(Some("applied"), &snapshot);
         generation
     }
 
     pub(crate) fn record_unchanged(&self) {
-        {
+        let snapshot = {
             let mut status = self
                 .inner
                 .lock()
@@ -187,12 +195,13 @@ impl ReloadState {
             status.in_progress = false;
             status.last_result = Some("unchanged".to_string());
             status.last_error = None;
-        }
-        self.sync_metrics(Some("unchanged"));
+            status.clone()
+        };
+        self.sync_metrics(Some("unchanged"), &snapshot);
     }
 
     pub(crate) fn record_error(&self, result: &str, message: String) {
-        {
+        let snapshot = {
             let mut status = self
                 .inner
                 .lock()
@@ -200,7 +209,8 @@ impl ReloadState {
             status.in_progress = false;
             status.last_result = Some(result.to_string());
             status.last_error = Some(message);
-        }
+            status.clone()
+        };
         let metric_result = match result {
             "applied" => "applied",
             "unchanged" => "unchanged",
@@ -208,7 +218,7 @@ impl ReloadState {
             "failed" => "failed",
             _ => "rejected",
         };
-        self.sync_metrics(Some(metric_result));
+        self.sync_metrics(Some(metric_result), &snapshot);
     }
 
     pub(crate) fn record_remote_success(&self) {
@@ -238,8 +248,9 @@ impl ReloadState {
         }
         status.generation += 1;
         let generation = status.generation;
+        let snapshot = status.clone();
         drop(status);
-        self.sync_metrics(None);
+        self.sync_metrics(None, &snapshot);
         generation
     }
 }

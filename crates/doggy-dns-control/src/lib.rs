@@ -275,44 +275,19 @@ pub fn build_state(
     acl_control: Arc<dyn AclAdmin>,
     rrl_control: Arc<dyn RrlAdmin>,
 ) -> state::McpState {
-    state::McpState::from_build(
+    let pid = std::process::id();
+    state::McpState {
+        instance_id: format!("{host}-{pid}"),
         host,
+        pid,
         version,
+        started_at: chrono::Utc::now(),
         listen_addr,
         protocols,
         current,
         log_control,
         acl_control,
         rrl_control,
-    )
-}
-
-impl state::McpState {
-    #[allow(clippy::too_many_arguments)]
-    fn from_build(
-        host: String,
-        version: String,
-        listen_addr: String,
-        protocols: Vec<String>,
-        current: state::CurrentTools,
-        log_control: Arc<dyn LogLevelAdmin>,
-        acl_control: Arc<dyn AclAdmin>,
-        rrl_control: Arc<dyn RrlAdmin>,
-    ) -> state::McpState {
-        let pid = std::process::id();
-        state::McpState {
-            instance_id: format!("{host}-{pid}"),
-            host,
-            pid,
-            version,
-            started_at: chrono::Utc::now(),
-            listen_addr,
-            protocols,
-            current,
-            log_control,
-            acl_control,
-            rrl_control,
-            reload_control: Arc::new(crate::reload_control::UnsupportedReload),
-        }
+        reload_control: Arc::new(crate::reload_control::UnsupportedReload),
     }
 }

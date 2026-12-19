@@ -504,7 +504,7 @@ async fn run_reloads(
     if let Some(source) = remote.as_deref_mut() {
         state.record_started();
         let result = source.reload(None, coordinator, dns_handle).await;
-        finish_reload(&state, result, Some(&*source));
+        finish_remote_reload(&state, result, source);
     }
     loop {
         let event = if remote.is_some() {
@@ -540,13 +540,13 @@ async fn run_reloads(
             ReloadEvent::Local => {
                 state.record_started();
                 let result = coordinator.reload(dns_handle).await;
-                finish_reload(&state, result, None);
+                finish_local_reload(&state, result);
             }
             ReloadEvent::Remote(notified) => {
                 let source = remote.as_deref_mut().expect("remote checked");
                 state.record_started();
                 let result = source.reload(notified, coordinator, dns_handle).await;
-                finish_reload(&state, result, Some(&*source));
+                finish_remote_reload(&state, result, source);
             }
             ReloadEvent::Request(request) => {
                 handle_reload_request(
@@ -562,19 +562,24 @@ async fn run_reloads(
     }
 }
 
-fn finish_reload(
+fn finish_local_reload(state: &reload_admin::ReloadState, result: Result<(), reload::ReloadError>) {
+    if let Err(error) = result {
+        error.log();
+        state.record_error(error.kind(), error.message());
+    }
+}
+
+fn finish_remote_reload(
     state: &reload_admin::ReloadState,
-    result: Result<(), reload::ReloadError>,
-    remote: Option<&remote::Remote>,
+    result: Result<bool, reload::ReloadError>,
+    source: &remote::Remote,
 ) {
     match result {
-        Ok(()) => {
-            if let Some(source) = remote {
-                state.record_remote_success();
-                state.set_loaded_from(source.loaded_from());
-                if state.snapshot().last_result.is_none() {
-                    state.record_unchanged();
-                }
+        Ok(updated) => {
+            state.record_remote_success();
+            state.set_loaded_from(source.loaded_from());
+            if !updated {
+                state.record_unchanged();
             }
         }
         Err(error) => {
@@ -620,17 +625,17 @@ async fn handle_reload_request(
         return;
     }
     state.record_started();
-    let result = if let Some(source) = remote.as_deref_mut() {
+    let result: Result<bool, reload::ReloadError> = if let Some(source) = remote.as_deref_mut() {
         source.reload(None, coordinator, dns_handle).await
     } else {
-        coordinator.reload(dns_handle).await
+        coordinator.reload(dns_handle).await.map(|()| true)
     };
     match result {
-        Ok(()) => {
+        Ok(updated) => {
             if let Some(source) = remote.as_deref() {
                 state.record_remote_success();
                 state.set_loaded_from(source.loaded_from());
-                if state.snapshot().last_result.is_none() {
+                if !updated {
                     state.record_unchanged();
                 }
             }

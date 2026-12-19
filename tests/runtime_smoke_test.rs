@@ -2022,6 +2022,8 @@ async fn mcp_reload_and_status_report_generation_plan_and_overrides() {
     assert_eq!(status["source"], "local", "{status}");
     assert_eq!(status["loadedFrom"], "file", "{status}");
     assert_eq!(status["generation"], 1, "{status}");
+    assert_eq!(status["lastResult"], "applied", "{status}");
+    assert!(status["lastApplied"].is_u64(), "{status}");
     assert_eq!(status["persisted"], true, "{status}");
     assert_eq!(status["overrides"], serde_json::json!([]), "{status}");
 
@@ -2101,6 +2103,13 @@ async fn mcp_reload_and_status_report_generation_plan_and_overrides() {
         ready["signals"]["reload"]["lastResult"], "applied",
         "{ready}"
     );
+
+    let unchanged = call_tool(control, session, "reload_config", serde_json::json!({})).await;
+    assert_eq!(unchanged["result"], "unchanged", "{unchanged}");
+    assert_eq!(unchanged["generation"], 2, "{unchanged}");
+    let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
+    assert_eq!(status["lastResult"], "unchanged", "{status}");
+    assert_eq!(status["generation"], 2, "{status}");
 
     let acl_override = serde_json::json!({
         "enabled": true,

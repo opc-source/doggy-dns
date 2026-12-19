@@ -102,13 +102,14 @@ fn publish_locked(maps: &mut KernelMaps, update: &KernelUpdate) -> Result<(), St
 
 impl KernelPort for KernelReload {
     fn begin_reload(&self) -> Result<(), String> {
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
-        self.0
+        let mut maps = self
+            .0
             .maps
             .lock()
-            .map_err(|_| "XDP policy handle poisoned".to_string())?
-            .acl
-            .begin_bypass()
+            .map_err(|_| "XDP policy handle poisoned".to_string())?;
+        maps.acl.begin_bypass()?;
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     fn pending(&self) -> bool {

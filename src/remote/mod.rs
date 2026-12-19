@@ -264,7 +264,7 @@ impl Remote {
         notified: Option<Arc<str>>,
         coordinator: &mut crate::reload::Coordinator,
         dns: &tokio::runtime::Handle,
-    ) -> Result<(), ReloadError> {
+    ) -> Result<bool, ReloadError> {
         if !self.subscribed {
             let updates = self.updates_tx.clone();
             let watched = tokio::time::timeout(
@@ -289,6 +289,7 @@ impl Remote {
             }
         }
         let mut notified = notified;
+        let mut updated = false;
         loop {
             let observed = match notified.take() {
                 Some(content) if content != self.accepted => content,
@@ -313,6 +314,7 @@ impl Remote {
             coordinator.commit(prepared)?;
             self.accepted = observed;
             self.persist();
+            updated = true;
             break;
         }
         self.retry = 0;
@@ -323,7 +325,7 @@ impl Remote {
             s.lkg = false;
             s.rejected = false;
         });
-        Ok(())
+        Ok(updated)
     }
 }
 
