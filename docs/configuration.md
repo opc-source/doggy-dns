@@ -319,6 +319,14 @@ the whole reload and keeps the previous policy. A map rebuild failure after
 publication leaves traffic on the userspace path and retries the latest policy
 in the background.
 
+The authenticated MCP `reload_config` tool triggers the same source read with
+`dry_run = true` to inspect the field plan and `expected_generation` to reject a
+stale commit. `get_reload_status` and `/readyz` under `signals.reload` report
+source, loaded-from, generation, last result, remote success/applied time,
+in-progress, persisted, kernel-pending, effective overrides and the last
+redacted error. Generation starts at 1 and increases only on an effective
+publication or runtime override change.
+
 A query in progress may finish with the old chain. XDP entries, including
 late writes from those queries, keep their normal TTL and stale behavior.
 Repeated refresh failures may retain stale answers indefinitely. To remove

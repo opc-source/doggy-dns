@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use doggy_dns_control::reload_control::{ReloadAdminError, ReloadOutcome};
 use doggy_dns_core::config::{StartupFile, ViewCatalog, ViewPolicy, read_startup};
 use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_observability::Observability;
@@ -7,6 +8,7 @@ use remote::Startup;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
+use tokio::sync::mpsc;
 
 mod cache_admin;
 mod control_plane;
@@ -15,6 +17,7 @@ mod explain_admin;
 mod kernel;
 mod plugins;
 mod reload;
+mod reload_admin;
 mod remote;
 mod sql_metrics;
 
@@ -232,6 +235,11 @@ async fn async_main(
     tasks: &mut BackgroundTasks,
 ) -> Result<bool> {
     let Startup { loaded, mut remote } = startup;
+    let reload_source = if remote.is_some() { "nacos" } else { "local" };
+    let reload_loaded_from = remote
+        .as_ref()
+        .map(|source| source.loaded_from())
+        .unwrap_or("file");
     let config = &loaded.config;
     // Profiles need a Tokio runtime for their HTTP exporter.
     telemetry.spawn_profiles();
@@ -319,6 +327,8 @@ async fn async_main(
     }
 
     let kernel = xdp.take_kernel_port();
+    let reload_state =
+        reload_admin::ReloadState::new(reload_source, reload_loaded_from, kernel.clone());
     let factory = reload::Factory {
         middleware: middlewares,
         acl: acl.clone(),
@@ -329,7 +339,13 @@ async fn async_main(
         purge: xdp.take_cache_purge(),
         rotation: AnswerRotation::new(config.response.rotate_answers),
     };
-    let mut coordinator = reload::Coordinator::new(factory, loaded, build, view_catalog);
+    let mut coordinator = reload::Coordinator::new(
+        factory,
+        loaded,
+        build,
+        view_catalog,
+        Arc::clone(&reload_state),
+    );
     let config = coordinator.config();
 
     // The kernel answers a cache hit without asking userspace again, so the
@@ -376,6 +392,15 @@ async fn async_main(
     let mut live = control_plane::build_live_state(&watchers, sql_store.as_ref(), xdp.enabled());
     if let Some(source) = &mut remote {
         tasks.lkg = Some(source.start(&mut live));
+        if let Some(probe) = source.persisted_probe() {
+            reload_state.set_persisted_probe(probe);
+        }
+    }
+    {
+        let reload_state = Arc::clone(&reload_state);
+        live.register("reload", move || {
+            serde_json::to_value(reload_state.snapshot()).expect("reload status is serializable")
+        });
     }
     let mut probes = Vec::with_capacity(recursive.len());
     for plugin in recursive {
@@ -392,14 +417,22 @@ async fn async_main(
     // attach flag is fixed after startup — the manager lives as long as this
     // function and dropping it detaches the program.
     let runtime = coordinator.runtime.clone();
+    let (reload_tx, reload_rx) = mpsc::channel(8);
+    let reload_admin = Arc::new(reload_admin::ReloadAdminHandle::new(
+        Arc::clone(&reload_state),
+        reload_tx.clone(),
+    ));
     tasks.mcp_handle = control_plane::start_control_plane(
         config,
         Arc::new(move || runtime.tools()),
         live,
         telemetry.log_level(),
-        control_plane::acl_admin(acl.clone()),
-        control_plane::rrl_admin(rrl.clone()),
+        reload_admin,
+        Arc::clone(&reload_state),
+        control_plane::acl_admin(acl.clone(), Arc::clone(&reload_state)),
+        control_plane::rrl_admin(rrl.clone(), Arc::clone(&reload_state)),
     );
+    let _reload_tx = reload_tx;
 
     // Run server until shutdown signal
     let shutdown_timeout = Duration::from_secs(config.server.shutdown_timeout);
@@ -409,7 +442,14 @@ async fn async_main(
         .expect("failed to register SIGTERM handler");
 
     tokio::select! {
-        result = run_reloads(remote.as_mut(), &mut hup, &mut coordinator, dns_handle) => result?,
+        result = run_reloads(
+            remote.as_mut(),
+            &mut hup,
+            &mut coordinator,
+            dns_handle,
+            reload_rx,
+            Arc::clone(&reload_state),
+        ) => result?,
         _ = signal::ctrl_c() => tracing::info!("received SIGINT, shutting down..."),
         _ = sigterm.recv() => tracing::info!("received SIGTERM, shutting down..."),
         result = done.recv() => {
@@ -444,37 +484,176 @@ async fn async_main(
     Ok(drained)
 }
 
+enum ReloadEvent {
+    Local,
+    Remote(Option<Arc<str>>),
+    Request(reload_admin::ReloadRequest),
+}
+
 async fn run_reloads(
     mut remote: Option<&mut remote::Remote>,
     hup: &mut signal::unix::Signal,
     coordinator: &mut reload::Coordinator,
     dns_handle: &tokio::runtime::Handle,
+    mut requests: mpsc::Receiver<reload_admin::ReloadRequest>,
+    state: Arc<reload_admin::ReloadState>,
 ) -> Result<()> {
-    if let Some(source) = remote.as_deref_mut()
-        && let Err(error) = source.reload(None, coordinator, dns_handle).await
-    {
-        error.log();
+    if let Some(source) = remote.as_deref_mut() {
+        state.record_started();
+        let result = source.reload(None, coordinator, dns_handle).await;
+        finish_reload(&state, result, Some(&*source));
     }
     loop {
-        let result = if let Some(source) = remote.as_deref_mut() {
-            let notified = tokio::select! {
+        let event = if remote.is_some() {
+            let source = remote.as_deref_mut().expect("remote checked");
+            tokio::select! {
                 signal = hup.recv() => {
                     if signal.is_none() {
                         anyhow::bail!("SIGHUP listener stopped");
                     }
-                    None
+                    ReloadEvent::Local
                 }
-                content = source.wait() => content,
-            };
-            source.reload(notified, coordinator, dns_handle).await
-        } else {
-            if hup.recv().await.is_none() {
-                anyhow::bail!("SIGHUP listener stopped");
+                notified = source.wait() => ReloadEvent::Remote(notified),
+                request = requests.recv() => match request {
+                    Some(request) => ReloadEvent::Request(request),
+                    None => anyhow::bail!("reload request channel closed"),
+                },
             }
-            coordinator.reload(dns_handle).await
+        } else {
+            tokio::select! {
+                signal = hup.recv() => {
+                    if signal.is_none() {
+                        anyhow::bail!("SIGHUP listener stopped");
+                    }
+                    ReloadEvent::Local
+                }
+                request = requests.recv() => match request {
+                    Some(request) => ReloadEvent::Request(request),
+                    None => anyhow::bail!("reload request channel closed"),
+                },
+            }
         };
-        if let Err(error) = result {
+        match event {
+            ReloadEvent::Local => {
+                state.record_started();
+                let result = coordinator.reload(dns_handle).await;
+                finish_reload(&state, result, None);
+            }
+            ReloadEvent::Remote(notified) => {
+                let source = remote.as_deref_mut().expect("remote checked");
+                state.record_started();
+                let result = source.reload(notified, coordinator, dns_handle).await;
+                finish_reload(&state, result, Some(&*source));
+            }
+            ReloadEvent::Request(request) => {
+                handle_reload_request(
+                    request,
+                    remote.as_deref_mut(),
+                    coordinator,
+                    dns_handle,
+                    &state,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+fn finish_reload(
+    state: &reload_admin::ReloadState,
+    result: Result<(), reload::ReloadError>,
+    remote: Option<&remote::Remote>,
+) {
+    match result {
+        Ok(()) => {
+            if let Some(source) = remote {
+                state.record_remote_success();
+                state.set_loaded_from(source.loaded_from());
+                if state.snapshot().last_result.is_none() {
+                    state.record_unchanged();
+                }
+            }
+        }
+        Err(error) => {
             error.log();
+            state.record_error(error.kind(), error.message());
+        }
+    }
+}
+
+async fn handle_reload_request(
+    request: reload_admin::ReloadRequest,
+    mut remote: Option<&mut remote::Remote>,
+    coordinator: &mut reload::Coordinator,
+    dns_handle: &tokio::runtime::Handle,
+    state: &reload_admin::ReloadState,
+) {
+    let generation = state.generation();
+    if let Some(expected) = request.expected_generation
+        && expected != generation
+    {
+        let _ = request.reply.send(Err(ReloadAdminError::Conflict(format!(
+            "expected generation {expected}, current generation {generation}"
+        ))));
+        return;
+    }
+    if request.dry_run {
+        let outcome = if let Some(source) = remote {
+            match source.dry_run_candidate().await {
+                Ok(loaded) => coordinator.dry_run(loaded),
+                Err(error) => ReloadOutcome {
+                    result: error.kind().to_string(),
+                    dry_run: true,
+                    generation,
+                    changes: Vec::new(),
+                    restart_required: Vec::new(),
+                    message: Some(error.message()),
+                },
+            }
+        } else {
+            coordinator.dry_run_local().await
+        };
+        let _ = request.reply.send(Ok(outcome));
+        return;
+    }
+    state.record_started();
+    let result = if let Some(source) = remote.as_deref_mut() {
+        source.reload(None, coordinator, dns_handle).await
+    } else {
+        coordinator.reload(dns_handle).await
+    };
+    match result {
+        Ok(()) => {
+            if let Some(source) = remote.as_deref() {
+                state.record_remote_success();
+                state.set_loaded_from(source.loaded_from());
+                if state.snapshot().last_result.is_none() {
+                    state.record_unchanged();
+                }
+            }
+            let status = state.snapshot();
+            let _ = request.reply.send(Ok(ReloadOutcome {
+                result: status
+                    .last_result
+                    .unwrap_or_else(|| "unchanged".to_string()),
+                dry_run: false,
+                generation: status.generation,
+                changes: Vec::new(),
+                restart_required: Vec::new(),
+                message: None,
+            }));
+        }
+        Err(error) => {
+            error.log();
+            state.record_error(error.kind(), error.message());
+            let _ = request.reply.send(Ok(ReloadOutcome {
+                result: error.kind().to_string(),
+                dry_run: false,
+                generation: state.generation(),
+                changes: Vec::new(),
+                restart_required: Vec::new(),
+                message: Some(error.message()),
+            }));
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::plugins::{self, AuthorityBuild, Resources};
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use doggy_dns_control::state::RuntimeTools;
 use doggy_dns_control::{ConfigSnapshot, snapshots_from};
 use doggy_dns_core::config::net::parse_upstream;
@@ -103,13 +104,14 @@ pub(crate) struct Coordinator {
     config: DoggyDnsConfig,
     resources: Resources,
     views: Arc<ViewCatalog>,
-    generation: u64,
+    status: Arc<crate::reload_admin::ReloadState>,
 }
 
 #[derive(Debug)]
 pub(crate) enum ReloadError {
     Failed(anyhow::Error),
     Rejected(anyhow::Error),
+    RestartRequired(anyhow::Error),
 }
 
 impl ReloadError {
@@ -121,10 +123,37 @@ impl ReloadError {
         Self::Rejected(error.into())
     }
 
+    pub(crate) fn classify(error: anyhow::Error) -> Self {
+        if is_restart_required(&error.to_string()) {
+            Self::RestartRequired(error)
+        } else {
+            Self::Rejected(error)
+        }
+    }
+
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Failed(_) => "failed",
+            Self::Rejected(_) => "rejected",
+            Self::RestartRequired(_) => "restart_required",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Failed(error) | Self::Rejected(error) | Self::RestartRequired(error) => {
+                error.to_string()
+            }
+        }
+    }
+
     pub(crate) fn log(&self) {
         match self {
             Self::Failed(error) => tracing::warn!(%error, "configuration reload failed"),
             Self::Rejected(error) => tracing::warn!(%error, "configuration reload rejected"),
+            Self::RestartRequired(error) => {
+                tracing::warn!(%error, "configuration reload rejected")
+            }
         }
     }
 }
@@ -149,6 +178,7 @@ impl Coordinator {
         loaded: LoadedConfig,
         mut build: AuthorityBuild,
         views: Arc<ViewCatalog>,
+        status: Arc<crate::reload_admin::ReloadState>,
     ) -> Self {
         let resources = std::mem::take(&mut build.resources);
         let snapshot = factory.snapshot(&loaded.config, &loaded.raw, build, Arc::clone(&views));
@@ -159,7 +189,7 @@ impl Coordinator {
             config: loaded.config,
             resources,
             views,
-            generation: 1,
+            status,
         }
     }
 
@@ -181,7 +211,7 @@ impl Coordinator {
         let candidate = self
             .prepare(loaded, dns)
             .await
-            .map_err(ReloadError::rejected)?;
+            .map_err(ReloadError::classify)?;
         self.commit(candidate)?;
         Ok(())
     }
@@ -247,8 +277,9 @@ impl Coordinator {
     pub(crate) fn commit(&mut self, candidate: Prepared) -> Result<(), ReloadError> {
         let Some(change) = candidate.change else {
             self.runtime.0.store(Arc::new(candidate.snapshot));
+            self.status.record_unchanged();
             tracing::info!(
-                generation = self.generation,
+                generation = self.status.generation(),
                 "configuration reload unchanged"
             );
             return Ok(());
@@ -305,7 +336,6 @@ impl Coordinator {
             prepared.commit();
         }
         self.runtime.0.store(Arc::new(candidate.snapshot));
-        self.generation += 1;
         // Only the single management writer adjusts shared scheduling.
         // No candidate changes the running poller before publication.
         for (sql, seconds) in intervals {
@@ -331,8 +361,75 @@ impl Coordinator {
         self.config = next;
         self.resources = resources;
         self.views = views;
-        tracing::info!(generation = self.generation, "configuration reload applied");
+        let generation = self.status.record_applied();
+        tracing::info!(generation, "configuration reload applied");
         Ok(())
+    }
+
+    pub(crate) async fn dry_run_local(&self) -> ReloadOutcome {
+        let path = self.path.clone();
+        match tokio::task::spawn_blocking(move || load_config(path)).await {
+            Ok(Ok(loaded)) => self.dry_run(loaded),
+            Ok(Err(_)) => outcome(
+                "failed",
+                self.status.generation(),
+                Some("could not read or validate the configuration file".to_string()),
+            ),
+            Err(_) => outcome(
+                "failed",
+                self.status.generation(),
+                Some("configuration read task failed".to_string()),
+            ),
+        }
+    }
+
+    pub(crate) fn dry_run(&self, loaded: LoadedConfig) -> ReloadOutcome {
+        let LoadedConfig { config: next, .. } = loaded;
+        let generation = self.status.generation();
+        if self.config == next {
+            return ReloadOutcome {
+                result: "unchanged".to_string(),
+                dry_run: true,
+                generation,
+                ..ReloadOutcome::default()
+            };
+        }
+        if next.views != self.config.views
+            && let Err(error) = ViewCatalog::compile(&next.views)
+                .and_then(|mut catalog| catalog.extend_history(&self.views).map(|_| catalog))
+        {
+            return outcome("rejected", generation, Some(error.to_string()));
+        }
+        match plan(&self.config, &next, &self.resources) {
+            Ok(plan) => ReloadOutcome {
+                result: "planned".to_string(),
+                dry_run: true,
+                generation,
+                changes: describe_changes(&self.config, &next, &plan),
+                restart_required: Vec::new(),
+                message: None,
+            },
+            Err(error) => {
+                let message = error.to_string();
+                let result = if is_restart_required(&message) {
+                    "restart_required"
+                } else {
+                    "rejected"
+                };
+                ReloadOutcome {
+                    result: result.to_string(),
+                    dry_run: true,
+                    generation,
+                    changes: Vec::new(),
+                    restart_required: if result == "restart_required" {
+                        restart_reasons(&self.config, &next)
+                    } else {
+                        Vec::new()
+                    },
+                    message: Some(message),
+                }
+            }
+        }
     }
 }
 
@@ -465,6 +562,266 @@ fn plan(old: &DoggyDnsConfig, next: &DoggyDnsConfig, current: &Resources) -> Res
 
 fn replaceable(plugin: &PluginConfig) -> bool {
     matches!(plugin.kind, PluginKind::Native | PluginKind::Forward)
+}
+
+fn is_restart_required(message: &str) -> bool {
+    message.contains("requires restart") || message.contains("requiring restart")
+}
+
+fn outcome(result: &str, generation: u64, message: Option<String>) -> ReloadOutcome {
+    ReloadOutcome {
+        result: result.to_string(),
+        dry_run: true,
+        generation,
+        changes: Vec::new(),
+        restart_required: Vec::new(),
+        message,
+    }
+}
+
+fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
+    let mut fields = Vec::new();
+    macro_rules! check {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if old.$field != new.$field {
+                    fields.push(stringify!($field).to_string());
+                }
+            )*
+        };
+    }
+    check!(
+        kind,
+        enabled,
+        authoritative,
+        server_addr,
+        namespace,
+        group,
+        service_pattern,
+        nameservers,
+        cache_size,
+        min_ttl,
+        max_ttl,
+        upstream,
+        roots,
+        case_randomization,
+        worker_threads,
+        database_url,
+        any,
+        zones,
+        metadata_refresh_interval_secs,
+        query_timeout_secs,
+        max_connections,
+        max_inflight_lookups,
+        max_cache_bytes,
+        max_stale_secs,
+        min_cache_ttl_secs,
+        negative_cache_ttl_secs,
+    );
+    fields
+}
+
+fn global_change_fields(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {
+    let mut fields = Vec::new();
+    if old.response.rotate_answers != next.response.rotate_answers {
+        fields.push("response.rotate_answers".to_string());
+    }
+    if old.middleware.logging != next.middleware.logging {
+        fields.push("middleware.logging".to_string());
+    }
+    if old.acl != next.acl {
+        fields.push("acl".to_string());
+    }
+    if old.rrl != next.rrl {
+        fields.push("rrl".to_string());
+    }
+    if old.views != next.views {
+        fields.push("views".to_string());
+    }
+    fields
+}
+
+fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let mut server = Vec::new();
+    if old.server.listen_addr != next.server.listen_addr {
+        server.push("server.listen_addr");
+    }
+    if old.server.port != next.server.port {
+        server.push("server.port");
+    }
+    if old.server.tcp_timeout != next.server.tcp_timeout {
+        server.push("server.tcp_timeout");
+    }
+    if old.server.shutdown_timeout != next.server.shutdown_timeout {
+        server.push("server.shutdown_timeout");
+    }
+    if old.server.worker_threads != next.server.worker_threads {
+        server.push("server.worker_threads");
+    }
+    if old.server.reuseport_listen_num != next.server.reuseport_listen_num {
+        server.push("server.reuseport_listen_num");
+    }
+    if old.server.cpu_affinity != next.server.cpu_affinity {
+        server.push("server.cpu_affinity");
+    }
+    if old.server.tls != next.server.tls {
+        server.push("server.tls");
+    }
+    if old.server.https != next.server.https {
+        server.push("server.https");
+    }
+    reasons.extend(server.into_iter().map(str::to_string));
+    if old.delivery != next.delivery {
+        reasons.push("config".to_string());
+    }
+    if old.observability != next.observability {
+        if old.observability.log_format != next.observability.log_format {
+            reasons.push("observability.log_format".to_string());
+        }
+        reasons.push("observability".to_string());
+    }
+    if old.xdp != next.xdp {
+        reasons.push("xdp".to_string());
+    }
+    if old.control != next.control {
+        reasons.push("control".to_string());
+    }
+    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (&p.name, p)).collect();
+    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (&p.name, p)).collect();
+    let mut names: Vec<&String> = old_enabled
+        .keys()
+        .chain(new_enabled.keys())
+        .copied()
+        .collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        match (old_enabled.get(name), new_enabled.get(name)) {
+            (Some(old_plugin), Some(new_plugin)) => {
+                if old_plugin.kind != new_plugin.kind {
+                    if !(replaceable(old_plugin) && replaceable(new_plugin)) {
+                        reasons.push(format!("plugins.{name}.kind"));
+                    }
+                    continue;
+                }
+                let fields = changed_plugin_fields(old_plugin, new_plugin);
+                let allowed: &[&str] = match new_plugin.kind {
+                    PluginKind::Native | PluginKind::Forward => &[],
+                    PluginKind::Sql => &["metadata_refresh_interval_secs"],
+                    PluginKind::Nacos => &["zones", "authoritative", "nameservers", "max_ttl"],
+                    PluginKind::Recursive => &["zones", "authoritative"],
+                };
+                for field in fields {
+                    if !allowed.contains(&field.as_str()) {
+                        reasons.push(format!("plugins.{name}.{field}"));
+                    }
+                }
+            }
+            (Some(old_plugin), None) => {
+                if !replaceable(old_plugin) {
+                    reasons.push(format!("plugins.{name}"));
+                }
+            }
+            (None, Some(new_plugin)) => {
+                if !replaceable(new_plugin) {
+                    reasons.push(format!("plugins.{name}"));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    reasons
+}
+
+fn describe_changes(
+    old: &DoggyDnsConfig,
+    next: &DoggyDnsConfig,
+    plan: &Plan,
+) -> Vec<PlannedChange> {
+    let mut changes = Vec::new();
+    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (&p.name, p)).collect();
+    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (&p.name, p)).collect();
+    let old_order: Vec<&str> = enabled(old).map(|p| p.name.as_str()).collect();
+    let new_order: Vec<&str> = enabled(next).map(|p| p.name.as_str()).collect();
+    if old_order != new_order
+        && old_order.iter().all(|n| new_order.contains(n))
+        && old_order.len() == new_order.len()
+    {
+        changes.push(PlannedChange {
+            plugin: "chain".to_string(),
+            kind: "order".to_string(),
+            action: "reorder".to_string(),
+            fields: vec!["order".to_string()],
+            cache: "preserved".to_string(),
+        });
+    }
+    let mut names: Vec<&String> = old_enabled
+        .keys()
+        .chain(new_enabled.keys())
+        .copied()
+        .collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        match (old_enabled.get(name), new_enabled.get(name)) {
+            (Some(old_plugin), Some(new_plugin)) => {
+                if old_plugin.kind != new_plugin.kind {
+                    changes.push(PlannedChange {
+                        plugin: name.clone(),
+                        kind: new_plugin.kind.as_str().to_string(),
+                        action: "replace".to_string(),
+                        fields: vec!["kind".to_string()],
+                        cache: "cleared".to_string(),
+                    });
+                } else {
+                    let fields = changed_plugin_fields(old_plugin, new_plugin);
+                    if !fields.is_empty() {
+                        let reused = plan.resources.contains_key(name);
+                        changes.push(PlannedChange {
+                            plugin: name.clone(),
+                            kind: new_plugin.kind.as_str().to_string(),
+                            action: if reused { "update" } else { "replace" }.to_string(),
+                            fields,
+                            cache: if reused { "preserved" } else { "cleared" }.to_string(),
+                        });
+                    }
+                }
+            }
+            (Some(old_plugin), None) => {
+                let disabled = next
+                    .plugins
+                    .iter()
+                    .any(|plugin| &plugin.name == name && !plugin.enabled);
+                changes.push(PlannedChange {
+                    plugin: name.clone(),
+                    kind: old_plugin.kind.as_str().to_string(),
+                    action: if disabled { "disable" } else { "remove" }.to_string(),
+                    fields: Vec::new(),
+                    cache: "dropped".to_string(),
+                });
+            }
+            (None, Some(new_plugin)) => changes.push(PlannedChange {
+                plugin: name.clone(),
+                kind: new_plugin.kind.as_str().to_string(),
+                action: "add".to_string(),
+                fields: Vec::new(),
+                cache: "new".to_string(),
+            }),
+            (None, None) => {}
+        }
+    }
+    let fields = global_change_fields(old, next);
+    if !fields.is_empty() {
+        changes.push(PlannedChange {
+            plugin: "global".to_string(),
+            kind: "config".to_string(),
+            action: "update".to_string(),
+            fields,
+            cache: "preserved".to_string(),
+        });
+    }
+    changes
 }
 
 #[cfg(test)]

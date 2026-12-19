@@ -281,6 +281,16 @@ docs together. Keep implementation details in the linked guides.
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Outputs that started disabled stay disabled, and an
   `opentelemetry*` target directive is refused.
+- `reload_config(dry_run, expected_generation?)` reads only the current source,
+  accepts no path/URL/TOML, and returns field-plan/cache/restart details. A dry
+  run validates without constructing connections, changing kernel maps or
+  persisting LKG. A stale expected generation is rejected before acting.
+  `get_reload_status` and `/readyz` under `signals.reload` report source,
+  loadedFrom, generation, lastResult, remote success/applied timestamps,
+  inProgress, persisted, kernelPending, overrides and lastError. Generation
+  starts at 1 and increments on effective baseline publication and runtime
+  override changes only; unchanged, failed, rejected and dry-run attempts keep
+  it. `get_config` includes the effective `overrides` list.
 - Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `sql.*`,
   `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
 

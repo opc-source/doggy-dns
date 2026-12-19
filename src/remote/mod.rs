@@ -151,6 +151,38 @@ async fn restore_lkg(
 }
 
 impl Remote {
+    pub(crate) fn loaded_from(&self) -> &'static str {
+        if self.status.borrow().lkg {
+            "lkg"
+        } else {
+            "nacos"
+        }
+    }
+
+    pub(crate) fn persisted_probe(&self) -> Option<Box<dyn Fn() -> bool + Send + Sync>> {
+        let writer = self.writer.as_ref()?;
+        let persisted = writer.persisted.clone();
+        let status = self.status.subscribe();
+        Some(Box::new(move || {
+            let status = *status.borrow();
+            persisted.load(Ordering::Acquire) == status.revision
+        }))
+    }
+
+    pub(crate) async fn dry_run_candidate(&self) -> Result<LoadedConfig, ReloadError> {
+        let observed = match self.updates_rx.borrow().clone() {
+            Some(content) => content,
+            None => read_config(&self.client)
+                .await
+                .map_err(|error| ReloadError::failed(error.context("Nacos read failed")))?,
+        };
+        compose(self.bootstrap.clone(), observed)
+            .await
+            .map_err(ReloadError::failed)?
+            .context("invalid Nacos runtime configuration")
+            .map_err(ReloadError::rejected)
+    }
+
     /// Called only after the DNS sockets have bound. Never re-date a recovered LKG.
     pub fn start(&mut self, live: &mut LiveState) -> JoinHandle<()> {
         let (writer, task) = lkg::Writer::start(self.store.clone());
@@ -264,7 +296,7 @@ impl Remote {
             }
             .await
             .inspect_err(|_| self.status.send_modify(|s| s.rejected = true))
-            .map_err(ReloadError::rejected)?;
+            .map_err(ReloadError::classify)?;
 
             if self.read().await? != observed {
                 continue;

@@ -10,6 +10,7 @@ pub mod explain_control;
 pub mod live;
 pub mod log_control;
 pub mod redact;
+pub mod reload_control;
 pub mod rrl_control;
 pub mod server;
 pub mod state;
@@ -26,6 +27,9 @@ pub use explain_control::{
     UnsupportedExplain, UnsupportedOutcome, XdpOutcome,
 };
 pub use log_control::{LogLevelAdmin, LogLevelState};
+pub use reload_control::{
+    PlannedChange, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus, UnsupportedReload,
+};
 pub use rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retrying};
 
@@ -271,18 +275,44 @@ pub fn build_state(
     acl_control: Arc<dyn AclAdmin>,
     rrl_control: Arc<dyn RrlAdmin>,
 ) -> state::McpState {
-    let pid = std::process::id();
-    state::McpState {
-        instance_id: format!("{host}-{pid}"),
+    state::McpState::from_build(
         host,
-        pid,
         version,
-        started_at: chrono::Utc::now(),
         listen_addr,
         protocols,
         current,
         log_control,
         acl_control,
         rrl_control,
+    )
+}
+
+impl state::McpState {
+    #[allow(clippy::too_many_arguments)]
+    fn from_build(
+        host: String,
+        version: String,
+        listen_addr: String,
+        protocols: Vec<String>,
+        current: state::CurrentTools,
+        log_control: Arc<dyn LogLevelAdmin>,
+        acl_control: Arc<dyn AclAdmin>,
+        rrl_control: Arc<dyn RrlAdmin>,
+    ) -> state::McpState {
+        let pid = std::process::id();
+        state::McpState {
+            instance_id: format!("{host}-{pid}"),
+            host,
+            pid,
+            version,
+            started_at: chrono::Utc::now(),
+            listen_addr,
+            protocols,
+            current,
+            log_control,
+            acl_control,
+            rrl_control,
+            reload_control: Arc::new(crate::reload_control::UnsupportedReload),
+        }
     }
 }

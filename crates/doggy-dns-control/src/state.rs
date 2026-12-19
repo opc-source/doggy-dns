@@ -5,6 +5,7 @@ use doggy_dns_basic::DoggyDnsConfig;
 
 use crate::acl_control::AclAdmin;
 use crate::explain_control::{ExplainAdmin, UnsupportedExplain};
+use crate::reload_control::{ReloadAdmin, UnsupportedReload};
 use crate::rrl_control::RrlAdmin;
 use crate::{CacheAdmin, ConfigSnapshot, LogLevelAdmin, PluginSnapshot};
 
@@ -33,6 +34,7 @@ pub struct McpState {
     pub log_control: Arc<dyn LogLevelAdmin>,
     pub acl_control: Arc<dyn AclAdmin>,
     pub rrl_control: Arc<dyn RrlAdmin>,
+    pub reload_control: Arc<dyn ReloadAdmin>,
 }
 
 impl McpState {
@@ -84,7 +86,13 @@ impl McpState {
             log_control,
             acl_control,
             rrl_control,
+            reload_control: Arc::new(UnsupportedReload),
         }
+    }
+
+    pub fn with_reload_control(mut self, reload_control: Arc<dyn ReloadAdmin>) -> Self {
+        self.reload_control = reload_control;
+        self
     }
 
     pub fn with_explain_control(mut self, explain_control: Arc<dyn ExplainAdmin>) -> Self {

@@ -49,6 +49,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 default = []
 
 [dependencies]
+serde_json = { workspace = true }
 sha2 = "0.10"
 arc-swap = { workspace = true }
 doggy-dns-core = { path = "crates/doggy-dns-core" }
@@ -68,7 +69,6 @@ core_affinity = { workspace = true }
 doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
-serde_json = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
 nacos-sdk = { workspace = true }
 reqwest = { workspace = true }

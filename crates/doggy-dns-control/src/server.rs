@@ -15,6 +15,7 @@ use crate::cache_control::{
 };
 use crate::explain_control::{ExplainAdminError, ExplainRequest};
 use crate::live::LiveState;
+use crate::reload_control::{ReloadAdminError, ReloadOutcome, ReloadStatus};
 use crate::state::McpState;
 
 #[derive(Clone)]
@@ -51,6 +52,7 @@ struct ConfigResponse<'a> {
     format: &'static str,
     content: &'a str,
     redacted_keys: &'a [String],
+    overrides: Vec<String>,
 }
 
 /// `flush_cache` body: the cache admin's outcome with the XDP counter nested,
@@ -190,6 +192,17 @@ mod args {
 
     #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
     #[serde(deny_unknown_fields)]
+    pub struct ReloadConfigArgs {
+        /// Validate and describe the candidate without building plugins,
+        /// touching kernel maps or writing the last-known-good file.
+        #[serde(default)]
+        pub dry_run: bool,
+        /// Fail before acting when the running generation differs.
+        pub expected_generation: Option<u64>,
+    }
+
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub struct ExplainQueryArgs {
         /// Query name, normalized to a canonical FQDN.
         pub name: String,
@@ -205,7 +218,8 @@ mod args {
 }
 
 pub use args::{
-    ExplainQueryArgs, FlushCacheArgs, FlushStrategy, LogLevelArgs, SetAclArgs, SetRrlArgs,
+    ExplainQueryArgs, FlushCacheArgs, FlushStrategy, LogLevelArgs, ReloadConfigArgs, SetAclArgs,
+    SetRrlArgs,
 };
 
 impl DoggyMcpServer {
@@ -278,6 +292,7 @@ impl DoggyMcpServer {
         )
     )]
     pub async fn get_config(&self) -> Result<CallToolResult, ErrorData> {
+        let overrides = self.state.reload_control.reload_status().overrides;
         match &(self.state.current)().config {
             ConfigSnapshot::Redacted {
                 content,
@@ -286,11 +301,52 @@ impl DoggyMcpServer {
                 format: "toml",
                 content,
                 redacted_keys,
+                overrides,
             }),
             ConfigSnapshot::Error { code, message } => json_text(&ErrorBody {
                 error: ErrorDetail { code, message },
             }),
         }
+    }
+
+    #[tool(
+        name = "reload_config",
+        description = "Read and apply the current configuration source, or dry-run validation and the field plan without changing running state.",
+        annotations(
+            title = "Reload configuration",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn reload_config(
+        &self,
+        Parameters(args): Parameters<ReloadConfigArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let outcome: ReloadOutcome = self
+            .state
+            .reload_control
+            .reload_config(args.dry_run, args.expected_generation)
+            .await
+            .map_err(reload_error)?;
+        json_text(&outcome)
+    }
+
+    #[tool(
+        name = "get_reload_status",
+        description = "Return configuration source, generation, last result, overrides and persistence/kernel status.",
+        annotations(
+            title = "Get reload status",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn get_reload_status(&self) -> Result<CallToolResult, ErrorData> {
+        let status: ReloadStatus = self.state.reload_control.reload_status();
+        json_text(&status)
     }
 
     #[tool(
@@ -551,6 +607,15 @@ fn json_text<T: Serialize>(body: &T) -> Result<CallToolResult, ErrorData> {
 
 /// A caller-supplied policy is `invalid_params`; the server refusing for its
 /// own reasons is `internal_error`. ACL and RRL share the error shape.
+fn reload_error(error: ReloadAdminError) -> ErrorData {
+    match error {
+        ReloadAdminError::Invalid(message) | ReloadAdminError::Conflict(message) => {
+            ErrorData::invalid_params(message, None)
+        }
+        ReloadAdminError::Internal(message) => ErrorData::internal_error(message, None),
+    }
+}
+
 fn admin_error(error: crate::admin::AdminError) -> ErrorData {
     match error {
         crate::admin::AdminError::Invalid(message) => ErrorData::invalid_params(message, None),
