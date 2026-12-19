@@ -158,6 +158,18 @@ async fn publish(service: &ConfigService, id: &str, text: &str) {
             .await
             .unwrap()
     );
+    // Nacos briefly reports a write conflict or missing file while dumping.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !service
+            .get_config(id, "DNS")
+            .await
+            .is_ok_and(|resp| resp.content() == text)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("published config becomes visible");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
