@@ -114,7 +114,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
                          VIEW_KEY_SCRATCH   PerCpuArray[1], LPM key off-stack
                          RRL_CONFIG Array[1] {per-CPU milli-rates, window,
                                               slip, flags, prefix lengths}
-                         RRL_BUCKETS LruPerCpuHashMap<RrlKey, Prefix>
+                         RRL_BUCKETS PerCpuHashMap<RrlKey, Prefix>
                          RRL_KEY_SCRATCH / RRL_BUCKET_SCRATCH
                                     PerCpuArray[1], build key/value off-stack
                          RRL_EXEMPT_V4 / RRL_EXEMPT_V6  LpmTrie<[u8; 4|16], u8>
@@ -357,8 +357,8 @@ diagram leaves out:
   `observability.metrics.interval_secs`, converts snapshots to deltas
   (reload-safe: counters that went backwards are treated as a fresh map), and
   exports them as the OTLP metric `dns.xdp.queries`, labelled by result. If
-  OTLP metrics are disabled the counters are collected but not exported (a
-  warning says so at startup).
+  OTLP metrics are disabled the program still updates the kernel counters but
+  userspace does not read or export them (a warning says so at startup).
 - **Kernel logs**: `XdpManager` bakes `AYA_LOG_LEVEL` into the program before
   loading and takes the `AYA_LOGS` ring buffer into an `EbpfLogger`. The logger
   must outlive `program.load()` — dropping it closes the map FD and the load
@@ -394,8 +394,9 @@ diagram leaves out:
   no options and DO=0 shares the cache; TSIG, extra additionals, EDNS options
   (including ECS and COOKIE), DO=1 and version above 0, non-`IN` classes,
   non-zero ANCOUNT/NSCOUNT, `AXFR`/`IXFR` queries, invalid/compressed QNAME
-  labels and raw OPT trailers that are not the clean 11-byte RR are passed to
-  userspace before the lookup. Entries are keyed by
+  labels, trailing bytes after the question or OPT, and raw OPT trailers that
+  are not the clean 11-byte RR are passed to userspace before the lookup.
+  Entries are keyed by
   name/type/class, the question's wire length, a plain/EDNS shape bit and the
   selected view, so neither the two reply shapes nor two views share a slot.
 - **Stale mode can serve past `expires_at` indefinitely** — with
@@ -419,8 +420,12 @@ diagram leaves out:
   exemption narrower than the prefix length still applies. Over the limit it is
   dropped or rewritten to an empty `TC=1` reply; `log_only` only counts. Kernel
   and userspace tables are separate (their budgets add), the kernel rate is a
-  per-CPU approximation, and the bucket map has a fixed cap independent of
-  `rrl.max_table_size`; the
+  per-CPU approximation, and the bucket map has a fixed non-evicting cap
+  independent of `rrl.max_table_size`; a new prefix that cannot allocate a row
+  falls back to userspace instead of evicting an over-limit bucket. A filled
+  table keeps new prefixes on the userspace path until rows are dropped: a
+  policy re-enable or `window_secs` change clears the table (other policy
+  changes keep rows), as does a restart. The
   category is frozen until the entry expires or `flush_cache` clears it. Policy
   rules: [configuration.md](configuration.md#response-rate-limiting-rrl).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would

@@ -143,19 +143,14 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
 
     use super::*;
+    use crate::test_util::{exported_metrics, metric_provider};
     use opentelemetry::KeyValue;
     use opentelemetry::metrics::MeterProvider;
-    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
-    use opentelemetry_sdk::metrics::PeriodicReader;
-    use opentelemetry_sdk::metrics::SdkMeterProvider;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 
     #[test]
     fn exports_reload_result_generation_and_lkg_state() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = metric_provider();
         let meter = provider.meter("test");
         let metrics = ConfigMetrics::new(&meter);
         metrics.record_reload("applied", 2.5);
@@ -163,7 +158,7 @@ mod tests {
         metrics.update_state(7, Some(true), true, Some(42.0));
         provider.force_flush().expect("flush metrics");
 
-        let exported = exporter.get_finished_metrics().expect("metrics exported");
+        let exported = exported_metrics(&exporter);
         let metrics: Vec<_> = exported
             .iter()
             .flat_map(|resource| resource.scope_metrics())

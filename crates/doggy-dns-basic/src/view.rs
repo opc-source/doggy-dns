@@ -160,8 +160,31 @@ impl ViewCatalog {
         self.by_name.get(name).copied()
     }
 
+    /// The view name SQL rows are keyed by for `id`.
+    ///
+    /// Historical ids stay resolvable through [`Self::name`] for logs and
+    /// in-flight diagnostics, but rows of a view the current configuration no
+    /// longer declares are invisible to lazy reads and skipped by snapshots;
+    /// both therefore read `default` for such an id.
+    pub fn data_view_name(&self, id: u32) -> &str {
+        self.by_id
+            .get(&id)
+            .filter(|name| self.by_name.get(name.as_str()) == Some(&id))
+            .map_or(DEFAULT_VIEW_NAME, String::as_str)
+    }
+
     pub fn rules(&self) -> impl Iterator<Item = (&Cidr, u32)> {
         self.rules.iter().map(|rule| (&rule.cidr, rule.id))
+    }
+
+    /// Declared view ids from this catalog that `next` no longer declares.
+    pub fn removed_view_ids(&self, next: &ViewCatalog) -> Vec<u32> {
+        let next_ids: std::collections::HashSet<u32> = next.by_name.values().copied().collect();
+        self.by_name
+            .values()
+            .copied()
+            .filter(|id| !next_ids.contains(id))
+            .collect()
     }
 
     /// Whether both catalogs declare the same view names with the same ids.

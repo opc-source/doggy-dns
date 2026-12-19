@@ -9,7 +9,7 @@ description = "MCP control plane for doggy-dns: introspection tools, runtime log
 workspace = true
 
 [dependencies]
-doggy-dns-basic = { path = "../doggy-dns-basic" }
+doggy-dns-basic = { path = "../doggy-dns-basic", features = ["schema"] }
 rmcp = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }

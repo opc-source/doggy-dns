@@ -94,6 +94,7 @@ where
         metadata_timeout: Option<Duration>,
         build_timeout: Option<Duration>,
     ) -> Result<(), RefreshFailure> {
+        let _reload_guard = self.reload_barrier.lock().await;
         let metadata = self.apply_metadata_round(conn);
         let round = match metadata_timeout {
             Some(limit) => match tokio::time::timeout(limit, metadata).await {

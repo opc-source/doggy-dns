@@ -1,15 +1,15 @@
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use doggy_dns_basic::ObservabilityConfig;
-use doggy_dns_basic::env::expand_env;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 
 /// Build the OTLP/HTTP headers for every signal.
 ///
 /// `OTEL_EXPORTER_OTLP_HEADERS` provides the baseline; config headers override
-/// it. `${ENV_VAR}` is expanded in configured values. `basic_auth` adds an
-/// `Authorization` header when no header with that name is already present.
+/// it. Configured values arrive already env-expanded from `load` and are not
+/// expanded a second time here. `basic_auth` adds an `Authorization` header
+/// when no header with that name is already present.
 pub(crate) fn resolve_headers(config: &ObservabilityConfig) -> Result<HashMap<String, String>> {
     resolve_with_env(config, |name| std::env::var(name).ok())
 }
@@ -48,12 +48,7 @@ fn resolve_with_env(
             !key.trim().is_empty(),
             "observability.headers contains an empty header name"
         );
-        insert_header(
-            &mut headers,
-            key.trim(),
-            expand_env(value, &env)
-                .with_context(|| format!("invalid observability header {key}"))?,
-        );
+        insert_header(&mut headers, key.trim(), value.clone());
     }
 
     if let Some(auth) = &config.basic_auth
@@ -61,10 +56,8 @@ fn resolve_with_env(
             .keys()
             .any(|key| key.eq_ignore_ascii_case("authorization"))
     {
-        let username = expand_env(&auth.username, &env)
-            .context("invalid observability.basic_auth.username")?;
-        let password = expand_env(&auth.password, &env)
-            .context("invalid observability.basic_auth.password")?;
+        let username = &auth.username;
+        let password = &auth.password;
         anyhow::ensure!(
             !username.is_empty() && !password.is_empty(),
             "observability.basic_auth username and password must not be empty"
@@ -178,30 +171,25 @@ mod tests {
     }
 
     #[test]
-    fn env_references_are_expanded() {
+    fn configured_values_are_not_expanded_again() {
         let mut config = ObservabilityConfig::default();
         config
             .headers
             .insert("authorization".to_string(), "Bearer ${TOKEN}".to_string());
 
         let headers = resolve_with_env(&config, env_map(&[("TOKEN", "secret")])).unwrap();
-        assert_eq!(headers.get("authorization").unwrap(), "Bearer secret");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer ${TOKEN}");
     }
 
     #[test]
-    fn missing_env_reference_is_an_error() {
+    fn unset_references_in_configured_values_stay_literal() {
         let mut config = ObservabilityConfig::default();
         config
             .headers
             .insert("authorization".to_string(), "Bearer ${MISSING}".to_string());
 
-        let error = resolve_with_env(&config, env_map(&[])).unwrap_err();
-        assert!(
-            error
-                .chain()
-                .any(|cause| cause.to_string().contains("MISSING")),
-            "unexpected error: {error:?}"
-        );
+        let headers = resolve_with_env(&config, env_map(&[])).unwrap();
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer ${MISSING}");
     }
 
     #[test]
@@ -241,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn basic_auth_supports_env_expansion() {
+    fn basic_auth_keeps_literal_env_syntax() {
         let config = ObservabilityConfig {
             basic_auth: Some(BasicAuthConfig {
                 username: "${USER}".to_string(),
@@ -253,7 +241,7 @@ mod tests {
         let headers = resolve_with_env(&config, env_map(&[("USER", "u"), ("PASS", "p")])).unwrap();
         let expected = format!(
             "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("u:p")
+            base64::engine::general_purpose::STANDARD.encode("${USER}:${PASS}")
         );
         assert_eq!(headers.get("Authorization").unwrap(), &expected);
     }

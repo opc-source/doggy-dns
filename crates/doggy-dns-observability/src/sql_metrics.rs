@@ -563,7 +563,6 @@ mod tests {
     use opentelemetry_sdk::metrics::data::{
         AggregatedMetrics, Metric, MetricData, ResourceMetrics,
     };
-    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 
     const PLUGIN: &str = "sql[0][a.]";
 
@@ -649,10 +648,7 @@ mod tests {
 
     #[test]
     fn zone_and_plugin_series_count_only_new_totals() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_plugin(PLUGIN, &[sample("a.", 10, 2, 2.5)], true);
@@ -688,10 +684,7 @@ mod tests {
 
     #[test]
     fn outage_and_retired_metrics_are_exported() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         let mut a = sample("a.", 0, 0, 1.0);
@@ -732,10 +725,7 @@ mod tests {
 
     #[test]
     fn snapshot_metrics_are_exported() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         let zone = SqlZoneSample {
@@ -813,10 +803,7 @@ mod tests {
 
     #[test]
     fn a_mixed_plugin_totals_each_family_and_uses_the_stalest_age() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_plugin(
@@ -861,10 +848,7 @@ mod tests {
 
     #[test]
     fn a_mode_flip_zeroes_the_family_it_left_and_restarts_its_counters() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_plugin(PLUGIN, &[sample("a.", 10, 1, 2.0)], true);
@@ -911,10 +895,7 @@ mod tests {
 
     #[test]
     fn a_flip_without_per_zone_output_restarts_the_plugin_total() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_plugin(PLUGIN, &[sample("a.", 10, 1, 2.0)], false);
@@ -933,10 +914,7 @@ mod tests {
 
     #[test]
     fn a_vanished_zone_zeroes_its_memory_gauges() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         // Every gauge of both families holds a value the zone could plausibly
@@ -995,10 +973,7 @@ mod tests {
 
     #[test]
     fn a_vanished_zone_does_not_inflate_the_plugin_total() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_plugin(
@@ -1022,10 +997,7 @@ mod tests {
 
     #[test]
     fn gauges_sum_zones_and_skip_the_age_of_an_empty_plugin() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_plugin(
@@ -1060,10 +1032,7 @@ mod tests {
 
     #[test]
     fn the_poll_heartbeat_is_exported_once_it_answers() {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let metrics = SqlMetrics::new(&provider.meter("test"));
 
         metrics.record_poll_age(PLUGIN, 2.0);

@@ -40,6 +40,7 @@ pub struct XdpManager {
     acl: Option<XdpAcl>,
     rrl: Option<XdpRrl>,
     views: Option<XdpViews>,
+    runtime_config: Option<XdpRuntimeConfigMap>,
     /// Kept open on purpose: dropping the PROGS fd while the program runs makes
     /// the tail call fail in practice (verified: three cache-hit ACL tests).
     _progs: ProgramArray<MapData>,
@@ -179,6 +180,7 @@ impl XdpManager {
                 0,
             )
             .context("failed to write XDP runtime configuration")?;
+        let runtime_config = XdpRuntimeConfigMap { inner: config_map };
 
         // Fill the ACL maps before anything can run: the userspace policy is
         // the source of truth, and a half-installed kernel copy must not filter.
@@ -269,6 +271,7 @@ impl XdpManager {
             acl: Some(acl_maps),
             rrl: Some(rrl_maps),
             views: Some(view_maps),
+            runtime_config: Some(runtime_config),
             _progs: progs,
             logger,
             interface: iface,
@@ -314,11 +317,42 @@ impl XdpManager {
             .expect("XDP view maps already taken or were never initialized")
     }
 
+    /// Take the runtime configuration map handle so reload can toggle view
+    /// selection. Panics (via `expect`) if called more than once.
+    pub fn take_runtime_config(&mut self) -> XdpRuntimeConfigMap {
+        self.runtime_config
+            .take()
+            .expect("XDP runtime config already taken or was never initialized")
+    }
+
     /// Take the kernel log consumer, if the loaded program exposes the
     /// `AYA_LOGS` map. Returns `None` at most once, and immediately when the
     /// build carries no log statements.
     pub fn take_log(&mut self) -> Option<XdpKernelLogger> {
         self.logger.take()
+    }
+}
+
+/// Handle to the kernel runtime configuration entry. Reload updates
+/// `views_enabled` through it when the shared catalog gains or loses views.
+pub struct XdpRuntimeConfigMap {
+    inner: Array<MapData, XdpRuntimeConfig>,
+}
+
+impl XdpRuntimeConfigMap {
+    pub fn set_views_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        let mut config = self
+            .inner
+            .get(&0, 0)
+            .map_err(|error| format!("read XDP_CONFIG: {error}"))?;
+        let wanted = u8::from(enabled);
+        if config.views_enabled == wanted {
+            return Ok(());
+        }
+        config.views_enabled = wanted;
+        self.inner
+            .set(0, &config, 0)
+            .map_err(|error| format!("write XDP_CONFIG views_enabled={wanted}: {error}"))
     }
 }
 

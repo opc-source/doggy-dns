@@ -61,8 +61,9 @@ still requires a serial advance.
 - *Store canonical names.* `zones.name`, `names.name` and `rrsets.name` must be
   lowercase and dot-terminated (the schema `CHECK` enforces it; lookups bind
   `LowerName`).
-- *Stay inside the per-lookup caps.* 128 RRsets per name, 1024 records per RRset
-  and 32 glue targets. A full `ANY` allows 4096 records. At the apex the
+- *Stay inside the per-lookup caps.* 128 RRsets per name, 1024 records per RRset,
+  4096 additional-section records and 32 glue targets. A full `ANY` allows 4096
+  records. At the apex the
   synthesized SOA uses one RRset and one record, leaving room for 127
   RRsets and 4095 records after merging views. Exceeding either limit
   makes the full `ANY` return `SERVFAIL`.

@@ -221,7 +221,7 @@ fn question_is_well_formed(ctx: &XdpContext, dns_offset: usize, old_dns_len: usi
         return false;
     }
     let question_len = consumed + 4;
-    if DNS_HDR_LEN + question_len > old_dns_len {
+    if DNS_HDR_LEN + question_len != old_dns_len {
         return false;
     }
     data + dns_offset + DNS_HDR_LEN + question_len <= end

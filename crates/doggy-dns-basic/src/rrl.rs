@@ -10,7 +10,6 @@
 //! config stays usable without hickory or tokio.
 
 use crate::acl::Cidr;
-use serde::{Deserialize, Serialize};
 
 /// The largest configured rate per category, in responses per second.
 ///
@@ -19,59 +18,70 @@ use serde::{Deserialize, Serialize};
 /// anything above it; `0` still means unlimited.
 pub const MAX_RATE_PER_SECOND: u32 = 1_000_000;
 
-/// The `[rrl]` table.
-///
-/// Unknown keys are rejected, like `[acl]`: a misspelled `nxdomian_per_second`
-/// would otherwise leave the documented default in force and silently weaken
-/// the limiter. Every field defaults, so a partial table still parses.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RrlConfig {
-    /// Off by default: RRL changes what a client receives, so an operator opts
-    /// in after deciding which rates suit the deployment.
-    pub enabled: bool,
-    /// Responses per second per client prefix for a positive answer. `0`
-    /// means unlimited (the category is never limited); at most
-    /// [`MAX_RATE_PER_SECOND`].
-    pub positive_per_second: u32,
-    /// Responses per second per client prefix for a NODATA (`NOERROR` with no
-    /// answer). `0` means unlimited; at most [`MAX_RATE_PER_SECOND`].
-    pub nodata_per_second: u32,
-    /// Responses per second per client prefix for `NXDOMAIN`. `0` means
-    /// unlimited; at most [`MAX_RATE_PER_SECOND`].
-    pub nxdomain_per_second: u32,
-    /// Responses per second per client prefix for a delegation referral. `0`
-    /// means unlimited; at most [`MAX_RATE_PER_SECOND`].
-    pub referral_per_second: u32,
-    /// Other UDP errors, including early refusals.
-    pub errors_per_second: u32,
-    /// Aggregate responses per prefix, including slips. Zero disables this cap.
-    pub all_per_second: u32,
-    /// Aggregate DNS payload bytes per prefix. Zero disables this cap.
-    pub bytes_per_second: u32,
-    /// Bucket capacity in seconds: a prefix may burst `rate * window_secs`
-    /// responses, then refills at `rate` per second. Must be greater than 0.
-    pub window_secs: u32,
-    /// `0` drops every over-limit response. `N` sends a truncated (`TC=1`)
-    /// response for every Nth over-limit one and drops the rest, so a legitimate
-    /// client retries over TCP while an attacker's spoofed victims get nothing.
-    pub slip: u32,
-    /// IPv4 aggregation prefix. Defaults to 24: a /24 is the smallest block an
-    /// attacker can usually fill with spoofed sources.
-    pub ipv4_prefix_len: u8,
-    /// IPv6 aggregation prefix. Defaults to 56, one site's allocation.
-    pub ipv6_prefix_len: u8,
-    /// Count and expose over-limit responses without suppressing them. Use it
-    /// to tune the rates against real traffic before enforcing them.
-    pub log_only: bool,
-    /// CIDRs that are never limited, for example a monitoring or secondary
-    /// resolver address. Same syntax as `[acl]`; IPv4-mapped literals are
-    /// rejected for the same reason.
-    pub exempt_clients: Vec<String>,
-    /// Maximum userspace prefix rows. At capacity, admitting a new prefix
-    /// evicts the oldest admitted prefix (FIFO). Must be greater than 0.
-    pub max_table_size: usize,
+// The JsonSchema derive generates internal unwrap calls that the workspace
+// lint bans; a definitions-only module keeps the allow off hand-written code.
+mod wire {
+    #![cfg_attr(feature = "schema", allow(clippy::disallowed_methods))]
+
+    use serde::{Deserialize, Serialize};
+
+    /// The `[rrl]` table.
+    ///
+    /// Unknown keys are rejected, like `[acl]`: a misspelled `nxdomian_per_second`
+    /// would otherwise leave the documented default in force and silently weaken
+    /// the limiter. Every field defaults, so a partial table still parses.
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct RrlConfig {
+        /// Off by default: RRL changes what a client receives, so an operator opts
+        /// in after deciding which rates suit the deployment.
+        pub enabled: bool,
+        /// Responses per second per client prefix for a positive answer. `0`
+        /// means unlimited (the category is never limited); at most
+        /// [`MAX_RATE_PER_SECOND`](super::MAX_RATE_PER_SECOND).
+        pub positive_per_second: u32,
+        /// Responses per second per client prefix for a NODATA (`NOERROR` with no
+        /// answer). `0` means unlimited; at most [`MAX_RATE_PER_SECOND`](super::MAX_RATE_PER_SECOND).
+        pub nodata_per_second: u32,
+        /// Responses per second per client prefix for `NXDOMAIN`. `0` means
+        /// unlimited; at most [`MAX_RATE_PER_SECOND`](super::MAX_RATE_PER_SECOND).
+        pub nxdomain_per_second: u32,
+        /// Responses per second per client prefix for a delegation referral. `0`
+        /// means unlimited; at most [`MAX_RATE_PER_SECOND`](super::MAX_RATE_PER_SECOND).
+        pub referral_per_second: u32,
+        /// Other UDP errors, including early refusals.
+        pub errors_per_second: u32,
+        /// Aggregate responses per prefix, including slips. Zero disables this cap.
+        pub all_per_second: u32,
+        /// Aggregate DNS payload bytes per prefix. Zero disables this cap.
+        pub bytes_per_second: u32,
+        /// Bucket capacity in seconds: a prefix may burst `rate * window_secs`
+        /// responses, then refills at `rate` per second. Must be greater than 0.
+        pub window_secs: u32,
+        /// `0` drops every over-limit response. `N` sends a truncated (`TC=1`)
+        /// response for every Nth over-limit one and drops the rest, so a legitimate
+        /// client retries over TCP while an attacker's spoofed victims get nothing.
+        pub slip: u32,
+        /// IPv4 aggregation prefix. Defaults to 24: a /24 is the smallest block an
+        /// attacker can usually fill with spoofed sources.
+        pub ipv4_prefix_len: u8,
+        /// IPv6 aggregation prefix. Defaults to 56, one site's allocation.
+        pub ipv6_prefix_len: u8,
+        /// Count and expose over-limit responses without suppressing them. Use it
+        /// to tune the rates against real traffic before enforcing them.
+        pub log_only: bool,
+        /// CIDRs that are never limited, for example a monitoring or secondary
+        /// resolver address. Same syntax as `[acl]`; IPv4-mapped literals are
+        /// rejected for the same reason.
+        pub exempt_clients: Vec<String>,
+        /// Maximum userspace prefix rows. At capacity, admitting a new prefix
+        /// evicts the oldest admitted prefix (FIFO). Must be greater than 0.
+        pub max_table_size: usize,
+    }
 }
+
+pub use wire::RrlConfig;
 
 impl Default for RrlConfig {
     fn default() -> Self {

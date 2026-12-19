@@ -10,6 +10,7 @@ use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
 use futures_util::TryStreamExt;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Row, Type};
+use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
 // The bounds are explained in `zone.rs`, and every read here needs the same
@@ -95,6 +96,134 @@ where
             .fetch_optional(&mut *self.conn)
             .await?;
         Ok(found.is_some())
+    }
+
+    /// Return the requested names present in the selected view or default.
+    async fn load_names_in(
+        &mut self,
+        names: &[LowerName],
+        cuts_only: bool,
+    ) -> Result<HashSet<String>> {
+        if names.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let keys: Vec<String> = names.iter().map(|name| name.to_ascii()).collect();
+        let mut segments: Vec<&str> = Vec::with_capacity(keys.len() + 3);
+        segments.push("SELECT name FROM names WHERE zone_id = ");
+        segments.push(" AND view IN (");
+        segments.push(", 'default') AND name IN (");
+        segments.extend(keys.iter().skip(1).map(|_| ", "));
+        segments.push(if cuts_only { ") AND is_cut = 1" } else { ")" });
+        let sql = render_sql::<DB>(&segments);
+        let mut query = sqlx::query::<DB>(&sql).bind(self.zone_id).bind(self.view);
+        for key in &keys {
+            query = query.bind(key.as_str());
+        }
+        let mut rows = query.fetch(&mut *self.conn);
+        let mut found = HashSet::with_capacity(keys.len());
+        while let Some(row) = rows.try_next().await? {
+            found.insert(row.try_get("name")?);
+        }
+        Ok(found)
+    }
+
+    /// Batch the A/AAAA reads for every additional target into one statement,
+    /// capped at `limit` rows.
+    ///
+    /// A cold lookup with many MX/SRV/NS targets otherwise issues two queries
+    /// per target inside the same read transaction. The statement returns rows
+    /// ordered by name and type; they are regrouped into target order below.
+    /// When the total exceeds `limit`, the cap keeps the alphabetically first
+    /// rows; the caller warns and truncates the section.
+    async fn load_additional_records(
+        &mut self,
+        targets: &[LowerName],
+        limit: usize,
+    ) -> Result<Vec<Vec<Record>>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<String> = targets.iter().map(|target| target.to_ascii()).collect();
+        let baseline = self.view == DEFAULT_VIEW_NAME;
+        let mut segments: Vec<&str> = Vec::with_capacity(names.len() + 9);
+        if baseline {
+            segments.push(
+                "SELECT r.name, r.record_type, r.ttl, c.rdata FROM rrsets r \
+                 JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+            );
+        } else {
+            segments.push(
+                "SELECT s.name, s.record_type, s.ttl, c.rdata FROM (\
+                    SELECT r.id, r.name, r.record_type, r.ttl FROM rrsets r \
+                    WHERE r.zone_id = ",
+            );
+        }
+        segments.push(" AND r.name IN (");
+        segments.extend(names.iter().skip(1).map(|_| ", "));
+        segments.push(") AND r.record_type IN (");
+        segments.push(", ");
+        if baseline {
+            segments.push(") AND r.view = ");
+            segments.push(" ORDER BY r.name, r.record_type, c.ordinal LIMIT ");
+            segments.push("");
+        } else {
+            segments.push(") AND r.view IN (");
+            segments.push(
+                ", 'default') AND (r.view <> 'default' OR NOT EXISTS (\
+                    SELECT 1 FROM rrsets v JOIN records d ON d.rrset_id = v.id \
+                    WHERE v.zone_id = r.zone_id AND v.name = r.name \
+                    AND v.record_type = r.record_type AND v.view = ",
+            );
+            segments.push(
+                ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id)\
+                 ) s JOIN records c ON c.rrset_id = s.id \
+                 ORDER BY s.name, s.record_type, c.ordinal LIMIT ",
+            );
+            segments.push("");
+        }
+        let sql = render_sql::<DB>(&segments);
+        let mut query = sqlx::query::<DB>(&sql).bind(self.zone_id);
+        for name in &names {
+            query = query.bind(name.as_str());
+        }
+        query = query
+            .bind(i64::from(u16::from(RecordType::A)))
+            .bind(i64::from(u16::from(RecordType::AAAA)));
+        if baseline {
+            query = query.bind(self.view);
+        } else {
+            query = query.bind(self.view).bind(self.view);
+        }
+        query = query.bind(i64::try_from(limit)?);
+        let mut rows = query.fetch(&mut *self.conn);
+        let mut grouped: HashMap<String, Vec<Record>> = HashMap::with_capacity(targets.len());
+        let mut counts: HashMap<(String, u16), usize> = HashMap::new();
+        while let Some(row) = rows.try_next().await? {
+            let stored: String = row.try_get("name")?;
+            let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
+                .map_err(|_| invalid_zone(self.origin, "rrset type"))?;
+            let count = counts.entry((stored.clone(), code)).or_default();
+            *count += 1;
+            anyhow::ensure!(
+                *count <= MAX_RECORDS_PER_RRSET,
+                "rrset at {stored} holds more than {MAX_RECORDS_PER_RRSET} records"
+            );
+            let owner =
+                Name::from_ascii(&stored).map_err(|_| invalid_zone(self.origin, "rrset name"))?;
+            let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
+                .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
+            let blob: Vec<u8> = row.try_get("rdata")?;
+            let data = rdata::decode(RecordType::from(code), &blob)?;
+            grouped
+                .entry(stored)
+                .or_default()
+                .push(Record::from_rdata(owner, ttl, data));
+        }
+        drop(rows);
+        Ok(names
+            .into_iter()
+            .map(|name| grouped.remove(&name).unwrap_or_default())
+            .collect())
     }
 
     /// Select the winning nonempty RRset and its records in one statement.
@@ -208,6 +337,43 @@ where
         self.load_names_has(name).await
     }
 
+    async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {
+        if !origin.zone_of(name) {
+            return Ok(false);
+        }
+        let mut ancestors = Vec::new();
+        let mut probe = name.clone();
+        while probe != *origin {
+            ancestors.push(probe.clone());
+            probe = probe.base_name();
+        }
+        Ok(!self.load_names_in(&ancestors, true).await?.is_empty())
+    }
+
+    async fn closest_existing_encloser(
+        &mut self,
+        name: &LowerName,
+        origin: &LowerName,
+    ) -> Result<LowerName> {
+        let mut ancestors = Vec::new();
+        let mut probe = name.base_name();
+        while probe != *origin {
+            if probe.num_labels() == 0 {
+                return Ok(origin.clone());
+            }
+            ancestors.push(probe.clone());
+            probe = probe.base_name();
+        }
+        if ancestors.is_empty() {
+            return Ok(origin.clone());
+        }
+        let present = self.load_names_in(&ancestors, false).await?;
+        Ok(ancestors
+            .into_iter()
+            .find(|candidate| present.contains(&candidate.to_ascii()))
+            .unwrap_or_else(|| origin.clone()))
+    }
+
     async fn rrset(
         &mut self,
         lookup: &LowerName,
@@ -220,6 +386,14 @@ where
 
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {
         self.load_records(lookup, owner, None).await
+    }
+
+    async fn additional_records(
+        &mut self,
+        targets: &[LowerName],
+        limit: usize,
+    ) -> Result<Vec<Vec<Record>>> {
+        self.load_additional_records(targets, limit).await
     }
 
     async fn has_dnssec(&mut self) -> Result<bool> {

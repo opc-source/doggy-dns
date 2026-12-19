@@ -232,7 +232,8 @@ Cross-boundary fields fail even when set to defaults. All five example
 (usually 8848). Allow the SDK to reach its gRPC port (base + 1000, usually
 9848). Configuration access uses only the Nacos SDK `ConfigService`.
 Use a trusted network with a server that allows unauthenticated SDK access.
-The runtime document limit is 8 MiB.
+The runtime document limit is 8 MiB. Nacos configuration and Nacos plugins
+require a binary built with the default `nacos` cargo feature.
 
 Like Nacos Naming, Config uses the SDK's environment-first settings and
 loads its disk cache at startup by default. Keep the SDK cache private.
@@ -489,7 +490,8 @@ Deletion alone leaves other caches intact.
 
 SQL rejects the Nacos fields `nameservers`, `server_addr`, `namespace`,
 `group` and `service_pattern`, and the resolver fields `upstream`, `min_ttl`
-and `max_ttl`. Only SQL accepts `any`. See [DNSSEC restrictions](sql-zones.md#the-writers-contract)
+and `max_ttl` at deserialization; they are unknown for this kind. Only SQL
+accepts `any`. See [DNSSEC restrictions](sql-zones.md#the-writers-contract)
 and [transfer handling](architecture.md#request-flow).
 
 ## Resolvers (native / forward / recursive)
@@ -597,9 +599,11 @@ nor read through the client cache; the first refusal logs a warning. A
 probe subscription stays unconfirmed until a cache hit or server answer backs
 it, so a miss does not enter the client-cache path. A background sweep runs
 every 60 s once the ledger holds more than a quarter of `max_subscriptions`,
-and unsubscribes names not queried for 15 min (removing them from the ledger so
-a later query confirms and subscribes them again); it pauses while Nacos is in
-a failure streak at or past the backoff threshold, until a success resets it.
+and unsubscribes names not queried for 15 min (touch timestamps update at most
+once per sweep interval, which is added as grace, so retirement can follow up
+to one interval later; removing a name from the ledger lets a later query
+confirm and subscribe it again); it pauses while Nacos is in a failure streak
+at or past the backoff threshold, until a success resets it.
 Changing `max_subscriptions` requires a restart.
 
 `service_pattern` selects which names may reach Nacos. A configured pattern is a
@@ -652,10 +656,11 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
 
 - `server.worker_threads` must be positive. Each enabled TLS or HTTPS
   listener needs existing certificate and key paths.
-- Plugin fields must match the selected kind. Only Nacos accepts configured
-  `nameservers`; its optional `service_pattern` must contain non-whitespace and
-  its optional `max_subscriptions` must be greater than 0. SQL reads apex records
-  from the database.
+- Each plugin `kind` accepts only its own fields: a field from another kind
+  fails deserialization as unknown. Only Nacos accepts configured `nameservers`;
+  its optional `service_pattern` must contain non-whitespace and its optional
+  `max_subscriptions` must be greater than 0. SQL reads apex records from the
+  database.
 - Resolver TTLs must satisfy `min_ttl <= max_ttl`. Both SQL and recursive
   plugins accept a positive `max_inflight_lookups`.
 

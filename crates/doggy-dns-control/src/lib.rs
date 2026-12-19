@@ -37,7 +37,7 @@ pub use transport::{BIND_RETRY_INTERVAL, ControlPlaneHandle, start, start_retryi
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use doggy_dns_basic::{PluginConfig, PluginKind, normalize_zone_name};
+use doggy_dns_basic::{PluginConfig, normalize_zone_name};
 
 pub use doggy_dns_basic::ControlConfig;
 
@@ -186,35 +186,35 @@ enum PluginDetails<'a> {
 
 impl PluginSnapshot {
     pub fn from_config(order: usize, p: &PluginConfig) -> Self {
-        let kind = p.kind.as_str().to_string();
-        let zones = canonical_zones(&p.zones);
-        let details = match p.kind {
-            PluginKind::Nacos => PluginDetails::Nacos(NacosDetails {
-                server_addr: p.server_addr.as_deref(),
-                namespace: p.namespace.as_deref(),
-                group: p.group.as_deref(),
+        let kind = p.kind().as_str().to_string();
+        let zones = canonical_zones(p.zones());
+        let details = match p {
+            PluginConfig::Nacos(config) => PluginDetails::Nacos(NacosDetails {
+                server_addr: config.server_addr.as_deref(),
+                namespace: config.namespace.as_deref(),
+                group: config.group.as_deref(),
                 zones,
-                nameservers: p.nameservers.clone(),
-                max_ttl: p.nacos_ttl(),
-                authoritative: p.authoritative,
+                nameservers: config.nameservers.clone(),
+                max_ttl: config.ttl(),
+                authoritative: config.authoritative,
             }),
-            PluginKind::Native => PluginDetails::Native(NativeDetails {
+            PluginConfig::Native(config) => PluginDetails::Native(NativeDetails {
                 zones,
-                cache_size: p.cache_size(),
-                min_ttl: p.min_ttl(),
-                max_ttl: p.max_ttl(),
-                authoritative: p.authoritative,
+                cache_size: config.cache_size(),
+                min_ttl: config.min_ttl(),
+                max_ttl: config.max_ttl(),
+                authoritative: config.authoritative,
             }),
-            PluginKind::Forward => PluginDetails::Forward(ForwardDetails {
+            PluginConfig::Forward(config) => PluginDetails::Forward(ForwardDetails {
                 zones,
-                upstream: p.upstream.as_deref().unwrap_or(&[]).to_vec(),
-                cache_size: p.cache_size(),
-                min_ttl: p.min_ttl(),
-                max_ttl: p.max_ttl(),
-                authoritative: p.authoritative,
+                upstream: config.upstream.as_deref().unwrap_or(&[]).to_vec(),
+                cache_size: config.cache_size(),
+                min_ttl: config.min_ttl(),
+                max_ttl: config.max_ttl(),
+                authoritative: config.authoritative,
             }),
-            PluginKind::Sql => {
-                let tuning = p.sql_tuning();
+            PluginConfig::Sql(config) => {
+                let tuning = config.tuning();
                 PluginDetails::Sql(SqlDetails {
                     zones,
                     metadata_refresh_interval_secs: tuning.metadata_refresh_interval_secs,
@@ -226,26 +226,26 @@ impl PluginSnapshot {
                     max_stale_secs: tuning.max_stale_secs,
                     min_cache_ttl_secs: tuning.min_cache_ttl_secs,
                     negative_cache_ttl_secs: tuning.negative_cache_ttl_secs,
-                    authoritative: p.authoritative,
+                    authoritative: config.authoritative,
                 })
             }
-            PluginKind::Recursive => PluginDetails::Recursive(RecursiveDetails {
-                roots: p.roots.clone(),
+            PluginConfig::Recursive(config) => PluginDetails::Recursive(RecursiveDetails {
+                roots: config.roots.clone(),
                 zones,
-                case_randomization: p.case_randomization(),
-                worker_threads: p.worker_threads,
-                max_inflight_lookups: p.max_inflight_lookups(),
-                cache_size: p.cache_size(),
-                min_ttl: p.min_ttl(),
-                max_ttl: p.max_ttl(),
-                authoritative: p.authoritative,
+                case_randomization: config.case_randomization(),
+                worker_threads: config.worker_threads,
+                max_inflight_lookups: config.max_inflight_lookups(),
+                cache_size: config.cache_size(),
+                min_ttl: config.min_ttl(),
+                max_ttl: config.max_ttl(),
+                authoritative: config.authoritative,
             }),
         };
         Self {
             order,
-            name: p.name.clone(),
+            name: p.name().to_string(),
             kind,
-            enabled: p.enabled,
+            enabled: p.enabled(),
             details: serde_json::to_value(details).expect("plugin details are serializable"),
         }
     }

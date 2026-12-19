@@ -412,6 +412,11 @@ impl BoundedCache {
         self.bytes = 0;
     }
 
+    /// Drop every cached entry for a view that is no longer declared.
+    pub(crate) fn remove_view(&mut self, view: u32) {
+        self.retain(|key, _| key.owner.view != view);
+    }
+
     pub(crate) fn clear_name(&mut self, name: &LowerName, types: &[RecordType]) {
         self.retain(|key, value| {
             if key_matches(&key.owner, key.slot, name, types) {

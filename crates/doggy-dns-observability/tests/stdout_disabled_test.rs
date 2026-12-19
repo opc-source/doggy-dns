@@ -1,3 +1,4 @@
+#![cfg(feature = "otlp")]
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_basic::ObservabilityConfig;

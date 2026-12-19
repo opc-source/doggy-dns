@@ -134,6 +134,12 @@ impl SqlAuthority {
         }
     }
 
+    /// Lock held from view preparation through publication to keep metadata
+    /// poll rounds from interleaving with a catalog swap.
+    pub fn reload_barrier(&self) -> Arc<tokio::sync::Mutex<()>> {
+        on_inner!(self, inner => Arc::clone(&inner.reload_barrier))
+    }
+
     pub async fn prepare_views(&self, views: &ViewCatalog) -> anyhow::Result<PreparedViews> {
         match &self.inner {
             AuthorityInner::Sqlite(inner) => inner.prepare_views(views).await,

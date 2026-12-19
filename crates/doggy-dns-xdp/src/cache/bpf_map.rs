@@ -28,9 +28,33 @@ impl DnsCacheMap {
         })
     }
 
-    /// Insert or update a cache entry.
+    /// Insert a cache entry, replacing an older one without overwriting its
+    /// value in place.
+    ///
+    /// `bpf_map_update_elem` on an existing key copies into the live value
+    /// while an XDP program can be reading it locklessly, which can expose a
+    /// torn header/payload pair. Removing first lets the old element retire
+    /// through RCU and the following insert allocate a fresh immutable value.
+    /// The key is briefly absent in between, so a concurrent hit on it passes
+    /// to userspace; that gap only opens once per TTL refresh.
     pub fn insert(&mut self, key: &CacheKey, value: &CacheValue) -> Result<()> {
-        self.inner.insert(key, value, 0)?;
+        let previous = self.get(key)?;
+        if previous.is_some() {
+            match self.inner.remove(key) {
+                Ok(()) | Err(aya::maps::MapError::KeyNotFound) => {}
+                Err(aya::maps::MapError::SyscallError(e))
+                    if e.io_error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if let Err(error) = self.inner.insert(key, value, 0) {
+                if let Some(old) = previous {
+                    let _ = self.inner.insert(key, &old, 0);
+                }
+                return Err(error.into());
+            }
+        } else {
+            self.inner.insert(key, value, 0)?;
+        }
         Ok(())
     }
 

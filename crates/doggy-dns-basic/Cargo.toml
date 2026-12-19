@@ -8,8 +8,12 @@ description = "Lightweight doggy-dns configuration types (server, plugins, obser
 [lints]
 workspace = true
 
+[features]
+schema = ["dep:schemars"]
+
 [dependencies]
 serde = { workspace = true }
+schemars = { workspace = true, optional = true }
 toml = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }

@@ -157,4 +157,14 @@ fn view_policy_keeps_removed_view_names_for_in_flight_lookups() {
         "city",
         "an old request's selected view id still resolves to its original name"
     );
+    assert_eq!(
+        current.data_view_name(city_id),
+        "default",
+        "data reads fall back to default for a view no longer declared"
+    );
+    assert_eq!(current.data_view_name(0), "default");
+    assert_eq!(
+        current.data_view_name(current.id("town").expect("town id")),
+        "town"
+    );
 }

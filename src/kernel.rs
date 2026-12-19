@@ -11,7 +11,9 @@ use std::sync::Arc;
 pub(crate) struct KernelUpdate {
     pub(crate) acl: CompiledAcl,
     pub(crate) rrl: CompiledRrl,
+    /// Whether the ACL rules need rebuilding; the header is always rewritten.
     pub(crate) acl_changed: bool,
+    /// Whether the RRL maps need rebuilding.
     pub(crate) rrl_changed: bool,
     pub(crate) views: Option<Arc<ViewCatalog>>,
 }

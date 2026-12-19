@@ -107,7 +107,10 @@ Snapshot metrics
   reads; a snapshot build skips them and logs one `warn` per undeclared view,
   so a stale or renamed view cannot fail the build on its own data — except
   through the zone-level DNSSEC check, which sees every view. A view with no
-  rows anywhere behaves as `default`.
+  rows anywhere behaves as `default`. A historical view id retained for logs
+  resolves to `default` for SQL reads once its name is no longer declared, so
+  lazy and snapshot answers stay identical; its cached lazy entries are
+  dropped when the declaration changes.
 
 ## XDP fast path
 

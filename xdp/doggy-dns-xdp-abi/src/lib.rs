@@ -270,6 +270,10 @@ pub const RRL_TOKEN_SCALE: u64 = 1000;
 /// bounding the userspace table only.
 pub const RRL_BUCKET_MAX_ENTRIES: u32 = 16_384;
 
+/// Size of one kernel RRL prefix row. Userspace treats the row as opaque
+/// bytes; only its key can be read and removed.
+pub const RRL_ROW_LEN: usize = 184;
+
 /// Kernel RRL switch and policy, written into `RRL_CONFIG`.
 ///
 /// The rates are milli-tokens per second already divided by the CPU count;

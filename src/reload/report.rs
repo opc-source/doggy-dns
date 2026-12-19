@@ -1,10 +1,10 @@
 //! Redacted field/cache report helpers for dry-run reload planning.
 
 use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
-use doggy_dns_core::config::{DoggyDnsConfig, PluginConfig, PluginKind};
+use doggy_dns_core::config::{DoggyDnsConfig, PluginConfig};
 use std::collections::HashMap;
 
-use super::plan::{Plan, enabled, replaceable};
+use super::plan::{Plan, enabled, reloadable_fields, replaceable};
 
 pub(super) fn is_restart_required(message: &str) -> bool {
     message.contains("requires restart") || message.contains("requiring restart")
@@ -22,46 +22,87 @@ pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) ->
 }
 
 fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
-    let mut fields = Vec::new();
-    macro_rules! check {
-        ($($field:ident),* $(,)?) => {
+    macro_rules! diff {
+        ($old:expr, $new:expr, $($field:ident),* $(,)?) => {{
+            let mut fields = Vec::new();
             $(
-                if old.$field != new.$field {
+                if $old.$field != $new.$field {
                     fields.push(stringify!($field).to_string());
                 }
             )*
-        };
+            fields
+        }};
     }
-    check!(
-        kind,
-        enabled,
-        authoritative,
-        server_addr,
-        namespace,
-        group,
-        service_pattern,
-        max_subscriptions,
-        nameservers,
-        cache_size,
-        min_ttl,
-        max_ttl,
-        upstream,
-        roots,
-        case_randomization,
-        worker_threads,
-        database_url,
-        any,
-        zones,
-        metadata_refresh_interval_secs,
-        query_timeout_secs,
-        max_connections,
-        max_inflight_lookups,
-        max_cache_bytes,
-        max_stale_secs,
-        min_cache_ttl_secs,
-        negative_cache_ttl_secs,
-    );
-    fields
+    match (old, new) {
+        (PluginConfig::Nacos(old), PluginConfig::Nacos(new)) => diff!(
+            old,
+            new,
+            enabled,
+            authoritative,
+            server_addr,
+            namespace,
+            group,
+            service_pattern,
+            max_subscriptions,
+            nameservers,
+            max_ttl,
+            zones,
+        ),
+        (PluginConfig::Native(old), PluginConfig::Native(new)) => diff!(
+            old,
+            new,
+            enabled,
+            authoritative,
+            cache_size,
+            min_ttl,
+            max_ttl,
+            zones,
+        ),
+        (PluginConfig::Forward(old), PluginConfig::Forward(new)) => diff!(
+            old,
+            new,
+            enabled,
+            authoritative,
+            cache_size,
+            min_ttl,
+            max_ttl,
+            upstream,
+            zones,
+        ),
+        (PluginConfig::Sql(old), PluginConfig::Sql(new)) => diff!(
+            old,
+            new,
+            enabled,
+            authoritative,
+            cache_size,
+            database_url,
+            any,
+            zones,
+            metadata_refresh_interval_secs,
+            query_timeout_secs,
+            max_connections,
+            max_inflight_lookups,
+            max_cache_bytes,
+            max_stale_secs,
+            min_cache_ttl_secs,
+            negative_cache_ttl_secs,
+        ),
+        (PluginConfig::Recursive(old), PluginConfig::Recursive(new)) => diff!(
+            old,
+            new,
+            enabled,
+            authoritative,
+            cache_size,
+            min_ttl,
+            max_ttl,
+            roots,
+            case_randomization,
+            worker_threads,
+            zones,
+            max_inflight_lookups,
+        ),
+        _ => vec!["kind".to_string()],
+    }
 }
 
 fn global_change_fields(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {
@@ -135,9 +176,9 @@ pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Ve
     if old.control != next.control {
         reasons.push("control".to_string());
     }
-    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (&p.name, p)).collect();
-    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (&p.name, p)).collect();
-    let mut names: Vec<&String> = old_enabled
+    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (p.name(), p)).collect();
+    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (p.name(), p)).collect();
+    let mut names: Vec<&str> = old_enabled
         .keys()
         .chain(new_enabled.keys())
         .copied()
@@ -147,19 +188,16 @@ pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Ve
     for name in names {
         match (old_enabled.get(name), new_enabled.get(name)) {
             (Some(old_plugin), Some(new_plugin)) => {
-                if old_plugin.kind != new_plugin.kind {
+                if old_plugin.kind() != new_plugin.kind() {
                     if !(replaceable(old_plugin) && replaceable(new_plugin)) {
                         reasons.push(format!("plugins.{name}.kind"));
                     }
                     continue;
                 }
-                let fields = changed_plugin_fields(old_plugin, new_plugin);
-                let allowed: &[&str] = match new_plugin.kind {
-                    PluginKind::Native | PluginKind::Forward => &[],
-                    PluginKind::Sql => &["metadata_refresh_interval_secs"],
-                    PluginKind::Nacos => &["zones", "authoritative", "nameservers", "max_ttl"],
-                    PluginKind::Recursive => &["zones", "authoritative"],
+                let Some(allowed) = reloadable_fields(&new_plugin.kind()) else {
+                    continue;
                 };
+                let fields = changed_plugin_fields(old_plugin, new_plugin);
                 for field in fields {
                     if !allowed.contains(&field.as_str()) {
                         reasons.push(format!("plugins.{name}.{field}"));
@@ -188,10 +226,10 @@ pub(super) fn describe_changes(
     plan: &Plan,
 ) -> Vec<PlannedChange> {
     let mut changes = Vec::new();
-    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (&p.name, p)).collect();
-    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (&p.name, p)).collect();
-    let old_order: Vec<&str> = enabled(old).map(|p| p.name.as_str()).collect();
-    let new_order: Vec<&str> = enabled(next).map(|p| p.name.as_str()).collect();
+    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (p.name(), p)).collect();
+    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (p.name(), p)).collect();
+    let old_order: Vec<&str> = enabled(old).map(|p| p.name()).collect();
+    let new_order: Vec<&str> = enabled(next).map(|p| p.name()).collect();
     if old_order != new_order
         && old_order.iter().all(|n| new_order.contains(n))
         && old_order.len() == new_order.len()
@@ -204,7 +242,7 @@ pub(super) fn describe_changes(
             cache: "preserved".to_string(),
         });
     }
-    let mut names: Vec<&String> = old_enabled
+    let mut names: Vec<&str> = old_enabled
         .keys()
         .chain(new_enabled.keys())
         .copied()
@@ -214,10 +252,10 @@ pub(super) fn describe_changes(
     for name in names {
         match (old_enabled.get(name), new_enabled.get(name)) {
             (Some(old_plugin), Some(new_plugin)) => {
-                if old_plugin.kind != new_plugin.kind {
+                if old_plugin.kind() != new_plugin.kind() {
                     changes.push(PlannedChange {
-                        plugin: name.clone(),
-                        kind: new_plugin.kind.as_str().to_string(),
+                        plugin: name.to_string(),
+                        kind: new_plugin.kind().as_str().to_string(),
                         action: "replace".to_string(),
                         fields: vec!["kind".to_string()],
                         cache: "cleared".to_string(),
@@ -227,8 +265,8 @@ pub(super) fn describe_changes(
                     if !fields.is_empty() {
                         let reused = plan.resources.contains_key(name);
                         changes.push(PlannedChange {
-                            plugin: name.clone(),
-                            kind: new_plugin.kind.as_str().to_string(),
+                            plugin: name.to_string(),
+                            kind: new_plugin.kind().as_str().to_string(),
                             action: if reused { "update" } else { "replace" }.to_string(),
                             fields,
                             cache: if reused { "preserved" } else { "cleared" }.to_string(),
@@ -240,18 +278,18 @@ pub(super) fn describe_changes(
                 let disabled = next
                     .plugins
                     .iter()
-                    .any(|plugin| &plugin.name == name && !plugin.enabled);
+                    .any(|plugin| plugin.name() == name && !plugin.enabled());
                 changes.push(PlannedChange {
-                    plugin: name.clone(),
-                    kind: old_plugin.kind.as_str().to_string(),
+                    plugin: name.to_string(),
+                    kind: old_plugin.kind().as_str().to_string(),
                     action: if disabled { "disable" } else { "remove" }.to_string(),
                     fields: Vec::new(),
                     cache: "dropped".to_string(),
                 });
             }
             (None, Some(new_plugin)) => changes.push(PlannedChange {
-                plugin: name.clone(),
-                kind: new_plugin.kind.as_str().to_string(),
+                plugin: name.to_string(),
+                kind: new_plugin.kind().as_str().to_string(),
                 action: "add".to_string(),
                 fields: Vec::new(),
                 cache: "new".to_string(),

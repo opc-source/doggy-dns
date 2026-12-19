@@ -28,8 +28,10 @@ fn parse(extra: &str) -> anyhow::Result<doggy_dns_basic::DoggyDnsConfig> {
 #[test]
 fn recursive_defaults_are_the_documented_ones() {
     let config = parse("").expect("valid recursive config");
-    let plugin = &config.plugins[0];
-    assert_eq!(plugin.kind, PluginKind::Recursive);
+    let doggy_dns_basic::PluginConfig::Recursive(plugin) = &config.plugins[0] else {
+        panic!("expected a recursive plugin");
+    };
+    assert_eq!(config.plugins[0].kind(), PluginKind::Recursive);
     assert!(
         plugin.case_randomization(),
         "0x20 defaults on for this kind"
@@ -44,7 +46,9 @@ fn recursive_overrides_are_read() {
         "cache_size = 131072\nmax_inflight_lookups = 2048\nworker_threads = 4\ncase_randomization = false",
     )
     .expect("valid overrides");
-    let plugin = &config.plugins[0];
+    let doggy_dns_basic::PluginConfig::Recursive(plugin) = &config.plugins[0] else {
+        panic!("expected a recursive plugin");
+    };
     assert_eq!(plugin.cache_size(), 131_072);
     assert_eq!(plugin.max_inflight_lookups(), 2048);
     assert_eq!(plugin.worker_threads, Some(4));
@@ -66,8 +70,9 @@ fn recursive_rejects_sql_and_forward_fields() {
         "database_url = \"sqlite::memory:\"",
         "max_stale_secs = 10",
     ] {
-        let error = parse(extra).expect_err("field must be rejected");
-        assert!(error.to_string().contains("not valid"), "{error}");
+        let error = toml::from_str::<doggy_dns_basic::DoggyDnsConfig>(&recursive_toml(extra))
+            .expect_err("field must be rejected");
+        assert!(error.to_string().contains("unknown field"), "{error}");
     }
 }
 
@@ -77,8 +82,13 @@ fn recursive_rejects_zone_owner_fields() {
         ("nameservers = [\"ns1.example.com.\"]", "nameservers"),
         ("any = \"full\"", "any"),
     ] {
-        let error = parse(extra).expect_err("zone-owner field must be rejected");
+        let error = toml::from_str::<doggy_dns_basic::DoggyDnsConfig>(&recursive_toml(extra))
+            .expect_err("zone-owner field must be rejected");
         assert!(error.to_string().contains(field), "{extra}: {error}");
+        assert!(
+            error.to_string().contains("unknown field"),
+            "{extra}: {error}"
+        );
     }
 }
 
@@ -115,11 +125,11 @@ enabled = true
 {base}{field} = {value}
 "#
             );
-            let config: doggy_dns_basic::DoggyDnsConfig = toml::from_str(&toml_str).expect("parse");
-            let error = validate_config(&config).expect_err("field belongs to the recursive kind");
+            let error = toml::from_str::<doggy_dns_basic::DoggyDnsConfig>(&toml_str)
+                .expect_err("field belongs to the recursive kind");
             assert!(error.to_string().contains(field), "{kind}.{field}: {error}");
             assert!(
-                error.to_string().contains("not valid"),
+                error.to_string().contains("unknown field"),
                 "{kind}.{field}: {error}"
             );
         }

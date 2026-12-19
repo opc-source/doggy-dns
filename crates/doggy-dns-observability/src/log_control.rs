@@ -7,11 +7,13 @@
 //! rebuilds the interest cache).
 
 use anyhow::{Context, Result};
+use doggy_dns_basic::ObservabilityConfig;
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::Registry;
 use tracing_subscriber::filter::{EnvFilter, Filtered};
 use tracing_subscriber::layer::Layered;
 use tracing_subscriber::reload;
+use tracing_subscriber::{Layer, fmt};
 
 /// The OTel SDK's own logs must never be forwarded through the OTLP bridge:
 /// re-exporting them can recursively trigger another export. `EnvFilter`
@@ -227,6 +229,31 @@ impl Inner {
         }
         Ok(applied.clone())
     }
+}
+
+pub(crate) fn stdout_layer(
+    config: &ObservabilityConfig,
+    log_format: Option<&str>,
+) -> (BoxedLayer<tracing_subscriber::Registry>, bool) {
+    let stdout = config.logs.stdout;
+    let json = stdout && log_format.is_some_and(|format| format.eq_ignore_ascii_case("json"));
+    let stdout_inner: BoxedLayer<tracing_subscriber::Registry> = if json {
+        fmt::layer::<tracing_subscriber::Registry>().json().boxed()
+    } else {
+        fmt::layer::<tracing_subscriber::Registry>().boxed()
+    };
+    (stdout_inner, stdout)
+}
+
+/// The directives both log outputs start with: `RUST_LOG` when it parses to a
+/// non-blank filter that does not name an OTel target, `logs.level` otherwise.
+pub(crate) fn startup_directives(level: &str) -> String {
+    std::env::var("RUST_LOG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .filter(|value| !targets_otel(value))
+        .filter(|value| EnvFilter::try_new(value).is_ok())
+        .unwrap_or_else(|| level.to_string())
 }
 
 fn compose(directives: &str, suffix: &str) -> String {

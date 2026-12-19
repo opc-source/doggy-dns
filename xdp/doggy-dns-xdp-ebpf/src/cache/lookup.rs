@@ -201,7 +201,16 @@ pub(crate) fn lookup(
     let Some((name_hash, qtype, qclass, question_len)) = parse_dns_question(ctx, dns_offset) else {
         return Ok(Decision::Pass(None));
     };
-    if DNS_HDR_LEN + question_len > old_dns_len {
+    let question_end = DNS_HDR_LEN + question_len;
+    if question_end > old_dns_len {
+        return Ok(Decision::Pass(None));
+    }
+    let required_len = if arcount == 0 {
+        question_end
+    } else {
+        question_end + OPT_RR_LEN
+    };
+    if required_len != old_dns_len {
         return Ok(Decision::Pass(None));
     }
 
@@ -220,9 +229,6 @@ pub(crate) fn lookup(
     let (shape, client_payload) = if arcount == 0 {
         (0u32, 0u16)
     } else {
-        if DNS_HDR_LEN + question_len + OPT_RR_LEN > old_dns_len {
-            return Ok(Decision::Pass(None));
-        }
         let opt_offset = dns_offset + DNS_HDR_LEN + question_len;
         let Some(payload) = parse_clean_opt(ctx, opt_offset) else {
             return Ok(Decision::Pass(None));
@@ -283,7 +289,15 @@ pub(crate) fn lookup(
             // Safety: the pointer belongs to this CPU's map lookup result and
             // stays valid for the duration of the program.
             unsafe {
-                (*slot).refresh_until_secs = now_secs.saturating_add(config.refresh_lease_secs);
+                let slot = &mut *slot;
+                // Userspace may have replaced the entry or another CPU may
+                // have taken the lease since the first lookup. Do not stamp a
+                // lease onto the refreshed entry or elect a second leader; let
+                // userspace answer this rare race instead.
+                if slot.expires_at != entry.expires_at || slot.refresh_until_secs > now_secs {
+                    return Ok(Decision::Pass(None));
+                }
+                slot.refresh_until_secs = now_secs.saturating_add(config.refresh_lease_secs);
             }
             return Ok(Decision::Pass(Some(Outcome::Expired)));
         }

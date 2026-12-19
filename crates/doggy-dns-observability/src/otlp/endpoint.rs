@@ -108,19 +108,18 @@ fn ensure_base_endpoint(base: &str) -> Result<()> {
 
 fn validate_endpoint(url: String) -> Result<String> {
     let url = url.trim_end_matches('/').to_string();
-    let parsed =
-        reqwest::Url::parse(&url).with_context(|| format!("invalid OTLP endpoint URL: {url}"))?;
+    let parsed = reqwest::Url::parse(&url).context("invalid OTLP endpoint URL")?;
     anyhow::ensure!(
         matches!(parsed.scheme(), "http" | "https"),
-        "OTLP endpoint must use http or https: {url}"
+        "OTLP endpoint must use http or https"
     );
     anyhow::ensure!(
         parsed.username().is_empty() && parsed.password().is_none(),
-        "OTLP endpoint must not contain userinfo; use basic_auth or headers: {url}"
+        "OTLP endpoint must not contain userinfo; use basic_auth or headers"
     );
     anyhow::ensure!(
         !url.contains(char::is_whitespace),
-        "OTLP endpoint must not contain whitespace: {url}"
+        "OTLP endpoint must not contain whitespace"
     );
     Ok(url)
 }
@@ -244,14 +243,23 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_userinfo_is_rejected() {
+    fn endpoint_userinfo_is_rejected_without_echoing_credentials() {
         let config = config_with(
             ObservabilityBackend::Custom,
-            "http://user:pass@collector:4318",
+            "http://alice:hunter2@collector:4318",
             None,
         );
         let error = resolve_with_env(&config, Signal::Logs, no_env).unwrap_err();
-        assert!(error.to_string().contains("userinfo"));
+        let message = error.to_string();
+        assert!(message.contains("userinfo"));
+        assert!(
+            !message.contains("alice"),
+            "error echoed username: {message}"
+        );
+        assert!(
+            !message.contains("hunter2"),
+            "error echoed password: {message}"
+        );
     }
 
     #[test]

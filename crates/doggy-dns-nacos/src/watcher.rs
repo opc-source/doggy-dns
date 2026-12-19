@@ -47,6 +47,10 @@ pub const NACOS_SUBSCRIPTION_IDLE_TTL: Duration = Duration::from_secs(900);
 /// How often the background sweeper looks for idle subscriptions.
 pub const NACOS_SUBSCRIPTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Keep the idle timestamp within one sweep interval without taking a write
+/// lock on every query for a hot service.
+const SUBSCRIPTION_TOUCH_INTERVAL_SECS: i64 = 60;
+
 /// Which source a query reads first, and what it may fall back to.
 ///
 /// The three inputs are everything the watcher knows about the name and about
@@ -234,8 +238,21 @@ impl SubscriptionLedger {
     }
 
     /// Refresh a subscribed name's last-used time.
+    ///
+    /// The idle sweep only needs sweep-interval granularity, so a hot name
+    /// checks with a read lock and upgrades to a write only once per interval.
     pub(crate) fn touch(&self, service: &str, now: i64) {
-        if let Some(mut last_used) = self.subscribed.get_mut(service) {
+        let Some(last_used) = self.subscribed.get(service) else {
+            return;
+        };
+        let stale = now.saturating_sub(*last_used) >= SUBSCRIPTION_TOUCH_INTERVAL_SECS;
+        drop(last_used);
+        if !stale {
+            return;
+        }
+        if let Some(mut last_used) = self.subscribed.get_mut(service)
+            && now > *last_used
+        {
             *last_used = now;
         }
     }
@@ -422,10 +439,12 @@ impl NacosServiceWatcher {
             return;
         }
         let now = doggy_dns_basic::time::unix_now_secs();
-        let expired = self.subscriptions.take_idle(
-            now,
-            i64::try_from(NACOS_SUBSCRIPTION_IDLE_TTL.as_secs()).unwrap_or(i64::MAX),
-        );
+        // `touch` only writes once per sweep interval, so the ledger timestamp
+        // can trail the real last query by up to that interval. Add the
+        // interval as grace so a name is never unsubscribed before the full idle TTL.
+        let idle_secs = i64::try_from(NACOS_SUBSCRIPTION_IDLE_TTL.as_secs()).unwrap_or(i64::MAX);
+        let threshold = idle_secs.saturating_add(SUBSCRIPTION_TOUCH_INTERVAL_SECS);
+        let expired = self.subscriptions.take_idle(now, threshold);
         for service in expired {
             let unsubscribe = self.naming_service.unsubscribe(
                 service.clone(),
@@ -834,5 +853,17 @@ mod tests {
         assert!(ledger.take_idle(120, 60).is_empty());
         assert!(ledger.contains("active"));
         assert_eq!(ledger.take_idle(150, 60), vec!["active".to_string()]);
+    }
+
+    #[test]
+    fn touch_writes_at_most_once_per_sweep_interval() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        ledger.subscribed.insert("active".to_string(), 10);
+        ledger.touch("active", 20);
+        assert_eq!(*ledger.subscribed.get("active").expect("present"), 10);
+        ledger.touch("active", 70);
+        assert_eq!(*ledger.subscribed.get("active").expect("present"), 70);
+        ledger.touch("active", 75);
+        assert_eq!(*ledger.subscribed.get("active").expect("present"), 70);
     }
 }

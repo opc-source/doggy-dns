@@ -2087,6 +2087,12 @@ async fn mcp_reload_and_status_report_generation_plan_and_overrides() {
     .await;
     assert_eq!(applied["result"], "applied", "{applied}");
     assert_eq!(applied["generation"], 2, "{applied}");
+    assert!(
+        applied["changes"].as_array().is_some_and(|changes| changes
+            .iter()
+            .any(|change| change["plugin"] == "other" && change["action"] == "add")),
+        "non-dry-run reload must return its applied field plan: {applied}"
+    );
     let list = call_tool(control, session, "list_plugins", serde_json::json!({})).await;
     assert_eq!(list["plugins"].as_array().map(Vec::len), Some(2));
     assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);

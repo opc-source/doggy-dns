@@ -1,23 +1,16 @@
 //! Control plane wiring: the live signals it reports and the listener itself.
 
+use crate::plugins::NacosWatcher;
 use crate::reload_admin::ReloadState;
 use crate::sql_metrics::SqlSnapshotStore;
-use doggy_dns_control::acl_control::{
-    AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState,
-};
+use doggy_dns_control::acl_control::{AclAdmin, AclAdminError, AclPolicy, AclState};
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_control::rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 use doggy_dns_core::config::DoggyDnsConfig;
-// The binary does not depend on `doggy-dns-basic` directly; `doggy-dns-core`
-// re-exports the whole crate as `config`.
-use doggy_dns_core::config::acl::{
-    AclAction as BasicAction, AclConfig, AclDefault as BasicDefault,
-};
 use doggy_dns_core::security::{Acl, AclStatus, Rrl, RrlStatus};
-use doggy_dns_nacos::watcher::NacosServiceWatcher;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
 use doggy_dns_sql::{SqlSnapshot, ZoneStats};
 use std::sync::Arc;
@@ -33,7 +26,7 @@ use std::sync::Arc;
 /// handles are started only after the DNS port is bound, so the two halves are
 /// wired together there.
 pub(crate) fn build_live_state(
-    watchers: &[(String, Arc<NacosServiceWatcher>)],
+    watchers: &[(String, Arc<NacosWatcher>)],
     sql: Option<&Arc<SqlSnapshotStore>>,
     xdp_attached: bool,
 ) -> LiveState {
@@ -137,9 +130,7 @@ impl AclAdmin for CoreAcl {
     fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
         // A policy that does not compile is the caller's mistake, not a server
         // failure, so it maps to `invalid_params` on the MCP side.
-        self.acl
-            .set(to_acl_config(policy))
-            .map_err(AclAdminError::Invalid)?;
+        self.acl.set(policy).map_err(AclAdminError::Invalid)?;
         self.reload.set_override("acl", true);
         Ok(self.current())
     }
@@ -148,22 +139,6 @@ impl AclAdmin for CoreAcl {
         self.acl.reset();
         self.reload.set_override("acl", false);
         Ok(self.current())
-    }
-}
-
-fn to_acl_config(policy: AclPolicy) -> AclConfig {
-    AclConfig {
-        enabled: policy.enabled,
-        default: match policy.default {
-            AclDefault::Allow => BasicDefault::Allow,
-            AclDefault::Deny => BasicDefault::Deny,
-        },
-        allow: policy.allow,
-        deny: policy.deny,
-        action: match policy.action {
-            AclAction::Refuse => BasicAction::Refuse,
-            AclAction::Drop => BasicAction::Drop,
-        },
     }
 }
 
@@ -184,9 +159,7 @@ impl RrlAdmin for CoreRrl {
     }
 
     fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
-        self.rrl
-            .set(to_rrl_config(policy))
-            .map_err(RrlAdminError::Invalid)?;
+        self.rrl.set(policy).map_err(RrlAdminError::Invalid)?;
         self.reload.set_override("rrl", true);
         Ok(self.current())
     }
@@ -195,26 +168,6 @@ impl RrlAdmin for CoreRrl {
         self.rrl.reset();
         self.reload.set_override("rrl", false);
         Ok(self.current())
-    }
-}
-
-fn to_rrl_config(policy: RrlPolicy) -> doggy_dns_core::config::rrl::RrlConfig {
-    doggy_dns_core::config::rrl::RrlConfig {
-        enabled: policy.enabled,
-        positive_per_second: policy.positive_per_second,
-        nodata_per_second: policy.nodata_per_second,
-        nxdomain_per_second: policy.nxdomain_per_second,
-        referral_per_second: policy.referral_per_second,
-        errors_per_second: policy.errors_per_second,
-        all_per_second: policy.all_per_second,
-        bytes_per_second: policy.bytes_per_second,
-        window_secs: policy.window_secs,
-        slip: policy.slip,
-        ipv4_prefix_len: policy.ipv4_prefix_len,
-        ipv6_prefix_len: policy.ipv6_prefix_len,
-        log_only: policy.log_only,
-        exempt_clients: policy.exempt_clients,
-        max_table_size: policy.max_table_size,
     }
 }
 
@@ -229,23 +182,7 @@ fn to_rrl_state(status: RrlStatus) -> RrlState {
         logged,
     } = status;
     RrlState {
-        policy: RrlPolicy {
-            enabled: config.enabled,
-            positive_per_second: config.positive_per_second,
-            nodata_per_second: config.nodata_per_second,
-            nxdomain_per_second: config.nxdomain_per_second,
-            referral_per_second: config.referral_per_second,
-            errors_per_second: config.errors_per_second,
-            all_per_second: config.all_per_second,
-            bytes_per_second: config.bytes_per_second,
-            window_secs: config.window_secs,
-            slip: config.slip,
-            ipv4_prefix_len: config.ipv4_prefix_len,
-            ipv6_prefix_len: config.ipv6_prefix_len,
-            log_only: config.log_only,
-            exempt_clients: config.exempt_clients,
-            max_table_size: config.max_table_size,
-        },
+        policy: config,
         candidates,
         exempt,
         over_limit,
@@ -262,19 +199,7 @@ fn to_acl_state(status: AclStatus) -> AclState {
         dropped,
     } = status;
     AclState {
-        policy: AclPolicy {
-            enabled: config.enabled,
-            default: match config.default {
-                BasicDefault::Allow => AclDefault::Allow,
-                BasicDefault::Deny => AclDefault::Deny,
-            },
-            allow: config.allow,
-            deny: config.deny,
-            action: match config.action {
-                BasicAction::Refuse => AclAction::Refuse,
-                BasicAction::Drop => AclAction::Drop,
-            },
-        },
+        policy: config,
         denied,
         dropped,
     }

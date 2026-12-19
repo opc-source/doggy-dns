@@ -26,9 +26,9 @@ fn build_with_env(
     if let Some(raw) = env("OTEL_RESOURCE_ATTRIBUTES").filter(|value| !value.trim().is_empty()) {
         for pair in raw.split(',') {
             if let Some((key, value)) = pair.split_once('=') {
-                let key = crate::auth::percent_decode(key.trim())
+                let key = super::auth::percent_decode(key.trim())
                     .unwrap_or_else(|_| key.trim().to_string());
-                let value = crate::auth::percent_decode(value.trim())
+                let value = super::auth::percent_decode(value.trim())
                     .unwrap_or_else(|_| value.trim().to_string());
                 if !key.is_empty() {
                     attributes.insert(key, value);

@@ -1,23 +1,12 @@
-use crate::config_metrics::ConfigMetrics;
-use crate::endpoint::{self, Signal};
-use crate::exporter::configured_http;
-use crate::sql_metrics::SqlMetrics;
-use anyhow::{Context, Result};
-use doggy_dns_basic::{MetricsTemporality, ObservabilityConfig};
 use doggy_dns_plugin::naming::{protocol_name, record_type_name, response_code_name};
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 use hickory_server::server::Request;
-use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, UpDownCounter};
+use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
 use opentelemetry::{KeyValue, Value};
-use opentelemetry_otlp::MetricExporter;
-use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// DNS-aware metric instruments shared by the observability middleware.
 pub struct DnsMetrics {
@@ -175,58 +164,6 @@ fn runtime_gauge(
         .build();
 }
 
-pub(crate) fn build_meter_provider(
-    config: &ObservabilityConfig,
-    resource: Resource,
-    headers: HashMap<String, String>,
-) -> Result<(
-    SdkMeterProvider,
-    Meter,
-    DnsMetrics,
-    XdpMetrics,
-    SqlMetrics,
-    ConfigMetrics,
-)> {
-    let endpoint = endpoint::resolve_signal_endpoint(config, Signal::Metrics)?;
-    let temporality = match config.metrics.temporality {
-        MetricsTemporality::Cumulative => Temporality::Cumulative,
-        MetricsTemporality::Delta => Temporality::Delta,
-    };
-
-    let exporter = configured_http(
-        MetricExporter::builder().with_http(),
-        endpoint,
-        headers,
-        config.timeout_secs,
-    )
-    .with_temporality(temporality)
-    .build()
-    .context("failed to build OTLP metric exporter")?;
-
-    let reader = PeriodicReader::builder(exporter)
-        .with_interval(Duration::from_secs(config.metrics.interval_secs))
-        .build();
-
-    let provider = SdkMeterProvider::builder()
-        .with_reader(reader)
-        .with_resource(resource)
-        .build();
-
-    let meter = provider.meter(doggy_dns_plugin::APP_NAME);
-    let metrics = DnsMetrics::new(&meter);
-    let xdp_metrics = XdpMetrics::new(&meter);
-    let sql_metrics = SqlMetrics::new(&meter);
-    let config_metrics = ConfigMetrics::new(&meter);
-    Ok((
-        provider,
-        meter,
-        metrics,
-        xdp_metrics,
-        sql_metrics,
-        config_metrics,
-    ))
-}
-
 struct DnsMetricsMiddleware {
     metrics: Arc<DnsMetrics>,
 }
@@ -300,6 +237,7 @@ mod tests {
     use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{Name, RecordType};
     use hickory_server::net::xfer::Protocol;
+    use opentelemetry::metrics::MeterProvider as _;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::str::FromStr;
 
@@ -497,13 +435,9 @@ mod tests {
 
     #[test]
     fn xdp_counter_records_result_attributes() {
-        use opentelemetry_sdk::metrics::InMemoryMetricExporter;
         use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let meter = provider.meter("test");
         let metrics = XdpMetrics::new(&meter);
 
@@ -511,7 +445,7 @@ mod tests {
         metrics.record("miss", 0);
         provider.force_flush().expect("flush metrics");
 
-        let exported = exporter.get_finished_metrics().expect("metrics exported");
+        let exported = crate::test_util::exported_metrics(&exporter);
         let metric = exported
             .iter()
             .flat_map(|resource| resource.scope_metrics())
@@ -534,7 +468,6 @@ mod tests {
 
     #[test]
     fn tokio_runtime_gauges_are_exported_with_runtime_attribute() {
-        use opentelemetry_sdk::metrics::InMemoryMetricExporter;
         use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -542,16 +475,13 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
+        let (exporter, provider) = crate::test_util::metric_provider();
         let meter = provider.meter("test");
 
         register_tokio_runtimes(&meter, &[(runtime.handle(), "dns")]);
         provider.force_flush().expect("flush metrics");
 
-        let exported = exporter.get_finished_metrics().expect("metrics exported");
+        let exported = crate::test_util::exported_metrics(&exporter);
         let metrics: Vec<_> = exported
             .iter()
             .flat_map(|resource| resource.scope_metrics())

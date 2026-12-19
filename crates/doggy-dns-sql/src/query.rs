@@ -2,7 +2,8 @@
 
 use crate::error::SignedZoneError;
 use crate::limits::{
-    MAX_ADDITIONAL_TARGETS, MAX_ANY_RECORDS, MAX_CNAME_LINKS, MAX_RRSETS_PER_NAME,
+    MAX_ADDITIONAL_RECORDS, MAX_ADDITIONAL_TARGETS, MAX_ANY_RECORDS, MAX_CNAME_LINKS,
+    MAX_RRSETS_PER_NAME,
 };
 use crate::zone::ZoneRow;
 use anyhow::{Context, Result};
@@ -29,6 +30,39 @@ pub struct SqlSourceConfig {
 pub(crate) trait ZoneStore: Send {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool>;
     async fn names_has(&mut self, name: &LowerName) -> Result<bool>;
+    /// Whether any label strictly below `origin` on `name`'s path is a cut.
+    async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {
+        if !origin.zone_of(name) {
+            return Ok(false);
+        }
+        let mut probe = name.clone();
+        while probe != *origin {
+            if self.is_cut(&probe).await? {
+                return Ok(true);
+            }
+            probe = probe.base_name();
+        }
+        Ok(false)
+    }
+    /// The closest existing ancestor of `name` at or below `origin`; the apex
+    /// is the encloser of last resort even without a names row.
+    async fn closest_existing_encloser(
+        &mut self,
+        name: &LowerName,
+        origin: &LowerName,
+    ) -> Result<LowerName> {
+        let mut encloser = name.base_name();
+        while encloser != *origin {
+            if encloser.num_labels() == 0 {
+                return Ok(origin.clone());
+            }
+            if self.names_has(&encloser).await? {
+                return Ok(encloser);
+            }
+            encloser = encloser.base_name();
+        }
+        Ok(origin.clone())
+    }
     /// The records of `record_type` stored at `lookup`, stamped with `owner`.
     /// `lookup` and `owner` differ for wildcard synthesis, where the `*` label
     /// is read but the qname is what reaches the wire.
@@ -40,6 +74,34 @@ pub(crate) trait ZoneStore: Send {
     ) -> Result<Option<Vec<Record>>>;
     /// Full ANY in numeric type and ordinal order, capped as records load.
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>>;
+    /// Address records for each additional target, in target order (A before
+    /// AAAA), returning at most `limit` records in total. The default performs
+    /// two `rrset` reads per target; a remote store can batch them into one
+    /// statement.
+    async fn additional_records(
+        &mut self,
+        targets: &[LowerName],
+        limit: usize,
+    ) -> Result<Vec<Vec<Record>>> {
+        let mut out = Vec::with_capacity(targets.len());
+        let mut total = 0usize;
+        for target in targets {
+            let mut records = Vec::new();
+            for record_type in [RecordType::A, RecordType::AAAA] {
+                let remaining = limit - total;
+                if remaining == 0 {
+                    break;
+                }
+                if let Some(mut set) = self.rrset(target, target, record_type).await? {
+                    set.truncate(remaining);
+                    total += set.len();
+                    records.extend(set);
+                }
+            }
+            out.push(records);
+        }
+        Ok(out)
+    }
     async fn has_dnssec(&mut self) -> Result<bool>;
 }
 
@@ -86,24 +148,6 @@ pub(crate) async fn route_cut<S: ZoneStore>(
         return Ok(negative(config, zone, ResponseCode::NoError));
     }
     referral(store, zone, cut).await
-}
-
-async fn at_or_below_cut<S: ZoneStore>(
-    store: &mut S,
-    origin: &LowerName,
-    name: &LowerName,
-) -> Result<bool> {
-    if !origin.zone_of(name) {
-        return Ok(false);
-    }
-    let mut probe = name.clone();
-    while probe != *origin {
-        if store.is_cut(&probe).await? {
-            return Ok(true);
-        }
-        probe = probe.base_name();
-    }
-    Ok(false)
 }
 
 fn is_dnssec_type(record_type: RecordType) -> bool {
@@ -235,18 +279,9 @@ async fn wildcard_synthesis<S: ZoneStore>(
     // The qname does not exist, so the search starts at its parent and walks up
     // to the closest encloser. The apex is the encloser of last resort even when
     // it has no `names` row of its own (a zone's apex always exists).
-    let mut encloser = qname.base_name();
-    loop {
-        if encloser == origin {
-            break;
-        }
-        if encloser.num_labels() == 0 {
-            return Ok(None);
-        }
-        if store.names_has(&encloser).await? {
-            break;
-        }
-        encloser = encloser.base_name();
+    let encloser = store.closest_existing_encloser(qname, &origin).await?;
+    if encloser.num_labels() == 0 {
+        return Ok(None);
     }
     let wildcard = wildcard_name(&encloser)?;
     if !store.names_has(&wildcard).await? {
@@ -329,7 +364,7 @@ async fn chase_chain<S: ZoneStore>(
             anyhow::bail!("CNAME loop at {current}");
         }
         if !zone.origin_lower.zone_of(&current)
-            || at_or_below_cut(store, &zone.origin_lower, &current).await?
+            || store.any_cut_between(&zone.origin_lower, &current).await?
         {
             return positive_answer(store, zone, answers).await;
         }
@@ -526,13 +561,23 @@ async fn additionals_for<S: ZoneStore>(
             break 'collect;
         }
     }
-    let mut additionals = Vec::with_capacity(targets.len() * 2);
-    for target in targets.into_iter().take(MAX_ADDITIONAL_TARGETS) {
-        for record_type in [RecordType::A, RecordType::AAAA] {
-            if let Some(records) = store.rrset(&target, &target, record_type).await? {
-                additionals.extend(records);
-            }
-        }
+    let targets = &targets[..targets.len().min(MAX_ADDITIONAL_TARGETS)];
+    // One over the cap tells us whether the section was cut, without letting
+    // the store decode a whole excess.
+    let records_by_target = store
+        .additional_records(targets, MAX_ADDITIONAL_RECORDS + 1)
+        .await?;
+    let total: usize = records_by_target.iter().map(Vec::len).sum();
+    if total > MAX_ADDITIONAL_RECORDS {
+        warn!(
+            zone = %zone.origin_lower,
+            "truncating additional-section records to {MAX_ADDITIONAL_RECORDS}"
+        );
+    }
+    let mut additionals = Vec::with_capacity(total.min(MAX_ADDITIONAL_RECORDS));
+    for records in records_by_target {
+        let remaining = MAX_ADDITIONAL_RECORDS - additionals.len();
+        additionals.extend(records.into_iter().take(remaining));
     }
     Ok(additionals)
 }
@@ -571,4 +616,94 @@ fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
         negative_ttl,
         RData::SOA(zone.soa.clone()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+
+    use super::*;
+    use crate::LoadMode;
+    use crate::limits::MAX_ADDITIONAL_RECORDS;
+    use hickory_proto::rr::rdata::{A, MX, SOA};
+    use std::net::Ipv4Addr;
+    use std::str::FromStr;
+
+    struct ManyA;
+
+    impl ZoneStore for ManyA {
+        async fn is_cut(&mut self, _name: &LowerName) -> Result<bool> {
+            Ok(false)
+        }
+        async fn names_has(&mut self, _name: &LowerName) -> Result<bool> {
+            Ok(false)
+        }
+        async fn rrset(
+            &mut self,
+            _lookup: &LowerName,
+            owner: &LowerName,
+            record_type: RecordType,
+        ) -> Result<Option<Vec<Record>>> {
+            if record_type != RecordType::A {
+                return Ok(None);
+            }
+            let records = (0u32..1024)
+                .map(|index| {
+                    let ip = Ipv4Addr::from(0x0a00_0000 + index);
+                    Record::from_rdata(Name::from(owner.clone()), 60, RData::A(A(ip)))
+                })
+                .collect();
+            Ok(Some(records))
+        }
+        async fn all_rrsets(
+            &mut self,
+            _lookup: &LowerName,
+            _owner: &LowerName,
+        ) -> Result<Vec<Record>> {
+            Ok(Vec::new())
+        }
+        async fn has_dnssec(&mut self) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    fn zone_row() -> ZoneRow {
+        let origin = Name::from_str("example.com.").unwrap();
+        let origin_lower = LowerName::from(origin.clone());
+        let soa = SOA::new(origin.clone(), origin.clone(), 1, 60, 60, 60, 60);
+        ZoneRow {
+            id: 1,
+            origin,
+            origin_lower,
+            soa,
+            soa_ttl: 60,
+            serial: 1,
+            minimum: 60,
+            authoritative: true,
+            load_mode: LoadMode::Lazy,
+        }
+    }
+
+    #[tokio::test]
+    async fn additional_records_are_capped_in_total() {
+        let answers: Vec<Record> = (0..8)
+            .map(|index| {
+                Record::from_rdata(
+                    Name::from_str("www.example.com.").unwrap(),
+                    60,
+                    RData::MX(MX::new(
+                        10,
+                        Name::from_str(&format!("mx{index}.example.com.")).unwrap(),
+                    )),
+                )
+            })
+            .collect();
+        let mut store = ManyA;
+        let zone = zone_row();
+        let additionals = additionals_for(&mut store, &zone, &answers)
+            .await
+            .expect("additional records");
+        assert_eq!(additionals.len(), MAX_ADDITIONAL_RECORDS);
+        assert_eq!(MAX_ADDITIONAL_RECORDS, 4096);
+    }
 }

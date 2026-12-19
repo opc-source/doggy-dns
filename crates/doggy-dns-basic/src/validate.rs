@@ -27,7 +27,7 @@ pub(crate) fn validate_runtime(config: &DoggyDnsConfig) -> anyhow::Result<()> {
         && !config
             .plugins
             .iter()
-            .any(|plugin| plugin.enabled && plugin.kind == PluginKind::Sql)
+            .any(|plugin| plugin.enabled() && plugin.kind() == PluginKind::Sql)
     {
         anyhow::bail!("views require at least one enabled `sql` plugin");
     }
@@ -36,6 +36,12 @@ pub(crate) fn validate_runtime(config: &DoggyDnsConfig) -> anyhow::Result<()> {
 
 pub(crate) fn validate_bootstrap(config: &DoggyDnsConfig) -> anyhow::Result<()> {
     config.server.validate_port()?;
+    crate::net::socket_addr(&config.server.listen_addr, config.server.port).map_err(|_| {
+        anyhow::anyhow!(
+            "server.listen_addr is not a valid IP address: {}",
+            config.server.listen_addr
+        )
+    })?;
     anyhow::ensure!(
         config.server.worker_threads > 0,
         "server.worker_threads must be greater than 0"
@@ -159,63 +165,41 @@ fn ensure_path_exists(label: &str, path: &str) -> anyhow::Result<()> {
 
 fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
     anyhow::ensure!(
-        plugins.iter().any(|plugin| plugin.enabled),
+        plugins.iter().any(|plugin| plugin.enabled()),
         "at least one plugin must be enabled: configure [[plugins]] with an enabled entry"
     );
 
     let mut owner_zones: HashSet<String> = HashSet::with_capacity(plugins.len() * 4);
-    let mut names = HashSet::with_capacity(plugins.len());
+    let mut names: HashSet<&str> = HashSet::with_capacity(plugins.len());
     for (index, plugin) in plugins.iter().enumerate() {
         anyhow::ensure!(
-            !plugin.name.trim().is_empty(),
+            !plugin.name().trim().is_empty(),
             "plugins[{index}].name must not be blank"
         );
         anyhow::ensure!(
-            names.insert(&plugin.name),
+            names.insert(plugin.name()),
             "plugins[{index}].name '{}' is already in use",
-            plugin.name
+            plugin.name()
         );
-        if plugin.kind == PluginKind::Nacos {
-            plugin.nacos_connection(index)?;
+        if let PluginConfig::Nacos(nacos) = plugin {
+            nacos.connection(index)?;
         }
-        if !plugin.enabled {
+        if !plugin.enabled() {
             continue;
         }
-        let label = format!("plugins[{index}] ({})", plugin.kind.as_str());
-        if plugin.kind.owns_zone() {
-            validate_nameservers(&label, &plugin.nameservers)?;
-        } else {
-            anyhow::ensure!(
-                plugin.nameservers.is_empty(),
-                "{label}.nameservers is only valid for a plugin that owns a DNS zone"
-            );
-        }
-        anyhow::ensure!(
-            plugin.any.is_none() || plugin.kind.supports_any_policy(),
-            "{label}.any is not supported by this plugin kind"
-        );
-        match plugin.kind {
-            PluginKind::Nacos => {
-                reject_fields(
-                    &label,
-                    &[
-                        ("upstream", plugin.upstream.is_some()),
-                        ("cache_size", plugin.cache_size.is_some()),
-                        ("min_ttl", plugin.min_ttl.is_some()),
-                    ],
-                )?;
+        let label = format!("plugins[{index}] ({})", plugin.kind().as_str());
+        match plugin {
+            PluginConfig::Nacos(nacos) => {
+                validate_nameservers(&label, &nacos.nameservers)?;
                 anyhow::ensure!(
-                    plugin.max_subscriptions.is_none_or(|value| value > 0),
+                    nacos.max_subscriptions.is_none_or(|value| value > 0),
                     "{label}.max_subscriptions must be greater than 0"
                 );
-                reject_sql_fields(&label, plugin)?;
-                reject_lookup_cap(&label, plugin)?;
-                reject_recursive_fields(&label, plugin)?;
                 anyhow::ensure!(
-                    !plugin.zones.is_empty(),
+                    !nacos.zones.is_empty(),
                     "{label}.zones must not be empty; list the zones this nacos plugin owns"
                 );
-                for zone in validate_zone_list(&label, &plugin.zones, false)? {
+                for zone in validate_zone_list(&label, &nacos.zones, false)? {
                     anyhow::ensure!(
                         owner_zones.insert(zone.clone()),
                         "zone '{zone}' is already owned by another enabled plugin at {label}"
@@ -224,50 +208,24 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 // Syntax is the regex crate's to judge, and this crate does not
                 // depend on it; a pattern that will not compile surfaces when the
                 // plugin is built, before any Nacos connection.
-                if let Some(pattern) = &plugin.service_pattern {
+                if let Some(pattern) = &nacos.service_pattern {
                     anyhow::ensure!(
                         !pattern.trim().is_empty(),
                         "{label}.service_pattern must not be blank; omit it for the built-in bare-application-name rule"
                     );
                 }
             }
-            PluginKind::Native => {
-                reject_fields(&label, &[("upstream", plugin.upstream.is_some())])?;
-                reject_nacos_fields(&label, plugin)?;
-                reject_sql_fields(&label, plugin)?;
-                reject_lookup_cap(&label, plugin)?;
-                reject_recursive_fields(&label, plugin)?;
-                validate_resolver_ttls(&label, plugin)?;
-                validate_zone_list(&label, &plugin.zones, true)?;
+            PluginConfig::Native(native) => {
+                validate_resolver_ttls(&label, native.min_ttl(), native.max_ttl())?;
+                validate_zone_list(&label, &native.zones, true)?;
             }
-            PluginKind::Forward => {
-                reject_nacos_fields(&label, plugin)?;
-                reject_sql_fields(&label, plugin)?;
-                reject_lookup_cap(&label, plugin)?;
-                reject_recursive_fields(&label, plugin)?;
-                validate_resolver_ttls(&label, plugin)?;
-                validate_upstream(&label, plugin)?;
-                validate_zone_list(&label, &plugin.zones, true)?;
+            PluginConfig::Forward(forward) => {
+                validate_resolver_ttls(&label, forward.min_ttl(), forward.max_ttl())?;
+                validate_upstream(&label, forward.upstream.as_deref())?;
+                validate_zone_list(&label, &forward.zones, true)?;
             }
-            PluginKind::Sql => {
-                // `owns_zone()` is true so the shared nameserver syntax check
-                // above ran, but a SQL zone's apex NS are rows in the database:
-                // accepting them here would publish two different apex NS sets.
-                anyhow::ensure!(
-                    plugin.nameservers.is_empty(),
-                    "{label}.nameservers is only valid for plugins that publish apex NS from config; SQL takes them from the database"
-                );
-                reject_nacos_fields(&label, plugin)?;
-                reject_recursive_fields(&label, plugin)?;
-                reject_fields(
-                    &label,
-                    &[
-                        ("upstream", plugin.upstream.is_some()),
-                        ("min_ttl", plugin.min_ttl.is_some()),
-                        ("max_ttl", plugin.max_ttl.is_some()),
-                    ],
-                )?;
-                let url = plugin.database_url.as_deref().unwrap_or_default();
+            PluginConfig::Sql(sql) => {
+                let url = sql.database_url.as_deref().unwrap_or_default();
                 anyhow::ensure!(
                     !url.trim().is_empty(),
                     "{label}.database_url is required for an enabled sql plugin"
@@ -325,7 +283,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 // `zones` is an optional pre-filter: the database's `zones`
                 // table decides what is actually served, so an entry that is not
                 // in the database is ignored at runtime (one warn), not an error.
-                for zone in validate_zone_list(&label, &plugin.zones, false)? {
+                for zone in validate_zone_list(&label, &sql.zones, false)? {
                     anyhow::ensure!(
                         owner_zones.insert(zone.clone()),
                         "zone '{zone}' is already owned by another enabled plugin at {label}"
@@ -334,10 +292,10 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 for (field, value) in [
                     (
                         "metadata_refresh_interval_secs",
-                        plugin.metadata_refresh_interval_secs,
+                        sql.metadata_refresh_interval_secs,
                     ),
-                    ("query_timeout_secs", plugin.query_timeout_secs),
-                    ("max_stale_secs", plugin.max_stale_secs),
+                    ("query_timeout_secs", sql.query_timeout_secs),
+                    ("max_stale_secs", sql.max_stale_secs),
                 ] {
                     anyhow::ensure!(
                         value.is_none_or(|value| value > 0),
@@ -352,19 +310,18 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 // Zero is the documented "no floor", but a value that large
                 // makes the cache's refresh deadline arithmetic overflow.
                 anyhow::ensure!(
-                    plugin
-                        .min_cache_ttl_secs
+                    sql.min_cache_ttl_secs
                         .is_none_or(|value| value <= u64::from(u32::MAX)),
                     "{label}.min_cache_ttl_secs must be at most {} seconds",
                     u32::MAX
                 );
                 for (field, value) in [
-                    ("max_connections", plugin.max_connections.map(u64::from)),
+                    ("max_connections", sql.max_connections.map(u64::from)),
                     (
                         "max_inflight_lookups",
-                        plugin.max_inflight_lookups.map(|v| v as u64),
+                        sql.max_inflight_lookups.map(|v| v as u64),
                     ),
-                    ("max_cache_bytes", plugin.max_cache_bytes),
+                    ("max_cache_bytes", sql.max_cache_bytes),
                 ] {
                     anyhow::ensure!(
                         value.is_none_or(|value| value > 0),
@@ -372,119 +329,43 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     );
                 }
                 anyhow::ensure!(
-                    plugin.negative_cache_ttl_secs.is_none_or(|value| value > 0),
+                    sql.negative_cache_ttl_secs.is_none_or(|value| value > 0),
                     "{label}.negative_cache_ttl_secs must be greater than 0"
                 );
                 // The per-zone split floors at one entry, so a zero would
                 // silently become a one-entry cache instead of disabling it.
                 anyhow::ensure!(
-                    plugin.cache_size.is_none_or(|value| value > 0),
+                    sql.cache_size.is_none_or(|value| value > 0),
                     "{label}.cache_size must be greater than 0"
                 );
             }
-            PluginKind::Recursive => {
-                reject_nacos_fields(&label, plugin)?;
-                reject_fields(&label, &[("upstream", plugin.upstream.is_some())])?;
-                reject_sql_fields(&label, plugin)?;
+            PluginConfig::Recursive(recursive) => {
                 anyhow::ensure!(
-                    plugin
+                    recursive
                         .roots
                         .as_deref()
                         .is_some_and(|value| !value.trim().is_empty()),
                     "{label}.roots is required for an enabled recursive plugin"
                 );
                 for (field, value) in [
-                    ("cache_size", plugin.cache_size.map(u64::from)),
+                    ("cache_size", recursive.cache_size.map(u64::from)),
                     (
                         "max_inflight_lookups",
-                        plugin.max_inflight_lookups.map(|v| v as u64),
+                        recursive.max_inflight_lookups.map(|v| v as u64),
                     ),
-                    ("worker_threads", plugin.worker_threads.map(|v| v as u64)),
+                    ("worker_threads", recursive.worker_threads.map(|v| v as u64)),
                 ] {
                     anyhow::ensure!(
                         value.is_none_or(|value| value > 0),
                         "{label}.{field} must be greater than 0"
                     );
                 }
-                validate_resolver_ttls(&label, plugin)?;
-                validate_zone_list(&label, &plugin.zones, true)?;
+                validate_resolver_ttls(&label, recursive.min_ttl(), recursive.max_ttl())?;
+                validate_zone_list(&label, &recursive.zones, true)?;
             }
         }
     }
     Ok(())
-}
-
-fn reject_fields(label: &str, fields: &[(&str, bool)]) -> anyhow::Result<()> {
-    for (field, present) in fields {
-        anyhow::ensure!(
-            !present,
-            "{label}.{field} is not valid for this plugin kind"
-        );
-    }
-    Ok(())
-}
-
-/// Reject the fields only a `nacos` plugin reads.
-fn reject_nacos_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
-    reject_fields(
-        label,
-        &[
-            ("server_addr", plugin.server_addr.is_some()),
-            ("namespace", plugin.namespace.is_some()),
-            ("group", plugin.group.is_some()),
-            ("service_pattern", plugin.service_pattern.is_some()),
-            ("max_subscriptions", plugin.max_subscriptions.is_some()),
-        ],
-    )
-}
-
-/// Reject the knobs only a `sql` plugin reads: on another kind they look tuned
-/// but are never read. `max_inflight_lookups` is shared with recursion and is
-/// rejected by [`reject_lookup_cap`] instead.
-fn reject_sql_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
-    reject_fields(
-        label,
-        &[
-            ("database_url", plugin.database_url.is_some()),
-            (
-                "metadata_refresh_interval_secs",
-                plugin.metadata_refresh_interval_secs.is_some(),
-            ),
-            ("query_timeout_secs", plugin.query_timeout_secs.is_some()),
-            ("max_connections", plugin.max_connections.is_some()),
-            ("max_cache_bytes", plugin.max_cache_bytes.is_some()),
-            ("max_stale_secs", plugin.max_stale_secs.is_some()),
-            ("min_cache_ttl_secs", plugin.min_cache_ttl_secs.is_some()),
-            (
-                "negative_cache_ttl_secs",
-                plugin.negative_cache_ttl_secs.is_some(),
-            ),
-        ],
-    )
-}
-
-/// Reject `max_inflight_lookups` on a kind that reads neither SQL nor
-/// recursion.
-fn reject_lookup_cap(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
-    reject_fields(
-        label,
-        &[(
-            "max_inflight_lookups",
-            plugin.max_inflight_lookups.is_some(),
-        )],
-    )
-}
-
-/// Reject the fields only a `recursive` plugin reads.
-fn reject_recursive_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
-    reject_fields(
-        label,
-        &[
-            ("roots", plugin.roots.is_some()),
-            ("case_randomization", plugin.case_randomization.is_some()),
-            ("worker_threads", plugin.worker_threads.is_some()),
-        ],
-    )
 }
 
 /// Validate a `zones` list and return the canonical spellings.
@@ -623,18 +504,16 @@ fn validate_dns_name(field: &str, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_resolver_ttls(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
+fn validate_resolver_ttls(label: &str, min_ttl: u32, max_ttl: u32) -> anyhow::Result<()> {
     anyhow::ensure!(
-        plugin.min_ttl() <= plugin.max_ttl(),
-        "{label}.min_ttl ({}) must not exceed max_ttl ({})",
-        plugin.min_ttl(),
-        plugin.max_ttl()
+        min_ttl <= max_ttl,
+        "{label}.min_ttl ({min_ttl}) must not exceed max_ttl ({max_ttl})"
     );
     Ok(())
 }
 
-fn validate_upstream(label: &str, plugin: &PluginConfig) -> anyhow::Result<()> {
-    let Some(upstream) = &plugin.upstream else {
+fn validate_upstream(label: &str, upstream: Option<&[String]>) -> anyhow::Result<()> {
+    let Some(upstream) = upstream else {
         anyhow::bail!(
             "{label}.upstream is required for an enabled forward plugin; list one or more \
              IP or IP:port servers"
@@ -782,6 +661,16 @@ fn validate_observability_url(
     anyhow::ensure!(
         !value.contains(char::is_whitespace),
         "{name} must not contain whitespace"
+    );
+    let authority = value
+        .split_once("://")
+        .map_or(value, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(value);
+    anyhow::ensure!(
+        !authority.contains('@'),
+        "{name} must not contain userinfo; use basic_auth or headers"
     );
     if !allow_signal_path {
         crate::observability::validate_otlp_base_url(name, value)?;

@@ -147,6 +147,7 @@ async fn handle_reload_request(
         return;
     }
     state.record_started();
+    let _ = coordinator.take_last_changes();
     let result: Result<bool, reload::ReloadError> = if let Some(source) = remote.as_deref_mut() {
         source.reload(None, coordinator, dns_handle).await
     } else {
@@ -168,7 +169,7 @@ async fn handle_reload_request(
                     .unwrap_or_else(|| "unchanged".to_string()),
                 dry_run: false,
                 generation: status.generation,
-                changes: Vec::new(),
+                changes: coordinator.take_last_changes(),
                 restart_required: Vec::new(),
                 message: None,
             }));

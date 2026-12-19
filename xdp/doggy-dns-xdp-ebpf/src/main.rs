@@ -11,7 +11,7 @@ use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{Array, LpmTrie, LruHashMap, LruPerCpuHashMap, PerCpuArray, ProgramArray},
+    maps::{Array, LpmTrie, LruHashMap, PerCpuArray, PerCpuHashMap, ProgramArray},
     programs::XdpContext,
 };
 use doggy_dns_xdp_abi::{
@@ -57,8 +57,8 @@ static ACL_DENY_V6: LpmTrie<[u8; 16], u32> = LpmTrie::with_max_entries(ACL_TRIE_
 static RRL_CONFIG: Array<RrlRuntimeConfig> = Array::with_max_entries(1, 0);
 
 #[map]
-static RRL_BUCKETS: LruPerCpuHashMap<RrlKey, rrl::Prefix> =
-    LruPerCpuHashMap::with_max_entries(RRL_BUCKET_MAX_ENTRIES, 0);
+static RRL_BUCKETS: PerCpuHashMap<RrlKey, rrl::Prefix> =
+    PerCpuHashMap::with_max_entries(RRL_BUCKET_MAX_ENTRIES, 0);
 
 /// Per-CPU scratch for the key and the new-bucket value, kept off the BPF
 /// stack so the cache programs' frames stay small.

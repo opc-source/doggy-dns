@@ -3343,7 +3343,7 @@ mod linux_tests {
         let _ = std::fs::remove_file(pinned_file(&pin));
 
         use aya::maps::{Map, MapData, PerCpuHashMap, loaded_maps};
-        use doggy_dns_xdp::types::RrlKey;
+        use doggy_dns_xdp::types::{RRL_ROW_LEN, RrlKey};
 
         // Only inspect the map created by this attachment.
         let bucket_ids = || {
@@ -3359,8 +3359,9 @@ mod linux_tests {
             .expect("new RRL_BUCKETS");
         let data = MapData::from_id(id).expect("open RRL_BUCKETS");
         // Opaque eBPF Prefix value. Only the keys matter here.
-        let buckets = PerCpuHashMap::<_, RrlKey, [u8; 184]>::try_from(Map::PerCpuLruHashMap(data))
-            .expect("open per-CPU prefix table");
+        let buckets =
+            PerCpuHashMap::<_, RrlKey, [u8; RRL_ROW_LEN]>::try_from(Map::PerCpuHashMap(data))
+                .expect("open per-CPU prefix table");
         let stats = attach.manager.take_stats();
         let mut rrl = attach.manager.take_rrl();
         let compiled = RrlConfig {
@@ -3530,6 +3531,10 @@ mod linux_tests {
         apply(&policy);
         policy.enabled = true;
         apply(&policy);
+        assert!(
+            buckets.keys().next().is_none(),
+            "re-enabling must clear the bucket table"
+        );
         assert!(
             probe(),
             "re-enabling without intervening hits must start fresh"

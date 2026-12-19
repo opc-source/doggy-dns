@@ -131,7 +131,54 @@ impl DoggyDnsHandler {
         // verdict is returned: the XDP cache stamps it so a later `set_rrl` can
         // charge kernel hits written before it was enabled.
         let category = rrl_category(sections);
-        let limited = self.check_udp(request, ctx.client_traffic, sections, category);
+        let edns = response_edns(request);
+        let metadata = response_metadata(request, sections.response_code, sections.class);
+        let xdp_cacheable = self.xdp_enabled
+            && matches!(
+                sections.response_code,
+                ResponseCode::NoError | ResponseCode::NXDomain
+            );
+        let xdp_shape = xdp_cacheable.then(|| xdp_cache_shape(request)).flatten();
+        // When a byte budget needs the response size and the encoder must
+        // decide it anyway, serialize the XDP probe once and feed its length
+        // to RRL instead of encoding a second time in `candidate_size`.
+        // hickory's ResponseHandler takes a MessageResponse and encodes it
+        // internally, so the cache probe and the final send remain two encodes.
+        let bytes_budget = self.rrl.bytes_budget_active();
+        let cheap_size = bytes_budget
+            .then(|| cheap_candidate_size(request, sections))
+            .flatten();
+        let probe_early = bytes_budget && cheap_size.is_none() && xdp_shape.is_some();
+        let (mut tail_start, mut offset) = if probe_early {
+            self.rotation.turn(sections.answers)
+        } else {
+            (0, 0)
+        };
+        let early_bytes = if probe_early {
+            xdp_shape.and_then(|shape| {
+                serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
+                    response_builder(request, edns)
+                        .build(
+                            metadata,
+                            rotated(sections.answers, tail_start, offset),
+                            sections.authorities,
+                            sections.soa,
+                            sections.additionals,
+                        )
+                        .destructive_emit(probe)
+                        .is_ok()
+                })
+            })
+        } else {
+            None
+        };
+        let size_hint = cheap_size.or_else(|| {
+            early_bytes
+                .as_ref()
+                .and_then(|bytes| u16::try_from(bytes.len()).ok())
+        });
+        let limited =
+            self.check_udp_sized(request, ctx.client_traffic, sections, category, size_hint);
         if let Some(limited) = limited.filter(|limited| !limited.log_only) {
             return match limited.action {
                 RrlAction::Truncate => {
@@ -142,34 +189,31 @@ impl DoggyDnsHandler {
             };
         }
 
-        let (tail_start, offset) = self.rotation.turn(sections.answers);
+        if !probe_early {
+            (tail_start, offset) = self.rotation.turn(sections.answers);
+        }
         let answer_count = sections.answers.len();
         // A negative is the only variant that carries an SOA.
         let negative = sections.soa.is_some();
-        let edns = response_edns(request);
-        let metadata = response_metadata(request, sections.response_code, sections.class);
 
-        let xdp_shape = (self.xdp_enabled
-            && matches!(
-                sections.response_code,
-                ResponseCode::NoError | ResponseCode::NXDomain
-            ))
-        .then(|| xdp_cache_shape(request))
-        .flatten();
-        let resp_bytes = xdp_shape.and_then(|shape| {
-            serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
-                response_builder(request, edns)
-                    .build(
-                        metadata,
-                        rotated(sections.answers, tail_start, offset),
-                        sections.authorities,
-                        sections.soa,
-                        sections.additionals,
-                    )
-                    .destructive_emit(probe)
-                    .is_ok()
+        let resp_bytes = if probe_early {
+            early_bytes
+        } else {
+            xdp_shape.and_then(|shape| {
+                serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
+                    response_builder(request, edns)
+                        .build(
+                            metadata,
+                            rotated(sections.answers, tail_start, offset),
+                            sections.authorities,
+                            sections.soa,
+                            sections.additionals,
+                        )
+                        .destructive_emit(probe)
+                        .is_ok()
+                })
             })
-        });
+        };
 
         let min_ttl = if self.xdp_enabled && !negative {
             min_ttl_from_sections(sections)
@@ -298,7 +342,35 @@ impl DoggyDnsHandler {
             soa: soa.as_ref(),
         };
         let category = rrl_category(&sections);
-        let limited = self.check_udp(request, ctx.client_traffic, &sections, category);
+        let xdp_cacheable = self.xdp_enabled && negative_cacheable;
+        let xdp_shape = xdp_cacheable.then(|| xdp_cache_shape(request)).flatten();
+        let bytes_budget = self.rrl.bytes_budget_active();
+        let cheap_size = bytes_budget
+            .then(|| cheap_candidate_size(request, &sections))
+            .flatten();
+        let probe_early = bytes_budget && cheap_size.is_none() && xdp_shape.is_some();
+        let early_bytes = if probe_early {
+            xdp_shape.and_then(|shape| {
+                let edns = response_edns(request);
+                xdp_error_payload(
+                    request,
+                    shape,
+                    edns.as_ref(),
+                    response_code,
+                    class,
+                    soa.as_ref(),
+                )
+            })
+        } else {
+            None
+        };
+        let size_hint = cheap_size.or_else(|| {
+            early_bytes
+                .as_ref()
+                .and_then(|bytes| u16::try_from(bytes.len()).ok())
+        });
+        let limited =
+            self.check_udp_sized(request, ctx.client_traffic, &sections, category, size_hint);
         if let Some(limited) = limited.filter(|limited| !limited.log_only) {
             return match limited.action {
                 RrlAction::Truncate => {
@@ -331,20 +403,21 @@ impl DoggyDnsHandler {
         if negative_cacheable {
             log_negative(ctx, self.views.name(ctx.view), response_code);
         }
-        let xdp_shape = (self.xdp_enabled && negative_cacheable)
-            .then(|| xdp_cache_shape(request))
-            .flatten();
-        let resp_bytes = xdp_shape.and_then(|shape| {
-            let edns = response_edns(request);
-            xdp_error_payload(
-                request,
-                shape,
-                edns.as_ref(),
-                response_code,
-                class,
-                soa.as_ref(),
-            )
-        });
+        let resp_bytes = if probe_early {
+            early_bytes
+        } else {
+            xdp_shape.and_then(|shape| {
+                let edns = response_edns(request);
+                xdp_error_payload(
+                    request,
+                    shape,
+                    edns.as_ref(),
+                    response_code,
+                    class,
+                    soa.as_ref(),
+                )
+            })
+        };
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;
@@ -355,18 +428,19 @@ impl DoggyDnsHandler {
         (info, outcome)
     }
 
-    fn check_udp(
+    fn check_udp_sized(
         &self,
         request: &Request,
         client: bool,
         sections: &Sections<'_>,
         category: RrlCategory,
+        size_hint: Option<u16>,
     ) -> Option<RrlLimited> {
         if !client || request.protocol() != Protocol::Udp {
             return None;
         }
         self.rrl.limit_sized(request.src().ip(), category, || {
-            candidate_size(request, sections)
+            size_hint.unwrap_or_else(|| candidate_size(request, sections))
         })
     }
 
@@ -428,28 +502,40 @@ fn empty_response_size(request: &Request) -> usize {
     12 + request.queries.as_bytes().len() + if request.edns.is_some() { 11 } else { 0 }
 }
 
-fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
-    if sections.authorities.is_empty() && sections.soa.is_none() && sections.additionals.is_empty()
+/// The O(1) size of the common shapes; `None` means the encoder must decide
+/// (a SOA, authorities, additionals or a multi-record answer).
+fn cheap_candidate_size(request: &Request, sections: &Sections<'_>) -> Option<u16> {
+    if !sections.authorities.is_empty()
+        || sections.soa.is_some()
+        || !sections.additionals.is_empty()
     {
-        let base = empty_response_size(request);
-        if sections.answers.is_empty() {
-            return u16::try_from(base).unwrap_or(u16::MAX);
-        }
-        // Hickory seeds compression with the entire question including QTYPE
-        // and QCLASS. A shorter first owner cannot match that byte string.
-        if let [rr] = sections.answers {
-            let owner = rr.name.len() + usize::from(!rr.name.is_root());
-            if request.queries.as_bytes().len() > owner {
-                let data = match rr.data {
-                    RData::A(_) => Some(4),
-                    RData::AAAA(_) => Some(16),
-                    _ => None,
-                };
-                if let Some(data) = data {
-                    return u16::try_from(base + owner + 10 + data).unwrap_or(u16::MAX);
-                }
+        return None;
+    }
+    let base = empty_response_size(request);
+    if sections.answers.is_empty() {
+        return Some(u16::try_from(base).unwrap_or(u16::MAX));
+    }
+    // Hickory seeds compression with the entire question including QTYPE and
+    // QCLASS. A shorter first owner cannot match that byte string.
+    if let [rr] = sections.answers {
+        let owner = rr.name.len() + usize::from(!rr.name.is_root());
+        if request.queries.as_bytes().len() > owner {
+            let data = match rr.data {
+                RData::A(_) => Some(4),
+                RData::AAAA(_) => Some(16),
+                _ => None,
+            };
+            if let Some(data) = data {
+                return Some(u16::try_from(base + owner + 10 + data).unwrap_or(u16::MAX));
             }
         }
+    }
+    None
+}
+
+fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
+    if let Some(size) = cheap_candidate_size(request, sections) {
+        return size;
     }
 
     // General records need the encoder's compression decisions. Never keep
