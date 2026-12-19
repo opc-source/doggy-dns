@@ -111,6 +111,10 @@ impl KernelPort for KernelReload {
             .begin_bypass()
     }
 
+    fn pending(&self) -> bool {
+        self.0.pending.load(Ordering::Acquire)
+    }
+
     fn finish_reload(&self, update: KernelUpdate) -> Result<(), String> {
         let version = self.0.generation.load(Ordering::Acquire);
         let result = {

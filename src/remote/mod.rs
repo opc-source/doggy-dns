@@ -159,13 +159,22 @@ impl Remote {
         }
     }
 
-    pub(crate) fn persisted_probe(&self) -> Option<Box<dyn Fn() -> bool + Send + Sync>> {
+    pub(crate) fn persisted_probe(
+        &self,
+    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>> {
         let writer = self.writer.as_ref()?;
         let persisted = writer.persisted.clone();
+        let failures = writer.failures.clone();
         let status = self.status.subscribe();
         Some(Box::new(move || {
             let status = *status.borrow();
-            persisted.load(Ordering::Acquire) == status.revision
+            (
+                persisted.load(Ordering::Acquire) == status.revision,
+                status.available,
+                status.lkg,
+                status.rejected,
+                failures.load(Ordering::Relaxed),
+            )
         }))
     }
 

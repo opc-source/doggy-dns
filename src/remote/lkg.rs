@@ -154,13 +154,16 @@ struct Pending {
 pub(super) struct Writer {
     sender: watch::Sender<Option<Pending>>,
     pub(super) persisted: Arc<AtomicU64>,
+    pub(super) failures: Arc<AtomicU64>,
 }
 
 impl Writer {
     pub(super) fn start(store: Store) -> (Self, JoinHandle<()>) {
         let (sender, mut rx) = watch::channel::<Option<Pending>>(None);
         let persisted = Arc::new(AtomicU64::new(0));
+        let failures = Arc::new(AtomicU64::new(0));
         let done = persisted.clone();
+        let failed = failures.clone();
         let task = tokio::spawn(async move {
             let mut delay = 1;
             while rx.changed().await.is_ok() {
@@ -175,6 +178,7 @@ impl Writer {
                             break;
                         }
                         Err(error) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
                             tracing::warn!(%error, "failed to persist Nacos configuration");
                             tokio::select! {
                                 changed = rx.changed() => {
@@ -192,7 +196,14 @@ impl Writer {
                 }
             }
         });
-        (Self { sender, persisted }, task)
+        (
+            Self {
+                sender,
+                persisted,
+                failures,
+            },
+            task,
+        )
     }
 
     pub(super) fn submit(&self, revision: u64, content: Arc<str>) {

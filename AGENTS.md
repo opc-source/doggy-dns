@@ -291,8 +291,8 @@ docs together. Keep implementation details in the linked guides.
   starts at 1 and increments on effective baseline publication and runtime
   override changes only; unchanged, failed, rejected and dry-run attempts keep
   it. `get_config` includes the effective `overrides` list.
-- Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `sql.*`,
-  `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
+- Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `dns.config.*`,
+  `sql.*`, `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
 
 ## Build & Test Commands
 

@@ -1,3 +1,4 @@
+use crate::config_metrics::ConfigMetrics;
 use crate::endpoint::{self, Signal};
 use crate::exporter::configured_http;
 use crate::sql_metrics::SqlMetrics;
@@ -178,7 +179,14 @@ pub(crate) fn build_meter_provider(
     config: &ObservabilityConfig,
     resource: Resource,
     headers: HashMap<String, String>,
-) -> Result<(SdkMeterProvider, Meter, DnsMetrics, XdpMetrics, SqlMetrics)> {
+) -> Result<(
+    SdkMeterProvider,
+    Meter,
+    DnsMetrics,
+    XdpMetrics,
+    SqlMetrics,
+    ConfigMetrics,
+)> {
     let endpoint = endpoint::resolve_signal_endpoint(config, Signal::Metrics)?;
     let temporality = match config.metrics.temporality {
         MetricsTemporality::Cumulative => Temporality::Cumulative,
@@ -208,7 +216,15 @@ pub(crate) fn build_meter_provider(
     let metrics = DnsMetrics::new(&meter);
     let xdp_metrics = XdpMetrics::new(&meter);
     let sql_metrics = SqlMetrics::new(&meter);
-    Ok((provider, meter, metrics, xdp_metrics, sql_metrics))
+    let config_metrics = ConfigMetrics::new(&meter);
+    Ok((
+        provider,
+        meter,
+        metrics,
+        xdp_metrics,
+        sql_metrics,
+        config_metrics,
+    ))
 }
 
 struct DnsMetricsMiddleware {

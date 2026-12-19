@@ -24,4 +24,7 @@ pub(crate) trait KernelPort: Send + Sync {
     /// Rebuild the changed maps and release the bypass. Failure leaves the
     /// bypass active and schedules a retry of this version.
     fn finish_reload(&self, update: KernelUpdate) -> Result<(), String>;
+    fn pending(&self) -> bool {
+        false
+    }
 }

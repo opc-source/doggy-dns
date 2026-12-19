@@ -329,6 +329,9 @@ async fn async_main(
     let kernel = xdp.take_kernel_port();
     let reload_state =
         reload_admin::ReloadState::new(reload_source, reload_loaded_from, kernel.clone());
+    if let Some(metrics) = telemetry.config_metrics() {
+        reload_state.attach_metrics(metrics);
+    }
     let factory = reload::Factory {
         middleware: middlewares,
         acl: acl.clone(),

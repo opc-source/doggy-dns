@@ -7,13 +7,21 @@ use async_trait::async_trait;
 use doggy_dns_control::reload_control::{
     ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
 };
+use doggy_dns_observability::ConfigMetrics;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+
+type DeliveryProbe = Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>;
 
 pub(crate) struct ReloadState {
     inner: Mutex<ReloadStatus>,
     kernel: Option<Arc<dyn KernelPort>>,
-    persisted_probe: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
+    persisted_probe: Mutex<Option<DeliveryProbe>>,
+    metrics: Mutex<Option<Arc<ConfigMetrics>>>,
+    started: Mutex<Option<tokio::time::Instant>>,
+    last_persist_failures: AtomicU64,
+    lkg_since: Mutex<Option<u64>>,
 }
 
 impl ReloadState {
@@ -22,6 +30,7 @@ impl ReloadState {
         loaded_from: &str,
         kernel: Option<Arc<dyn KernelPort>>,
     ) -> Arc<Self> {
+        let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
         Arc::new(Self {
             inner: Mutex::new(ReloadStatus {
                 source: source.to_string(),
@@ -32,17 +41,93 @@ impl ReloadState {
             }),
             kernel,
             persisted_probe: Mutex::new(None),
+            metrics: Mutex::new(None),
+            started: Mutex::new(None),
+            last_persist_failures: AtomicU64::new(0),
+            lkg_since: Mutex::new(if loaded_from == "lkg" { now } else { None }),
         })
     }
 
-    pub(crate) fn set_persisted_probe(&self, probe: Box<dyn Fn() -> bool + Send + Sync>) {
+    pub(crate) fn set_persisted_probe(&self, probe: DeliveryProbe) {
         *self
             .persisted_probe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe);
     }
 
+    pub(crate) fn attach_metrics(&self, metrics: Arc<ConfigMetrics>) {
+        *self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics);
+        self.sync_metrics(None);
+    }
+
+    fn delivery(&self) -> Option<(bool, bool, bool, bool, u64)> {
+        let guard = self
+            .persisted_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(|probe| probe())
+    }
+
+    fn sync_metrics(&self, result: Option<&'static str>) {
+        let status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(metrics) = metrics else {
+            return;
+        };
+        if let Some(result) = result {
+            let elapsed_ms = self
+                .started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            metrics.record_reload(result, elapsed_ms);
+        }
+        let delivery = self.delivery();
+        if let Some((_, _, _, _, failures)) = delivery {
+            let previous = self.last_persist_failures.swap(failures, Ordering::Relaxed);
+            if failures > previous {
+                metrics.record_persist_failures(failures - previous);
+            }
+        }
+        let remote_available = delivery.map(|delivery| delivery.1);
+        let lkg_active = delivery
+            .map(|delivery| delivery.2)
+            .unwrap_or(status.loaded_from == "lkg");
+        let lkg_age = if lkg_active {
+            let mut since = self
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let start = *since.get_or_insert_with(|| {
+                u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0)
+            });
+            let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0);
+            Some(now.saturating_sub(start) as f64)
+        } else {
+            *self
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            None
+        };
+        metrics.update_state(status.generation, remote_available, lkg_active, lkg_age);
+    }
+
     pub(crate) fn snapshot(&self) -> ReloadStatus {
+        self.sync_metrics(None);
         let mut status = self
             .inner
             .lock()
@@ -51,13 +136,8 @@ impl ReloadState {
         if let Some(kernel) = &self.kernel {
             status.kernel_pending = kernel.pending();
         }
-        if let Some(probe) = self
-            .persisted_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            status.persisted = probe();
+        if let Some((persisted, _, _, _, _)) = self.delivery() {
+            status.persisted = persisted;
         }
         status
     }
@@ -70,6 +150,10 @@ impl ReloadState {
     }
 
     pub(crate) fn record_started(&self) {
+        *self
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
         let mut status = self
             .inner
             .lock()
@@ -88,27 +172,43 @@ impl ReloadState {
         status.last_applied = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
         status.last_error = None;
         status.generation += 1;
-        status.generation
+        let generation = status.generation;
+        drop(status);
+        self.sync_metrics(Some("applied"));
+        generation
     }
 
     pub(crate) fn record_unchanged(&self) {
-        let mut status = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        status.in_progress = false;
-        status.last_result = Some("unchanged".to_string());
-        status.last_error = None;
+        {
+            let mut status = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.in_progress = false;
+            status.last_result = Some("unchanged".to_string());
+            status.last_error = None;
+        }
+        self.sync_metrics(Some("unchanged"));
     }
 
     pub(crate) fn record_error(&self, result: &str, message: String) {
-        let mut status = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        status.in_progress = false;
-        status.last_result = Some(result.to_string());
-        status.last_error = Some(message);
+        {
+            let mut status = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.in_progress = false;
+            status.last_result = Some(result.to_string());
+            status.last_error = Some(message);
+        }
+        let metric_result = match result {
+            "applied" => "applied",
+            "unchanged" => "unchanged",
+            "restart_required" => "restart_required",
+            "failed" => "failed",
+            _ => "rejected",
+        };
+        self.sync_metrics(Some(metric_result));
     }
 
     pub(crate) fn record_remote_success(&self) {
@@ -137,7 +237,10 @@ impl ReloadState {
             status.overrides.sort();
         }
         status.generation += 1;
-        status.generation
+        let generation = status.generation;
+        drop(status);
+        self.sync_metrics(None);
+        generation
     }
 }
 
