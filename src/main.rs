@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use doggy_dns_core::config::{StartupFile, ViewCatalog, read_startup};
+use doggy_dns_core::config::{StartupFile, ViewCatalog, ViewPolicy, read_startup};
 use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_observability::Observability;
 use doggy_dns_plugin::Middleware;
@@ -12,6 +12,7 @@ mod cache_admin;
 mod control_plane;
 mod dns;
 mod explain_admin;
+mod kernel;
 mod plugins;
 mod reload;
 mod remote;
@@ -245,12 +246,13 @@ async fn async_main(
     // Compile the client-region policy once. The catalog is immutable for the
     // process lifetime: it is built from config before any listener exists, so
     // every request selects from the same rules.
-    let views = Arc::new(ViewCatalog::compile(&config.views)?);
+    let view_catalog = Arc::new(ViewCatalog::compile(&config.views)?);
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
 
     // Initialize the XDP fast path (Linux + `xdp` feature; a stub elsewhere).
     // The handle owns the manager, which must stay alive for the server
     // lifetime — dropping it detaches the XDP program from the interface.
-    let mut xdp = xdp::init(config, &mut middlewares, &views);
+    let mut xdp = xdp::init(config, &mut middlewares, &view_catalog);
 
     tasks.xdp_task = xdp::start_stats(
         &mut xdp,
@@ -316,16 +318,18 @@ async fn async_main(
         rrl.attach_kernel(sink);
     }
 
+    let kernel = xdp.take_kernel_port();
     let factory = reload::Factory {
         middleware: middlewares,
         acl: acl.clone(),
         rrl: rrl.clone(),
         views,
+        kernel,
         xdp_enabled: xdp.enabled(),
         purge: xdp.take_cache_purge(),
         rotation: AnswerRotation::new(config.response.rotate_answers),
     };
-    let mut coordinator = reload::Coordinator::new(factory, loaded, build);
+    let mut coordinator = reload::Coordinator::new(factory, loaded, build, view_catalog);
     let config = coordinator.config();
 
     // The kernel answers a cache hit without asking userspace again, so the

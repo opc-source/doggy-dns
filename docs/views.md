@@ -19,12 +19,24 @@ flowchart TD
 
 ## Configuration
 
-[Configure views](configuration.md#views) at startup. Adding, removing or
-renaming a view requires a restart. ACL and RRL changes leave the catalog intact.
+[Configure views](configuration.md#views) at startup; `[[views]]` can also be
+changed by [local reload](configuration.md#local-reload) or Nacos runtime
+configuration. ACL and RRL changes leave the catalog intact.
 
 A view ID is the 32-bit FNV-1a hash of its name. The loader rejects collisions
 and reserves `0` for `default`. Adding or reordering views keeps pinned XDP
-entries associated with the same names.
+entries associated with the same names. A reload tracks historical id-to-name
+mappings so an in-flight request or a pinned entry from a removed view keeps
+its original name, and rejects a new view whose id would reinterpret another
+name's historical id.
+
+A `match_clients`-only reload swaps the selection rules without touching SQL
+data. Adding, removing or renaming a declared view prepares affected SQL
+metadata and snapshot data before publication; rows for a newly declared view
+are read even when `zones.soa_serial` did not move. Lazy zones keep their
+caches for existing view ids, and snapshot zones replace their data at the same
+serial. With XDP enabled, the kernel view tries are rewritten behind the ACL
+bypass so the userspace and kernel selection tables switch together.
 
 ## Selection
 

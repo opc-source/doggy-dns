@@ -39,6 +39,7 @@ pub struct XdpManager {
     stats: Option<XdpStatsReader>,
     acl: Option<XdpAcl>,
     rrl: Option<XdpRrl>,
+    views: Option<XdpViews>,
     /// Kept open on purpose: dropping the PROGS fd while the program runs makes
     /// the tail call fail in practice (verified: three cache-hit ACL tests).
     _progs: ProgramArray<MapData>,
@@ -203,9 +204,8 @@ impl XdpManager {
 
         // Seed the kernel view tables before attach. The cache key carries the
         // view id, so a half-installed table would key one query under the wrong
-        // view and cache a reply another view must not see. The handles are
-        // dropped after the programs are loaded; a loaded program keeps its map
-        // references alive, and nothing re-seeds these tables at runtime.
+        // view and cache a reply another view must not see. The handle stays
+        // owned by the manager so a reload can replace the rules behind a bypass.
         let mut view_maps = XdpViews::from_ebpf(&mut ebpf)?;
         view_maps
             .apply(views)
@@ -268,6 +268,7 @@ impl XdpManager {
             stats: Some(stats),
             acl: Some(acl_maps),
             rrl: Some(rrl_maps),
+            views: Some(view_maps),
             _progs: progs,
             logger,
             interface: iface,
@@ -303,6 +304,14 @@ impl XdpManager {
         self.rrl
             .take()
             .expect("XDP RRL maps already taken or were never initialized")
+    }
+
+    /// Take ownership of the kernel view maps so reload can replace them.
+    /// Panics (via `expect`) if called more than once.
+    pub fn take_views(&mut self) -> XdpViews {
+        self.views
+            .take()
+            .expect("XDP view maps already taken or were never initialized")
     }
 
     /// Take the kernel log consumer, if the loaded program exposes the

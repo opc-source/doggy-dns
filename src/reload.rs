@@ -10,12 +10,14 @@ use doggy_dns_control::state::RuntimeTools;
 use doggy_dns_control::{ConfigSnapshot, snapshots_from};
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{
-    DoggyDnsConfig, LoadedConfig, PluginConfig, PluginKind, ViewCatalog, load_config,
+    AclConfig, DoggyDnsConfig, LoadedConfig, PluginConfig, PluginKind, RrlConfig, ViewCatalog,
+    ViewPolicy, load_config,
 };
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::middleware::logging::LoggingMiddleware;
 use doggy_dns_core::security::{Acl, Rrl};
 use doggy_dns_plugin::Middleware;
+use doggy_dns_sql::PreparedViews;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,14 +55,21 @@ pub(crate) struct Factory {
     pub(crate) middleware: Vec<Arc<dyn Middleware>>,
     pub(crate) acl: Arc<Acl>,
     pub(crate) rrl: Arc<Rrl>,
-    pub(crate) views: Arc<ViewCatalog>,
+    pub(crate) views: ViewPolicy,
+    pub(crate) kernel: Option<Arc<dyn crate::kernel::KernelPort>>,
     pub(crate) xdp_enabled: bool,
     pub(crate) purge: Option<Arc<dyn XdpCachePurge>>,
     pub(crate) rotation: AnswerRotation,
 }
 
 impl Factory {
-    fn snapshot(&self, config: &DoggyDnsConfig, content: &str, build: AuthorityBuild) -> Snapshot {
+    fn snapshot(
+        &self,
+        config: &DoggyDnsConfig,
+        content: &str,
+        build: AuthorityBuild,
+        views: Arc<ViewCatalog>,
+    ) -> Snapshot {
         let mut middleware = self.middleware.clone();
         if config.middleware.logging {
             middleware.insert(0, Arc::new(LoggingMiddleware));
@@ -74,7 +83,7 @@ impl Factory {
                 self.rotation.with_enabled(config.response.rotate_answers),
             )
             .with_rrl(self.rrl.clone())
-            .with_views(self.views.clone()),
+            .with_views(views),
         );
         let tools = Arc::new(RuntimeTools {
             plugins: snapshots_from(&config.plugins),
@@ -93,6 +102,7 @@ pub(crate) struct Coordinator {
     path: std::path::PathBuf,
     config: DoggyDnsConfig,
     resources: Resources,
+    views: Arc<ViewCatalog>,
     generation: u64,
 }
 
@@ -123,19 +133,32 @@ impl ReloadError {
 /// leaves the DNS snapshot and live SQL schedule untouched.
 pub(crate) struct Prepared {
     snapshot: Snapshot,
-    change: Option<(DoggyDnsConfig, Plan)>,
+    change: Option<Change>,
+}
+
+struct Change {
+    next: DoggyDnsConfig,
+    plan: Plan,
+    views: Arc<ViewCatalog>,
+    sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews)>,
 }
 
 impl Coordinator {
-    pub(crate) fn new(factory: Factory, loaded: LoadedConfig, mut build: AuthorityBuild) -> Self {
+    pub(crate) fn new(
+        factory: Factory,
+        loaded: LoadedConfig,
+        mut build: AuthorityBuild,
+        views: Arc<ViewCatalog>,
+    ) -> Self {
         let resources = std::mem::take(&mut build.resources);
-        let snapshot = factory.snapshot(&loaded.config, &loaded.raw, build);
+        let snapshot = factory.snapshot(&loaded.config, &loaded.raw, build, Arc::clone(&views));
         Self {
             runtime: Runtime(Arc::new(ArcSwap::from_pointee(snapshot))),
             factory,
             path: loaded.path,
             config: loaded.config,
             resources,
+            views,
             generation: 1,
         }
     }
@@ -159,7 +182,7 @@ impl Coordinator {
             .prepare(loaded, dns)
             .await
             .map_err(ReloadError::rejected)?;
-        self.commit(candidate);
+        self.commit(candidate)?;
         Ok(())
     }
 
@@ -186,35 +209,130 @@ impl Coordinator {
             });
         }
         let mut plan = plan(&self.config, &next, &self.resources)?;
+        let views = if plan.views {
+            let mut catalog = ViewCatalog::compile(&next.views)?;
+            catalog.extend_history(&self.views)?;
+            Arc::new(catalog)
+        } else {
+            Arc::clone(&self.views)
+        };
+        let views_declarations_changed = !self.views.same_declarations(&views);
         let mut build =
             plugins::build_authority_chain(&next, plan.resources, &self.factory.views, dns)
                 .await
                 .map_err(|_| anyhow::anyhow!("could not prepare candidate plugins"))?;
         plan.resources = std::mem::take(&mut build.resources);
+        let mut sql_views = Vec::new();
+        if views_declarations_changed {
+            for resource in plan.resources.values() {
+                if let plugins::Resource::Sql(authority) = resource {
+                    let prepared = authority.prepare_views(&views).await?;
+                    sql_views.push((Arc::clone(authority), prepared));
+                }
+            }
+        }
         Ok(Prepared {
-            snapshot: self.factory.snapshot(&next, &raw, build),
-            change: Some((next, plan)),
+            snapshot: self
+                .factory
+                .snapshot(&next, &raw, build, Arc::clone(&views)),
+            change: Some(Change {
+                next,
+                plan,
+                views,
+                sql_views,
+            }),
         })
     }
 
-    pub(crate) fn commit(&mut self, candidate: Prepared) {
-        self.runtime.0.store(Arc::new(candidate.snapshot));
-        let Some((next, plan)) = candidate.change else {
+    pub(crate) fn commit(&mut self, candidate: Prepared) -> Result<(), ReloadError> {
+        let Some(change) = candidate.change else {
+            self.runtime.0.store(Arc::new(candidate.snapshot));
             tracing::info!(
                 generation = self.generation,
                 "configuration reload unchanged"
             );
-            return;
+            return Ok(());
         };
+        let Change {
+            next,
+            plan,
+            views,
+            sql_views,
+        } = change;
+        let Plan {
+            resources,
+            intervals,
+            acl,
+            rrl,
+            views: views_changed,
+        } = plan;
+        if let Some(config) = &acl {
+            config
+                .compile()
+                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?;
+        }
+        if let Some(config) = &rrl {
+            config
+                .compile()
+                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?;
+        }
+        // Same order as MCP overrides: ACL writer, RRL writer, kernel maps.
+        let mut acl_writer = self.factory.acl.writer();
+        let mut rrl_writer = self.factory.rrl.writer();
+        if let Some(kernel) = &self.factory.kernel {
+            kernel.begin_reload().map_err(|error| {
+                ReloadError::failed(anyhow::anyhow!("kernel bypass failed: {error}"))
+            })?;
+        }
+        let acl_changed = acl.is_some();
+        let rrl_changed = rrl.is_some();
+        let acl_active = match acl {
+            Some(config) => acl_writer
+                .replace_baseline(config)
+                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?,
+            None => acl_writer.active_compiled(),
+        };
+        let rrl_active = match rrl {
+            Some(config) => rrl_writer
+                .replace_baseline(config)
+                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?,
+            None => rrl_writer.active_compiled(),
+        };
+        if views_changed {
+            self.factory.views.replace_validated(Arc::clone(&views));
+        }
+        for (_, prepared) in sql_views {
+            prepared.commit();
+        }
+        self.runtime.0.store(Arc::new(candidate.snapshot));
         self.generation += 1;
         // Only the single management writer adjusts shared scheduling.
         // No candidate changes the running poller before publication.
-        for (sql, seconds) in plan.intervals {
+        for (sql, seconds) in intervals {
             sql.set_refresh_interval_secs(seconds);
         }
+        let update = crate::kernel::KernelUpdate {
+            acl: acl_active,
+            rrl: rrl_active,
+            acl_changed,
+            rrl_changed,
+            views: views_changed.then(|| Arc::clone(&views)),
+        };
+        if let Some(kernel) = &self.factory.kernel
+            && let Err(error) = kernel.finish_reload(update)
+        {
+            tracing::warn!(
+                %error,
+                "kernel policy publication pending; affected traffic stays on the userspace bypass"
+            );
+        }
+        drop(rrl_writer);
+        drop(acl_writer);
         self.config = next;
-        self.resources = plan.resources;
+        self.resources = resources;
+        self.views = views;
         tracing::info!(generation = self.generation, "configuration reload applied");
+        Ok(())
     }
 }
 
@@ -228,6 +346,9 @@ struct Plan {
         Arc<doggy_dns_sql::authority::SqlAuthority>,
         std::num::NonZeroU32,
     )>,
+    acl: Option<AclConfig>,
+    rrl: Option<RrlConfig>,
+    views: bool,
 }
 
 /// The live SQL collector, naming subscriptions and recursive probes are still
@@ -249,15 +370,15 @@ fn plan(old: &DoggyDnsConfig, next: &DoggyDnsConfig, current: &Resources) -> Res
     } = old;
     ensure!(
         *server == next.server
-            && *acl == next.acl
-            && *rrl == next.rrl
-            && *views == next.views
             && *delivery == next.delivery
             && *observability == next.observability
             && *xdp == next.xdp
             && *control == next.control,
         "configuration contains changes requiring restart"
     );
+    let acl = (*acl != next.acl).then(|| next.acl.clone());
+    let rrl = (*rrl != next.rrl).then(|| next.rrl.clone());
+    let views = *views != next.views;
 
     let mut previous: HashMap<_, _> = enabled(old).map(|p| (&p.name, p)).collect();
     let mut resources = Resources::new();
@@ -336,6 +457,9 @@ fn plan(old: &DoggyDnsConfig, next: &DoggyDnsConfig, current: &Resources) -> Res
     Ok(Plan {
         resources,
         intervals,
+        acl,
+        rrl,
+        views,
     })
 }
 
@@ -547,7 +671,9 @@ mod tests {
             } else {
                 config(extra, plugins)
             };
-            let expected = extra.starts_with("[response]") || extra.starts_with("[middleware]");
+            let expected = ["[response]", "[middleware]", "[acl]", "[rrl]", "[[views]]"]
+                .iter()
+                .any(|prefix| extra.starts_with(prefix));
             assert_eq!(
                 plan_with(&base, &next, &resource).is_ok(),
                 expected,

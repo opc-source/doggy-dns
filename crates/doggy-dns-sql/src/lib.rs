@@ -22,7 +22,7 @@ pub(crate) mod stats;
 pub(crate) mod store;
 pub(crate) mod zone;
 
-pub use authority::{SqlAuthority, SqlSnapshot, SqlZoneSnapshot};
+pub use authority::{PreparedViews, SqlAuthority, SqlSnapshot, SqlZoneSnapshot};
 pub use backend::Backend;
 pub use contract::{LookupResult, ZoneMetadata, ZoneSource};
 pub use health::SourceHealth;

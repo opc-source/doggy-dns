@@ -23,7 +23,7 @@ use crate::source::{
     GenericSource, LoadedZone, SqlSourceConfig, ZoneSnapshot, is_permanent_zone_error,
 };
 use crate::{SourceHealth, ZoneMetadata, ZoneStats};
-use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_basic::view::{ViewCatalog, ViewPolicy};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
@@ -96,7 +96,7 @@ pub(crate) struct Inner<DB: SqlBackend> {
     startup_unloaded: RwLock<HashSet<LowerName>>,
     /// The process-wide view policy, shared with every lazy handler so a
     /// lookup's view id names the rows its answer merges.
-    views: Arc<ViewCatalog>,
+    views: ViewPolicy,
     /// Live availability flag shared with every zone handler. `mark_source_down`
     /// and `mark_source_up` are its only writers; `SqlSnapshot::source_down` is
     /// a point-in-time read of this flag, not a second mutable field.
@@ -164,7 +164,7 @@ where
         source: Arc<GenericSource<DB>>,
         origins: Vec<LowerName>,
         config: LazyZoneConfig,
-        views: Arc<ViewCatalog>,
+        views: impl Into<ViewPolicy>,
         source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
@@ -283,6 +283,7 @@ where
             .filter(|(_, zone)| matches!(zone, LoadedZone::Lazy(_)))
             .count()
             + unloaded.len();
+        let views = views.into();
         let authority = Self {
             source,
             configured: RwLock::new(configured),
@@ -345,6 +346,33 @@ where
         Ok(authority)
     }
 
+    pub(crate) async fn prepare_views(&self, views: &ViewCatalog) -> anyhow::Result<PreparedViews> {
+        let handlers: Vec<(LowerName, Arc<ZoneHandler>)> = self
+            .zones
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(origin, handler)| (origin.clone(), Arc::clone(handler)))
+            .collect();
+        let mut lazy = Vec::new();
+        let mut snapshots = Vec::new();
+        for (origin, handler) in handlers {
+            match handler.as_ref() {
+                ZoneHandler::Lazy(handler) => {
+                    if let Some(metadata) = self.source.metadata_for_views(&origin, views).await? {
+                        lazy.push((Arc::clone(handler), metadata));
+                    }
+                }
+                ZoneHandler::Snapshot(handler) => {
+                    if let Some(snapshot) = self.source.snapshot_for_views(&origin, views).await? {
+                        snapshots.push((Arc::clone(handler), snapshot));
+                    }
+                }
+            }
+        }
+        Ok(PreparedViews { lazy, snapshots })
+    }
+
     fn lazy_handler(
         &self,
         origin: &LowerName,
@@ -357,7 +385,7 @@ where
             metadata,
             config,
             Arc::clone(&self.source_health),
-            Arc::clone(&self.views),
+            self.views.clone(),
         );
         Arc::new(ZoneHandler::Lazy(Arc::new(handler)))
     }
@@ -400,6 +428,25 @@ where
                 unloaded.remove(&origin);
                 blocked.remove(&origin);
             }
+        }
+    }
+}
+
+/// Database data read against a candidate view catalog. Building it performs
+/// the affected SQL reads without changing the live handlers; `commit` publishes
+/// the data beside the new policy.
+pub struct PreparedViews {
+    lazy: Vec<(Arc<LazyZoneHandler>, ZoneMetadata)>,
+    snapshots: Vec<(Arc<SnapshotZoneHandler>, ZoneSnapshot)>,
+}
+
+impl PreparedViews {
+    pub fn commit(self) {
+        for (handler, metadata) in self.lazy {
+            handler.apply_view_metadata(metadata);
+        }
+        for (handler, snapshot) in self.snapshots {
+            handler.replace(snapshot);
         }
     }
 }

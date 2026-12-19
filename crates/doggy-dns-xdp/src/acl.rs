@@ -39,16 +39,25 @@ impl XdpAcl {
     /// arrives mid-update is judged by userspace (which already holds the new
     /// policy) rather than by a half-installed table.
     pub fn apply(&mut self, policy: &CompiledAcl) -> Result<(), String> {
-        let disabled = AclRuntimeConfig {
+        self.begin_bypass()?;
+        self.install_rules(policy)?;
+        self.finish_policy(policy)
+    }
+
+    /// Send every DNS packet to userspace while a coordinated reload rewrites
+    /// kernel tables. Failure leaves the previous kernel switch active.
+    pub fn begin_bypass(&mut self) -> Result<(), String> {
+        self.write_switch(AclRuntimeConfig {
             enabled: 0,
             default_deny: 0,
             deny_action: 0,
-            // Allowed IPv4 must reach userspace while the filter is down, or a
-            // cache hit would skip the userspace policy entirely.
             bypass_cache: 1,
-        };
-        self.write_switch(disabled)?;
+        })
+    }
 
+    /// Replace the ACL tries without changing the switch. Callers hold the
+    /// bypass until every affected map is installed.
+    pub fn install_rules(&mut self, policy: &CompiledAcl) -> Result<(), String> {
         clear_lpm(&mut self.allow_v4, "ACL allow v4")?;
         clear_lpm(&mut self.deny_v4, "ACL deny v4")?;
         clear_lpm(&mut self.allow_v6, "ACL allow v6")?;
@@ -59,8 +68,12 @@ impl XdpAcl {
         for rule in policy.deny() {
             self.insert(rule, false)?;
         }
+        Ok(())
+    }
 
-        let config = AclRuntimeConfig {
+    /// Release the bypass with the final ACL header.
+    pub fn finish_policy(&mut self, policy: &CompiledAcl) -> Result<(), String> {
+        self.write_switch(AclRuntimeConfig {
             enabled: u8::from(policy.enabled()),
             default_deny: u8::from(policy.default() == AclDefault::Deny),
             deny_action: match policy.action() {
@@ -68,8 +81,7 @@ impl XdpAcl {
                 AclAction::Drop => ACL_DENY_ACTION_DROP,
             },
             bypass_cache: 0,
-        };
-        self.write_switch(config)
+        })
     }
 
     /// Write the kernel switch directly.

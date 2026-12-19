@@ -305,12 +305,19 @@ Fix the file before restarting. There is no automatic file watcher.
 | Resolver `zones` or `authoritative` | Update routing and negative handling while keeping the resolver |
 | Nacos `zones`, `authoritative`, `nameservers`, `max_ttl` | Keep the naming client, subscriptions and backoff |
 | SQL `metadata_refresh_interval_secs` | Adjust the existing poller from its last completion, preserving connections, caches and zone state |
+| `acl`, `rrl` | Validate and publish the new baseline. Runtime `set_acl`/`set_rrl` overrides stay active; reset restores the latest baseline. Kernel maps rebuild behind a bypass |
+| `views` | Recompile source rules. A `match_clients`-only change keeps view IDs and SQL data; declared view changes prepare affected SQL metadata/snapshots before publication and rebuild the kernel view tries |
 
 Renaming an active plugin counts as removal and addition. Active SQL, Nacos
 and recursive backends must keep their names and kinds. Other changes to
-these backends, views, listeners, logging format, ACL/RRL file policies,
-observability, control and XDP settings require restart. Existing runtime
-overrides survive reload.
+these backends, listeners, logging format, observability, control and XDP
+settings require restart. Existing runtime overrides survive reload.
+
+With XDP enabled, an ACL, RRL or view change installs a kernel bypass before
+the new userspace snapshot is published. A failed initial bypass write rejects
+the whole reload and keeps the previous policy. A map rebuild failure after
+publication leaves traffic on the userspace path and retries the latest policy
+in the background.
 
 A query in progress may finish with the old chain. XDP entries, including
 late writes from those queries, keep their normal TTL and stale behavior.

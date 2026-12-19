@@ -183,14 +183,19 @@ diagram leaves out:
   tries (allow/deny × IPv4/IPv6). Deny is looked up before allow, matching the
   userspace `deny` → `allow` → `default` order; `::ffff:a.b.c.d` sources use the
   IPv4 tries. A restart reseeds the unpinned maps from `[acl]`.
-  Under the ACL writer lock, `set_acl` and reset disable the filter with
-  `bypass_cache`, rebuild the tries, then enable the new policy. A failed
-  initial write preserves the previous header. A later failure keeps both
-  families in userspace until a successful sync.
+  Under the ACL writer lock, `set_acl`, reset and a reload baseline update
+  disable the filter with `bypass_cache`, rebuild the tries, then enable the
+  effective policy. A failed initial write preserves the previous header. A
+  later failure keeps both families in userspace until a successful sync.
+  Reload coordinates ACL, RRL and view maps behind that same bypass: an initial
+  bypass failure rejects the candidate before userspace publication, and a
+  post-publication rebuild failure keeps the bypass active while retrying the
+  latest version in the background.
 - **View maps.** `VIEW_V4`/`VIEW_V6` are LPM tries keyed by the parsed source
   address and valued by the view id, seeded from `[[views]]` before attach.
   Selection and normalization: [views.md](views.md#xdp-fast-path). These maps
-  are not pinned either: a restart reseeds them.
+  are not pinned either: a restart reseeds them. A reload replaces them behind
+  the ACL bypass when `[[views]]` changes.
 - **Kernel refusal.** A query with `QR=0`, `QDCOUNT=1`, `ARCOUNT=0`, a claimed
   length of `17`–`271` bytes (a plain query's maximum) that fits in the frame
   is rewritten into `REFUSED` (`QDCOUNT` and the question kept, `AN/NS/AR=0`,
@@ -314,11 +319,12 @@ diagram leaves out:
   mismatch, because the pinned map is working state a restarted node has to come
   up on. The manager must stay alive for the server lifetime — dropping it
   detaches the program, but leaves the pinned map and its entries in bpffs.
-- **`XdpViews`** seeds `VIEW_V4`/`VIEW_V6` from the same `Arc<ViewCatalog>` the
-  handler selects with, before the program is attached, so the kernel id and the
+- **`XdpViews`** seeds `VIEW_V4`/`VIEW_V6` from the same catalog the handler
+  selects with, before the program is attached, so the kernel id and the
   userspace verdict for one client cannot disagree. A failed write aborts
   initialization, which — like any other init failure — logs and leaves the fast
-  path off. Views are static, so ACL/RRL rebuilds never touch these maps. See
+  path off. The view handle stays owned by the manager; a reload rewrites both
+  tries while the ACL bypass routes traffic to userspace. See
   [views.md](views.md#xdp-fast-path).
 - **`XdpCacheMiddleware`** is appended to the middleware chain on success. In
   `after_request` it caches only `NoError` and `NXDomain` responses that carry

@@ -135,3 +135,26 @@ fn a_bad_match_clients_entry_names_the_view_not_the_acl_table() {
         "a view error must not speak in ACL terms: {error}"
     );
 }
+
+#[test]
+fn view_policy_keeps_removed_view_names_for_in_flight_lookups() {
+    use doggy_dns_basic::view::ViewPolicy;
+    use std::sync::Arc;
+
+    let first = ViewCatalog::compile(&[view("city", &["10.1.0.0/16"])]).expect("catalog");
+    let city_id = first.id("city").expect("city id");
+    let policy = ViewPolicy::new(Arc::new(first));
+    let next = ViewCatalog::compile(&[view("town", &["10.2.0.0/16"])]).expect("catalog");
+    policy.replace(next).expect("replace");
+    let current = policy.load();
+    assert_eq!(current.id("city"), None);
+    assert_eq!(
+        current.id("town"),
+        Some(current.select("10.2.1.1".parse().unwrap()))
+    );
+    assert_eq!(
+        current.name(city_id),
+        "city",
+        "an old request's selected view id still resolves to its original name"
+    );
+}

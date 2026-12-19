@@ -46,7 +46,7 @@ pub use remote::{NacosConfig, Source, SourceConfig};
 pub use rrl::{CompiledRrl, MAX_RATE_PER_SECOND, RrlConfig};
 pub use server::{HttpsConfig, ResponseConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
-pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};
+pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig, ViewPolicy};
 pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
 pub use zone::normalize_zone_name;
 

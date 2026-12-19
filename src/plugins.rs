@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use doggy_dns_control::live::LiveState;
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{
-    DoggyDnsConfig, PluginConfig, PluginKind, ViewCatalog, normalize_zone_name,
+    DoggyDnsConfig, PluginConfig, PluginKind, ViewPolicy, normalize_zone_name,
 };
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::{NacosServiceWatcher, ServiceFilter};
@@ -149,7 +149,7 @@ fn recursive_signal(authority: &RecursiveAuthority) -> doggy_dns_control::live::
 pub(crate) async fn build_authority_chain(
     config: &DoggyDnsConfig,
     mut resources: Resources,
-    views: &Arc<ViewCatalog>,
+    views: &ViewPolicy,
     dns_handle: &tokio::runtime::Handle,
 ) -> Result<AuthorityBuild> {
     // Only the recursive arm reads the DNS runtime's handle (feature
@@ -221,14 +221,14 @@ pub(crate) async fn build_authority_chain(
                     let tuning = plugin.sql_tuning();
                     let any = plugin.any.unwrap_or_default();
                     let source = Arc::new(
-                        SqlZoneSource::connect(
+                        SqlZoneSource::connect_with_policy(
                             url,
                             tuning.max_connections,
                             SqlSourceConfig {
                                 negative_ttl_cap: tuning.negative_cache_ttl_secs,
                                 any,
                             },
-                            Arc::clone(views),
+                            views.clone(),
                         )
                         .with_context(|| format!("plugins[{i}].database_url"))?,
                     );
@@ -246,11 +246,11 @@ pub(crate) async fn build_authority_chain(
                     };
                     let source_health = Arc::new(SourceHealth::default());
                     let authority = Arc::new(
-                        SqlAuthority::build(
+                        SqlAuthority::build_with_policy(
                             source,
                             origins,
                             config,
-                            Arc::clone(views),
+                            views.clone(),
                             source_health,
                             plugin.authoritative,
                         )

@@ -6,7 +6,7 @@
 //! modes over one fixture, and the snapshot-only cases pin the build itself.
 
 use doggy_dns_basic::AnyPolicy;
-use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
+use doggy_dns_basic::view::{ViewCatalog, ViewConfig, ViewPolicy};
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
@@ -1564,4 +1564,120 @@ async fn a_snapshot_serial_bump_exposes_the_new_view_data() {
         ResponseCode::NXDomain,
         "the new name belongs to the view, not to default"
     );
+}
+
+#[tokio::test]
+async fn prepare_views_loads_rows_for_a_new_view_without_a_serial_bump() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let lazy_zone = insert_zone(&mut conn, "example.com.", 7).await;
+    insert_name(&mut conn, lazy_zone, "www.example.com.", false).await;
+    insert_name_in(&mut conn, lazy_zone, "town", "www.example.com.", false).await;
+    insert_rrset(
+        &mut conn,
+        lazy_zone,
+        "www.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))],
+    )
+    .await;
+    insert_rrset_in(
+        &mut conn,
+        lazy_zone,
+        "town",
+        "www.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 2)))],
+    )
+    .await;
+    let snap_zone = insert_zone(&mut conn, "snap.example.com.", 9).await;
+    set_load_mode(&mut conn, snap_zone, "snapshot").await;
+    insert_name(&mut conn, snap_zone, "www.snap.example.com.", false).await;
+    insert_name_in(&mut conn, snap_zone, "town", "www.snap.example.com.", false).await;
+    insert_rrset(
+        &mut conn,
+        snap_zone,
+        "www.snap.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 3)))],
+    )
+    .await;
+    insert_rrset_in(
+        &mut conn,
+        snap_zone,
+        "town",
+        "www.snap.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 4)))],
+    )
+    .await;
+
+    let policy = ViewPolicy::empty();
+    let source = Arc::new(
+        SqlZoneSource::connect_with_policy(
+            &db.url(),
+            2,
+            source_config(AnyPolicy::Minimal),
+            policy.clone(),
+        )
+        .expect("connect source"),
+    );
+    let authority = Arc::new(
+        SqlAuthority::build_with_policy(
+            source,
+            vec![lower("example.com."), lower("snap.example.com.")],
+            LazyZoneConfig::default(),
+            policy.clone(),
+            Arc::new(SourceHealth::default()),
+            true,
+        )
+        .await
+        .expect("build authority"),
+    );
+    let lazy = lookup(&authority, 0, "www.example.com.", RecordType::A).await;
+    assert_eq!(
+        addresses_of(&answer_records(lazy)),
+        vec![Ipv4Addr::new(192, 0, 2, 1)]
+    );
+    let snap = lookup(&authority, 0, "www.snap.example.com.", RecordType::A).await;
+    assert_eq!(
+        addresses_of(&answer_records(snap)),
+        vec![Ipv4Addr::new(192, 0, 2, 3)]
+    );
+
+    let next = Arc::new(
+        ViewCatalog::compile(&[ViewConfig {
+            name: "town".into(),
+            match_clients: vec!["10.20.0.0/16".into()],
+        }])
+        .unwrap(),
+    );
+    let town = town_of(&next);
+    let prepared = authority.prepare_views(&next).await.expect("prepare views");
+    policy.replace_validated(Arc::clone(&next));
+    prepared.commit();
+
+    let lazy = lookup(&authority, town, "www.example.com.", RecordType::A).await;
+    assert_eq!(
+        addresses_of(&answer_records(lazy)),
+        vec![Ipv4Addr::new(192, 0, 2, 2)]
+    );
+    let snap = lookup(&authority, town, "www.snap.example.com.", RecordType::A).await;
+    assert_eq!(
+        addresses_of(&answer_records(snap)),
+        vec![Ipv4Addr::new(192, 0, 2, 4)]
+    );
+    let default = lookup(&authority, 0, "www.snap.example.com.", RecordType::A).await;
+    assert_eq!(
+        addresses_of(&answer_records(default)),
+        vec![Ipv4Addr::new(192, 0, 2, 3)]
+    );
+}
+
+fn town_of(views: &ViewCatalog) -> u32 {
+    views.id("town").expect("the catalog declares town")
 }

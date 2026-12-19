@@ -269,7 +269,7 @@ impl Remote {
             if self.read().await? != observed {
                 continue;
             }
-            coordinator.commit(prepared);
+            coordinator.commit(prepared)?;
             self.accepted = observed;
             self.persist();
             break;

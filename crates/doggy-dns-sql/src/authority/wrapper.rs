@@ -1,11 +1,11 @@
 //! The public, backend-erased entry point over [`Inner`].
 
-use super::{Inner, SqlSnapshot};
+use super::{Inner, PreparedViews, SqlSnapshot};
 use crate::SourceHealth;
 use crate::backend::Backend;
 use crate::lazy::LazyZoneConfig;
 use crate::source::{SourceInner, SqlZoneSource};
-use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_basic::view::{ViewCatalog, ViewPolicy};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::explain::AuthorityExplain;
@@ -81,6 +81,25 @@ impl SqlAuthority {
         source_health: Arc<SourceHealth>,
         default_authoritative: bool,
     ) -> anyhow::Result<Self> {
+        Self::build_with_policy(
+            source,
+            origins,
+            config,
+            ViewPolicy::new(views),
+            source_health,
+            default_authoritative,
+        )
+        .await
+    }
+
+    pub async fn build_with_policy(
+        source: Arc<SqlZoneSource>,
+        origins: Vec<LowerName>,
+        config: LazyZoneConfig,
+        views: ViewPolicy,
+        source_health: Arc<SourceHealth>,
+        default_authoritative: bool,
+    ) -> anyhow::Result<Self> {
         match source.backend() {
             Backend::Sqlite => build_inner!(
                 source,
@@ -88,7 +107,7 @@ impl SqlAuthority {
                 sqlx::Sqlite,
                 origins,
                 config,
-                Arc::clone(&views),
+                views,
                 source_health,
                 default_authoritative
             ),
@@ -98,7 +117,7 @@ impl SqlAuthority {
                 sqlx::Postgres,
                 origins,
                 config,
-                Arc::clone(&views),
+                views,
                 source_health,
                 default_authoritative
             ),
@@ -108,10 +127,18 @@ impl SqlAuthority {
                 sqlx::MySql,
                 origins,
                 config,
-                Arc::clone(&views),
+                views,
                 source_health,
                 default_authoritative
             ),
+        }
+    }
+
+    pub async fn prepare_views(&self, views: &ViewCatalog) -> anyhow::Result<PreparedViews> {
+        match &self.inner {
+            AuthorityInner::Sqlite(inner) => inner.prepare_views(views).await,
+            AuthorityInner::Postgres(inner) => inner.prepare_views(views).await,
+            AuthorityInner::MySql(inner) => inner.prepare_views(views).await,
         }
     }
 

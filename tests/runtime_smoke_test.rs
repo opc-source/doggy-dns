@@ -1881,3 +1881,103 @@ async fn sighup_unchanged_refreshes_unexpanded_config_without_rebuilding() {
 
 #[path = "runtime/nacos_config.rs"]
 mod nacos_config;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_updates_acl_rrl_baselines_and_keeps_runtime_overrides() {
+    let upstream = spawn_mock_upstream().await;
+    let port = dns_port();
+    let plugins =
+        format!("[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{upstream}']\n");
+    let baseline = "[acl]\nenabled = true\ndefault = 'allow'\ndeny = ['203.0.113.0/24']\naction = 'refuse'\n\
+                    [rrl]\nenabled = true\npositive_per_second = 10\nlog_only = true\n";
+    let next_baseline = "[acl]\nenabled = true\ndefault = 'deny'\nallow = ['10.0.0.0/8']\naction = 'refuse'\n\
+                         [rrl]\nenabled = true\npositive_per_second = 20\nlog_only = true\n";
+    let initial = reload_config(port, &plugins, baseline);
+    let (path, _file) = write_config_text("reload-policy-baseline", &initial);
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let session = session.as_deref();
+
+    let acl_override = serde_json::json!({
+        "enabled": true,
+        "default": "deny",
+        "allow": ["127.0.0.0/8"],
+        "deny": [],
+        "action": "refuse",
+    });
+    let set = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({ "policy": acl_override.clone() }),
+    )
+    .await;
+    assert_policy(&set, &acl_override, "set_acl before reload");
+    let rrl = call_tool(
+        control,
+        session,
+        "set_rrl",
+        serde_json::json!({
+            "policy": { "enabled": true, "positive_per_second": 7, "log_only": true }
+        }),
+    )
+    .await;
+    assert_eq!(rrl["policy"]["positive_per_second"], 7, "{rrl}");
+
+    reload_file(
+        &path,
+        &child,
+        &lines,
+        &reload_config(port, &plugins, next_baseline),
+        "applied",
+    );
+    let status = call_tool(
+        control,
+        session,
+        "get_runtime_status",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_policy(&status["acl"], &acl_override, "ACL override after reload");
+    assert_eq!(
+        status["rrl"]["policy"]["positive_per_second"], 7,
+        "RRL override survives reload: {status}"
+    );
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+
+    let reset_acl = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_policy(
+        &reset_acl,
+        &serde_json::json!({
+            "enabled": true,
+            "default": "deny",
+            "allow": ["10.0.0.0/8"],
+            "deny": [],
+            "action": "refuse",
+        }),
+        "ACL reset uses the reloaded baseline",
+    );
+    let reset_rrl = call_tool(
+        control,
+        session,
+        "set_rrl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_eq!(
+        reset_rrl["policy"]["positive_per_second"], 20,
+        "RRL reset uses the reloaded baseline: {reset_rrl}"
+    );
+    assert_eq!(
+        udp_query(dns, "cached.example.com.").metadata.response_code,
+        ResponseCode::Refused,
+        "the reloaded ACL baseline refuses loopback after reset"
+    );
+}

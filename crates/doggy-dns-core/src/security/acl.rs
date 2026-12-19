@@ -26,9 +26,8 @@ use arc_swap::ArcSwap;
 use doggy_dns_basic::acl::{AclConfig, AclDecision, CompiledAcl};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Kernel-ACL sync sink. An implementation must leave the kernel filter down
 /// (or on its previous header when even the disable write fails) when it
@@ -44,19 +43,27 @@ struct Effective {
     compiled: CompiledAcl,
 }
 
+struct PolicyState {
+    baseline: Arc<Effective>,
+    override_policy: Option<Arc<Effective>>,
+}
+
 /// The runtime policy shared by every request path and the control plane.
 pub struct Acl {
-    /// The validated startup policy, compiled once: `reset` reinstalls this
-    /// pointer instead of recompiling what was already accepted at boot.
-    startup: Arc<Effective>,
     enabled: AtomicBool,
     effective: ArcSwap<Effective>,
-    /// Serializes writers, so the policy store and the flag store of one
-    /// `set`/`reset` cannot interleave with another's.
-    writer: Mutex<()>,
+    /// Serializes writers and holds the configured baseline plus any runtime
+    /// override; the effective policy is whichever wins.
+    writer: Mutex<PolicyState>,
     kernel: OnceLock<Arc<dyn AclKernelSink>>,
     denied: AtomicU64,
     dropped: AtomicU64,
+}
+
+/// Exclusive writer view used by a coordinated reload commit.
+pub struct AclWriter<'a> {
+    acl: &'a Acl,
+    state: MutexGuard<'a, PolicyState>,
 }
 
 /// Snapshot of the policy in force plus the counters, built by [`Acl::status`]
@@ -99,13 +106,14 @@ impl Acl {
             tracing::debug!("acl policy loaded at startup: disabled");
         }
         let effective = Arc::new(Effective { config, compiled });
-        // Nothing can race with construction, so the startup pointer is
-        // installed directly rather than through `install`.
+        let enabled = effective.config.enabled;
         Ok(Arc::new(Self {
-            enabled: AtomicBool::new(effective.config.enabled),
-            startup: Arc::clone(&effective),
-            effective: ArcSwap::from(effective),
-            writer: Mutex::new(()),
+            enabled: AtomicBool::new(enabled),
+            effective: ArcSwap::from(Arc::clone(&effective)),
+            writer: Mutex::new(PolicyState {
+                baseline: effective,
+                override_policy: None,
+            }),
             kernel: OnceLock::new(),
             denied: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -136,20 +144,15 @@ impl Acl {
         self.effective.load().compiled.decide(ip)
     }
 
-    /// Publishes `effective` as the policy in force. The policy is stored
-    /// before the fast-path flag, whose release store pairs with the acquire
-    /// load in [`Acl::check`], so a reader that sees the armed flag always finds
-    /// the matching table; the lock keeps two writers' stores from interleaving
-    /// into a flag that describes the other writer's policy.
-    fn install(&self, effective: Arc<Effective>) {
-        let _writer = self.writer.lock().expect("acl writer lock is not poisoned");
-        let enabled = effective.config.enabled;
-        self.effective.store(Arc::clone(&effective));
-        self.enabled.store(enabled, Ordering::Release);
-        // In the same writer lock: two concurrent set/reset calls must not let
-        // the older policy be the last one written to the kernel maps.
+    fn publish_user(&self, effective: &Arc<Effective>) {
+        self.effective.store(Arc::clone(effective));
+        self.enabled
+            .store(effective.config.enabled, Ordering::Release);
+    }
+
+    fn sync_kernel(&self, compiled: &CompiledAcl) {
         if let Some(sink) = self.kernel.get()
-            && let Err(error) = sink.apply(&effective.compiled)
+            && let Err(error) = sink.apply(compiled)
         {
             tracing::warn!(
                 %error,
@@ -157,6 +160,22 @@ impl Acl {
                  header (or stays disabled) and is logged here, not retried"
             );
         }
+    }
+
+    /// Acquire the single policy writer. The caller publishes the kernel copy
+    /// and any baseline update while holding it.
+    pub fn writer(&self) -> AclWriter<'_> {
+        AclWriter {
+            acl: self,
+            state: self.writer.lock().expect("acl writer lock is not poisoned"),
+        }
+    }
+
+    /// Replace the configured baseline while preserving a runtime override.
+    /// Callers that own kernel synchronization use this through [`Self::writer`].
+    pub fn apply_baseline(&self, config: AclConfig) -> Result<CompiledAcl, String> {
+        let mut writer = self.writer();
+        writer.replace_baseline(config)
     }
 
     /// Attach the kernel sync sink. Called once at startup; later `set`/`reset`
@@ -167,23 +186,31 @@ impl Acl {
         }
     }
 
-    /// Installs a replacement policy. The current one stays in force, counters
-    /// and all, when `config` does not compile.
+    /// Installs a replacement runtime override. The current one stays in force,
+    /// counters and all, when `config` does not compile.
     pub fn set(&self, config: AclConfig) -> Result<(), String> {
         let compiled = config.compile()?;
         let effective = Arc::new(Effective { config, compiled });
-        self.install(Arc::clone(&effective));
+        let mut writer = self.writer();
+        writer.state.override_policy = Some(Arc::clone(&effective));
+        self.publish_user(&effective);
+        self.sync_kernel(&effective.compiled);
+        drop(writer);
         log_policy("acl policy replaced at runtime", &effective.config, false);
         Ok(())
     }
 
-    /// Restores the startup policy. It was compiled when the runtime was built,
-    /// so a reset cannot fail.
+    /// Restores the latest configured baseline.
     pub fn reset(&self) {
-        self.install(Arc::clone(&self.startup));
+        let mut writer = self.writer();
+        let effective = Arc::clone(&writer.state.baseline);
+        writer.state.override_policy = None;
+        self.publish_user(&effective);
+        self.sync_kernel(&effective.compiled);
+        drop(writer);
         log_policy(
-            "acl policy reset to the startup policy",
-            &self.startup.config,
+            "acl policy reset to the configured baseline",
+            &effective.config,
             true,
         );
     }
@@ -196,5 +223,28 @@ impl Acl {
             denied: self.denied.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
         }
+    }
+}
+
+impl AclWriter<'_> {
+    /// Install a new configured baseline without touching kernel maps; the
+    /// caller coordinates the bypass and map rebuild. An active override keeps
+    /// the effective policy unchanged.
+    pub fn replace_baseline(&mut self, config: AclConfig) -> Result<CompiledAcl, String> {
+        let compiled = config.compile()?;
+        let effective = Arc::new(Effective { config, compiled });
+        self.state.baseline = Arc::clone(&effective);
+        let active = self.state.override_policy.clone().unwrap_or(effective);
+        self.acl.publish_user(&active);
+        Ok(active.compiled.clone())
+    }
+
+    pub fn active_compiled(&self) -> CompiledAcl {
+        self.state
+            .override_policy
+            .as_ref()
+            .unwrap_or(&self.state.baseline)
+            .compiled
+            .clone()
     }
 }

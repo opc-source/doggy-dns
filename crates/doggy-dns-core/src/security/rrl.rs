@@ -19,9 +19,8 @@ use doggy_dns_plugin::{RrlAction, RrlCategory, RrlLimited};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use tokio::time::Instant;
 
 /// Kernel policy sync. Userspace applies the new policy even on sync failure.
@@ -92,14 +91,18 @@ thread_local! {
     };
 }
 
+struct RrlPolicyState {
+    baseline: Arc<CompiledRrl>,
+    override_policy: Option<Arc<CompiledRrl>>,
+}
+
 /// The process-wide RRL state shared by every request path.
 pub struct Rrl {
-    startup: Arc<CompiledRrl>,
     enabled: AtomicBool,
     effective: ArcSwap<CompiledRrl>,
-    /// Serializes writers so two `set`/`reset` calls cannot interleave their
-    /// policy and kernel-map installs.
-    writer: Mutex<()>,
+    /// Serializes writers and keeps the configured baseline beside any
+    /// runtime override.
+    writer: Mutex<RrlPolicyState>,
     kernel: OnceLock<Arc<dyn RrlKernelSink>>,
     // Keep budgets together so even a one-row table cannot evict its own total.
     buckets: DashMap<IpAddr, Prefix>,
@@ -112,6 +115,12 @@ pub struct Rrl {
     dropped: AtomicU64,
     truncated: AtomicU64,
     logged: AtomicU64,
+}
+
+/// Exclusive writer view used by a coordinated reload commit.
+pub struct RrlWriter<'a> {
+    rrl: &'a Rrl,
+    state: MutexGuard<'a, RrlPolicyState>,
 }
 
 fn log_policy(event: &'static str, config: &RrlConfig, reset: bool) {
@@ -152,9 +161,11 @@ impl Rrl {
         }
         Ok(Arc::new(Self {
             enabled: AtomicBool::new(config.enabled),
-            startup: Arc::clone(&compiled),
-            effective: ArcSwap::from(compiled),
-            writer: Mutex::new(()),
+            effective: ArcSwap::from(Arc::clone(&compiled)),
+            writer: Mutex::new(RrlPolicyState {
+                baseline: compiled,
+                override_policy: None,
+            }),
             kernel: OnceLock::new(),
             buckets: DashMap::new(),
             admission: Mutex::new(VecDeque::new()),
@@ -318,21 +329,36 @@ impl Rrl {
         })
     }
 
-    /// Publish a replacement policy. The current one stays in force, counters
-    /// and all, when `config` does not compile.
+    /// Acquire the single policy writer.
+    pub fn writer(&self) -> RrlWriter<'_> {
+        RrlWriter {
+            rrl: self,
+            state: self.writer.lock().expect("rrl writer lock is not poisoned"),
+        }
+    }
+
+    /// Publish a replacement runtime override. The current one stays in force,
+    /// counters and all, when `config` does not compile.
     pub fn set(&self, config: RrlConfig) -> Result<(), String> {
         let compiled = Arc::new(config.compile()?);
-        self.install(Arc::clone(&compiled));
+        let mut writer = self.writer();
+        writer.state.override_policy = Some(Arc::clone(&compiled));
+        self.install_locked(Arc::clone(&compiled), true);
+        drop(writer);
         log_policy("rrl policy replaced at runtime", compiled.config(), false);
         Ok(())
     }
 
-    /// Restore the startup policy.
+    /// Restore the latest configured baseline.
     pub fn reset(&self) {
-        self.install(Arc::clone(&self.startup));
+        let mut writer = self.writer();
+        let compiled = Arc::clone(&writer.state.baseline);
+        writer.state.override_policy = None;
+        self.install_locked(Arc::clone(&compiled), true);
+        drop(writer);
         log_policy(
-            "rrl policy reset to the startup policy",
-            self.startup.config(),
+            "rrl policy reset to the configured baseline",
+            compiled.config(),
             true,
         );
     }
@@ -363,8 +389,7 @@ impl Rrl {
         }
     }
 
-    fn install(&self, compiled: Arc<CompiledRrl>) {
-        let _writer = self.writer.lock().expect("rrl writer lock is not poisoned");
+    fn install_locked(&self, compiled: Arc<CompiledRrl>, sync_kernel: bool) {
         let enabled = compiled.config().enabled;
         {
             let mut queue = self.admission.lock().expect("RRL admission lock");
@@ -411,7 +436,8 @@ impl Rrl {
         self.enabled.store(enabled, Ordering::Release);
         // In the same writer lock so an older policy cannot be the last one
         // written to the kernel maps.
-        if let Some(sink) = self.kernel.get()
+        if sync_kernel
+            && let Some(sink) = self.kernel.get()
             && let Err(error) = sink.apply(&compiled)
         {
             tracing::warn!(
@@ -436,5 +462,30 @@ fn rate_for(config: &RrlConfig, category: RrlCategory) -> u32 {
         RrlCategory::NxDomain => config.nxdomain_per_second,
         RrlCategory::Referral => config.referral_per_second,
         RrlCategory::Error => config.errors_per_second,
+    }
+}
+
+impl RrlWriter<'_> {
+    /// Install a new configured baseline without touching kernel maps; the
+    /// caller coordinates the bypass and map rebuild. Running budgets keep
+    /// their balances unless a boundary changed, matching `set`.
+    pub fn replace_baseline(&mut self, config: RrlConfig) -> Result<CompiledRrl, String> {
+        let compiled = Arc::new(config.compile()?);
+        self.state.baseline = Arc::clone(&compiled);
+        let active = self.state.override_policy.clone().unwrap_or(compiled);
+        let current = self.rrl.effective.load_full();
+        if !Arc::ptr_eq(&current, &active) {
+            self.rrl.install_locked(Arc::clone(&active), false);
+        }
+        Ok(active.as_ref().clone())
+    }
+
+    pub fn active_compiled(&self) -> CompiledRrl {
+        self.state
+            .override_policy
+            .as_ref()
+            .unwrap_or(&self.state.baseline)
+            .as_ref()
+            .clone()
     }
 }
