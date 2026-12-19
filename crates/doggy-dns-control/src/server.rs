@@ -444,8 +444,24 @@ impl DoggyMcpServer {
                     None,
                 ));
             }
-            (Some(policy), false) => self.state.acl_control.set(policy).map_err(admin_error)?,
-            (None, true) => self.state.acl_control.reset().map_err(admin_error)?,
+            (Some(policy), false) => {
+                let control = Arc::clone(&self.state.acl_control);
+                tokio::task::spawn_blocking(move || control.set(policy))
+                    .await
+                    .map_err(|error| {
+                        ErrorData::internal_error(format!("ACL policy task failed: {error}"), None)
+                    })?
+                    .map_err(admin_error)?
+            }
+            (None, true) => {
+                let control = Arc::clone(&self.state.acl_control);
+                tokio::task::spawn_blocking(move || control.reset())
+                    .await
+                    .map_err(|error| {
+                        ErrorData::internal_error(format!("ACL policy task failed: {error}"), None)
+                    })?
+                    .map_err(admin_error)?
+            }
         };
         json_text(&state)
     }
@@ -478,8 +494,24 @@ impl DoggyMcpServer {
                     None,
                 ));
             }
-            (Some(policy), false) => self.state.rrl_control.set(policy).map_err(admin_error)?,
-            (None, true) => self.state.rrl_control.reset().map_err(admin_error)?,
+            (Some(policy), false) => {
+                let control = Arc::clone(&self.state.rrl_control);
+                tokio::task::spawn_blocking(move || control.set(policy))
+                    .await
+                    .map_err(|error| {
+                        ErrorData::internal_error(format!("RRL policy task failed: {error}"), None)
+                    })?
+                    .map_err(admin_error)?
+            }
+            (None, true) => {
+                let control = Arc::clone(&self.state.rrl_control);
+                tokio::task::spawn_blocking(move || control.reset())
+                    .await
+                    .map_err(|error| {
+                        ErrorData::internal_error(format!("RRL policy task failed: {error}"), None)
+                    })?
+                    .map_err(admin_error)?
+            }
         };
         json_text(&state)
     }

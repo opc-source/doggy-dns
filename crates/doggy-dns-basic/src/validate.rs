@@ -122,6 +122,12 @@ pub(crate) fn validate_bootstrap(config: &DoggyDnsConfig) -> anyhow::Result<()> 
                 )
             },
         )?;
+        if let Some(token) = &config.control.token {
+            anyhow::ensure!(
+                !token.is_empty(),
+                "control.token must not be empty when set"
+            );
+        }
         anyhow::ensure!(
             !config.control.endpoints.is_empty(),
             "control.endpoints must not be empty when the control plane is enabled"
@@ -198,6 +204,10 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                         ("min_ttl", plugin.min_ttl.is_some()),
                     ],
                 )?;
+                anyhow::ensure!(
+                    plugin.max_subscriptions.is_none_or(|value| value > 0),
+                    "{label}.max_subscriptions must be greater than 0"
+                );
                 reject_sql_fields(&label, plugin)?;
                 reject_lookup_cap(&label, plugin)?;
                 reject_recursive_fields(&label, plugin)?;
@@ -423,6 +433,7 @@ fn reject_nacos_fields(label: &str, plugin: &PluginConfig) -> anyhow::Result<()>
             ("namespace", plugin.namespace.is_some()),
             ("group", plugin.group.is_some()),
             ("service_pattern", plugin.service_pattern.is_some()),
+            ("max_subscriptions", plugin.max_subscriptions.is_some()),
         ],
     )
 }

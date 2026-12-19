@@ -127,6 +127,14 @@ docs together. Keep implementation details in the linked guides.
   A cache miss alone proves neither. Failed or timed-out lookups give `SERVFAIL`.
 - Subscribe in the background after the first answer. Deduplicate pending and
   subscribed names. Record success only after registration succeeds.
+- Cap the subscription ledger at `max_subscriptions` (default 65536) names.
+  Cache probes may trigger an SDK subscription only after reserving a ledger
+  slot; once full, skip cache reads and subscriptions for new names and confirm
+  them with the server per query. A probe stays unconfirmed until a cache hit
+  or server answer backs it; only confirmed names use the client-cache path.
+- Sweep the ledger every 60 s and unsubscribe names idle for 15 min (no query
+  touches them), retiring each name while unsubscribe is in flight; a later
+  query confirms and subscribes it again.
 - During startup outages use the disk-loaded cache. During backoff, serve
   unsubscribed names from cache or fail fast with `SERVFAIL`. Allow 3 s per
   instance lookup and 50 ms per cache-only read. Three consecutive failures

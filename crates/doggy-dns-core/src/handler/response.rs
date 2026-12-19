@@ -3,9 +3,10 @@
 
 use super::rotation::rotated;
 use super::security::rrl_category;
-use super::xdp_payload::{serialize_for_xdp, xdp_error_payload};
+use super::xdp_payload::{serialize_for_xdp_with_shape, xdp_error_payload};
 use super::{DoggyDnsHandler, QueryContext, ResponseClass, Sections};
 use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_plugin::xdp_cache_shape;
 use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
 use hickory_proto::rr::{RData, Record};
@@ -148,12 +149,15 @@ impl DoggyDnsHandler {
         let edns = response_edns(request);
         let metadata = response_metadata(request, sections.response_code, sections.class);
 
-        let resp_bytes = if self.xdp_enabled
+        let xdp_shape = (self.xdp_enabled
             && matches!(
                 sections.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
-            ) {
-            serialize_for_xdp(request, |probe, edns| {
+            ))
+        .then(|| xdp_cache_shape(request))
+        .flatten();
+        let resp_bytes = xdp_shape.and_then(|shape| {
+            serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
                 response_builder(request, edns)
                     .build(
                         metadata,
@@ -165,9 +169,7 @@ impl DoggyDnsHandler {
                     .destructive_emit(probe)
                     .is_ok()
             })
-        } else {
-            None
-        };
+        });
 
         let min_ttl = if self.xdp_enabled && !negative {
             min_ttl_from_sections(sections)
@@ -210,14 +212,17 @@ impl DoggyDnsHandler {
                     outcome.answers = answer_count;
                     outcome.negative = true;
                     outcome.response_bytes = resp_bytes;
+                    outcome.xdp_shape = xdp_shape;
                     outcome
                 } else {
-                    RequestOutcome::success(
+                    let mut outcome = RequestOutcome::success(
                         ctx.authority_owned(),
                         answer_count,
                         resp_bytes,
                         min_ttl,
-                    )
+                    );
+                    outcome.xdp_shape = xdp_shape;
+                    outcome
                 };
                 // A `log_only` verdict is the only one that reaches here: an
                 // enforcing verdict returned above. Keep it for metrics so the
@@ -326,15 +331,16 @@ impl DoggyDnsHandler {
         if negative_cacheable {
             log_negative(ctx, self.views.name(ctx.view), response_code);
         }
-        let resp_bytes = if self.xdp_enabled && negative_cacheable {
-            xdp_error_payload(request, response_code, class, soa.as_ref())
-        } else {
-            None
-        };
+        let xdp_shape = (self.xdp_enabled && negative_cacheable)
+            .then(|| xdp_cache_shape(request))
+            .flatten();
+        let resp_bytes =
+            xdp_shape.and_then(|_| xdp_error_payload(request, response_code, class, soa.as_ref()));
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
+        outcome.xdp_shape = xdp_shape;
         outcome.rrl = limited;
         outcome.xdp_rrl_category = Some(category);
         (info, outcome)

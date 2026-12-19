@@ -1290,6 +1290,44 @@ fn nacos_service_pattern_parses_when_specified() {
 }
 
 #[test]
+fn nacos_max_subscriptions_defaults_and_parses() {
+    let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
+    let plugin = &config.plugins[0];
+    assert_eq!(plugin.max_subscriptions, None);
+    assert_eq!(plugin.max_subscriptions(), 65_536);
+    validate_config(&config).expect("the default must validate");
+
+    let config: DoggyDnsConfig =
+        toml::from_str(&nacos_plugin("max_subscriptions = 128")).expect("parse failed");
+    assert_eq!(config.plugins[0].max_subscriptions, Some(128));
+    assert_eq!(config.plugins[0].max_subscriptions(), 128);
+    validate_config(&config).expect("a positive limit must validate");
+}
+
+#[test]
+fn validate_nacos_rejects_zero_max_subscriptions() {
+    let err = validation_error(&nacos_plugin("max_subscriptions = 0"));
+    assert!(err.contains("max_subscriptions"), "unexpected error: {err}");
+}
+
+#[test]
+fn validate_rejects_max_subscriptions_on_a_non_nacos_plugin() {
+    let toml_str = r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 53
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+max_subscriptions = 8
+"#;
+    let err = validation_error(toml_str);
+    assert!(err.contains("max_subscriptions"), "unexpected error: {err}");
+}
+
+#[test]
 fn validate_nacos_rejects_blank_service_pattern() {
     let err = validation_error(&nacos_plugin("service_pattern = \"   \""));
 
@@ -2848,4 +2886,38 @@ fn nacos_source_leaves_address_parsing_to_the_sdk() {
     };
     assert!(source("registry").validate().is_ok());
     assert!(source("   ").validate().is_err());
+}
+
+#[test]
+fn control_rejects_empty_token_and_redacts_it_in_debug() {
+    let base = r#"
+[server]
+listen_addr = "127.0.0.1"
+port = 15353
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 19090
+token = "TOKEN_PLACEHOLDER"
+endpoints = ["healthz"]
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+    let config: DoggyDnsConfig = toml::from_str(base).expect("parse failed");
+    assert!(
+        format!("{:?}", config.control).contains("***"),
+        "token must be redacted in Debug"
+    );
+    assert!(!format!("{:?}", config.control).contains("TOKEN_PLACEHOLDER"));
+
+    let empty: DoggyDnsConfig =
+        toml::from_str(&base.replace("TOKEN_PLACEHOLDER", "")).expect("parse failed");
+    assert!(
+        validate_config(&empty).is_err(),
+        "an empty configured token must be rejected"
+    );
 }

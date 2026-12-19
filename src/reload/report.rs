@@ -40,6 +40,7 @@ fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> 
         namespace,
         group,
         service_pattern,
+        max_subscriptions,
         nameservers,
         cache_size,
         min_ttl,
@@ -118,10 +119,15 @@ pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Ve
         reasons.push("config".to_string());
     }
     if old.observability != next.observability {
-        if old.observability.log_format != next.observability.log_format {
+        let log_format_changed = old.observability.log_format != next.observability.log_format;
+        if log_format_changed {
             reasons.push("observability.log_format".to_string());
         }
-        reasons.push("observability".to_string());
+        let mut comparable = next.observability.clone();
+        comparable.log_format = old.observability.log_format.clone();
+        if old.observability != comparable {
+            reasons.push("observability".to_string());
+        }
     }
     if old.xdp != next.xdp {
         reasons.push("xdp".to_string());

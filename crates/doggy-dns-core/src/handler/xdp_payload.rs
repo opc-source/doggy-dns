@@ -1,14 +1,13 @@
 //! Wire payloads the XDP cache middleware stores in the kernel map.
 
 use super::ResponseClass;
-use super::response::{response_edns, response_metadata};
+use super::response::{response_builder, response_edns, response_metadata};
 use doggy_dns_plugin::{XdpCacheShape, xdp_cache_shape};
 use hickory_proto::op::{Edns, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::server::Request;
-use hickory_server::zone_handler::MessageResponseBuilder;
 
 /// Maximum DNS response size (in bytes) that can be stored in the XDP cache.
 ///
@@ -38,9 +37,20 @@ pub(super) fn serialize_for_xdp(
     // version) cannot be replayed to another client. The kernel applies the
     // same classification from the wire, so the two sides admit the same set.
     let shape = xdp_cache_shape(request)?;
+    let edns = response_edns(request);
+    serialize_for_xdp_with_shape(request, shape, edns.as_ref(), emit_fn)
+}
+
+/// Serialize using the shape and echoed OPT already computed by the caller.
+pub(super) fn serialize_for_xdp_with_shape(
+    request: &Request,
+    shape: XdpCacheShape,
+    edns: Option<&Edns>,
+    emit_fn: impl FnOnce(&mut BinEncoder<'_>, Option<&Edns>) -> bool,
+) -> Option<Vec<u8>> {
     let edns = match shape {
         XdpCacheShape::Plain => None,
-        XdpCacheShape::Edns => response_edns(request),
+        XdpCacheShape::Edns => edns,
     };
 
     let max_size = max_message_size(request.protocol(), request.edns.as_ref());
@@ -48,7 +58,7 @@ pub(super) fn serialize_for_xdp(
     let mut bytes = Vec::with_capacity(XDP_CACHE_MAX_SIZE);
     let mut encoder = BinEncoder::new(&mut bytes);
     encoder.set_max_size(max_size.min(XDP_CACHE_MAX_SIZE as u16));
-    if !emit_fn(&mut encoder, edns.as_ref()) {
+    if !emit_fn(&mut encoder, edns) {
         tracing::warn!(
             request_id = request.metadata.id,
             "failed to serialize response for XDP cache"
@@ -106,11 +116,7 @@ pub(super) fn xdp_error_payload(
     soa: Option<&Record>,
 ) -> Option<Vec<u8>> {
     serialize_for_xdp(request, |probe, edns| {
-        let mut builder = MessageResponseBuilder::from_message_request(request);
-        if let Some(edns) = edns {
-            builder.edns(edns);
-        }
-        builder
+        response_builder(request, edns)
             .build(
                 response_metadata(request, response_code, class),
                 std::iter::empty::<&Record>(),

@@ -186,9 +186,16 @@ pub(crate) async fn build_authority_chain(
                     let (server_addr, namespace, group) = plugin.nacos_connection(i)?;
                     let filter = ServiceFilter::from_config(plugin.service_pattern.as_deref())
                         .context(format!("plugins[{i}].service_pattern"))?;
-                    Resource::Nacos(Arc::new(
-                        NacosServiceWatcher::new(server_addr, namespace, group, filter).await?,
-                    ))
+                    Resource::Nacos(
+                        NacosServiceWatcher::new(
+                            server_addr,
+                            namespace,
+                            group,
+                            filter,
+                            plugin.max_subscriptions(),
+                        )
+                        .await?,
+                    )
                 }
                 PluginKind::Native => Resource::resolver(
                     NativeAuthority::new(

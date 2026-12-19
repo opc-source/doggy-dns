@@ -5,6 +5,10 @@ name: Recursive Live Roots
 # rust.yml covers the same wiring on loopback; this workflow catches drift in
 # the real public hierarchy on a schedule.
 
+concurrency:
+  group: recursive-live-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 on:
   schedule:
     - cron: '17 3 * * *'

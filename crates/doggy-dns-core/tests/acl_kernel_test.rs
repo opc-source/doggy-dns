@@ -78,3 +78,32 @@ fn sink_failure_does_not_roll_back_the_userspace_policy() {
         AclDecision::Refuse
     );
 }
+
+#[test]
+fn noop_set_and_reset_do_not_reach_the_sink() {
+    let acl = Acl::new(AclConfig::default()).expect("default policy");
+    let sink = Arc::new(Recording::default());
+    acl.attach_kernel(sink.clone());
+
+    acl.reset();
+    assert!(
+        sink.0.lock().expect("recording lock").is_empty(),
+        "reset without an override must not rebuild the kernel map"
+    );
+
+    acl.set(enabled_policy()).expect("policy compiles");
+    acl.set(enabled_policy())
+        .expect("identical policy compiles");
+    assert_eq!(
+        sink.0.lock().expect("recording lock").as_slice(),
+        &[(true, 1)],
+        "an identical override must not republish"
+    );
+
+    acl.reset();
+    acl.reset();
+    assert_eq!(
+        sink.0.lock().expect("recording lock").as_slice(),
+        &[(true, 1), (false, 0)]
+    );
+}

@@ -246,7 +246,7 @@ impl Coordinator {
         let mut build =
             plugins::build_authority_chain(&next, plan.resources, &self.factory.views, dns)
                 .await
-                .map_err(|_| anyhow::anyhow!("could not prepare candidate plugins"))?;
+                .map_err(|error| anyhow::anyhow!("could not prepare candidate plugins: {error}"))?;
         plan.resources = std::mem::take(&mut build.resources);
         let mut sql_views = Vec::new();
         if views_declarations_changed {
@@ -293,16 +293,21 @@ impl Coordinator {
             rrl,
             views: views_changed,
         } = plan;
-        if let Some(config) = &acl {
-            config
-                .compile()
-                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?;
-        }
-        if let Some(config) = &rrl {
-            config
-                .compile()
-                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?;
-        }
+        let acl = acl
+            .map(|config| {
+                config
+                    .compile()
+                    .map(|compiled| (config, compiled))
+                    .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))
+            })
+            .transpose()?;
+        let rrl = rrl
+            .map(|config| {
+                config
+                    .compile()
+                    .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))
+            })
+            .transpose()?;
         // Same order as MCP overrides: ACL writer, RRL writer, kernel maps.
         let mut acl_writer = self.factory.acl.writer();
         let mut rrl_writer = self.factory.rrl.writer();
@@ -314,15 +319,11 @@ impl Coordinator {
         let acl_changed = acl.is_some();
         let rrl_changed = rrl.is_some();
         let acl_active = match acl {
-            Some(config) => acl_writer
-                .replace_baseline(config)
-                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?,
+            Some((config, compiled)) => acl_writer.replace_baseline_compiled(config, compiled),
             None => acl_writer.active_compiled(),
         };
         let rrl_active = match rrl {
-            Some(config) => rrl_writer
-                .replace_baseline(config)
-                .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))?,
+            Some(compiled) => rrl_writer.replace_baseline_compiled(compiled),
             None => rrl_writer.active_compiled(),
         };
         if views_changed {

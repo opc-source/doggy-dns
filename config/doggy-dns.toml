@@ -97,6 +97,7 @@ max_ttl = 6
 #authoritative = true  # default true. false makes this an overlay: answers the
 #                       # names it knows (AA=0, RA=1) and lets every negative fall
 #                       # through to a later native/forward plugin.
+#max_subscriptions = 65536  # Cap on names kept subscribed; must be > 0.
 #service_pattern = "[A-Za-z0-9_-]+"  # Whole-name regex selecting which services
 #                                     # may reach Nacos. The default keeps bare
 #                                     # application names, so dotted, non-ASCII

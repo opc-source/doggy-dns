@@ -15,10 +15,10 @@ They differ in the cargo features and the user:
 
 | tag | target | features | runs as | host access needed |
 |---|---|---|---|---|
-| `:main` | `runtime` | — | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
-| `:main-jemalloc` | `runtime` | `jemalloc` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
-| `:main-xdp` | `runtime-xdp` | `xdp` | root | `BPF` + `PERFMON` + `NET_ADMIN` + `NET_BIND_SERVICE`, and the host's bpffs |
-| `:main-xdp-jemalloc` | `runtime-xdp` | `xdp,jemalloc` | root | same as `:main-xdp` |
+| `:main` | `runtime` | `recursor` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
+| `:main-jemalloc` | `runtime` | `recursor,jemalloc` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
+| `:main-xdp` | `runtime-xdp` | `xdp,recursor` | root | `BPF` + `PERFMON` + `NET_ADMIN` + `NET_BIND_SERVICE`, and the host's bpffs |
+| `:main-xdp-jemalloc` | `runtime-xdp` | `xdp,jemalloc,recursor` | root | same as `:main-xdp` |
 
 The `xdp` tags embed the eBPF program and are the only ones that read `[xdp]`;
 the others ignore it. The `-jemalloc` tags use jemalloc as the global allocator.

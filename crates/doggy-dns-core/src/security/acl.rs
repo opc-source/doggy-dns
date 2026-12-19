@@ -190,8 +190,16 @@ impl Acl {
     /// counters and all, when `config` does not compile.
     pub fn set(&self, config: AclConfig) -> Result<(), String> {
         let compiled = config.compile()?;
-        let effective = Arc::new(Effective { config, compiled });
         let mut writer = self.writer();
+        if writer
+            .state
+            .override_policy
+            .as_ref()
+            .is_some_and(|current| current.config == config)
+        {
+            return Ok(());
+        }
+        let effective = Arc::new(Effective { config, compiled });
         writer.state.override_policy = Some(Arc::clone(&effective));
         self.publish_user(&effective);
         self.sync_kernel(&effective.compiled);
@@ -203,6 +211,9 @@ impl Acl {
     /// Restores the latest configured baseline.
     pub fn reset(&self) {
         let mut writer = self.writer();
+        if writer.state.override_policy.is_none() {
+            return;
+        }
         let effective = Arc::clone(&writer.state.baseline);
         writer.state.override_policy = None;
         self.publish_user(&effective);
@@ -232,11 +243,21 @@ impl AclWriter<'_> {
     /// the effective policy unchanged.
     pub fn replace_baseline(&mut self, config: AclConfig) -> Result<CompiledAcl, String> {
         let compiled = config.compile()?;
+        Ok(self.replace_baseline_compiled(config, compiled))
+    }
+
+    /// Install a baseline whose policy was already compiled, so callers that
+    /// validated it before opening the kernel bypass cannot fail afterwards.
+    pub fn replace_baseline_compiled(
+        &mut self,
+        config: AclConfig,
+        compiled: CompiledAcl,
+    ) -> CompiledAcl {
         let effective = Arc::new(Effective { config, compiled });
         self.state.baseline = Arc::clone(&effective);
         let active = self.state.override_policy.clone().unwrap_or(effective);
         self.acl.publish_user(&active);
-        Ok(active.compiled.clone())
+        active.compiled.clone()
     }
 
     pub fn active_compiled(&self) -> CompiledAcl {

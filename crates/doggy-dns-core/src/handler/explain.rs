@@ -3,7 +3,9 @@
 
 use super::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_basic::acl::{AclDecision, normalize_ip};
-use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail};
+use doggy_dns_plugin::explain::{
+    AuthorityExplain, CacheExplain, ExplainDetail, ResultExplain, SqlExplain,
+};
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -61,35 +63,13 @@ pub enum ExplainRouteDetail {
     Unsupported,
 }
 
-/// SQL detail as reported by the plugin probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExplainSql {
-    pub mode: Option<&'static str>,
-    pub cache: Option<ExplainCache>,
-    pub soa_serial: Option<u32>,
-    pub result: Option<ExplainResult>,
-}
-
-/// SQL lazy cache state. `remaining_ttl_secs` is whole seconds until expiry
-/// rounded down and is only set for `hit`; `stale` and `miss` carry `None`,
-/// and snapshots carry no cache object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExplainCache {
-    pub state: &'static str,
-    pub remaining_ttl_secs: Option<u64>,
-}
-
-/// Result fixed by read-only state. `aa`/`ra` follow `AuthorityResponse`:
-/// authoritative owner answers and negatives are `aa = true, ra = false`,
-/// overlay positives `aa = false, ra = true`, referrals both `false`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExplainResult {
-    pub status: String,
-    /// AA bit semantics for the response class.
-    pub aa: bool,
-    /// RA bit semantics for the response class.
-    pub ra: bool,
-}
+/// SQL detail as reported by the plugin probe; the plugin type is the single
+/// definition so core does not mirror its fields.
+pub type ExplainSql = SqlExplain;
+/// SQL lazy cache state.
+pub type ExplainCache = CacheExplain;
+/// Result fixed by read-only state.
+pub type ExplainResult = ResultExplain;
 
 /// Result of the active admin resolution performed for `resolve = true`.
 /// `aa`/`ra` are the flags of the emitted reply and `answered_by` is the
@@ -117,23 +97,8 @@ fn plugin_kind(label: &str) -> &'static str {
 }
 
 fn route_from(plugin: Arc<str>, explain: AuthorityExplain) -> ExplainRoute {
-    let detail = match explain.detail {
-        ExplainDetail::Sql(sql) => {
-            let detail = ExplainRouteDetail::Sql(ExplainSql {
-                mode: sql.mode,
-                cache: sql.cache.map(|cache| ExplainCache {
-                    state: cache.state,
-                    remaining_ttl_secs: cache.remaining_ttl_secs,
-                }),
-                soa_serial: sql.soa_serial,
-                result: sql.result.map(|result| ExplainResult {
-                    status: result.status,
-                    aa: result.aa,
-                    ra: result.ra,
-                }),
-            });
-            (detail, None)
-        }
+    let (detail, fallback_reason) = match explain.detail {
+        ExplainDetail::Sql(sql) => (ExplainRouteDetail::Sql(sql), None),
         ExplainDetail::Unsupported => (
             ExplainRouteDetail::Unsupported,
             Some("plugin_not_inspectable"),
@@ -144,8 +109,8 @@ fn route_from(plugin: Arc<str>, explain: AuthorityExplain) -> ExplainRoute {
         plugin: plugin.to_string(),
         matched_zone: explain.matched_zone.map(|zone| zone.to_ascii()),
         authoritative: explain.authoritative,
-        detail: detail.0,
-        reason: explain.reason.or(detail.1),
+        detail,
+        reason: explain.reason.or(fallback_reason),
     }
 }
 

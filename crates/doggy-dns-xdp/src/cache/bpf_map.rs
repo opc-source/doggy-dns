@@ -51,7 +51,13 @@ impl DnsCacheMap {
     pub fn get(&mut self, key: &CacheKey) -> Result<Option<CacheValue>> {
         match self.inner.get(key, 0) {
             Ok(value) => Ok(Some(value)),
-            Err(_) => Ok(None),
+            Err(aya::maps::MapError::KeyNotFound) => Ok(None),
+            Err(aya::maps::MapError::SyscallError(e))
+                if e.io_error.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
         }
     }
 

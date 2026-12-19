@@ -14,11 +14,18 @@ name: Perf E2E
 # deliberately stay in one job: splitting them onto different runners would
 # make the side-by-side report a cross-runner comparison.
 
+concurrency:
+  group: perf-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 env:
   CARGO_TERM_COLOR: always
