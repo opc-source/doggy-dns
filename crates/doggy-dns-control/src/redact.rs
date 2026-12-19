@@ -8,7 +8,10 @@ pub enum RedactError {
     SerializeError(#[from] toml::ser::Error),
 }
 
-const SENSITIVE_KEYS: &[&str] = &[
+/// Substrings that mark a key as sensitive wherever they appear, so
+/// operator-chosen or nested spellings such as `x-auth-token` or
+/// `basic_auth_password` are masked without maintaining an exhaustive list.
+const SENSITIVE_FRAGMENTS: &[&str] = &[
     "password",
     "passwd",
     "secret",
@@ -21,26 +24,11 @@ const SENSITIVE_KEYS: &[&str] = &[
     "database_url",
 ];
 
-/// Substrings that mark a key as sensitive wherever they appear, so
-/// operator-chosen or nested spellings such as `x-auth-token` or
-/// `basic_auth_password` are masked without maintaining an exhaustive list.
-const SENSITIVE_FRAGMENTS: &[&str] = &[
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "authorization",
-    "api_key",
-    "apikey",
-    "database_url",
-];
-
 fn is_sensitive(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEYS.iter().any(|s| lower == *s)
-        || SENSITIVE_FRAGMENTS
-            .iter()
-            .any(|fragment| lower.contains(fragment))
+    SENSITIVE_FRAGMENTS
+        .iter()
+        .any(|fragment| lower.contains(fragment))
 }
 
 /// `[observability].headers` carries arbitrary operator-chosen header names

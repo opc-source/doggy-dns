@@ -334,8 +334,17 @@ impl DoggyDnsHandler {
         let xdp_shape = (self.xdp_enabled && negative_cacheable)
             .then(|| xdp_cache_shape(request))
             .flatten();
-        let resp_bytes =
-            xdp_shape.and_then(|_| xdp_error_payload(request, response_code, class, soa.as_ref()));
+        let resp_bytes = xdp_shape.and_then(|shape| {
+            let edns = response_edns(request);
+            xdp_error_payload(
+                request,
+                shape,
+                edns.as_ref(),
+                response_code,
+                class,
+                soa.as_ref(),
+            )
+        });
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;

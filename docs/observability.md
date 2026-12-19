@@ -467,7 +467,7 @@ traffic. All series carry the labels documented in
 | `sql.lazy.rejected_stale` / `lazy.in_flight` | Sustained non-zero | Lookups are hitting the stale or in-flight guards |
 | `dns.config.reload` (`dns.config.result` = failed/rejected) and `dns.config.generation` | Failures increasing or generation stuck | Bad config candidate or failed kernel publication |
 | `/readyz` `reload.kernelPending` | Stuck `true` | Kernel maps did not accept the latest policy; bypass remains active |
-| `tokio.runtime.*` worker metrics | Queue depth or busy ratio sustained near saturation | DNS workers are under-provisioned or blocked |
+| `tokio.runtime.*` worker metrics | `global_queue_depth` sustained near saturation or `alive_tasks` growing without bound | DNS workers are under-provisioned or blocked |
 
 For incident triage, use `explain_query` with `resolve = false` for a read-only
 view/ACL/route diagnosis, then `get_reload_status` and `/readyz` for

@@ -1,8 +1,8 @@
 //! Wire payloads the XDP cache middleware stores in the kernel map.
 
 use super::ResponseClass;
-use super::response::{response_builder, response_edns, response_metadata};
-use doggy_dns_plugin::{XdpCacheShape, xdp_cache_shape};
+use super::response::{response_builder, response_metadata};
+use doggy_dns_plugin::XdpCacheShape;
 use hickory_proto::op::{Edns, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
@@ -18,30 +18,15 @@ use hickory_server::server::Request;
 /// values from drifting.
 const XDP_CACHE_MAX_SIZE: usize = 512;
 
-/// Serialize a DNS response to wire format for the XDP cache.
+/// Serialize a DNS response to wire format for the XDP cache using the shape
+/// and echoed OPT already classified by the caller.
 ///
-/// The caller supplies a closure that builds and emits the response into the
-/// provided [`BinEncoder`], adding the echoed OPT when `edns` is `Some`. The
-/// probe is capped at the smaller of the client's advertised max size and
+/// The probe is capped at the smaller of the client's advertised max size and
 /// [`XDP_CACHE_MAX_SIZE`]: an answer that would overflow the cache is truncated
 /// (TC) inside the probe instead of being serialized up to the client's full
 /// EDNS buffer only to be thrown away. The payload is admitted only when it
 /// fits the cache and is not truncated; returns `None` in all other cases
 /// (those responses fall through to userspace).
-pub(super) fn serialize_for_xdp(
-    request: &Request,
-    emit_fn: impl FnOnce(&mut BinEncoder<'_>, Option<&Edns>) -> bool,
-) -> Option<Vec<u8>> {
-    // A plain request and one clean OPT RR may share a question-keyed entry;
-    // anything else (TSIG, extra additionals, EDNS options, DO=1, a non-zero
-    // version) cannot be replayed to another client. The kernel applies the
-    // same classification from the wire, so the two sides admit the same set.
-    let shape = xdp_cache_shape(request)?;
-    let edns = response_edns(request);
-    serialize_for_xdp_with_shape(request, shape, edns.as_ref(), emit_fn)
-}
-
-/// Serialize using the shape and echoed OPT already computed by the caller.
 pub(super) fn serialize_for_xdp_with_shape(
     request: &Request,
     shape: XdpCacheShape,
@@ -111,11 +96,13 @@ pub(super) fn serialize_for_xdp_with_shape(
 /// authority section identifies the zone.
 pub(super) fn xdp_error_payload(
     request: &Request,
+    shape: XdpCacheShape,
+    edns: Option<&Edns>,
     response_code: ResponseCode,
     class: ResponseClass,
     soa: Option<&Record>,
 ) -> Option<Vec<u8>> {
-    serialize_for_xdp(request, |probe, edns| {
+    serialize_for_xdp_with_shape(request, shape, edns, |probe, edns| {
         response_builder(request, edns)
             .build(
                 response_metadata(request, response_code, class),
@@ -142,17 +129,35 @@ fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{ResponseClass, XDP_CACHE_MAX_SIZE, serialize_for_xdp, xdp_error_payload};
+    use super::super::response::response_edns;
+    use super::{
+        ResponseClass, XDP_CACHE_MAX_SIZE, serialize_for_xdp_with_shape, xdp_error_payload,
+    };
+    use doggy_dns_plugin::xdp_cache_shape;
     use doggy_dns_testutil::dns_request;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
     use hickory_proto::rr::rdata::{A, TSIG, opt::EdnsOption};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::serialize::binary::BinEncoder;
     use hickory_server::net::xfer::Protocol;
     use hickory_server::server::Request;
     use hickory_server::zone_handler::MessageResponseBuilder;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::str::FromStr;
+
+    /// A plain request and one clean OPT RR may share a question-keyed entry;
+    /// anything else (TSIG, extra additionals, EDNS options, DO=1, a non-zero
+    /// version) cannot be replayed to another client. The kernel applies the
+    /// same classification from the wire, so the two sides admit the same set.
+    fn serialize_for_test(
+        request: &Request,
+        emit: impl FnOnce(&mut BinEncoder<'_>, Option<&Edns>) -> bool,
+    ) -> Option<Vec<u8>> {
+        let shape = xdp_cache_shape(request)?;
+        let edns = response_edns(request);
+        serialize_for_xdp_with_shape(request, shape, edns.as_ref(), emit)
+    }
 
     /// The probe cap is a local constant so a default build stays free of the
     /// userspace loader's `aya` dependency; this is what keeps it equal to the
@@ -173,8 +178,12 @@ mod tests {
         edns.set_max_payload(1232);
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
 
+        let shape = xdp_cache_shape(&request).expect("clean OPT is cacheable");
+        let edns = response_edns(&request);
         let bytes = xdp_error_payload(
             &request,
+            shape,
+            edns.as_ref(),
             ResponseCode::NoError,
             ResponseClass::Authoritative,
             None,
@@ -199,7 +208,7 @@ mod tests {
         edns.set_dnssec_ok(true);
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
 
-        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+        assert!(serialize_for_test(&request, |_, _| true).is_none());
     }
 
     /// Any EDNS option (ECS, COOKIE, PADDING, ...) makes the reply
@@ -212,7 +221,7 @@ mod tests {
             .insert(EdnsOption::Unknown(65001, vec![1, 2, 3]));
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
 
-        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+        assert!(serialize_for_test(&request, |_, _| true).is_none());
     }
 
     /// A non-zero EDNS version is answered BADVERS before the chain, and its
@@ -224,7 +233,7 @@ mod tests {
         edns.set_version(1);
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
 
-        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+        assert!(serialize_for_test(&request, |_, _| true).is_none());
     }
 
     fn query_message(id: u16) -> Message {
@@ -279,7 +288,7 @@ mod tests {
             "the TSIG record must survive request parsing"
         );
 
-        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+        assert!(serialize_for_test(&request, |_, _| true).is_none());
     }
 
     /// Any additional record besides one clean OPT makes the reply
@@ -295,7 +304,7 @@ mod tests {
         let request = request_from_message(&message);
         assert_eq!(request.additionals.len(), 1);
 
-        assert!(serialize_for_xdp(&request, |_, _| true).is_none());
+        assert!(serialize_for_test(&request, |_, _| true).is_none());
     }
 
     /// The cap is only worth anything if serialization actually stops at it:
@@ -316,7 +325,7 @@ mod tests {
         );
 
         let mut emitted_len = 0;
-        let result = serialize_for_xdp(&request, |probe, _edns| {
+        let result = serialize_for_test(&request, |probe, _edns| {
             let builder = MessageResponseBuilder::from_message_request(&request);
             let ok = builder
                 .build(metadata, records.iter(), &[], &[], &[])

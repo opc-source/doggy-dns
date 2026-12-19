@@ -275,7 +275,6 @@ impl SubscriptionLedger {
     }
 
     pub(crate) fn finish_retiring(&self, service: &str) {
-        self.confirmed.remove(service);
         self.retiring.remove(service);
     }
 
