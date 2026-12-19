@@ -161,6 +161,7 @@ at startup.
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
 | **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`), plus `test_ci_dnsperf.py`, `test_xdp_pins.py` and `test_xdp_stress_report.py` |
+| **Perf bundle** | bundles the benchmark reports produced by the perf workflows |
 | **Scripts (sql)** | Python suites for the SQL tooling scripts; path-filtered to those files |
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
 | **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
@@ -400,6 +401,8 @@ parameterize over `worker_threads` 1..4.
 | `crates/doggy-dns-core/benches/rrl_bench.rs` | 4 x 4 | Limiter calls across 1–4 concurrent workers sharing one prefix, spreading over 1024, exceeding the rate, or cycling through 65,536 prefixes with a 4096-row cap |
 | `crates/doggy-dns-nacos/benches/nacos_bench.rs` | 2 x 4 + 4 | Authority lookup (hit, miss) x worker_threads 1..4 + service-name extraction hit/miss/dotted and `to_dns_records` |
 | `crates/doggy-dns-plugin/benches/chain_bench.rs` | 5 x 4 | Empty chain, Nacos hit and cached forward NXDOMAIN with 0, 1 or 2 CNAME links |
+| `crates/doggy-dns-xdp/benches/cache_write_bench.rs` | cache write path | Userspace cache-entry write cost without a kernel map |
+| `crates/doggy-dns-xdp/benches/xdp_component_bench.rs` | components | Cache key/value packing, admission and stats helpers on the host |
 
 Run `cargo bench -p doggy-dns-plugin --bench chain_bench -- forward_negative_cached`
 to measure cached resolver negatives. The fixture warms Hickory via loopback UDP

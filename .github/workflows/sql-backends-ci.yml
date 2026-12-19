@@ -3,6 +3,10 @@ name: SQL backends
 # Live PostgreSQL/MySQL coverage. The multi-backend cases are #[ignore]d, so
 # `cargo test --workspace` in rust.yml never needs a service container.
 
+concurrency:
+  group: sql-backends-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 on:
   workflow_dispatch:
   push:

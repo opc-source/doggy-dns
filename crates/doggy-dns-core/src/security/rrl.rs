@@ -342,6 +342,14 @@ impl Rrl {
     pub fn set(&self, config: RrlConfig) -> Result<(), String> {
         let compiled = Arc::new(config.compile()?);
         let mut writer = self.writer();
+        if writer
+            .state
+            .override_policy
+            .as_ref()
+            .is_some_and(|current| current.config() == &config)
+        {
+            return Ok(());
+        }
         writer.state.override_policy = Some(Arc::clone(&compiled));
         self.install_locked(Arc::clone(&compiled), true);
         drop(writer);
@@ -352,6 +360,9 @@ impl Rrl {
     /// Restore the latest configured baseline.
     pub fn reset(&self) {
         let mut writer = self.writer();
+        if writer.state.override_policy.is_none() {
+            return;
+        }
         let compiled = Arc::clone(&writer.state.baseline);
         writer.state.override_policy = None;
         self.install_locked(Arc::clone(&compiled), true);
@@ -470,14 +481,20 @@ impl RrlWriter<'_> {
     /// caller coordinates the bypass and map rebuild. Running budgets keep
     /// their balances unless a boundary changed, matching `set`.
     pub fn replace_baseline(&mut self, config: RrlConfig) -> Result<CompiledRrl, String> {
-        let compiled = Arc::new(config.compile()?);
+        Ok(self.replace_baseline_compiled(config.compile()?))
+    }
+
+    /// Install a baseline whose policy was already compiled, so callers that
+    /// validated it before opening the kernel bypass cannot fail afterwards.
+    pub fn replace_baseline_compiled(&mut self, compiled: CompiledRrl) -> CompiledRrl {
+        let compiled = Arc::new(compiled);
         self.state.baseline = Arc::clone(&compiled);
         let active = self.state.override_policy.clone().unwrap_or(compiled);
         let current = self.rrl.effective.load_full();
         if !Arc::ptr_eq(&current, &active) {
             self.rrl.install_locked(Arc::clone(&active), false);
         }
-        Ok(active.as_ref().clone())
+        active.as_ref().clone()
     }
 
     pub fn active_compiled(&self) -> CompiledRrl {

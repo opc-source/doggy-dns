@@ -4,8 +4,9 @@ use doggy_dns_nacos::authority::CatalogAnswer;
 use doggy_dns_nacos::test_support::SubscriptionProbe;
 use doggy_dns_nacos::watcher::{
     CachedInstance, FailureBackoff, NACOS_CACHE_READ_TIMEOUT, NACOS_FAILURE_BACKOFF,
-    NACOS_FAILURE_THRESHOLD, NACOS_LOOKUP_TIMEOUT, QueryEntry, ServiceFilter, cache_hit_of,
-    entry_of, usable_instances,
+    NACOS_FAILURE_THRESHOLD, NACOS_LOOKUP_TIMEOUT, NACOS_SUBSCRIPTION_IDLE_TTL,
+    NACOS_SUBSCRIPTION_SWEEP_INTERVAL, QueryEntry, ServiceFilter, cache_hit_of, entry_of,
+    usable_instances,
 };
 use nacos_sdk::api::naming::ServiceInstance;
 use regex::Regex;
@@ -327,6 +328,23 @@ fn the_failure_threshold_is_three() {
 fn the_lookup_bounds_are_the_documented_constants() {
     assert_eq!(NACOS_LOOKUP_TIMEOUT, Duration::from_secs(3));
     assert_eq!(NACOS_CACHE_READ_TIMEOUT, Duration::from_millis(50));
+    assert_eq!(NACOS_SUBSCRIPTION_IDLE_TTL, Duration::from_secs(15 * 60));
+    assert_eq!(NACOS_SUBSCRIPTION_SWEEP_INTERVAL, Duration::from_secs(60));
+}
+
+#[test]
+fn failure_streak_is_failing_until_a_success() {
+    let backoff = FailureBackoff::new();
+    assert!(!backoff.is_failing());
+    backoff.record_failure(1_700_000_000);
+    backoff.record_failure(1_700_000_001);
+    assert!(!backoff.is_failing());
+    backoff.record_failure(1_700_000_002);
+    assert!(backoff.is_failing());
+    assert!(!backoff.is_open(1_700_000_002 + NACOS_FAILURE_BACKOFF.as_secs() as i64));
+    assert!(backoff.is_failing());
+    backoff.record_success();
+    assert!(!backoff.is_failing());
 }
 
 /// A confirmation that got through proves the remote is answering, so the

@@ -72,6 +72,7 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         ("nacos.test.", "nameservers=['ns1.nacos.test.']", true),
         ("nacos.test.", "max_ttl=9", true),
         ("nacos.test.", "service_pattern='^dns-'", false),
+        ("nacos.test.", "max_subscriptions=128", false),
     ] {
         let next = config("", &nacos(zones, extra));
         let result = plan_with(&old, &next, &resource);
@@ -211,4 +212,20 @@ async fn plan_rejects_restart_only_sections() {
             "{extra}"
         );
     }
+}
+
+#[test]
+fn unchanged_overrides_keep_the_generation() {
+    let state = crate::reload_admin::ReloadState::new(
+        doggy_dns_core::config::Source::Local,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+    );
+    let generation = state.generation();
+    assert_eq!(state.set_override("acl", false), generation);
+    assert_eq!(state.set_override("acl", true), generation + 1);
+    assert_eq!(state.set_override("acl", true), generation + 1);
+    assert_eq!(state.set_override("acl", false), generation + 2);
+    assert_eq!(state.set_override("acl", false), generation + 2);
+    assert_eq!(state.snapshot().overrides, Vec::<String>::new());
 }

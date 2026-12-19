@@ -136,12 +136,26 @@ async fn serve(
     cancel: CancellationToken,
 ) {
     let router = build_router(state, &live, cfg, cancel.clone());
-    axum::serve(listener, router)
+    if let Err(error) = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             cancel.cancelled().await;
         })
         .await
-        .ok();
+    {
+        tracing::warn!(%error, "control plane server stopped unexpectedly");
+    }
+}
+
+/// Constant-time byte comparison for bearer-token checks.
+fn token_matches(provided: &[u8], expected: &[u8]) -> bool {
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in provided.iter().zip(expected) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 /// Build the axum router for the control plane, exposing only the
@@ -183,7 +197,9 @@ pub fn build_router(
                             .get(axum::http::header::AUTHORIZATION)
                             .and_then(|v| v.to_str().ok());
                         match auth {
-                            Some(value) if value == expected => next.run(req).await,
+                            Some(value) if token_matches(value.as_bytes(), expected.as_bytes()) => {
+                                next.run(req).await
+                            }
                             _ => (StatusCode::UNAUTHORIZED, r#"{"error":"unauthorized"}"#)
                                 .into_response(),
                         }

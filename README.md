@@ -98,7 +98,7 @@ doggy-dns/                    # Binary entrypoint
   `/mcp` inspect status and configuration, flush caches, and change logging,
   ACL and RRL policies at runtime. Runtime changes last until restart.
 - **[OTLP observability](docs/observability.md)** exports logs, metrics and
-  traces by default, with opt-in CPU profiles and presets for OpenObserve,
+  traces when enabled (opt-in), with CPU profiles and presets for OpenObserve,
   OpenTelemetry Collector and Vector.
 
 ## Configuration
@@ -137,6 +137,7 @@ apply supported changes without rebinding DNS sockets, see
 
 ```bash
 cargo build --release
+export OPENOBSERVE_PASSWORD=local-placeholder  # referenced by config/doggy-dns.toml
 ./target/release/doggy-dns config/doggy-dns.toml
 
 # Debug logging
@@ -168,6 +169,7 @@ cargo tarpaulin --config tarpaulin.toml
 | [examples/deploy/README.md](examples/deploy/README.md) | Ready-to-edit manifests for two topologies: `daemonset/` (node-local proxy, userspace + XDP) and `authoritative/` (centralized deployment over a shared SQL database) |
 | [docs/development.md](docs/development.md) | Build/test/bench commands, coding rules, CI, test & benchmark structure, dependencies |
 | [AGENTS.md](AGENTS.md) | Behavior contract and guidance for AI coding agents |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Change workflow, gates and repository conventions |
 
 ## Roadmap
 
@@ -176,7 +178,7 @@ cargo tarpaulin --config tarpaulin.toml
 - [ ] Redis backend (`redis-rs`)
 - [x] SQL zone sources via SQLite, PostgreSQL and MySQL (`sqlx`; `kind = "sql"`, read-only)
 - [x] Nacos Config hot reload and same-source offline recovery
-- [x] OTLP/gRPC export (HTTP/protobuf is supported today)
+- [x] OTLP HTTP export (`http/protobuf`; OTLP/gRPC is pending)
 - [x] Multi-target OTLP fan-out (use a Collector/Vector today)
 
 ## License

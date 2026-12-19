@@ -4,6 +4,10 @@ name: Scripts (sql)
 # cargo build, so they run only when the scripts themselves change rather than
 # on every pull request.
 
+concurrency:
+  group: scripts-sql-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 on:
   push:
     branches: [main]

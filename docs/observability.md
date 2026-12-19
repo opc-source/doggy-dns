@@ -453,3 +453,22 @@ Requirements and caveats:
 | Traces missing under load | Lower `sample_ratio` or increase `max_queue_size`; `tracing::error!` spans are force-sampled and should still appear |
 | Logs missing | Log level defaults to `info` for both outputs; set `observability.logs.level` or `RUST_LOG` |
 | Collector rejects profiles | Start with `--feature-gates=+service.profilesSupport` and add a profiles pipeline |
+
+## Alerting starting points
+
+These are starting points, not hard contracts; tune thresholds against your own
+traffic. All series carry the labels documented in
+[Metrics](#metrics).
+
+| Signal | Watch for | Why it matters |
+|--------|-----------|----------------|
+| `dns.xdp.*` hit/miss/expired and `dns.rrl.*` drops | Sudden miss or drop ratio change after a deploy | Cache bypass, policy sync failure or rate policy mismatch |
+| `sql.source.down`, `sql.refresh.failures`, `sql.poll.age` | `source.down = 1` or polling age growing | SQL zones are serving stale or failing lookups |
+| `sql.lazy.rejected_stale` / `lazy.in_flight` | Sustained non-zero | Lookups are hitting the stale or in-flight guards |
+| `dns.config.reload` (`dns.config.result` = failed/rejected) and `dns.config.generation` | Failures increasing or generation stuck | Bad config candidate or failed kernel publication |
+| `/readyz` `reload.kernelPending` | Stuck `true` | Kernel maps did not accept the latest policy; bypass remains active |
+| `tokio.runtime.*` worker metrics | `global_queue_depth` sustained near saturation or `alive_tasks` growing without bound | DNS workers are under-provisioned or blocked |
+
+For incident triage, use `explain_query` with `resolve = false` for a read-only
+view/ACL/route diagnosis, then `get_reload_status` and `/readyz` for
+configuration publication state.

@@ -246,6 +246,9 @@ impl ReloadState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if status.overrides.iter().any(|name| name == field) == active {
+            return status.generation;
+        }
         status.overrides.retain(|name| name != field);
         if active {
             status.overrides.push(field.to_string());

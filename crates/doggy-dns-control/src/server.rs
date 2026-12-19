@@ -444,8 +444,14 @@ impl DoggyMcpServer {
                     None,
                 ));
             }
-            (Some(policy), false) => self.state.acl_control.set(policy).map_err(admin_error)?,
-            (None, true) => self.state.acl_control.reset().map_err(admin_error)?,
+            (Some(policy), false) => {
+                let control = Arc::clone(&self.state.acl_control);
+                run_policy_task("ACL", move || control.set(policy)).await?
+            }
+            (None, true) => {
+                let control = Arc::clone(&self.state.acl_control);
+                run_policy_task("ACL", move || control.reset()).await?
+            }
         };
         json_text(&state)
     }
@@ -478,8 +484,14 @@ impl DoggyMcpServer {
                     None,
                 ));
             }
-            (Some(policy), false) => self.state.rrl_control.set(policy).map_err(admin_error)?,
-            (None, true) => self.state.rrl_control.reset().map_err(admin_error)?,
+            (Some(policy), false) => {
+                let control = Arc::clone(&self.state.rrl_control);
+                run_policy_task("RRL", move || control.set(policy)).await?
+            }
+            (None, true) => {
+                let control = Arc::clone(&self.state.rrl_control);
+                run_policy_task("RRL", move || control.reset()).await?
+            }
         };
         json_text(&state)
     }
@@ -621,6 +633,21 @@ fn admin_error(error: crate::admin::AdminError) -> ErrorData {
         crate::admin::AdminError::Invalid(message) => ErrorData::invalid_params(message, None),
         crate::admin::AdminError::Internal(message) => ErrorData::internal_error(message, None),
     }
+}
+
+/// Policy replacement touches kernel maps and can block, so run it off the
+/// async worker and map both join failures and policy errors.
+async fn run_policy_task<T, F>(label: &'static str, task: F) -> Result<T, ErrorData>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, crate::admin::AdminError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| {
+            ErrorData::internal_error(format!("{label} policy task failed: {error}"), None)
+        })?
+        .map_err(admin_error)
 }
 
 #[tool_handler(name = "doggy-dns-control", version = "0.1.0")]

@@ -96,6 +96,9 @@ pub(super) fn plan(
         if new.kind == PluginKind::Nacos {
             reusable.nameservers.clone_from(&new.nameservers);
             reusable.max_ttl = new.max_ttl;
+            if old.max_subscriptions() == new.max_subscriptions() {
+                reusable.max_subscriptions = new.max_subscriptions;
+            }
         }
         if replaceable(new) {
             if old.cache_size() == new.cache_size()

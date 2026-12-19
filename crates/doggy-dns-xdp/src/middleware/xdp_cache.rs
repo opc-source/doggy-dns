@@ -17,7 +17,7 @@ use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Middleware that populates the XDP DNS cache after each request.
 ///
@@ -29,6 +29,7 @@ pub struct XdpCacheMiddleware {
     /// exists so each worker thread can duplicate it once (a duplicated file
     /// descriptor, i.e. the same kernel map) and then write without a lock.
     template: Arc<DnsCacheMap>,
+    instance_id: u64,
     positive_ttl: u64,
     negative_ttl: u64,
     /// Set by the first failed duplication so the warning is emitted once per
@@ -47,23 +48,25 @@ const _: fn() = || {
     assert_sync::<DnsCacheMap>();
 };
 
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     /// This thread's own duplicate of the cache map, taken on its first write.
     ///
     /// A `BPF_MAP_UPDATE_ELEM` syscall is thread-safe against the same map, so
     /// handing every worker its own descriptor removes the lock rather than
     /// hiding it. Workers are long-lived, so the one duplication per thread
-    /// amortises to nothing. The server installs exactly one of these
-    /// middlewares per process, so one thread-local covers every write; a
-    /// second instance sharing the process would have to key the handle by
-    /// template as well.
-    static CACHE_HANDLE: RefCell<Option<DnsCacheMap>> = const { RefCell::new(None) };
+    /// amortises to nothing. The entry is keyed by a monotonic instance id so
+    /// a second middleware instance in the same process never writes through
+    /// the first instance's map descriptor, even after the first is dropped.
+    static CACHE_HANDLE: RefCell<Option<(u64, DnsCacheMap)>> = const { RefCell::new(None) };
 }
 
 impl XdpCacheMiddleware {
     pub fn new(cache: DnsCacheMap, config: &XdpConfig) -> Self {
         Self {
             template: Arc::new(cache),
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             positive_ttl: config.positive_ttl,
             negative_ttl: config.negative_ttl,
             warned_clone_failure: AtomicBool::new(false),
@@ -118,12 +121,18 @@ impl Middleware for XdpCacheMiddleware {
         let qtype = u16::from(request_info.query.query_type());
         let qclass = u16::from(request_info.query.query_class());
 
-        // The payload writer admitted this reply, so the shape must classify;
-        // return rather than guess if the two sides ever disagree.
-        let shape = match xdp_cache_shape(request) {
+        // The handler classified the request once while preparing the
+        // payload; reuse that shape instead of reparsing the raw wire. A
+        // caller that builds RequestOutcome directly leaves it unset, so fall
+        // back to classifying the request here.
+        let shape = match outcome.xdp_shape {
             Some(XdpCacheShape::Plain) => 0,
             Some(XdpCacheShape::Edns) => CACHE_SHAPE_EDNS,
-            None => return,
+            None => match xdp_cache_shape(request) {
+                Some(XdpCacheShape::Plain) => 0,
+                Some(XdpCacheShape::Edns) => CACHE_SHAPE_EDNS,
+                None => return,
+            },
         };
         if shape == CACHE_SHAPE_EDNS
             && payload.is_some_and(|bytes| !payload_ends_with_clean_opt(bytes))
@@ -166,9 +175,15 @@ impl Middleware for XdpCacheMiddleware {
         // handle cannot travel to another worker thread or outlive its own.
         CACHE_HANDLE.with(|slot| {
             let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(key, _)| *key != self.instance_id)
+            {
+                *slot = None;
+            }
             if slot.is_none() {
                 match self.template.try_clone() {
-                    Ok(handle) => *slot = Some(handle),
+                    Ok(handle) => *slot = Some((self.instance_id, handle)),
                     Err(error) => {
                         // Without a handle of its own this worker cannot write
                         // at all; the fast path just misses until one succeeds.
@@ -185,7 +200,7 @@ impl Middleware for XdpCacheMiddleware {
                     }
                 }
             }
-            let cache = slot.as_mut().expect("handle initialised above");
+            let (_, cache) = slot.as_mut().expect("handle initialised above");
 
             let _guard = self.stale_writers.as_ref().map(|locks| {
                 locks[key.name_hash as usize % locks.len()]

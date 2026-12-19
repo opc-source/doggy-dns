@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub const PLUGIN_DEFAULT_NACOS_TTL: u32 = 6;
 /// Resolver cache entry count when `cache_size` is omitted.
 pub const PLUGIN_DEFAULT_CACHE_SIZE: u32 = 65_536;
+/// Nacos names kept subscribed when `max_subscriptions` is omitted.
+pub const PLUGIN_DEFAULT_MAX_SUBSCRIPTIONS: usize = 65_536;
 /// Resolver answer TTL floor when `min_ttl` is omitted.
 pub const PLUGIN_DEFAULT_MIN_TTL: u32 = 10;
 /// Resolver answer TTL ceiling when `max_ttl` is omitted.
@@ -132,6 +134,8 @@ pub struct PluginConfig {
     pub namespace: Option<String>,
     pub group: Option<String>,
     pub service_pattern: Option<String>,
+    /// Nacos: cap on names kept subscribed; defaults to 65536.
+    pub max_subscriptions: Option<usize>,
     /// Apex NS targets for the zone. Empty keeps the apex NS query at NODATA.
     #[serde(default)]
     pub nameservers: Vec<String>,
@@ -233,6 +237,12 @@ impl PluginConfig {
     /// Effective resolver cache entry count (and SQL's plugin-level total).
     pub fn cache_size(&self) -> u32 {
         self.cache_size.unwrap_or(PLUGIN_DEFAULT_CACHE_SIZE)
+    }
+
+    /// Effective Nacos subscription ledger cap.
+    pub fn max_subscriptions(&self) -> usize {
+        self.max_subscriptions
+            .unwrap_or(PLUGIN_DEFAULT_MAX_SUBSCRIPTIONS)
     }
 
     /// Effective resolver answer TTL floor.

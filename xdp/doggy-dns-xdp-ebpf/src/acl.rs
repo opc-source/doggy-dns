@@ -11,7 +11,7 @@
 use crate::cache::{finalize_headers_v4, finalize_headers_v6};
 use crate::dns::{
     DNS_FLAG_CD, DNS_FLAG_QR, DNS_FLAG_RD, DNS_HDR_LEN, DNS_OPCODE_MASK, MAX_PLAIN_QUERY_LEN,
-    MIN_CACHED_LEN,
+    MAX_QNAME_LEN, MIN_CACHED_LEN,
 };
 use crate::protocol::{
     ETH_HDR_LEN, ETH_P_IP, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_HDR_LEN, IpHdr, Ipv6Hdr,
@@ -190,6 +190,43 @@ fn hit6(trie: &aya_ebpf::maps::LpmTrie<[u8; 16], u32>, addr: [u8; 16]) -> bool {
     trie.get(&Key::new(128, addr)).is_some()
 }
 
+/// Whether the single question carried by a plain query is structurally valid:
+/// RFC 1035 labels without compression pointers or reserved types, a root
+/// terminator within 255 bytes and QTYPE/QCLASS inside the UDP header's claimed
+/// payload. Mirrors `parse_dns_question`'s label walk so the verifier accepts
+/// the same bounded loop shape.
+#[inline(always)]
+fn question_is_well_formed(ctx: &XdpContext, dns_offset: usize, old_dns_len: usize) -> bool {
+    let data = ctx.data();
+    let end = ctx.data_end();
+    let mut consumed = 0usize;
+    let mut terminated = false;
+    while consumed < MAX_QNAME_LEN {
+        let p = data + dns_offset + DNS_HDR_LEN + consumed;
+        if p + 2 > end {
+            return false;
+        }
+        let label = unsafe { *(p as *const u8) } as usize;
+        consumed += 1;
+        if label == 0 {
+            terminated = true;
+            break;
+        }
+        if label > 63 || consumed + label > MAX_QNAME_LEN {
+            return false;
+        }
+        consumed += label;
+    }
+    if !terminated {
+        return false;
+    }
+    let question_len = consumed + 4;
+    if DNS_HDR_LEN + question_len > old_dns_len {
+        return false;
+    }
+    data + dns_offset + DNS_HDR_LEN + question_len <= end
+}
+
 /// Answer `REFUSED` in kernel, keeping the query's question.
 ///
 /// A plain-query-shaped packet is refused here, including non-`QUERY` opcodes
@@ -210,7 +247,12 @@ fn refuse(
     }
     let dns = (data + dns_offset) as *const u8;
     let old_flags = read_u16_be(dns, 2);
-    if old_flags & DNS_FLAG_QR != 0 || read_u16_be(dns, 4) != 1 || read_u16_be(dns, 10) != 0 {
+    if old_flags & DNS_FLAG_QR != 0
+        || read_u16_be(dns, 4) != 1
+        || read_u16_be(dns, 6) != 0
+        || read_u16_be(dns, 8) != 0
+        || read_u16_be(dns, 10) != 0
+    {
         return Ok((xdp_action::XDP_PASS, None));
     }
 
@@ -235,9 +277,9 @@ fn refuse(
     if data + dns_offset + old_dns_len > end {
         return Ok((xdp_action::XDP_PASS, None));
     }
-    // The refusal keeps the question; a header with no room for one would echo
-    // a malformed reply, so pass it to userspace (which answers FORMERR).
-    if old_dns_len < MIN_CACHED_LEN {
+    // The refusal keeps the question; a malformed one would echo a malformed
+    // reply, so pass it to userspace (which answers FORMERR).
+    if old_dns_len < MIN_CACHED_LEN || !question_is_well_formed(ctx, dns_offset, old_dns_len) {
         return Ok((xdp_action::XDP_PASS, None));
     }
 

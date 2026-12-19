@@ -178,3 +178,19 @@ fn a_string_array_under_a_sensitive_key_is_not_redacted() {
     assert!(out.contains("s2"), "got: {out}");
     assert!(redacted.is_empty(), "got: {redacted:?}");
 }
+
+#[test]
+fn redacts_keys_containing_sensitive_fragments() {
+    let input = r#"
+x-auth-token = "frag-token"
+basic_auth_password = "frag-password"
+client_secret = "frag-secret"
+plain_setting = "keep-me"
+"#;
+    let (out, redacted) = redact_toml(input).unwrap();
+    assert!(!out.contains("frag-token"), "got: {out}");
+    assert!(!out.contains("frag-password"), "got: {out}");
+    assert!(!out.contains("frag-secret"), "got: {out}");
+    assert!(out.contains("keep-me"), "non-sensitive values stay: {out}");
+    assert_eq!(redacted.len(), 3, "got: {redacted:?}");
+}

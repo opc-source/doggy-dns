@@ -587,6 +587,21 @@ The bundled client (nacos-sdk 0.9.1) requires a Nacos server of at least
 The SDK's disk cache can serve a startup outage. See [Nacos integration](architecture.md#nacos-integration)
 for lookup order, subscription timing and backoff.
 
+`max_subscriptions` caps the names a plugin keeps subscribed (default 65536,
+must be greater than 0). Every subscription holds an SDK listener, a polling
+updater and a retry task, so a process that queries many never-registered
+names must not grow them without bound. Cache reads that may subscribe through
+the SDK reserve a ledger slot first. Once the cap is reached, new names are
+still confirmed against the server for each query but are neither subscribed
+nor read through the client cache; the first refusal logs a warning. A
+probe subscription stays unconfirmed until a cache hit or server answer backs
+it, so a miss does not enter the client-cache path. A background sweep runs
+every 60 s once the ledger holds more than a quarter of `max_subscriptions`,
+and unsubscribes names not queried for 15 min (removing them from the ledger so
+a later query confirms and subscribes them again); it pauses while Nacos is in
+a failure streak at or past the backoff threshold, until a success resets it.
+Changing `max_subscriptions` requires a restart.
+
 `service_pattern` selects which names may reach Nacos. A configured pattern is a
 regex wrapped in whole-name anchors (`order-service` therefore cannot match
 `legacy-order-service`), matched case-sensitively against the service name as
@@ -638,8 +653,9 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
 - `server.worker_threads` must be positive. Each enabled TLS or HTTPS
   listener needs existing certificate and key paths.
 - Plugin fields must match the selected kind. Only Nacos accepts configured
-  `nameservers`, and its optional `service_pattern` must contain non-whitespace.
-  SQL reads apex records from the database.
+  `nameservers`; its optional `service_pattern` must contain non-whitespace and
+  its optional `max_subscriptions` must be greater than 0. SQL reads apex records
+  from the database.
 - Resolver TTLs must satisfy `min_ttl <= max_ttl`. Both SQL and recursive
   plugins accept a positive `max_inflight_lookups`.
 

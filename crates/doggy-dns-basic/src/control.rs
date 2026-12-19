@@ -4,7 +4,7 @@ use serde::Deserialize;
 /// introspection protocol and plain health endpoints for probes.
 /// The centralized admin UI lives in the separate doggy-dns-console project,
 /// which consumes these endpoints.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlConfig {
     pub enabled: bool,
@@ -20,6 +20,20 @@ pub struct ControlConfig {
     /// Which endpoints the listener serves. Allowed values: `mcp`,
     /// `healthz`, `readyz`. Validated only when the plane is enabled.
     pub endpoints: Vec<String>,
+}
+
+impl std::fmt::Debug for ControlConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ControlConfig")
+            .field("enabled", &self.enabled)
+            .field("listen_addr", &self.listen_addr)
+            .field("port", &self.port)
+            .field("token", &self.token.as_deref().map(|_| "***"))
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
 }
 
 /// The endpoint names a control plane listener may expose.

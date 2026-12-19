@@ -1,7 +1,6 @@
 [default]
 workspace = true
 out = ["Xml", "Html"]
-exclude-files = ["src/**"]
 timeout = "120s"
 
 # The default ptrace backend corrupts registers around breakpoints for this

@@ -497,14 +497,20 @@ async fn additionals_for<S: ZoneStore>(
     zone: &ZoneRow,
     answers: &[Record],
 ) -> Result<Vec<Record>> {
-    let mut targets: Vec<LowerName> = Vec::with_capacity(MAX_ADDITIONAL_TARGETS + 1);
-    let mut seen = HashSet::with_capacity(MAX_ADDITIONAL_TARGETS + 1);
+    // Most answers are A/AAAA/CNAME and carry no additional target; allocate
+    // the target list and seen set only on the first matching record.
+    let mut targets: Vec<LowerName> = Vec::new();
+    let mut seen: HashSet<LowerName> = HashSet::new();
     'collect: for record in answers {
         let Some(target) = targets_of(&record.data) else {
             continue;
         };
         if !zone.origin.zone_of(target) {
             continue;
+        }
+        if targets.is_empty() {
+            targets.reserve(MAX_ADDITIONAL_TARGETS + 1);
+            seen.reserve(MAX_ADDITIONAL_TARGETS + 1);
         }
         let target = LowerName::from(target.clone());
         if !seen.insert(target.clone()) {

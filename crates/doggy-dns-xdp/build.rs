@@ -22,7 +22,26 @@ fn last_modified(dir: &Path) -> Option<SystemTime> {
 /// silently embed the previous program. A zero-byte ELF is the placeholder
 /// written when no program could be built (a non-Linux target, or a failed
 /// nested build) and never counts as up to date.
-fn needs_rebuild(elf_path: &Path, ebpf_dir: &Path, abi_dir: &Path) -> bool {
+fn ebpf_inputs(ebpf_dir: &Path, abi_dir: &Path) -> [PathBuf; 8] {
+    [
+        ebpf_dir.join("src"),
+        ebpf_dir.join("Cargo.toml"),
+        // The eBPF program is a member of the `xdp/` workspace, so its
+        // lockfile lives one level above the crate directory.
+        ebpf_dir.join("../Cargo.lock"),
+        // The map layouts come from this sibling crate.
+        abi_dir.join("src"),
+        abi_dir.join("Cargo.toml"),
+        // The nested build takes its release profile (LTO, opt-level, panic
+        // strategy) from the `xdp/` workspace manifest and, once the rustup
+        // shim's variables are dropped, its compiler from the toolchain files.
+        ebpf_dir.join("../Cargo.toml"),
+        ebpf_dir.join("rust-toolchain.toml"),
+        ebpf_dir.join("../rust-toolchain.toml"),
+    ]
+}
+
+fn needs_rebuild(elf_path: &Path, inputs: &[PathBuf]) -> bool {
     let Ok(meta) = elf_path.metadata() else {
         return true;
     };
@@ -33,21 +52,9 @@ fn needs_rebuild(elf_path: &Path, ebpf_dir: &Path, abi_dir: &Path) -> bool {
         Ok(time) => time,
         Err(_) => return true,
     };
-    let newer_than_elf = |path: &Path| last_modified(path).is_some_and(|t| t > elf_time);
-    newer_than_elf(&ebpf_dir.join("src"))
-        || newer_than_elf(&ebpf_dir.join("Cargo.toml"))
-        // The eBPF program is a member of the `xdp/` workspace, so its
-        // lockfile lives one level above the crate directory.
-        || newer_than_elf(&ebpf_dir.join("../Cargo.lock"))
-        // The map layouts come from this sibling crate.
-        || newer_than_elf(&abi_dir.join("src"))
-        || newer_than_elf(&abi_dir.join("Cargo.toml"))
-        // The nested build takes its release profile (LTO, opt-level, panic
-        // strategy) from the `xdp/` workspace manifest and, once the rustup
-        // shim's variables are dropped, its compiler from the toolchain files.
-        || newer_than_elf(&ebpf_dir.join("../Cargo.toml"))
-        || newer_than_elf(&ebpf_dir.join("rust-toolchain.toml"))
-        || newer_than_elf(&ebpf_dir.join("../rust-toolchain.toml"))
+    inputs
+        .iter()
+        .any(|path| last_modified(path).is_some_and(|t| t > elf_time))
 }
 
 /// Whether `path` holds a real ELF rather than the zero-byte stand-in.
@@ -95,36 +102,13 @@ fn main() {
     let ebpf_dir = PathBuf::from("../../xdp/doggy-dns-xdp-ebpf");
     let abi_dir = ebpf_dir.with_file_name("doggy-dns-xdp-abi");
 
-    // Tell cargo to rerun if any eBPF or shared-ABI source changes. The lines
+    let inputs = ebpf_inputs(&ebpf_dir, &abi_dir);
+    // Tell cargo to rerun if any eBPF or shared-ABI input changes. The lines
     // stay unconditional: the non-Linux skip below must still be re-decided
     // when a source it would have built is edited.
-    println!("cargo:rerun-if-changed={}", ebpf_dir.join("src").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        ebpf_dir.join("Cargo.toml").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        ebpf_dir.join("../Cargo.lock").display()
-    );
-    // Workspace release profile and the toolchain the nested build resolves.
-    println!(
-        "cargo:rerun-if-changed={}",
-        ebpf_dir.join("../Cargo.toml").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        ebpf_dir.join("rust-toolchain.toml").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        ebpf_dir.join("../rust-toolchain.toml").display()
-    );
-    println!("cargo:rerun-if-changed={}", abi_dir.join("src").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        abi_dir.join("Cargo.toml").display()
-    );
+    for path in &inputs {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 
     // Build the eBPF program into this crate's OUT_DIR, never into the `xdp/`
     // workspace's target directory: a build script writes build state under
@@ -149,7 +133,7 @@ fn main() {
     if target_os != "linux" {
         write_placeholder(&elf_path);
         println!("cargo:warning=eBPF build skipped (target is not Linux)");
-    } else if needs_rebuild(&elf_path, &ebpf_dir, &abi_dir) {
+    } else if needs_rebuild(&elf_path, &inputs) {
         if !bpf_linker_available() {
             skip_build(&elf_path, "bpf-linker is not on PATH");
         } else {

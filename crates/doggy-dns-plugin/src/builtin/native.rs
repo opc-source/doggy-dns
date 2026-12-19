@@ -1,5 +1,4 @@
-use crate::builtin::resolver_support::{classify_error, is_negative, resolver_flow};
-use crate::builtin::wire_query_name;
+use crate::builtin::resolver_support::{ResolverMessages, resolve_lookup};
 use anyhow::Result;
 use async_trait::async_trait;
 use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
@@ -8,10 +7,9 @@ use hickory_resolver::config::ResolveHosts;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_server::server::{Request, RequestInfo};
 use hickory_server::zone_handler::{
-    AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler, ZoneType,
+    AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, ZoneHandler, ZoneType,
 };
 use std::time::Duration;
-use tracing::Instrument;
 
 pub struct NativeAuthority {
     resolver: Resolver<TokioRuntimeProvider>,
@@ -81,10 +79,6 @@ impl ZoneHandler for NativeAuthority {
         _request_info: Option<&RequestInfo<'_>>,
         _lookup_options: LookupOptions,
     ) -> LookupControlFlow<AuthLookup> {
-        // See `wire_query_name`: a `&str` would make the resolver re-parse the
-        // name under IDNA/STD3 rules and reject interior underscores such as
-        // Nacos' `DEFAULT_GROUP`.
-        let query_name = wire_query_name(name);
         let span = tracing::info_span!(
             "dns.native",
             otel.kind = "client",
@@ -93,52 +87,19 @@ impl ZoneHandler for NativeAuthority {
             "dns.answers.count" = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-        match self
-            .resolver
-            .lookup(query_name, rtype)
-            .instrument(span.clone())
-            .await
-        {
-            Ok(lookup) => {
-                let answers = lookup.answers().len();
-                span.record("dns.answers.count", answers);
-                span.record("otel.status_code", "OK");
-                if answers == 0 {
-                    tracing::debug!(
-                        query = %name,
-                        qtype = ?rtype,
-                        "system resolver returned an empty answer"
-                    );
-                    LookupControlFlow::Break(Err(LookupError::NameExists))
-                } else {
-                    LookupControlFlow::Break(Ok(AuthLookup::Resolved(lookup)))
-                }
-            }
-            Err(e) => {
-                let (response_code, lookup_error) = classify_error(&e);
-                let negative = is_negative(response_code);
-                span.record("dns.answers.count", 0_u64);
-                span.record("otel.status_code", if negative { "OK" } else { "ERROR" });
-                if negative {
-                    tracing::debug!(
-                        query = %name,
-                        qtype = ?rtype,
-                        response_code = ?response_code,
-                        detail = %e,
-                        "system resolver returned a negative answer"
-                    );
-                } else {
-                    tracing::warn!(
-                        query = %name,
-                        qtype = ?rtype,
-                        response_code = ?response_code,
-                        error = %e,
-                        "system resolver lookup failed"
-                    );
-                }
-                resolver_flow(response_code, lookup_error)
-            }
-        }
+        resolve_lookup(
+            &self.resolver,
+            name,
+            rtype,
+            span,
+            None,
+            ResolverMessages {
+                empty: "system resolver returned an empty answer",
+                negative: "system resolver returned a negative answer",
+                failure: "system resolver lookup failed",
+            },
+        )
+        .await
     }
 
     async fn search(

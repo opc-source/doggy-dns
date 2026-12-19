@@ -7,11 +7,18 @@ name: Perf bench
 # that separate path-filtered workflows saved little, so every run does all
 # three.
 
+concurrency:
+  group: perf-bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
 
 permissions:
   contents: read
