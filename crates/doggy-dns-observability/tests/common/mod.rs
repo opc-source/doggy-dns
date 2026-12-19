@@ -13,8 +13,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use doggy_dns_basic::{
-    AclConfig, ControlConfig, DoggyDnsConfig, MiddlewareConfig, ObservabilityConfig, RemoteConfig,
-    RrlConfig, ServerConfig, XdpConfig,
+    AclConfig, ControlConfig, DoggyDnsConfig, MiddlewareConfig, ObservabilityConfig, RrlConfig,
+    ServerConfig, XdpConfig,
 };
 
 pub fn full_config(observability: ObservabilityConfig) -> DoggyDnsConfig {
@@ -25,7 +25,6 @@ pub fn full_config(observability: ObservabilityConfig) -> DoggyDnsConfig {
             tcp_timeout: 10,
             shutdown_timeout: 5,
             worker_threads: 1,
-            rotate_answers: true,
             reuseport_listen_num: 1,
             cpu_affinity: None,
             tls: None,
@@ -36,7 +35,8 @@ pub fn full_config(observability: ObservabilityConfig) -> DoggyDnsConfig {
         middleware: MiddlewareConfig::default(),
         plugins: Vec::new(),
         views: Vec::new(),
-        remote_config: RemoteConfig::default(),
+        delivery: Default::default(),
+        response: Default::default(),
         observability,
         xdp: XdpConfig::default(),
         control: ControlConfig::default(),

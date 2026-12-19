@@ -5,10 +5,7 @@ name: Nacos CI
 # through the subscription cache. The cases are #[ignore]d, so plain
 # `cargo test --workspace` never needs a server.
 #
-# Image choice: Nacos 2.x, the protocol line the SDK speaks (v1/v2 HTTP
-# plus the 9848 gRPC channel). The `latest` tag now points at Nacos 3.x, which
-# enables authentication by default and moved to /nacos/v3 endpoints, so the
-# tag is pinned deliberately — bump it together with the SDK, not casually.
+# Pin the standalone server used for both Naming and ConfigService gRPC tests.
 
 on:
   workflow_dispatch:
@@ -17,6 +14,8 @@ on:
     paths:
       - 'src/**'
       - 'tests/nacos_e2e_test.rs'
+      - 'tests/runtime_smoke_test.rs'
+      - 'tests/runtime/nacos_config.rs'
       - 'config/**'
       - 'crates/doggy-dns-nacos/**'
       - 'crates/doggy-dns-plugin/**'
@@ -30,6 +29,8 @@ on:
     paths:
       - 'src/**'
       - 'tests/nacos_e2e_test.rs'
+      - 'tests/runtime_smoke_test.rs'
+      - 'tests/runtime/nacos_config.rs'
       - 'config/**'
       - 'crates/doggy-dns-nacos/**'
       - 'crates/doggy-dns-plugin/**'
@@ -58,15 +59,13 @@ jobs:
             -e NACOS_AUTH_ENABLE=false \
             -e JVM_XMS=512m \
             -e JVM_XMX=512m \
-            -p 8848:8848 \
-            -p 9848:9848 \
+            -p 127.0.0.1:9848:9848 \
             "$NACOS_IMAGE"
-      # The image declares no HEALTHCHECK, and readiness is what separates a
-      # slow start from a real failure, so poll the console health endpoint.
+      # Expose only gRPC so accidental reliance on the HTTP API breaks this job.
       - name: Wait for Nacos readiness
         run: |
           for attempt in $(seq 1 40); do
-            if curl -fsS -m 3 http://127.0.0.1:8848/nacos/v1/console/health/readiness >/dev/null; then
+            if docker logs nacos 2>&1 | grep -i 'Nacos started successfully' >/dev/null; then
               echo "Nacos ready after $attempt attempt(s)"
               exit 0
             fi
@@ -76,7 +75,9 @@ jobs:
           docker logs --tail 200 nacos || true
           exit 1
       - name: Run Nacos e2e tests
-        run: cargo test --test nacos_e2e_test -- --ignored --nocapture
+        run: |
+          cargo test --test nacos_e2e_test -- --ignored --nocapture
+          cargo test --test runtime_smoke_test nacos_config::live_configuration_subscription -- --ignored --nocapture
         env:
           DOGGY_NACOS_ADDR: 127.0.0.1:8848
           RUST_LOG: info

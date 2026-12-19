@@ -55,12 +55,8 @@ cache_size = 1024
 min_ttl = 30
 max_ttl = 600
 
-[remote_config]
-enabled = false
-server_addr = "127.0.0.1:8848"
-namespace = "public"
-group = "DOGGY_DNS"
-data_id = "doggy-dns.toml"
+[config]
+source = "local"
 
 [rrl]
 enabled = true
@@ -194,7 +190,7 @@ port = 5353
     assert_eq!(config.server.tcp_timeout, 10);
     assert!(config.server.tls.is_none());
     assert!(config.server.https.is_none());
-    assert!(!config.remote_config.enabled);
+    assert_eq!(config.delivery.source, doggy_dns_basic::Source::Local);
     assert!(!config.rrl.enabled);
 }
 
@@ -330,54 +326,6 @@ key_path = "/nonexistent/key.pem"
             .unwrap_err()
             .to_string()
             .contains("HTTPS cert_path does not exist")
-    );
-}
-
-#[test]
-fn remote_config_enabled_empty_server_addr_fails() {
-    let toml_str = r#"
-[server]
-listen_addr = "0.0.0.0"
-port = 53
-
-[remote_config]
-enabled = true
-server_addr = ""
-data_id = "doggy-dns.toml"
-"#;
-
-    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    let result = validate_config(&config);
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("remote_config.server_addr is required")
-    );
-}
-
-#[test]
-fn remote_config_enabled_empty_data_id_fails() {
-    let toml_str = r#"
-[server]
-listen_addr = "0.0.0.0"
-port = 53
-
-[remote_config]
-enabled = true
-server_addr = "127.0.0.1:8848"
-data_id = ""
-"#;
-
-    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    let result = validate_config(&config);
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("remote_config.data_id is required")
     );
 }
 
@@ -1777,7 +1725,7 @@ port = 53
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).expect("parse failed");
-    assert!(config.server.rotate_answers);
+    assert!(config.response.rotate_answers);
 }
 
 #[test]
@@ -1786,11 +1734,13 @@ fn rotate_answers_parses_when_specified() {
 [server]
 listen_addr = "0.0.0.0"
 port = 53
+
+[response]
 rotate_answers = false
 "#;
 
     let config: DoggyDnsConfig = toml::from_str(toml_str).expect("parse failed");
-    assert!(!config.server.rotate_answers);
+    assert!(!config.response.rotate_answers);
 }
 
 #[test]
@@ -1894,7 +1844,7 @@ fn centralized_authoritative_example_config_validates() {
         Some(AnyPolicy::Minimal),
         "the public example opts into the minimal ANY explicitly"
     );
-    assert!(!config.server.rotate_answers);
+    assert!(!config.response.rotate_answers);
     assert_eq!(config.control.endpoints, ["healthz", "readyz"]);
 }
 
@@ -2790,7 +2740,7 @@ fn misspelled_fields_cannot_silently_reset_settings() {
         "server",
         "middleware",
         "control",
-        "remote_config",
+        "config",
         "xdp",
         "observability",
         "observability.logs",
@@ -2809,4 +2759,93 @@ fn misspelled_fields_cannot_silently_reset_settings() {
             "{section}: {err}"
         );
     }
+}
+
+#[test]
+fn nacos_bootstrap_and_runtime_reject_cross_boundary_fields_even_at_defaults() {
+    use doggy_dns_basic::{StartupFile, read_startup};
+    let path = std::env::temp_dir().join(format!("doggy-bootstrap-{}.toml", std::process::id()));
+    let base = r#"
+[server]
+listen_addr="127.0.0.1"
+port=53
+[config]
+source="nacos"
+[config.nacos]
+server_addr="registry:8848"
+namespace="public"
+group="DNS"
+data_id="runtime"
+cache_dir="/var/lib/doggy"
+"#;
+    for extra in [
+        "[response]\nrotate_answers=true",
+        "[middleware]\nlogging=false",
+        "[acl]",
+        "[rrl]",
+        "[[plugins]]\nname='local'\nkind='native'",
+    ] {
+        std::fs::write(&path, format!("{base}{extra}")).unwrap();
+        assert!(read_startup(&path).is_err(), "{extra}");
+    }
+    for (field, from, to) in [
+        ("data_id", "runtime", "../runtime"),
+        ("group", "DNS", "other+_+tenant"),
+        ("namespace", "public", "acme/tenant"),
+    ] {
+        std::fs::write(&path, base.replace(from, to)).unwrap();
+        let error = read_startup(&path).err().expect("unsafe cache key");
+        assert!(error.to_string().contains(field), "{error}");
+    }
+    std::fs::write(&path, base.replace("port=53", "port=53\nworker_threads=0")).unwrap();
+    let error = read_startup(&path).err().expect("invalid local bootstrap");
+    assert!(error.to_string().contains("worker_threads"), "{error}");
+    std::fs::write(&path, base).unwrap();
+    let StartupFile::Nacos(bootstrap) = read_startup(&path).unwrap() else {
+        panic!("expected Nacos")
+    };
+    std::fs::remove_file(&path).unwrap();
+    let runtime = "[[plugins]]\nname='system'\nkind='native'\n";
+    for extra in [
+        "[server]",
+        "[control]",
+        "[xdp]",
+        "[config]",
+        "[observability]",
+        "[middleware]\nlog_format='json'",
+    ] {
+        assert!(
+            bootstrap.compose(&format!("{runtime}{extra}")).is_err(),
+            "{extra}"
+        );
+    }
+    let loaded = bootstrap
+        .compose(&format!("{runtime}[response]\nrotate_answers=false"))
+        .unwrap();
+    assert!(!loaded.config.response.rotate_answers);
+    assert!(
+        bootstrap
+            .compose(runtime)
+            .unwrap()
+            .config
+            .response
+            .rotate_answers
+    );
+}
+
+#[test]
+fn nacos_source_leaves_address_parsing_to_the_sdk() {
+    use doggy_dns_basic::{NacosConfig, Source, SourceConfig};
+    let source = |addr: &str| SourceConfig {
+        source: Source::Nacos,
+        nacos: Some(NacosConfig {
+            server_addr: addr.into(),
+            namespace: "public".into(),
+            group: "DNS".into(),
+            data_id: "runtime".into(),
+            cache_dir: "/var/lib/doggy-dns".into(),
+        }),
+    };
+    assert!(source("registry").validate().is_ok());
+    assert!(source("   ").validate().is_err());
 }

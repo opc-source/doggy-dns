@@ -27,7 +27,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true
@@ -59,7 +58,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true
@@ -88,7 +86,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true
@@ -139,7 +136,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true
@@ -151,6 +147,29 @@ endpoints = ["mcp"]
 name = "fallback"
 kind = "forward"
 upstream = ["{upstream}"]
+"#
+    )
+}
+
+/// A reload fixture on a caller-chosen DNS port, so every candidate keeps the
+/// same listener while the extra sections and plugin list vary.
+fn reload_config(port: u16, plugins: &str, extra: &str) -> String {
+    format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = {port}
+worker_threads = 1
+shutdown_timeout = 2
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 0
+endpoints = ["mcp"]
+
+{extra}
+{plugins}
 "#
     )
 }
@@ -169,7 +188,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true
@@ -201,7 +219,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true
@@ -279,6 +296,42 @@ fn assert_policy(state: &serde_json::Value, expected: &serde_json::Value, label:
 /// Loopback upstream with positive, negative, alias and failure fixtures.
 async fn spawn_mock_upstream() -> std::net::SocketAddr {
     counted_mock_upstream().await.0
+}
+
+/// Loopback upstream returning two address records in a fixed order, so the
+/// answer-rotation cursor is observable.
+async fn dual_answer_mock_upstream() -> std::net::SocketAddr {
+    let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind dual mock upstream");
+    let addr = socket.local_addr().expect("dual mock upstream addr");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, src)) = socket.recv_from(&mut buf).await {
+            let Ok(request) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let Some(query) = request.queries.first().cloned() else {
+                continue;
+            };
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.metadata.recursion_available = true;
+            response.metadata.response_code = ResponseCode::NoError;
+            response.add_query(query.clone());
+            for octet in [1, 2] {
+                response.add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    30,
+                    RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, octet))),
+                ));
+            }
+            let _ = socket
+                .send_to(&response.to_vec().expect("encode dual mock response"), src)
+                .await;
+        }
+    });
+    addr
 }
 
 async fn counted_mock_upstream() -> (std::net::SocketAddr, std::sync::Arc<AtomicUsize>) {
@@ -383,8 +436,16 @@ impl Drop for RemoveFileOnDrop {
 /// Spawn the binary and start draining its output. The reader threads end on
 /// EOF, which happens once the child exits and both pipes close.
 fn start_binary(config_path: &Path) -> (KillOnDrop, mpsc::Receiver<String>, Vec<JoinHandle<()>>) {
+    start_binary_with_env(config_path, &[])
+}
+
+fn start_binary_with_env(
+    config_path: &Path,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> (KillOnDrop, mpsc::Receiver<String>, Vec<JoinHandle<()>>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_doggy-dns"))
         .arg(config_path)
+        .envs(env.iter().copied())
         .env_remove("RUST_LOG")
         .env("NO_COLOR", "1")
         .stdout(Stdio::piped())
@@ -1582,3 +1643,241 @@ async fn sighup_does_not_cancel_a_query_using_the_retired_chain() {
         "192.0.2.9"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_reloads_forward_scope_mode_and_lifecycle() {
+    let (first, first_calls) = counted_mock_upstream().await;
+    let (second, second_calls) = counted_mock_upstream().await;
+    let port = dns_port();
+    let fallback = |extra: &str| {
+        format!(
+            "[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{first}']\n\
+             zones=['example.com.']\n{extra}"
+        )
+    };
+    let tail = format!(
+        "[[plugins]]\nname='tail'\nkind='forward'\nupstream=['{second}']\nzones=['example.com.']\n"
+    );
+    let initial = reload_config(port, &format!("{}{tail}", fallback("")), "");
+    let (path, _file) = write_config_text("reload-scope", &initial);
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let session = session.as_deref();
+    let reload = |text: &str, expected: &str| reload_file(&path, &child, &lines, text, expected);
+
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+    let missing = udp_query(dns, "missing.example.com.");
+    assert_eq!(missing.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(
+        second_calls.load(Ordering::Relaxed),
+        0,
+        "an authoritative resolver's negative is final"
+    );
+    let first_before_reload = first_calls.load(Ordering::Relaxed);
+    assert_eq!(first_before_reload, 2);
+
+    reload(
+        &reload_config(
+            port,
+            &format!("{}{tail}", fallback("authoritative = false\n")),
+            "",
+        ),
+        "applied",
+    );
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+    assert_eq!(
+        first_calls.load(Ordering::Relaxed),
+        first_before_reload,
+        "changing authoritative must reuse the resolver and its cache"
+    );
+    let missing = udp_query(dns, "missing.example.com.");
+    assert_eq!(missing.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(
+        second_calls.load(Ordering::Relaxed),
+        1,
+        "overlay negative must reach the next plugin"
+    );
+
+    let scoped = format!(
+        "[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{first}']\n\
+         zones=['corp.test.']\n{tail}"
+    );
+    reload(&reload_config(port, &scoped, ""), "applied");
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+    assert_eq!(
+        second_calls.load(Ordering::Relaxed),
+        2,
+        "the zone change moves example.com to the tail resolver"
+    );
+    assert_eq!(udp_query(dns, "cached.corp.test.").answers.len(), 1);
+    assert_eq!(first_calls.load(Ordering::Relaxed), first_before_reload + 1);
+
+    let disabled = format!(
+        "[[plugins]]\nname='fallback'\nkind='forward'\nenabled=false\nupstream=['{first}']\n\
+         zones=['corp.test.']\n{tail}\
+         [[plugins]]\nname='extra'\nkind='forward'\nupstream=['{first}']\nzones=['extra.test.']\n"
+    );
+    reload(&reload_config(port, &disabled, ""), "applied");
+    let list = call_tool(control, session, "list_plugins", serde_json::json!({})).await;
+    let plugins = list["plugins"].as_array().expect("plugin list");
+    assert_eq!(plugins[0]["name"], "fallback");
+    assert_eq!(plugins[0]["enabled"], false);
+    assert_eq!(plugins[2]["name"], "extra");
+    assert_eq!(plugins[2]["enabled"], true);
+    assert_eq!(
+        udp_query(dns, "cached.corp.test.").metadata.response_code,
+        ResponseCode::Refused
+    );
+    assert_eq!(udp_query(dns, "new.extra.test.").answers.len(), 1);
+
+    reload(&reload_config(port, &tail, ""), "applied");
+    assert_eq!(
+        udp_query(dns, "cached.example.com.").answers.len(),
+        1,
+        "removing a forward plugin keeps the remaining chain serving"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_preserves_acl_rrl_overrides_and_rotation_cursor() {
+    let upstream = dual_answer_mock_upstream().await;
+    let port = dns_port();
+    let plugins =
+        format!("[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{upstream}']\n");
+    let initial = reload_config(port, &plugins, "[response]\nrotate_answers = true\n");
+    let (path, _file) = write_config_text("reload-policy", &initial);
+    let (child, lines, _readers) = start_binary(&path);
+    let (dns, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let session = session.as_deref();
+
+    let first = udp_query(dns, "rot.example.com.");
+    assert_eq!(first.answers.len(), 2);
+    assert_eq!(
+        first.answers[0].data,
+        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 1)))
+    );
+    assert_eq!(
+        first.answers[1].data,
+        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 2)))
+    );
+
+    let acl = serde_json::json!({
+        "enabled": true,
+        "default": "deny",
+        "allow": ["127.0.0.0/8"],
+        "deny": [],
+        "action": "refuse",
+    });
+    let set = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({ "policy": acl.clone() }),
+    )
+    .await;
+    assert_policy(&set, &acl, "set_acl before reload");
+    let rrl = call_tool(
+        control,
+        session,
+        "set_rrl",
+        serde_json::json!({
+            "policy": { "enabled": true, "positive_per_second": 7, "log_only": true }
+        }),
+    )
+    .await;
+    assert_eq!(rrl["policy"]["enabled"], true, "{rrl}");
+    assert_eq!(rrl["policy"]["positive_per_second"], 7, "{rrl}");
+
+    let added =
+        format!("{plugins}[[plugins]]\nname='extra'\nkind='forward'\nupstream=['{upstream}']\n");
+    reload_file(
+        &path,
+        &child,
+        &lines,
+        &reload_config(port, &added, "[response]\nrotate_answers = true\n"),
+        "applied",
+    );
+
+    let second = udp_query(dns, "rot.example.com.");
+    assert_eq!(second.answers.len(), 2);
+    assert_eq!(
+        second.answers[0].data,
+        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 2))),
+        "the rotation cursor must survive the reload"
+    );
+    let status = call_tool(
+        control,
+        session,
+        "get_runtime_status",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_policy(&status["acl"], &acl, "ACL override after reload");
+    assert_eq!(status["rrl"]["policy"]["enabled"], true, "{status}");
+    assert_eq!(
+        status["rrl"]["policy"]["positive_per_second"], 7,
+        "{status}"
+    );
+    assert_eq!(status["rrl"]["policy"]["log_only"], true, "{status}");
+
+    let reset_acl = call_tool(
+        control,
+        session,
+        "set_acl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_eq!(reset_acl["policy"]["enabled"], false, "{reset_acl}");
+    let reset_rrl = call_tool(
+        control,
+        session,
+        "set_rrl",
+        serde_json::json!({"reset": true}),
+    )
+    .await;
+    assert_eq!(reset_rrl["policy"]["enabled"], false, "{reset_rrl}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_unchanged_refreshes_unexpanded_config_without_rebuilding() {
+    let (upstream, calls) = counted_mock_upstream().await;
+    let port = dns_port();
+    let upstream_text = upstream.to_string();
+    let placeholder = reload_config(
+        port,
+        "[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['${RELOAD_UPSTREAM}']\n",
+        "",
+    );
+    let (path, _file) = write_config_text("reload-raw", &placeholder);
+    let (child, lines, _readers) = start_binary_with_env(
+        &path,
+        &[("RELOAD_UPSTREAM", std::ffi::OsStr::new(&upstream_text))],
+    );
+    let (dns, control) = await_ports(&lines);
+    let session = initialize_session(control).await;
+    let session = session.as_deref();
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+    let before = calls.load(Ordering::Relaxed);
+
+    let literal = reload_config(
+        port,
+        &format!("[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['{upstream}']\n"),
+        "",
+    );
+    reload_file(&path, &child, &lines, &literal, "unchanged");
+    let active = call_tool(control, session, "get_config", serde_json::json!({})).await;
+    let content = active["content"].as_str().expect("redacted toml");
+    assert!(content.contains(&upstream_text), "{content}");
+    assert!(!content.contains("RELOAD_UPSTREAM"), "{content}");
+    assert_eq!(udp_query(dns, "cached.example.com.").answers.len(), 1);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        before,
+        "an unchanged reload must not rebuild the resolver"
+    );
+}
+
+#[path = "runtime/nacos_config.rs"]
+mod nacos_config;

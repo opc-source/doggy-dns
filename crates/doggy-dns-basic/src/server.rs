@@ -11,11 +11,6 @@ pub struct ServerConfig {
     pub shutdown_timeout: u64,
     #[serde(default = "default_worker_threads")]
     pub worker_threads: usize,
-    /// Rotate the trailing `A`/`AAAA` answer records so DNS clients spread
-    /// across instances. Off means answers keep the order the authority
-    /// produced them in.
-    #[serde(default = "default_rotate_answers")]
-    pub rotate_answers: bool,
     /// Number of UDP sockets to bind so the kernel load-balances incoming
     /// datagrams across them. Defaults to 1 (single receive path). Every
     /// socket, and the TCP listener too, is bound with `SO_REUSEPORT` on
@@ -89,4 +84,22 @@ pub struct HttpsConfig {
 
 fn default_https_port() -> u16 {
     443
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseConfig {
+    /// Rotate the trailing `A`/`AAAA` answer records so DNS clients spread
+    /// across instances. Off means answers keep the order the authority
+    /// produced them in.
+    #[serde(default = "default_rotate_answers")]
+    pub rotate_answers: bool,
+}
+
+impl Default for ResponseConfig {
+    fn default() -> Self {
+        Self {
+            rotate_answers: default_rotate_answers(),
+        }
+    }
 }

@@ -373,6 +373,8 @@ negative_ttl = 30
 listen_addr = "::"
 port = {dns_port}
 worker_threads = 2
+
+[response]
 rotate_answers = false
 
 [middleware]

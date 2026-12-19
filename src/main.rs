@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
-use doggy_dns_core::config::{LoadedConfig, ViewCatalog, load_config};
+use doggy_dns_core::config::{StartupFile, ViewCatalog, read_startup};
 use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_observability::Observability;
 use doggy_dns_plugin::Middleware;
+use remote::Startup;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
@@ -13,6 +14,7 @@ mod dns;
 mod explain_admin;
 mod plugins;
 mod reload;
+mod remote;
 mod sql_metrics;
 
 /// XDP fast-path wiring, chosen per platform/feature so `async_main` stays
@@ -62,12 +64,33 @@ fn main() -> Result<()> {
     let config_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "config/doggy-dns.toml".to_string());
-    let loaded =
-        load_config(&config_path).context(format!("failed to load config from {}", config_path))?;
-
-    let config = &loaded.config;
-    let mut telemetry = Observability::init(config, config.middleware.log_format.as_deref())
-        .context("failed to initialize observability")?;
+    let management = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build the management runtime")?;
+    // Install before the first SDK request. SIGHUP otherwise terminates the
+    // process while a slow configuration source is still connecting.
+    let hup = {
+        let _guard = management.enter();
+        signal::unix::signal(signal::unix::SignalKind::hangup())?
+    };
+    let startup_file = read_startup(config_path.as_str())
+        .with_context(|| format!("failed to load config from {config_path}"))?;
+    let telemetry_config = match &startup_file {
+        StartupFile::Local(loaded) => &loaded.config,
+        StartupFile::Nacos(bootstrap) => bootstrap.base_config(),
+    };
+    let mut telemetry =
+        Observability::init(telemetry_config).context("failed to initialize observability")?;
+    // Initialize telemetry before Nacos connects so SDK logs are captured.
+    let startup = match management.block_on(Startup::connect(startup_file)) {
+        Ok(startup) => startup,
+        Err(error) => {
+            telemetry.shutdown();
+            return Err(error).with_context(|| format!("failed to load config from {config_path}"));
+        }
+    };
+    let config = &startup.loaded.config;
 
     tracing::info!("doggy-dns starting...");
 
@@ -84,7 +107,7 @@ fn main() -> Result<()> {
         rrl_enabled = config.rrl.enabled,
         logging = config.middleware.logging,
         plugin_count = config.plugins.len(),
-        remote_config_enabled = config.remote_config.enabled,
+        source = ?config.delivery.source,
         observability_enabled = config.observability.enabled,
         allocator = ALLOCATOR,
         "loaded configuration"
@@ -105,16 +128,17 @@ fn main() -> Result<()> {
     let dns_runtime = dns::build_runtime(&config.server)?;
     let dns_handle = dns_runtime.handle();
 
-    let management = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to build the management runtime")?;
     tracing::info!("management runtime built");
 
     // Runtime gauges are registered in `async_main`, once the authority chain
     // has revealed any dedicated recursive pools.
 
-    let result = management.block_on(async_main(loaded, &mut telemetry, dns_handle));
+    let result = management.block_on(async {
+        let mut tasks = BackgroundTasks::default();
+        let result = async_main(startup, hup, &mut telemetry, dns_handle, &mut tasks).await;
+        tasks.finish().await;
+        result
+    });
 
     // A clean drain ends with every DNS task finished; a forced exit or an
     // error cancels whatever is still running instead of waiting for it.
@@ -127,6 +151,7 @@ fn main() -> Result<()> {
     // Flush telemetry while the management runtime is still alive, including
     // when `async_main` returned an error (its `?` used to skip this shutdown).
     telemetry.shutdown();
+    management.shutdown_timeout(BACKGROUND_TASK_SHUTDOWN_GRACE);
     result.map(|_| ())
 }
 
@@ -154,6 +179,7 @@ impl Drop for PrimeTasks {
 /// returning whatever the body produced.
 #[derive(Default)]
 struct BackgroundTasks {
+    lkg: Option<tokio::task::JoinHandle<()>>,
     xdp_task: Option<(
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<()>,
@@ -168,6 +194,9 @@ struct BackgroundTasks {
 
 impl BackgroundTasks {
     async fn finish(&mut self) {
+        if let Some(task) = self.lkg.take() {
+            await_shutdown("LKG writer", task).await;
+        }
         // Stop the stats poller and let it perform its final map read before the
         // telemetry providers are flushed in main().
         if let Some((stop, handle)) = self.xdp_task.take() {
@@ -195,25 +224,14 @@ impl BackgroundTasks {
 /// Returns whether the DNS drain finished inside `shutdown_timeout`. `false`
 /// means `main` must not wait for the DNS runtime.
 async fn async_main(
-    loaded: LoadedConfig,
-    telemetry: &mut Observability,
-    dns_handle: &tokio::runtime::Handle,
-) -> Result<bool> {
-    let mut tasks = BackgroundTasks::default();
-    let result = async_main_inner(loaded, telemetry, dns_handle, &mut tasks).await;
-    tasks.finish().await;
-    result
-}
-
-async fn async_main_inner(
-    loaded: LoadedConfig,
+    startup: Startup,
+    mut hup: signal::unix::Signal,
     telemetry: &mut Observability,
     dns_handle: &tokio::runtime::Handle,
     tasks: &mut BackgroundTasks,
 ) -> Result<bool> {
+    let Startup { loaded, mut remote } = startup;
     let config = &loaded.config;
-    // Queue reloads received during backend initialization.
-    let mut hup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
     // Profiles need a Tokio runtime for their HTTP exporter.
     telemetry.spawn_profiles();
 
@@ -305,7 +323,7 @@ async fn async_main_inner(
         views,
         xdp_enabled: xdp.enabled(),
         purge: xdp.take_cache_purge(),
-        rotation: AnswerRotation::new(config.server.rotate_answers),
+        rotation: AnswerRotation::new(config.response.rotate_answers),
     };
     let mut coordinator = reload::Coordinator::new(factory, loaded, build);
     let config = coordinator.config();
@@ -314,7 +332,7 @@ async fn async_main_inner(
     // record order frozen into the cached reply is the one every hit replays
     // until the entry expires. Say it once, at startup, rather than letting it
     // look like rotation is broken.
-    if xdp.enabled() && config.server.rotate_answers {
+    if xdp.enabled() && config.response.rotate_answers {
         tracing::warn!(
             "answer rotation applies to userspace answers only: an XDP cache hit replays the \
              order captured when the entry was written until its TTL expires"
@@ -352,6 +370,9 @@ async fn async_main_inner(
     // The probe starts only after the port is bound: startup (and its logs)
     // reads as "serving, probing the roots", never "probing while unbindable".
     let mut live = control_plane::build_live_state(&watchers, sql_store.as_ref(), xdp.enabled());
+    if let Some(source) = &mut remote {
+        tasks.lkg = Some(source.start(&mut live));
+    }
     let mut probes = Vec::with_capacity(recursive.len());
     for plugin in recursive {
         plugin.register(&mut live);
@@ -384,13 +405,7 @@ async fn async_main_inner(
         .expect("failed to register SIGTERM handler");
 
     tokio::select! {
-        _ = async {
-            while hup.recv().await.is_some() {
-                if let Err(error) = coordinator.reload(dns_handle).await {
-                    tracing::warn!(%error, "configuration reload rejected");
-                }
-            }
-        } => anyhow::bail!("SIGHUP listener stopped"),
+        result = run_reloads(remote.as_mut(), &mut hup, &mut coordinator, dns_handle) => result?,
         _ = signal::ctrl_c() => tracing::info!("received SIGINT, shutting down..."),
         _ = sigterm.recv() => tracing::info!("received SIGTERM, shutting down..."),
         result = done.recv() => {
@@ -423,6 +438,41 @@ async fn async_main_inner(
     };
 
     Ok(drained)
+}
+
+async fn run_reloads(
+    mut remote: Option<&mut remote::Remote>,
+    hup: &mut signal::unix::Signal,
+    coordinator: &mut reload::Coordinator,
+    dns_handle: &tokio::runtime::Handle,
+) -> Result<()> {
+    if let Some(source) = remote.as_deref_mut()
+        && let Err(error) = source.reload(None, coordinator, dns_handle).await
+    {
+        error.log();
+    }
+    loop {
+        let result = if let Some(source) = remote.as_deref_mut() {
+            let notified = tokio::select! {
+                signal = hup.recv() => {
+                    if signal.is_none() {
+                        anyhow::bail!("SIGHUP listener stopped");
+                    }
+                    None
+                }
+                content = source.wait() => content,
+            };
+            source.reload(notified, coordinator, dns_handle).await
+        } else {
+            if hup.recv().await.is_none() {
+                anyhow::bail!("SIGHUP listener stopped");
+            }
+            coordinator.reload(dns_handle).await
+        };
+        if let Err(error) = result {
+            error.log();
+        }
+    }
 }
 
 /// Await a background task's shutdown with a fixed 2-second grace, logging the

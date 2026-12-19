@@ -25,7 +25,7 @@ fn init_surfaces_header_config_errors() {
     };
     config.headers.insert(" ".to_string(), "x".to_string());
 
-    let error = Observability::init(&common::full_config(config), None)
+    let error = Observability::init(&common::full_config(config))
         .err()
         .expect("init must reject an empty header name");
 
@@ -55,8 +55,8 @@ async fn exports_logs_metrics_and_traces_with_openobserve_headers() {
         .insert("stream-name".to_string(), "doggy-dns-test".to_string());
     config.profiles.enabled = false;
 
-    let mut telemetry = Observability::init(&common::full_config(config), None)
-        .expect("observability should initialize");
+    let mut telemetry =
+        Observability::init(&common::full_config(config)).expect("observability should initialize");
     telemetry.register_tokio_runtimes(&[(&tokio::runtime::Handle::current(), "dns")]);
     tracing::warn!("otlp integration log message");
     tokio::time::sleep(Duration::from_millis(200)).await;

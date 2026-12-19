@@ -23,6 +23,17 @@ struct XdpSignal {
     attached: bool,
 }
 
+/// Runtime configuration delivery signal.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSignal {
+    pub source: String,
+    pub available: bool,
+    pub lkg_active: bool,
+    pub rejected: bool,
+    pub persisted: bool,
+}
+
 /// One loaded SQL zone's cache and refresh stats, as of the collector's last
 /// tick. Neutral by design: the control plane renders whatever the binary hands
 /// it and cannot depend on `doggy-dns-sql` to learn the shape.
@@ -196,6 +207,13 @@ impl LiveState {
                 attached: attached(),
             })
             .expect("xdp signal is serializable")
+        });
+    }
+
+    /// Runtime configuration delivery signal under `config`.
+    pub fn register_config(&mut self, probe: impl Fn() -> ConfigSignal + Send + Sync + 'static) {
+        self.register("config", move || {
+            serde_json::to_value(probe()).expect("config signal is serializable")
         });
     }
 

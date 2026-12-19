@@ -66,7 +66,6 @@ worker_threads = 1
 shutdown_timeout = 2
 
 [middleware]
-log_format = "text"
 
 [control]
 enabled = true

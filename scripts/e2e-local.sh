@@ -72,18 +72,22 @@ run_sql() {
         -- --ignored --nocapture
 }
 
+nacos_ready() {
+    "$runtime" logs "$1" 2>&1 | grep -i 'Nacos started successfully'
+}
+
 run_nacos() {
     local nacos="doggy-e2e-${suffix}-nacos"
     containers+=("$nacos")
     "$runtime" run -d --name "$nacos" \
         -e MODE=standalone -e NACOS_AUTH_ENABLE=false \
         -e JVM_XMS=512m -e JVM_XMX=512m \
-        -p 8848:8848 -p 9848:9848 \
+        -p 127.0.0.1:9848:9848 \
         nacos/nacos-server:v2.5.4 >/dev/null
-    wait_until nacos curl -fsS -m 3 \
-        http://127.0.0.1:8848/nacos/v1/console/health/readiness
-    DOGGY_NACOS_ADDR=127.0.0.1:8848 \
-        cargo test --test nacos_e2e_test -- --ignored --nocapture
+    wait_until nacos nacos_ready "$nacos"
+    local -x DOGGY_NACOS_ADDR=127.0.0.1:8848
+    cargo test --test nacos_e2e_test -- --ignored --nocapture
+    cargo test --test runtime_smoke_test nacos_config::live_configuration_subscription -- --ignored --nocapture
 }
 
 run_recursive() {

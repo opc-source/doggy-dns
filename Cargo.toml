@@ -49,6 +49,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 default = []
 
 [dependencies]
+sha2 = "0.10"
 arc-swap = { workspace = true }
 doggy-dns-core = { path = "crates/doggy-dns-core" }
 doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
@@ -67,16 +68,11 @@ core_affinity = { workspace = true }
 doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
-# tests/runtime_smoke_test.rs drives the `flush_cache` MCP tool over HTTP and
-# builds/reads JSON bodies; the binary itself never uses serde_json.
 serde_json = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
 nacos-sdk = { workspace = true }
-# tests/runtime_smoke_test.rs drives the `flush_cache` MCP tool over HTTP.
-# Reuses the workspace reqwest (the same line the control crate builds with);
-# the test only sends and reads strings against a loopback control port, so it
-# needs no extra features or TLS backend.
 reqwest = { workspace = true }
+toml = { workspace = true }
 
 # The `xdp` feature only has an implementation on Linux (`src/xdp/linux.rs`);
 # elsewhere `src/xdp/stub.rs` is used and does not touch this crate. Gating the
@@ -97,7 +93,7 @@ tikv-jemallocator = { workspace = true, optional = true }
 hickory-server = { version = "0.26", features = ["tls-aws-lc-rs", "https-aws-lc-rs", "resolver"] }
 hickory-proto = "0.26"
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
-nacos-sdk = "0.9.0-beta"
+nacos-sdk = "0.9.1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"

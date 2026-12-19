@@ -1,30 +1,99 @@
-//! Load and validate doggy-dns configuration from a TOML file.
-
-use crate::DoggyDnsConfig;
-
+//! Local files contain either a complete configuration or a fixed Nacos bootstrap.
+use crate::{DoggyDnsConfig, NacosConfig};
+use anyhow::{Result, ensure};
 use std::path::PathBuf;
 
-/// One read of a local file. Keep its original path (including symlinks)
-/// so an atomic file replacement is visible on the next SIGHUP.
-/// Neither the unexpanded TOML nor the parsed credentials belong in Debug.
+/// Keep the original path, including symlinks, across atomic replacements.
+/// Neither the unexpanded TOML nor parsed credentials belong in Debug.
 pub struct LoadedConfig {
     pub path: PathBuf,
     pub config: DoggyDnsConfig,
     pub raw: String,
 }
 
-pub fn load_config(path: impl Into<PathBuf>) -> anyhow::Result<LoadedConfig> {
-    let path = path.into();
-    let raw = std::fs::read_to_string(&path)?;
-    let config = parse_config(&raw)?;
-    Ok(LoadedConfig { path, config, raw })
+pub struct Bootstrap {
+    path: PathBuf,
+    document: toml::Table,
+    pub nacos: NacosConfig,
+    config: DoggyDnsConfig,
 }
 
-/// Parse, expand `${ENV_VAR}` references, and validate TOML content.
-fn parse_config(content: &str) -> anyhow::Result<DoggyDnsConfig> {
-    let mut document: toml::Value = toml::from_str(content)?;
-    crate::env::expand_env_in_value(&mut document, &|name| std::env::var(name).ok())?;
-    let config: DoggyDnsConfig = document.try_into()?;
-    crate::validate::validate_config(&config)?;
-    Ok(config)
+pub enum StartupFile {
+    Local(Box<LoadedConfig>),
+    Nacos(Box<Bootstrap>),
+}
+
+pub fn read_startup(path: impl Into<PathBuf>) -> Result<StartupFile> {
+    let path = path.into();
+    let raw = std::fs::read_to_string(&path)?;
+    let document: toml::Table = toml::from_str(&raw)?;
+    let config = expand(document.clone())?;
+    crate::validate::validate_bootstrap(&config)?;
+    if let Some(nacos) = config.delivery.nacos.clone() {
+        for key in document.keys() {
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "config" | "server" | "control" | "observability" | "xdp"
+                ),
+                "runtime field {key} is forbidden in a Nacos bootstrap"
+            );
+        }
+        return Ok(StartupFile::Nacos(Box::new(Bootstrap {
+            path,
+            document,
+            nacos,
+            config,
+        })));
+    }
+    crate::validate::validate_runtime(&config)?;
+    Ok(StartupFile::Local(Box::new(LoadedConfig {
+        path,
+        config,
+        raw,
+    })))
+}
+
+pub fn load_config(path: impl Into<PathBuf>) -> Result<LoadedConfig> {
+    match read_startup(path)? {
+        StartupFile::Local(loaded) => Ok(*loaded),
+        StartupFile::Nacos(_) => anyhow::bail!("changing configuration source requires restart"),
+    }
+}
+
+impl Bootstrap {
+    /// The validated local bootstrap settings, available before the runtime
+    /// document is fetched from Nacos.
+    pub fn base_config(&self) -> &DoggyDnsConfig {
+        &self.config
+    }
+
+    pub fn compose(&self, runtime: &str) -> Result<LoadedConfig> {
+        let mut document = self.document.clone();
+        let runtime: toml::Table = toml::from_str(runtime)?;
+        for (key, value) in runtime {
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "response" | "middleware" | "acl" | "rrl" | "views" | "plugins"
+                ),
+                "forbidden field in Nacos runtime document"
+            );
+            document.insert(key, value);
+        }
+        let raw = toml::to_string(&document)?;
+        let config = expand(document)?;
+        crate::validate_config(&config)?;
+        Ok(LoadedConfig {
+            path: self.path.clone(),
+            config,
+            raw,
+        })
+    }
+}
+
+fn expand(document: toml::Table) -> Result<DoggyDnsConfig> {
+    let mut value = toml::Value::Table(document);
+    crate::env::expand_env_in_value(&mut value, &|name| std::env::var(name).ok())?;
+    Ok(value.try_into()?)
 }

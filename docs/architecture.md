@@ -21,9 +21,25 @@ The separate `xdp/` workspace builds `doggy-dns-xdp-ebpf` for
 `bpfel-unknown-none` and shares the `no_std` map layouts in `doggy-dns-xdp-abi`
 with userspace.
 
-## Local configuration publication
+## Configuration publication
 
-The management task serializes [SIGHUP reloads](configuration.md#local-reload).
+The management task serializes [local reloads](configuration.md#local-reload)
+and [Nacos configuration delivery](configuration.md#nacos-runtime-configuration).
+The Nacos adapter builds one SDK `ConfigService` in its async constructor
+and shares it across startup reads and the long-lived gRPC subscription.
+The startup `get_config` precedes `add_listener` and may return a disk snapshot. The SDK persists received
+documents before application validation. Failed reads and invalid documents
+trigger a separate, validated LKG lookup during startup. The coordinator reads
+again after registration to cover changes since startup. Callbacks coalesce
+into a wakeup so delayed payloads cannot roll back an update. Before commit,
+the coordinator compares the candidate with the current SDK snapshot and
+discards it if it has changed. Updates still in transit trigger another pass.
+
+A separate single writer coalesces accepted documents, syncs the temporary
+file, replaces the source-specific LKG atomically and syncs its directory.
+The Nacos Naming SDK cache has no role in this recovery path.
+
+The coordinator owns the current validated configuration.
 It prepares the chain against an index of named resources and publishes the
 handler and MCP adapters through one `ArcSwap`. Each DNS message pins a handler
 before dispatch. A cache flush or query explanation holds its selected

@@ -1,3 +1,5 @@
+//! Configuration delivery through the public Nacos ConfigService API.
+use doggy_dns_basic::NacosConfig;
 use nacos_sdk::api::config::{
     ConfigChangeListener, ConfigResponse, ConfigService, ConfigServiceBuilder,
 };
@@ -27,27 +29,23 @@ impl<F: Fn(String) + Send + Sync + 'static> ConfigChangeListener for ConfigReloa
 }
 
 impl NacosConfigWatcher {
-    pub async fn new(
-        server_addr: &str,
-        namespace: &str,
-        group: &str,
-        data_id: &str,
-    ) -> anyhow::Result<Self> {
+    pub async fn new(config: &NacosConfig) -> anyhow::Result<Self> {
         let props = ClientProps::new()
-            .server_addr(server_addr)
-            .namespace(namespace)
-            .app_name(doggy_dns_plugin::APP_NAME);
+            .server_addr(&config.server_addr)
+            .namespace(&config.namespace)
+            .app_name(doggy_dns_plugin::APP_NAME)
+            .config_load_cache_at_start(true);
 
         let config_service = ConfigServiceBuilder::new(props).build().await?;
 
         Ok(Self {
             config_service,
-            data_id: data_id.to_string(),
-            group: group.to_string(),
+            data_id: config.data_id.clone(),
+            group: config.group.clone(),
         })
     }
 
-    /// Start listening for config changes. The callback receives the new TOML content.
+    /// Register a change listener. The SDK call is infallible for validated identifiers.
     pub async fn start_watching<F>(&self, callback: F) -> anyhow::Result<()>
     where
         F: Fn(String) + Send + Sync + 'static,
@@ -67,12 +65,32 @@ impl NacosConfigWatcher {
         Ok(())
     }
 
-    /// Get current config content.
+    /// Both startup and subscribed reads may return SDK snapshots.
     pub async fn get_current_config(&self) -> anyhow::Result<String> {
         let resp = self
             .config_service
             .get_config(&self.data_id, &self.group)
             .await?;
         Ok(resp.content().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_forwards_notification_to_callback() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = ConfigReloadListener {
+            callback: {
+                let seen = Arc::clone(&seen);
+                move |content| seen.lock().expect("lock").push(content)
+            },
+        };
+        listener.notify(Arc::new(ConfigResponse::new(
+            "runtime", "DNS", "", "body", "text", "digest",
+        )));
+        assert_eq!(*seen.lock().expect("lock"), ["body"]);
     }
 }

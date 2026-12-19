@@ -15,8 +15,8 @@ fn stdout_stays_disabled_when_export_is_disabled() {
     };
     config.logs.stdout = false;
 
-    let telemetry = Observability::init(&common::full_config(config), None)
-        .expect("observability should initialize");
+    let telemetry =
+        Observability::init(&common::full_config(config)).expect("observability should initialize");
 
     assert_eq!(
         telemetry.log_level().current().stdout,
