@@ -213,7 +213,7 @@ impl ReloadState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             status.in_progress = false;
             status.last_result = Some(result.to_string());
-            status.last_error = Some(message);
+            status.last_error = Some(doggy_dns_control::redact::sanitize_error_message(&message));
             status.clone()
         };
         let metric_result = match result {

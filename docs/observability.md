@@ -93,7 +93,7 @@ resource_attributes = {}
 
 [observability.logs]
 enabled = true
-level = "warn"                 # stdout + OTLP; RUST_LOG overrides; trace|debug|info|warn|error
+level = "info"                 # stdout + OTLP; RUST_LOG overrides; trace|debug|info|warn|error
 stdout = true
 endpoint = ""                  # full URL override
 
@@ -398,12 +398,13 @@ carries it. It is a span field and a field on the `query resolved` /
 `authority returned negative response` logs. Views add no metric label. See
 [views.md](views.md#observability).
 
-**Every `tracing::error!` event is force-captured** as a dedicated `dns.error`
-span (attributes in the table above), regardless of `sample_ratio` — even at
-`0`. It is a child of the current request span, so it keeps the original
-`trace_id` even when head sampling dropped the root; outside any span it becomes
-a root span. OTel SDK internal ERROR logs are excluded to avoid an export
-feedback loop.
+**Every `tracing::error!` event is eligible for force capture** as a dedicated
+`dns.error` span (attributes in the table above), regardless of `sample_ratio` —
+even at `0`. The bridge caps these spans at 16 per second so an upstream outage
+cannot flood the trace queue; excess errors still appear in logs. Each span is a
+child of the current request span, so it keeps the original `trace_id` even when
+head sampling dropped the root; outside any span it becomes a root span. OTel
+SDK internal ERROR logs are excluded to avoid an export feedback loop.
 
 > This is driven by `tracing::error!`, not by DNS response codes. Authority
 > paths that log at `WARN` do not trigger it; the forward authority logs

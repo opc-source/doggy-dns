@@ -12,7 +12,9 @@ use doggy_dns_core::security::{AclKernelSink, RrlKernelSink};
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
 use doggy_dns_xdp::cache::{DnsCacheMap, PurgeFilter, name_hash};
-use doggy_dns_xdp::{XdpAcl, XdpCacheMiddleware, XdpManager, XdpRrl, XdpViews};
+use doggy_dns_xdp::{
+    XdpAcl, XdpCacheMiddleware, XdpManager, XdpRrl, XdpRuntimeConfigMap, XdpViews,
+};
 use hickory_server::proto::rr::{Name, RecordType};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,12 +36,117 @@ struct KernelMaps {
     acl: XdpAcl,
     rrl: XdpRrl,
     views: Option<XdpViews>,
+    runtime: XdpRuntimeConfigMap,
+}
+
+/// The policy target a pending kernel publication still owes the maps: the
+/// effective ACL header plus the tables whose rebuild has not completed yet.
+struct KernelTarget {
+    acl: CompiledAcl,
+    rrl: doggy_dns_core::config::rrl::CompiledRrl,
+    acl_dirty: bool,
+    rrl_dirty: bool,
+    /// `Some` means the view tables still owe a rewrite.
+    views: Option<Arc<ViewCatalog>>,
+}
+
+struct KernelState {
+    maps: KernelMaps,
+    target: Option<KernelTarget>,
 }
 
 struct KernelShared {
-    maps: Mutex<KernelMaps>,
+    state: Mutex<KernelState>,
     generation: AtomicU64,
     pending: AtomicBool,
+}
+
+/// Publish a target behind the bypass, rebuilding only the maps it marks
+/// dirty, and release the bypass with the final ACL header once they succeed.
+fn publish_target(maps: &mut KernelMaps, target: &KernelTarget) -> Result<(), String> {
+    maps.acl.begin_bypass()?;
+    if target.acl_dirty {
+        maps.acl.install_rules(&target.acl)?;
+    }
+    if target.rrl_dirty {
+        maps.rrl.apply(&target.rrl)?;
+    }
+    if let Some(views) = &target.views {
+        let Some(view_maps) = maps.views.as_mut() else {
+            return Err("XDP view maps are unavailable".to_string());
+        };
+        view_maps.apply(views)?;
+        maps.runtime.set_views_enabled(!views.is_empty())?;
+    }
+    maps.acl.finish_policy(&target.acl)
+}
+
+fn spawn_retry(shared: Arc<KernelShared>, version: u64) {
+    tokio::spawn(async move {
+        let mut delay = 1u64;
+        loop {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            if shared.generation.load(Ordering::Acquire) != version
+                || !shared.pending.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let result = {
+                let mut state = match shared.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                if shared.generation.load(Ordering::Acquire) != version
+                    || !shared.pending.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                let Some(target) = state.target.take() else {
+                    shared.pending.store(false, Ordering::Release);
+                    return;
+                };
+                let result = publish_target(&mut state.maps, &target);
+                if result.is_ok() {
+                    shared.pending.store(false, Ordering::Release);
+                } else {
+                    state.target = Some(target);
+                }
+                result
+            };
+            match result {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "kernel policy retry failed");
+                    delay = (delay * 2).min(60);
+                }
+            }
+        }
+    });
+}
+
+/// Apply one runtime override. A pending publication already owes the kernel
+/// tables, so fold the override into that target and republish it; otherwise
+/// write the changed map directly.
+fn apply_override(
+    shared: &KernelShared,
+    update: impl FnOnce(&mut KernelTarget),
+    direct: impl FnOnce(&mut KernelMaps) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut state = shared
+        .state
+        .lock()
+        .map_err(|_| "XDP policy handle poisoned".to_string())?;
+    let Some(mut target) = state.target.take() else {
+        return direct(&mut state.maps);
+    };
+    update(&mut target);
+    let result = publish_target(&mut state.maps, &target);
+    if result.is_ok() {
+        shared.pending.store(false, Ordering::Release);
+    } else {
+        state.target = Some(target);
+    }
+    result
 }
 
 /// Serialises kernel-map writes behind the core ACL writer lock.
@@ -47,18 +154,14 @@ struct KernelAcl(Arc<KernelShared>);
 
 impl AclKernelSink for KernelAcl {
     fn apply(&self, policy: &CompiledAcl) -> Result<(), String> {
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
-        let result = self
-            .0
-            .maps
-            .lock()
-            .map_err(|_| "XDP ACL handle poisoned".to_string())?
-            .acl
-            .apply(policy);
-        if result.is_ok() {
-            self.0.pending.store(false, Ordering::Release);
-        }
-        result
+        apply_override(
+            &self.0,
+            |target| {
+                target.acl = policy.clone();
+                target.acl_dirty = true;
+            },
+            |maps| maps.acl.apply(policy),
+        )
     }
 }
 
@@ -67,47 +170,28 @@ struct KernelRrl(Arc<KernelShared>);
 
 impl RrlKernelSink for KernelRrl {
     fn apply(&self, policy: &doggy_dns_core::config::rrl::CompiledRrl) -> Result<(), String> {
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
-        let result = self
-            .0
-            .maps
-            .lock()
-            .map_err(|_| "XDP RRL handle poisoned".to_string())?
-            .rrl
-            .apply(policy);
-        if result.is_ok() {
-            self.0.pending.store(false, Ordering::Release);
-        }
-        result
+        apply_override(
+            &self.0,
+            |target| {
+                target.rrl = policy.clone();
+                target.rrl_dirty = true;
+            },
+            |maps| maps.rrl.apply(policy),
+        )
     }
 }
 
 #[derive(Clone)]
 struct KernelReload(Arc<KernelShared>);
 
-fn publish_locked(maps: &mut KernelMaps, update: &KernelUpdate) -> Result<(), String> {
-    if update.acl_changed {
-        maps.acl.install_rules(&update.acl)?;
-    }
-    if update.rrl_changed {
-        maps.rrl.apply(&update.rrl)?;
-    }
-    if let Some(views) = &update.views
-        && let Some(view_maps) = &mut maps.views
-    {
-        view_maps.apply(views)?;
-    }
-    maps.acl.finish_policy(&update.acl)
-}
-
 impl KernelPort for KernelReload {
     fn begin_reload(&self) -> Result<(), String> {
-        let mut maps = self
+        let mut state = self
             .0
-            .maps
+            .state
             .lock()
             .map_err(|_| "XDP policy handle poisoned".to_string())?;
-        maps.acl.begin_bypass()?;
+        state.maps.acl.begin_bypass()?;
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -119,57 +203,40 @@ impl KernelPort for KernelReload {
     fn finish_reload(&self, update: KernelUpdate) -> Result<(), String> {
         let version = self.0.generation.load(Ordering::Acquire);
         let result = {
-            let mut maps = self
+            let mut state = self
                 .0
-                .maps
+                .state
                 .lock()
                 .map_err(|_| "XDP policy handle poisoned".to_string())?;
-            publish_locked(&mut maps, &update)
-        };
-        match result {
-            Ok(()) => {
-                if self.0.generation.load(Ordering::Acquire) == version {
-                    self.0.pending.store(false, Ordering::Release);
-                }
-                Ok(())
-            }
-            Err(error) => {
+            // A previous failed publication may still owe the kernel tables,
+            // even when this candidate did not change them again.
+            let pending = state.target.take();
+            let (acl_dirty, rrl_dirty, inherited_views) = match pending {
+                Some(target) => (target.acl_dirty, target.rrl_dirty, target.views),
+                None => (false, false, None),
+            };
+            let target = KernelTarget {
+                acl: update.acl,
+                rrl: update.rrl,
+                acl_dirty: update.acl_changed || acl_dirty,
+                rrl_dirty: update.rrl_changed || rrl_dirty,
+                views: update.views.or(inherited_views),
+            };
+            let result = publish_target(&mut state.maps, &target);
+            if result.is_ok() {
+                state.target = None;
+                self.0.pending.store(false, Ordering::Release);
+            } else {
+                state.target = Some(target);
                 self.0.pending.store(true, Ordering::Release);
-                let shared = Arc::clone(&self.0);
-                tokio::spawn(async move {
-                    let mut delay = 1u64;
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
-                        if shared.generation.load(Ordering::Acquire) != version {
-                            return;
-                        }
-                        let attempt = {
-                            let mut maps = match shared.maps.lock() {
-                                Ok(maps) => maps,
-                                Err(_) => return,
-                            };
-                            if shared.generation.load(Ordering::Acquire) != version {
-                                return;
-                            }
-                            publish_locked(&mut maps, &update)
-                        };
-                        match attempt {
-                            Ok(()) => {
-                                if shared.generation.load(Ordering::Acquire) == version {
-                                    shared.pending.store(false, Ordering::Release);
-                                }
-                                return;
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "kernel policy retry failed");
-                                delay = (delay * 2).min(60);
-                            }
-                        }
-                    }
-                });
-                Err(error)
             }
+            result
+        };
+        if let Err(error) = &result {
+            spawn_retry(Arc::clone(&self.0), version);
+            tracing::warn!(%error, "kernel policy publication pending; retrying");
         }
+        result
     }
 }
 
@@ -262,6 +329,7 @@ pub fn init(
             let acl_maps = mgr.take_acl();
             let rrl_maps = mgr.take_rrl();
             let view_maps = mgr.take_views();
+            let runtime_config = mgr.take_runtime_config();
             let cache = mgr.take_cache();
             // A second descriptor on the same BPF map. The middleware keeps the
             // original, so the kill switch stays available if this fails.
@@ -297,10 +365,14 @@ pub fn init(
                 manager: Some(mgr),
                 purge,
                 kernel: Some(Arc::new(KernelShared {
-                    maps: Mutex::new(KernelMaps {
-                        acl: acl_maps,
-                        rrl: rrl_maps,
-                        views: Some(view_maps),
+                    state: Mutex::new(KernelState {
+                        maps: KernelMaps {
+                            acl: acl_maps,
+                            rrl: rrl_maps,
+                            views: Some(view_maps),
+                            runtime: runtime_config,
+                        },
+                        target: None,
                     }),
                     generation: AtomicU64::new(0),
                     pending: AtomicBool::new(false),

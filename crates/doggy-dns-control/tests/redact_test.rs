@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_control::redact::redact_toml;
+use doggy_dns_control::redact::{redact_toml, sanitize_error_message};
 
 #[test]
 fn redacts_nested_secrets_and_every_observability_header_value() {
@@ -193,4 +193,20 @@ plain_setting = "keep-me"
     assert!(!out.contains("frag-secret"), "got: {out}");
     assert!(out.contains("keep-me"), "non-sensitive values stay: {out}");
     assert_eq!(redacted.len(), 3, "got: {redacted:?}");
+}
+
+#[test]
+fn sanitize_error_message_redacts_url_userinfo_and_sensitive_assignments() {
+    let message = sanitize_error_message(
+        "connect postgres://alice:hunter2@db.internal:5432/zones failed: \
+         token = \"abc123\", password=letmein, authorization: Bearer header-secret, \
+         upstream okay",
+    );
+    assert!(message.contains("db.internal:5432"), "{message}");
+    assert!(message.contains("upstream okay"), "{message}");
+    assert!(!message.contains("alice:"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(!message.contains("abc123"), "{message}");
+    assert!(!message.contains("letmein"), "{message}");
+    assert!(!message.contains("header-secret"), "{message}");
 }

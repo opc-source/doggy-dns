@@ -18,6 +18,7 @@ cargo test -p doggy-dns-basic --test config_test -- parse_full_config  # Single 
 cargo clippy --all-features --all-targets -- -D warnings    # Lint (CI uses -D, not -W)
 cargo fmt --all -- --check                     # Format check
 cargo bench --no-run --workspace               # Verify benchmarks compile
+cargo check --no-default-features              # Minimal binary: no nacos/otlp deps
 cargo bench --workspace                        # Run all benchmarks
 cargo bench -p doggy-dns-core                 # Handler pipeline benchmarks only
 cargo bench --bench nacos_bench                # Single benchmark file
@@ -156,7 +157,7 @@ at startup.
 | Job | What it does |
 |-----|-------------|
 | **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
-| **Build & Test** | `cargo build` + `cargo test` |
+| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests and the `recursor,jemalloc` check |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
@@ -275,8 +276,9 @@ Points worth knowing before reading a failure:
 Run `cargo test --workspace -- --list` for the current inventory; per-file test
 counts drift and are intentionally not maintained here.
 
-Forward tests run against a local mock upstream, native tests make real
-network calls, and the Nacos unit tests use a fake catalog or a `DashMap` as
+Forward tests run against a local mock upstream; the one public-network native
+test is `#[ignore]`d so the default suite stays hermetic, and the Nacos unit
+tests use a fake catalog or a `DashMap` as
 the catalog (no Nacos server needed); only
 `tests/nacos_e2e_test.rs` requires a running server, which
 `.github/workflows/nacos-ci.yml` provides.

@@ -1,0 +1,56 @@
+use super::Startup;
+use anyhow::Result;
+use doggy_dns_control::live::LiveState;
+use doggy_dns_control::reload_control::LoadedFrom;
+use doggy_dns_core::config::Bootstrap;
+use doggy_dns_core::config::LoadedConfig;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+
+pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<Startup> {
+    let _ = bootstrap;
+    anyhow::bail!(
+        "Nacos configuration source requires a binary built with the `nacos` cargo feature"
+    );
+}
+
+pub(crate) struct Remote;
+
+impl Remote {
+    pub(crate) async fn dry_run_candidate(
+        &self,
+    ) -> Result<LoadedConfig, crate::reload::ReloadError> {
+        Err(crate::reload::ReloadError::failed(anyhow::anyhow!(
+            "Nacos configuration source requires the `nacos` cargo feature"
+        )))
+    }
+
+    pub(crate) fn loaded_from(&self) -> LoadedFrom {
+        LoadedFrom::Nacos
+    }
+
+    pub(crate) fn persisted_probe(
+        &self,
+    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>> {
+        None
+    }
+
+    pub(crate) fn start(&mut self, _live: &mut LiveState) -> JoinHandle<()> {
+        tokio::spawn(async {})
+    }
+
+    pub(crate) async fn wait(&mut self) -> Option<Arc<str>> {
+        None
+    }
+
+    pub(crate) async fn reload(
+        &mut self,
+        _notified: Option<Arc<str>>,
+        _coordinator: &mut crate::reload::Coordinator,
+        _dns: &tokio::runtime::Handle,
+    ) -> Result<bool, crate::reload::ReloadError> {
+        Err(crate::reload::ReloadError::failed(anyhow::anyhow!(
+            "Nacos configuration source requires the `nacos` cargo feature"
+        )))
+    }
+}

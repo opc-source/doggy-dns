@@ -1,7 +1,9 @@
 //! Kernel-side Response Rate Limiting for cache hits.
 //!
-//! The table is per-CPU (`LruPerCpuHashMap`), so no lock is needed and a lost
-//! update cannot weaken the limit. Userspace divides each configured rate by
+//! The table is per-CPU (`PerCpuHashMap`) and never evicts rows: a full table
+//! falls back to userspace instead of resetting a rate bucket, so rotating
+//! prefixes cannot regain burst credit. No lock is needed and a lost update
+//! cannot weaken the limit. Userspace divides each configured rate by
 //! the CPU count and stores it in milli-tokens per second, so the per-CPU
 //! buckets together approximate the configured aggregate rate. Refill keeps
 //! nanosecond precision and carries the fractional milli-token forward between
@@ -26,7 +28,7 @@ pub(crate) struct Prefix {
     byte_epoch: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<Prefix>() == 184);
+const _: () = assert!(core::mem::size_of::<Prefix>() == doggy_dns_xdp_abi::RRL_ROW_LEN);
 
 /// What the kernel should do with one cache hit.
 pub(crate) enum Verdict {

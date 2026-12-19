@@ -35,13 +35,38 @@ async fn forward_resource() -> Resource {
 fn plan_with(old: &DoggyDnsConfig, next: &DoggyDnsConfig, resource: &Resource) -> Result<Plan> {
     let mut current = Resources::new();
     for plugin in enabled(old) {
-        current.insert(plugin.name.clone(), resource.clone());
+        current.insert(plugin.name().to_string(), resource.clone());
     }
     plan(old, next, &current)
 }
 
 fn reuses(plan: &Plan, name: &str) -> bool {
     plan.resources.contains_key(name)
+}
+
+#[test]
+fn reload_error_messages_redact_credentials_before_exposure() {
+    let url_error = ReloadError::failed(anyhow::anyhow!(
+        "connect postgres://doggy:topsecret@db.internal:5432/zones failed"
+    ));
+    let message = url_error.message();
+    assert!(message.contains("db.internal:5432"), "{message}");
+    assert!(!message.contains("topsecret"), "{message}");
+    assert!(!message.contains("doggy:"), "{message}");
+
+    let setting_error = ReloadError::rejected(anyhow::anyhow!(
+        "bad config: token = \"abc123\", password=letmein, upstream okay"
+    ));
+    let message = setting_error.message();
+    assert!(message.contains("upstream okay"), "{message}");
+    assert!(!message.contains("abc123"), "{message}");
+    assert!(!message.contains("letmein"), "{message}");
+
+    let header_error = ReloadError::failed(anyhow::anyhow!(
+        "upstream rejected header authorization: Bearer header-secret"
+    ));
+    let message = header_error.message();
+    assert!(!message.contains("header-secret"), "{message}");
 }
 
 #[test]
@@ -54,6 +79,28 @@ fn reload_errors_distinguish_source_failures_from_rejected_candidates() {
         ReloadError::rejected(anyhow::anyhow!("invalid")),
         ReloadError::Rejected(_)
     ));
+}
+
+#[test]
+fn restart_reasons_do_not_report_replaceable_resolver_fields() {
+    let plugins = "[[plugins]]\nname='fallback'\nkind='forward'\nupstream=['127.0.0.1:9']\n";
+    let old = config("", plugins);
+    let next = toml::from_str::<DoggyDnsConfig>(
+        "[server]\nlisten_addr='127.0.0.1'\nport=54\n\
+         [[plugins]]\nname='fallback'\nkind='forward'\nupstream=['127.0.0.1:10']\n",
+    )
+    .expect("next config");
+    let reasons = super::report::restart_reasons(&old, &next);
+    assert!(
+        reasons.iter().any(|reason| reason == "server.port"),
+        "{reasons:?}"
+    );
+    assert!(
+        !reasons
+            .iter()
+            .any(|reason| reason.starts_with("plugins.fallback.")),
+        "{reasons:?}"
+    );
 }
 
 #[tokio::test]
@@ -212,6 +259,23 @@ async fn plan_rejects_restart_only_sections() {
             "{extra}"
         );
     }
+}
+
+#[test]
+fn reload_status_sanitizes_error_messages_at_storage() {
+    let state = crate::reload_admin::ReloadState::new(
+        doggy_dns_core::config::Source::Local,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+    );
+    state.record_error(
+        "failed",
+        "connect postgres://doggy:topsecret@db.internal:5432/zones failed".to_string(),
+    );
+    let snapshot = state.snapshot();
+    let error = snapshot.last_error.expect("last error recorded");
+    assert!(error.contains("db.internal:5432"), "{error}");
+    assert!(!error.contains("topsecret"), "{error}");
 }
 
 #[test]

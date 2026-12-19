@@ -9,6 +9,7 @@
 //! the userspace path: those replies are client- or version-specific, and DO=1
 //! answers may carry DNSSEC records a plain upstream lookup did not fetch.
 
+use hickory_server::net::xfer::Protocol;
 use hickory_server::server::Request;
 
 /// The additional-section shape a cacheable request has.
@@ -23,7 +24,8 @@ pub enum XdpCacheShape {
 /// Classify a request for the XDP cache, or return `None` when its reply must
 /// not be shared through a question-keyed entry.
 pub fn xdp_cache_shape(request: &Request) -> Option<XdpCacheShape> {
-    if request.signature.is_some()
+    if request.protocol() != Protocol::Udp
+        || request.signature.is_some()
         || !request.additionals.is_empty()
         || !request.answers.is_empty()
         || !request.authorities.is_empty()
@@ -36,7 +38,7 @@ pub fn xdp_cache_shape(request: &Request) -> Option<XdpCacheShape> {
         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))?;
     let question_end = raw_question_end(raw)?;
     let Some(edns) = request.edns.as_ref() else {
-        return (arcount == 0).then_some(XdpCacheShape::Plain);
+        return (arcount == 0 && raw.len() == question_end).then_some(XdpCacheShape::Plain);
     };
     if arcount != 1
         || edns.version() != 0
@@ -92,6 +94,9 @@ fn raw_opt_is_clean(raw: &[u8], opt: usize) -> bool {
     let Some(end) = opt.checked_add(11) else {
         return false;
     };
+    if raw.len() != end {
+        return false;
+    }
     let Some(opt_bytes) = raw.get(opt..end) else {
         return false;
     };
@@ -99,4 +104,70 @@ fn raw_opt_is_clean(raw: &[u8], opt: usize) -> bool {
         && opt_bytes[1] == 0
         && opt_bytes[2] == 41
         && opt_bytes[5..11].iter().all(|&byte| byte == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::disallowed_methods)]
+
+    use super::*;
+    use doggy_dns_testutil::dns_request;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RecordType};
+    use hickory_server::net::xfer::Protocol;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+
+    fn request_on(protocol: Protocol) -> Request {
+        let mut message = Message::new(77, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        let mut query = Query::new();
+        query.set_name(Name::from_str("my-svc.example.").unwrap());
+        query.set_query_type(RecordType::A);
+        query.set_query_class(hickory_proto::rr::DNSClass::IN);
+        message.add_query(query);
+        let bytes = message.to_vec().unwrap();
+        let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
+        Request::from_bytes(bytes, src, protocol).unwrap()
+    }
+
+    #[test]
+    fn udp_queries_are_cacheable() {
+        let request = dns_request(77, "my-svc.example.", RecordType::A, None);
+        assert_eq!(xdp_cache_shape(&request), Some(XdpCacheShape::Plain));
+    }
+
+    #[test]
+    fn non_udp_queries_are_not_cacheable() {
+        for protocol in [Protocol::Tcp, Protocol::Tls, Protocol::Https] {
+            assert_eq!(
+                xdp_cache_shape(&request_on(protocol)),
+                None,
+                "{protocol:?} must not populate the UDP XDP cache"
+            );
+        }
+    }
+
+    fn request_from_bytes(bytes: Vec<u8>) -> Request {
+        let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
+        Request::from_bytes(bytes, src, Protocol::Udp).unwrap()
+    }
+
+    #[test]
+    fn trailing_bytes_after_a_plain_question_are_not_cacheable() {
+        let request = dns_request(77, "my-svc.example.", RecordType::A, None);
+        let mut bytes = request.as_slice().to_vec();
+        bytes.extend_from_slice(b"junk");
+        assert_eq!(xdp_cache_shape(&request_from_bytes(bytes)), None);
+    }
+
+    #[test]
+    fn trailing_bytes_after_a_clean_opt_are_not_cacheable() {
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(1232);
+        let request = dns_request(77, "my-svc.example.", RecordType::A, Some(edns));
+        let mut bytes = request.as_slice().to_vec();
+        bytes.push(0);
+        assert_eq!(xdp_cache_shape(&request_from_bytes(bytes)), None);
+    }
 }

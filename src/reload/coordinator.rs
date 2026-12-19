@@ -4,7 +4,8 @@ use crate::plugins::{self, AuthorityBuild, Resources};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use doggy_dns_control::reload_control::ReloadOutcome;
+use doggy_dns_control::redact::sanitize_error_message;
+use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use doggy_dns_control::state::RuntimeTools;
 use doggy_dns_control::{ConfigSnapshot, snapshots_from};
 use doggy_dns_core::config::{DoggyDnsConfig, LoadedConfig, ViewCatalog, ViewPolicy, load_config};
@@ -101,6 +102,7 @@ pub(crate) struct Coordinator {
     resources: Resources,
     views: Arc<ViewCatalog>,
     status: Arc<crate::reload_admin::ReloadState>,
+    last_changes: Vec<PlannedChange>,
 }
 
 #[derive(Debug)]
@@ -136,19 +138,20 @@ impl ReloadError {
     }
 
     pub(crate) fn message(&self) -> String {
-        match self {
+        let message = match self {
             Self::Failed(error) | Self::Rejected(error) | Self::RestartRequired(error) => {
                 error.to_string()
             }
-        }
+        };
+        sanitize_error_message(&message)
     }
 
     pub(crate) fn log(&self) {
+        let message = self.message();
         match self {
-            Self::Failed(error) => tracing::warn!(%error, "configuration reload failed"),
-            Self::Rejected(error) => tracing::warn!(%error, "configuration reload rejected"),
-            Self::RestartRequired(error) => {
-                tracing::warn!(%error, "configuration reload rejected")
+            Self::Failed(_) => tracing::warn!(error = %message, "configuration reload failed"),
+            Self::Rejected(_) | Self::RestartRequired(_) => {
+                tracing::warn!(error = %message, "configuration reload rejected")
             }
         }
     }
@@ -166,6 +169,7 @@ struct Change {
     plan: Plan,
     views: Arc<ViewCatalog>,
     sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews)>,
+    _sql_reload_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Coordinator {
@@ -186,7 +190,12 @@ impl Coordinator {
             resources,
             views,
             status,
+            last_changes: Vec::new(),
         }
+    }
+
+    pub(crate) fn take_last_changes(&mut self) -> Vec<PlannedChange> {
+        std::mem::take(&mut self.last_changes)
     }
 
     pub(crate) fn config(&self) -> &DoggyDnsConfig {
@@ -208,7 +217,7 @@ impl Coordinator {
             .prepare(loaded, dns)
             .await
             .map_err(ReloadError::classify)?;
-        self.commit(candidate)?;
+        self.commit(candidate).await?;
         Ok(())
     }
 
@@ -249,10 +258,13 @@ impl Coordinator {
                 .map_err(|error| anyhow::anyhow!("could not prepare candidate plugins: {error}"))?;
         plan.resources = std::mem::take(&mut build.resources);
         let mut sql_views = Vec::new();
+        let mut sql_reload_guards = Vec::new();
         if views_declarations_changed {
             for resource in plan.resources.values() {
                 if let plugins::Resource::Sql(authority) = resource {
+                    let guard = authority.reload_barrier().lock_owned().await;
                     let prepared = authority.prepare_views(&views).await?;
+                    sql_reload_guards.push(guard);
                     sql_views.push((Arc::clone(authority), prepared));
                 }
             }
@@ -266,12 +278,14 @@ impl Coordinator {
                 plan,
                 views,
                 sql_views,
+                _sql_reload_guards: sql_reload_guards,
             }),
         })
     }
 
-    pub(crate) fn commit(&mut self, candidate: Prepared) -> Result<(), ReloadError> {
+    pub(crate) async fn commit(&mut self, candidate: Prepared) -> Result<(), ReloadError> {
         let Some(change) = candidate.change else {
+            self.last_changes.clear();
             self.runtime.0.store(Arc::new(candidate.snapshot));
             self.status.record_unchanged();
             tracing::info!(
@@ -280,11 +294,13 @@ impl Coordinator {
             );
             return Ok(());
         };
+        let changes = describe_changes(&self.config, &change.next, &change.plan);
         let Change {
             next,
             plan,
             views,
             sql_views,
+            _sql_reload_guards,
         } = change;
         let Plan {
             resources,
@@ -308,16 +324,36 @@ impl Coordinator {
                     .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))
             })
             .transpose()?;
-        // Same order as MCP overrides: ACL writer, RRL writer, kernel maps.
-        let mut acl_writer = self.factory.acl.writer();
-        let mut rrl_writer = self.factory.rrl.writer();
-        if let Some(kernel) = &self.factory.kernel {
-            kernel.begin_reload().map_err(|error| {
-                ReloadError::failed(anyhow::anyhow!("kernel bypass failed: {error}"))
-            })?;
-        }
+        // A reload that leaves ACL, RRL and views alone needs no kernel write,
+        // except to finish a publication an earlier reload still owes.
         let acl_changed = acl.is_some();
         let rrl_changed = rrl.is_some();
+        let kernel = self
+            .factory
+            .kernel
+            .clone()
+            .filter(|kernel| acl_changed || rrl_changed || views_changed || kernel.pending());
+        // Same order as MCP overrides: ACL writer, RRL writer, kernel maps.
+        // Competing writers run on blocking threads (`run_policy_task`), so
+        // holding these guards across the kernel spawn_blocking awaits cannot
+        // stall the management runtime.
+        let mut acl_writer = self.factory.acl.writer();
+        let mut rrl_writer = self.factory.rrl.writer();
+        if let Some(kernel) = kernel.clone() {
+            match tokio::task::spawn_blocking(move || kernel.begin_reload()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    return Err(ReloadError::failed(anyhow::anyhow!(
+                        "kernel bypass failed: {error}"
+                    )));
+                }
+                Err(error) => {
+                    return Err(ReloadError::failed(anyhow::anyhow!(
+                        "kernel bypass task failed: {error}"
+                    )));
+                }
+            }
+        }
         let acl_active = match acl {
             Some((config, compiled)) => acl_writer.replace_baseline_compiled(config, compiled),
             None => acl_writer.active_compiled(),
@@ -326,11 +362,14 @@ impl Coordinator {
             Some(compiled) => rrl_writer.replace_baseline_compiled(compiled),
             None => rrl_writer.active_compiled(),
         };
-        if views_changed {
-            self.factory.views.replace_validated(Arc::clone(&views));
-        }
+        // Publish SQL data first, then the shared catalog and handler snapshot:
+        // a request still on the old chain keeps its old view ids while the new
+        // catalog takes effect with the data prepared for it.
         for (_, prepared) in sql_views {
             prepared.commit();
+        }
+        if views_changed {
+            self.factory.views.replace_validated(Arc::clone(&views));
         }
         self.runtime.0.store(Arc::new(candidate.snapshot));
         // Only the single management writer adjusts shared scheduling.
@@ -345,19 +384,25 @@ impl Coordinator {
             rrl_changed,
             views: views_changed.then(|| Arc::clone(&views)),
         };
-        if let Some(kernel) = &self.factory.kernel
-            && let Err(error) = kernel.finish_reload(update)
-        {
-            tracing::warn!(
-                %error,
-                "kernel policy publication pending; affected traffic stays on the userspace bypass"
-            );
+        if let Some(kernel) = kernel {
+            match tokio::task::spawn_blocking(move || kernel.finish_reload(update)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    %error,
+                    "kernel policy publication pending; affected traffic stays on the userspace bypass"
+                ),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "kernel policy publication task failed; pending state may not be reported"
+                ),
+            }
         }
         drop(rrl_writer);
         drop(acl_writer);
         self.config = next;
         self.resources = resources;
         self.views = views;
+        self.last_changes = changes;
         let generation = self.status.record_applied();
         tracing::info!(generation, "configuration reload applied");
         Ok(())

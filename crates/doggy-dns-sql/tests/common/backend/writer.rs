@@ -6,12 +6,14 @@
 
 use super::{BackendDb, TestKind};
 use doggy_dns_sql::authority::SqlAuthority;
+use hickory_proto::rr::Name;
 use hickory_proto::rr::RData;
 use hickory_proto::rr::RecordType;
-use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::rdata::{A, AAAA, MX};
 use sqlx::mysql::MySqlConnection;
 use sqlx::postgres::PgConnection;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 pub enum Writer {
     Postgres(PgConnection),
@@ -181,6 +183,35 @@ impl BackendDb {
         )
         .await
         .expect("insert record");
+    }
+
+    /// A default-view `MX` RRset pointing at `exchange`, for additional-section
+    /// batching cases.
+    pub async fn insert_mx(&self, conn: &mut Writer, zone_id: i64, name: &str, exchange: &str) {
+        let rrset_id = insert_id!(
+            conn,
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl)              VALUES ($1, 'default', $2, $3, 60) RETURNING id",
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl)              VALUES (?, 'default', ?, ?, 60)",
+            zone_id,
+            name,
+            i64::from(u16::from(RecordType::MX))
+        )
+        .await
+        .expect("insert mx rrset");
+        let rdata = doggy_dns_sql::rdata::encode(&RData::MX(MX::new(
+            10,
+            Name::from_str(exchange).expect("valid mx exchange"),
+        )))
+        .expect("encode mx");
+        exec_on!(
+            conn,
+            "INSERT INTO records (rrset_id, ordinal, rdata) VALUES ($1, 0, $2)",
+            "INSERT INTO records (rrset_id, ordinal, rdata) VALUES (?, 0, ?)",
+            rrset_id,
+            rdata
+        )
+        .await
+        .expect("insert mx record");
     }
 
     /// The fixture every case starts from: `zone` at serial 1 with one `A` at

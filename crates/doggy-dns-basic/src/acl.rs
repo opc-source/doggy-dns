@@ -1,23 +1,51 @@
 //! Access-control policy: TOML form, parsed CIDRs and the immutable matcher.
 
-use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// The `[acl]` table.
-///
-/// Unknown keys are rejected: a misspelled `denny` would otherwise leave the
-/// deny list empty and silently weaken the policy the operator meant to write.
-/// Every field defaults, so a partial table (`[acl]` with only `enabled`) still
-/// parses.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct AclConfig {
-    pub enabled: bool,
-    pub default: AclDefault,
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    pub action: AclAction,
+// The JsonSchema derive generates internal unwrap calls that the workspace
+// lint bans; a definitions-only module keeps the allow off hand-written code.
+mod wire {
+    #![cfg_attr(feature = "schema", allow(clippy::disallowed_methods))]
+
+    use serde::{Deserialize, Serialize};
+
+    /// The `[acl]` table.
+    ///
+    /// Unknown keys are rejected: a misspelled `denny` would otherwise leave the
+    /// deny list empty and silently weaken the policy the operator meant to write.
+    /// Every field defaults, so a partial table (`[acl]` with only `enabled`) still
+    /// parses.
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct AclConfig {
+        pub enabled: bool,
+        pub default: AclDefault,
+        pub allow: Vec<String>,
+        pub deny: Vec<String>,
+        pub action: AclAction,
+    }
+
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AclDefault {
+        Allow,
+        #[default]
+        Deny,
+    }
+
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AclAction {
+        #[default]
+        Refuse,
+        Drop,
+    }
 }
+
+pub use wire::{AclAction, AclConfig, AclDefault};
 
 impl Default for AclConfig {
     fn default() -> Self {
@@ -29,22 +57,6 @@ impl Default for AclConfig {
             action: AclAction::Refuse,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AclDefault {
-    Allow,
-    #[default]
-    Deny,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AclAction {
-    #[default]
-    Refuse,
-    Drop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

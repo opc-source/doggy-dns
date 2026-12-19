@@ -1,8 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_basic::{
-    AnyPolicy, DoggyDnsConfig, PluginKind, XdpAttachMode, XdpRefreshMode, load_config,
-    validate_config,
+    AnyPolicy, DoggyDnsConfig, PluginConfig, PluginKind, XdpAttachMode, XdpRefreshMode,
+    load_config, validate_config,
 };
 
 #[test]
@@ -84,20 +84,26 @@ exempt_clients = ["10.0.0.0/8"]
 
     assert_eq!(config.plugins.len(), 3);
 
-    let nacos = &config.plugins[0];
-    assert_eq!(nacos.kind, PluginKind::Nacos);
+    let PluginConfig::Nacos(nacos) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
+    assert_eq!(config.plugins[0].kind(), PluginKind::Nacos);
     assert!(nacos.enabled);
     assert_eq!(nacos.server_addr.as_deref(), Some("127.0.0.1:8848"));
-    assert_eq!(nacos.nacos_ttl(), 6);
+    assert_eq!(nacos.ttl(), 6);
 
-    let native = &config.plugins[1];
-    assert_eq!(native.kind, PluginKind::Native);
+    let PluginConfig::Native(native) = &config.plugins[1] else {
+        panic!("expected native plugin");
+    };
+    assert_eq!(config.plugins[1].kind(), PluginKind::Native);
     assert_eq!(native.cache_size(), 256);
     assert_eq!(native.min_ttl(), 10);
     assert_eq!(native.max_ttl(), 300);
 
-    let forward = &config.plugins[2];
-    assert_eq!(forward.kind, PluginKind::Forward);
+    let PluginConfig::Forward(forward) = &config.plugins[2] else {
+        panic!("expected forward plugin");
+    };
+    assert_eq!(config.plugins[2].kind(), PluginKind::Forward);
     let upstream = forward.upstream.as_ref().unwrap();
     assert_eq!(upstream.len(), 2);
     assert_eq!(upstream[0], "8.8.8.8:53");
@@ -117,20 +123,25 @@ exempt_clients = ["10.0.0.0/8"]
 #[test]
 fn nacos_record_ttl_reads_max_ttl() {
     let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
+    let PluginConfig::Nacos(nacos) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
     assert_eq!(
-        config.plugins[0].nacos_ttl(),
+        nacos.ttl(),
         6,
         "an omitted max_ttl keeps the registry-friendly default"
     );
 
     let config: DoggyDnsConfig =
         toml::from_str(&nacos_plugin("max_ttl = 12")).expect("parse failed");
-    assert_eq!(config.plugins[0].nacos_ttl(), 12);
+    let PluginConfig::Nacos(nacos) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
+    assert_eq!(nacos.ttl(), 12);
     validate_config(&config).expect("nacos accepts max_ttl");
 
-    let config: DoggyDnsConfig =
-        toml::from_str(&nacos_plugin("min_ttl = 10")).expect("parse failed");
-    let error = validate_config(&config).expect_err("a registry answer has no TTL floor");
+    let error = toml::from_str::<DoggyDnsConfig>(&nacos_plugin("min_ttl = 10"))
+        .expect_err("a registry answer has no TTL floor field");
     assert!(error.to_string().contains("min_ttl"), "{error}");
 }
 
@@ -705,6 +716,53 @@ enabled = true
 }
 
 #[test]
+fn invalid_server_listen_addr_fails_validation_with_the_field_name() {
+    let toml_str = r#"
+[server]
+listen_addr = "not-an-ip"
+port = 53
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    let error = validate_config(&config).unwrap_err().to_string();
+    assert!(
+        error.contains("server.listen_addr"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn observability_endpoint_with_userinfo_fails_validation_without_echoing_it() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[observability]
+enabled = true
+endpoint = "http://user:secret@127.0.0.1:4318"
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+
+    let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
+    let error = validate_config(&config).unwrap_err().to_string();
+    assert!(error.contains("userinfo"), "unexpected error: {error}");
+    assert!(
+        !error.contains("secret"),
+        "error echoed credentials: {error}"
+    );
+}
+
+#[test]
 fn parse_xdp_config_defaults() {
     let toml = r#"
 [server]
@@ -1272,7 +1330,9 @@ zones = ["nacos.local."]
 #[test]
 fn nacos_service_pattern_is_optional() {
     let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
-    let plugin = &config.plugins[0];
+    let PluginConfig::Nacos(plugin) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
 
     assert_eq!(plugin.service_pattern, None);
     validate_config(&config).expect("the defaults must validate");
@@ -1283,24 +1343,29 @@ fn nacos_service_pattern_parses_when_specified() {
     let config: DoggyDnsConfig =
         toml::from_str(&nacos_plugin(r#"service_pattern = "order-.*""#)).expect("parse failed");
 
-    assert_eq!(
-        config.plugins[0].service_pattern.as_deref(),
-        Some("order-.*")
-    );
+    let PluginConfig::Nacos(plugin) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
+    assert_eq!(plugin.service_pattern.as_deref(), Some("order-.*"));
 }
 
 #[test]
 fn nacos_max_subscriptions_defaults_and_parses() {
     let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
-    let plugin = &config.plugins[0];
+    let PluginConfig::Nacos(plugin) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
     assert_eq!(plugin.max_subscriptions, None);
     assert_eq!(plugin.max_subscriptions(), 65_536);
     validate_config(&config).expect("the default must validate");
 
     let config: DoggyDnsConfig =
         toml::from_str(&nacos_plugin("max_subscriptions = 128")).expect("parse failed");
-    assert_eq!(config.plugins[0].max_subscriptions, Some(128));
-    assert_eq!(config.plugins[0].max_subscriptions(), 128);
+    let PluginConfig::Nacos(plugin) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
+    assert_eq!(plugin.max_subscriptions, Some(128));
+    assert_eq!(plugin.max_subscriptions(), 128);
     validate_config(&config).expect("a positive limit must validate");
 }
 
@@ -1311,7 +1376,7 @@ fn validate_nacos_rejects_zero_max_subscriptions() {
 }
 
 #[test]
-fn validate_rejects_max_subscriptions_on_a_non_nacos_plugin() {
+fn non_nacos_plugin_rejects_max_subscriptions_at_parse_time() {
     let toml_str = r#"
 [server]
 listen_addr = "127.0.0.1"
@@ -1323,8 +1388,9 @@ kind = "native"
 enabled = true
 max_subscriptions = 8
 "#;
-    let err = validation_error(toml_str);
-    assert!(err.contains("max_subscriptions"), "unexpected error: {err}");
+    let err = toml::from_str::<DoggyDnsConfig>(toml_str).expect_err("nacos-only field");
+    assert!(err.to_string().contains("max_subscriptions"), "{err}");
+    assert!(err.to_string().contains("unknown field"), "{err}");
 }
 
 #[test]
@@ -1422,10 +1488,10 @@ fn nacos_nameservers_parse_when_specified() {
     ))
     .expect("parse failed");
 
-    assert_eq!(
-        config.plugins[0].nameservers,
-        ["ns1.example.com.", "ns2.example.com"]
-    );
+    let PluginConfig::Nacos(plugin) = &config.plugins[0] else {
+        panic!("expected nacos plugin");
+    };
+    assert_eq!(plugin.nameservers, ["ns1.example.com.", "ns2.example.com"]);
     validate_config(&config).expect("valid nameservers must validate");
 }
 
@@ -1446,13 +1512,13 @@ fn validate_nacos_rejects_duplicate_nameservers() {
 }
 
 #[test]
-fn validate_rejects_nameservers_on_a_forward_plugin() {
+fn non_nacos_plugin_rejects_nameservers_at_parse_time() {
     for (kind, extra) in [
         ("native", ""),
         ("forward", "upstream = [\"8.8.8.8:53\"]\n"),
         ("recursive", "roots = \"/usr/share/dns/root.hints\"\n"),
     ] {
-        let err = validation_error(&format!(
+        let raw = format!(
             r#"
 [server]
 listen_addr = "0.0.0.0"
@@ -1465,19 +1531,17 @@ enabled = true
 {extra}
 nameservers = ["ns1.example.com."]
 "#
-        ));
-
-        assert!(
-            err.contains("owns a DNS zone"),
-            "{kind}: unexpected error: {err}"
         );
+        let err = toml::from_str::<DoggyDnsConfig>(&raw).expect_err("nameservers are nacos-only");
+        assert!(err.to_string().contains("nameservers"), "{kind}: {err}");
+        assert!(err.to_string().contains("unknown field"), "{kind}: {err}");
     }
 }
 
 #[test]
 fn plugin_authoritative_defaults_to_true() {
     let config: DoggyDnsConfig = toml::from_str(&nacos_plugin("")).expect("parse failed");
-    assert!(config.plugins[0].authoritative);
+    assert!(config.plugins[0].authoritative());
 
     let config: DoggyDnsConfig = toml::from_str(
         r#"
@@ -1492,14 +1556,14 @@ enabled = true
 "#,
     )
     .expect("parse failed");
-    assert!(config.plugins[0].authoritative);
+    assert!(config.plugins[0].authoritative());
 }
 
 #[test]
 fn validate_accepts_authoritative_false_on_zone_owners() {
     let config: DoggyDnsConfig =
         toml::from_str(&nacos_plugin("authoritative = false")).expect("parse failed");
-    assert!(!config.plugins[0].authoritative);
+    assert!(!config.plugins[0].authoritative());
     validate_config(&config).expect("an overlay nacos plugin must validate");
 
     let config: DoggyDnsConfig = toml::from_str(
@@ -1517,7 +1581,7 @@ authoritative = false
 "#,
     )
     .expect("parse failed");
-    assert!(!config.plugins[0].authoritative);
+    assert!(!config.plugins[0].authoritative());
     validate_config(&config).expect("an overlay sql plugin must validate");
 }
 
@@ -1544,7 +1608,8 @@ enabled = true
             ))
             .expect("parse failed");
             assert_eq!(
-                config.plugins[0].authoritative, value,
+                config.plugins[0].authoritative(),
+                value,
                 "the resolver's explicit mode must be recorded"
             );
             validate_config(&config)
@@ -1842,11 +1907,8 @@ fn container_default_config_loads_with_no_environment() {
         .config;
     validate_config(&config).expect("the container's baked config must pass validation as shipped");
     assert!(
-        config
-            .plugins
-            .iter()
-            .any(|plugin| plugin.enabled
-                && matches!(plugin.kind, doggy_dns_basic::PluginKind::Forward)),
+        config.plugins.iter().any(|plugin| plugin.enabled()
+            && matches!(plugin.kind(), doggy_dns_basic::PluginKind::Forward)),
         "the baked config has to answer something, and `native` would loop back \
          to the resolver itself under hostNetwork"
     );
@@ -1874,11 +1936,14 @@ fn centralized_authoritative_example_config_validates() {
         toml::from_str(&raw).expect("parse the centralized authoritative example");
     validate_config(&config).expect("the centralized authoritative example must validate");
     assert_eq!(config.plugins.len(), 1);
-    assert_eq!(config.plugins[0].kind, PluginKind::Sql);
-    assert!(config.plugins[0].enabled);
-    assert_eq!(config.plugins[0].zones, ["example.com."]);
+    assert_eq!(config.plugins[0].kind(), PluginKind::Sql);
+    assert!(config.plugins[0].enabled());
+    assert_eq!(config.plugins[0].zones(), ["example.com."]);
+    let PluginConfig::Sql(sql) = &config.plugins[0] else {
+        panic!("expected sql plugin");
+    };
     assert_eq!(
-        config.plugins[0].any,
+        sql.any,
         Some(AnyPolicy::Minimal),
         "the public example opts into the minimal ANY explicitly"
     );
@@ -1891,7 +1956,7 @@ fn plugin_kind_as_str_matches_the_config_spelling() {
     for spelled in ["nacos", "native", "forward", "sql", "recursive"] {
         let config: doggy_dns_basic::PluginConfig =
             toml::from_str(&format!("name = 'test'\nkind = '{spelled}'")).expect("kind parses");
-        assert_eq!(config.kind.as_str(), spelled);
+        assert_eq!(config.kind().as_str(), spelled);
     }
 }
 
@@ -1909,7 +1974,7 @@ database_url = "sqlite:///var/lib/doggy-dns/zones.db?mode=ro"
 zones = ["example.com.", "corp.internal."]
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.plugins[0].kind, PluginKind::Sql);
+    assert_eq!(config.plugins[0].kind(), PluginKind::Sql);
     validate_config(&config).unwrap();
 }
 
@@ -1928,13 +1993,19 @@ zones = ["example.com."]
 any = "full"
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.plugins[0].any, Some(AnyPolicy::Full));
+    let PluginConfig::Sql(sql) = &config.plugins[0] else {
+        panic!("expected sql plugin");
+    };
+    assert_eq!(sql.any, Some(AnyPolicy::Full));
     validate_config(&config).unwrap();
 
     // Unset is not an error: the binary applies the minimal default.
     let default: DoggyDnsConfig =
         toml::from_str(&toml_str.replace("any = \"full\"\n", "")).unwrap();
-    assert_eq!(default.plugins[0].any, None);
+    let PluginConfig::Sql(sql) = &default.plugins[0] else {
+        panic!("expected sql plugin");
+    };
+    assert_eq!(sql.any, None);
     validate_config(&default).unwrap();
 }
 
@@ -1956,7 +2027,7 @@ any = "sometimes"
 }
 
 #[test]
-fn any_is_rejected_on_a_non_sql_plugin() {
+fn any_is_rejected_on_a_non_sql_plugin_at_parse_time() {
     for (kind, extra) in [
         (
             "nacos",
@@ -1981,11 +2052,11 @@ enabled = true
 any = "full"
 "#
         );
-        let config: DoggyDnsConfig = toml::from_str(&toml_str).unwrap();
-        let error = validate_config(&config).unwrap_err().to_string();
+        let error = toml::from_str::<DoggyDnsConfig>(&toml_str).expect_err("any is sql-only");
+        assert!(error.to_string().contains("any"), "{kind}: {error}");
         assert!(
-            error.contains(".any is not supported by this plugin kind"),
-            "{kind}: unexpected error: {error}"
+            error.to_string().contains("unknown field"),
+            "{kind}: {error}"
         );
     }
 }
@@ -2205,12 +2276,10 @@ database_url = "sqlite:///tmp/zones.db"
 zones = ["example.com."]
 nameservers = ["ns1.example.com."]
 "#;
-    let config: DoggyDnsConfig = toml::from_str(nameservers).unwrap();
-    let error = validate_config(&config).expect_err("apex NS come from the database");
-    assert!(
-        error.to_string().contains("nameservers is only valid"),
-        "{error}"
-    );
+    let error = toml::from_str::<DoggyDnsConfig>(nameservers)
+        .expect_err("apex NS come from the database, not plugin config");
+    assert!(error.to_string().contains("nameservers"), "{error}");
+    assert!(error.to_string().contains("unknown field"), "{error}");
 
     for zone in ["", ".", "example..com", "bad zone."] {
         let toml_str = format!(
@@ -2319,9 +2388,13 @@ kind = "{kind}"
 {base}{field} = {value}
 "#
             );
-            let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
-            let error = validate_config(&config).expect_err(field);
+            let error = toml::from_str::<DoggyDnsConfig>(&toml_str)
+                .expect_err("sql-only field must fail parsing");
             assert!(error.to_string().contains(field), "{kind}.{field}: {error}");
+            assert!(
+                error.to_string().contains("unknown field"),
+                "{kind}.{field}: {error}"
+            );
         }
     }
 }
@@ -2358,9 +2431,13 @@ kind = "{kind}"
 {base}{field} = {value}
 "#
             );
-            let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
-            let error = validate_config(&config).expect_err(field);
+            let error = toml::from_str::<DoggyDnsConfig>(&toml_str)
+                .expect_err("sql-only field must fail parsing");
             assert!(error.to_string().contains(field), "{kind}.{field}: {error}");
+            assert!(
+                error.to_string().contains("unknown field"),
+                "{kind}.{field}: {error}"
+            );
         }
     }
 }
@@ -2446,11 +2523,11 @@ fn sql_kind_owns_its_zone() {
         toml::from_str("name = 'test'\nkind = 'forward'").unwrap();
     let recursive: doggy_dns_basic::PluginConfig =
         toml::from_str("name = 'test'\nkind = 'recursive'").unwrap();
-    assert!(nacos.kind.owns_zone());
-    assert!(sql.kind.owns_zone());
-    assert!(!native.kind.owns_zone());
-    assert!(!forward.kind.owns_zone());
-    assert!(!recursive.kind.owns_zone());
+    assert!(matches!(nacos, PluginConfig::Nacos(_)));
+    assert!(matches!(sql, PluginConfig::Sql(_)));
+    assert!(matches!(native, PluginConfig::Native(_)));
+    assert!(matches!(forward, PluginConfig::Forward(_)));
+    assert!(matches!(recursive, PluginConfig::Recursive(_)));
 }
 
 #[test]

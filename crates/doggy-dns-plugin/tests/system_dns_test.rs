@@ -22,6 +22,7 @@ async fn native_has_metrics_label() {
 }
 
 #[tokio::test]
+#[ignore = "queries the public network; use the loopback mock tests in this suite"]
 async fn native_resolves_known_domain() {
     let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
         .await

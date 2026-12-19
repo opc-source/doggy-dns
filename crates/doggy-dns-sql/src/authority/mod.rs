@@ -116,6 +116,10 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// delayed, so a zone that cannot build (over its budget, or a busy
     /// connection) does not rebuild every poll and starve the zones after it.
     build_retries: BuildRetries,
+    /// Serializes a reload's prepare/commit (holding the catalog swap) against
+    /// normal metadata rounds, so a poll cannot apply metadata read under the
+    /// old catalog while a new-view preparation is in flight.
+    reload_barrier: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One loaded zone's stats plus how long since its metadata was read.
@@ -304,6 +308,7 @@ where
             last_poll: RwLock::new(None),
             poll_interval: tokio::sync::watch::channel(Duration::ZERO).0,
             build_retries: BuildRetries::new(),
+            reload_barrier: Arc::new(tokio::sync::Mutex::new(())),
         };
         for (origin, zone) in loaded {
             match zone {
@@ -355,22 +360,42 @@ where
             .map(|(origin, handler)| (origin.clone(), Arc::clone(handler)))
             .collect();
         let mut lazy = Vec::new();
+        let mut lazy_handlers = Vec::new();
         let mut snapshots = Vec::new();
         for (origin, handler) in handlers {
             match handler.as_ref() {
                 ZoneHandler::Lazy(handler) => {
-                    if let Some(metadata) = self.source.metadata_for_views(&origin, views).await? {
+                    lazy_handlers.push(Arc::clone(handler));
+                    let metadata = tokio::time::timeout(
+                        METADATA_READ_TIMEOUT,
+                        self.source.metadata_for_views(&origin, views),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("metadata read for a view change timed out"))??;
+                    if let Some(metadata) = metadata {
                         lazy.push((Arc::clone(handler), metadata));
                     }
                 }
                 ZoneHandler::Snapshot(handler) => {
-                    if let Some(snapshot) = self.source.snapshot_for_views(&origin, views).await? {
+                    let snapshot = tokio::time::timeout(
+                        SNAPSHOT_BUILD_TIMEOUT,
+                        self.source.snapshot_for_views(&origin, views),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("snapshot build for a view change timed out"))??;
+                    if let Some(snapshot) = snapshot {
                         snapshots.push((Arc::clone(handler), snapshot));
                     }
                 }
             }
         }
-        Ok(PreparedViews { lazy, snapshots })
+        let removed_views = self.views.load().removed_view_ids(views);
+        Ok(PreparedViews {
+            lazy,
+            lazy_handlers,
+            snapshots,
+            removed_views,
+        })
     }
 
     fn lazy_handler(
@@ -437,11 +462,16 @@ where
 /// the data beside the new policy.
 pub struct PreparedViews {
     lazy: Vec<(Arc<LazyZoneHandler>, ZoneMetadata)>,
+    lazy_handlers: Vec<Arc<LazyZoneHandler>>,
     snapshots: Vec<(Arc<SnapshotZoneHandler>, ZoneSnapshot)>,
+    removed_views: Vec<u32>,
 }
 
 impl PreparedViews {
     pub fn commit(self) {
+        for handler in &self.lazy_handlers {
+            handler.purge_views(&self.removed_views);
+        }
         for (handler, metadata) in self.lazy {
             handler.apply_view_metadata(metadata);
         }

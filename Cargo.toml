@@ -38,6 +38,9 @@ description = "A Rust-based service discovery DNS server built on hickory-dns"
 workspace = true
 
 [features]
+default = ["nacos", "otlp"]
+nacos = ["dep:doggy-dns-nacos"]
+otlp = ["doggy-dns-observability/otlp"]
 xdp = ["dep:doggy-dns-xdp"]
 # Opt-in built-in recursive resolver. The plugin-side module lives behind the
 # same name in doggy-dns-plugin, so the default build stays free of it.
@@ -46,7 +49,6 @@ recursor = ["doggy-dns-plugin/recursor"]
 # `#[global_allocator]` share one cfg: non-musl, non-MSVC. Enabling the feature
 # on musl/MSVC is a no-op and the binary keeps the system allocator.
 jemalloc = ["dep:tikv-jemallocator"]
-default = []
 
 [dependencies]
 serde_json = { workspace = true }
@@ -54,9 +56,9 @@ sha2 = "0.10"
 arc-swap = { workspace = true }
 doggy-dns-core = { path = "crates/doggy-dns-core" }
 doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
-doggy-dns-nacos = { path = "crates/doggy-dns-nacos" }
+doggy-dns-nacos = { path = "crates/doggy-dns-nacos", optional = true }
 doggy-dns-sql = { path = "crates/doggy-dns-sql" }
-doggy-dns-observability = { path = "crates/doggy-dns-observability" }
+doggy-dns-observability = { path = "crates/doggy-dns-observability", default-features = false }
 doggy-dns-control = { path = "crates/doggy-dns-control" }
 hickory-server = { workspace = true }
 tokio = { workspace = true }
@@ -67,6 +69,7 @@ core_affinity = { workspace = true }
 
 [dev-dependencies]
 doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
+doggy-dns-nacos = { path = "crates/doggy-dns-nacos" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
@@ -96,6 +99,7 @@ hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
 nacos-sdk = "0.9.1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
+schemars = "1"
 toml = "1.1"
 dashmap = "6"
 tracing = "0.1"
@@ -145,7 +149,7 @@ thiserror = "2"
 # suite and the criterion benches need unwinding to isolate a failing case.
 # `strip` takes debuginfo, not symbols: the OTLP profile signal resolves frame
 # names from the executable's own symbol table at runtime
-# (crates/doggy-dns-observability/src/profiles/mod.rs, symbol.name()/sys_name()),
+# (crates/doggy-dns-observability/src/otlp/profiles/mod.rs, symbol.name()/sys_name()),
 # and Rust keeps its functions in .symtab rather than .dynsym, so
 # `strip = "symbols"` would ship flame graphs full of addresses.
 [profile.release]

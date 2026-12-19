@@ -184,6 +184,17 @@ impl Rrl {
         Self::new(RrlConfig::default()).expect("the built-in default RRL compiles")
     }
 
+    /// Whether an enabled policy has a configured byte budget, so the caller
+    /// should know the response size before charging.
+    pub(crate) fn bytes_budget_active(&self) -> bool {
+        if !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let compiled = self.effective.load();
+        let config = compiled.config();
+        config.enabled && config.bytes_per_second > 0
+    }
+
     /// Charge one response, reserving the maximum DNS size if size is unknown.
     ///
     /// Returns `None` when the response is under the limit, the client is exempt,

@@ -21,7 +21,7 @@ pub use acl::XdpAcl;
 #[cfg(target_os = "linux")]
 pub use middleware::XdpCacheMiddleware;
 #[cfg(target_os = "linux")]
-pub use program::XdpManager;
+pub use program::{XdpManager, XdpRuntimeConfigMap};
 #[cfg(target_os = "linux")]
 pub use rrl::XdpRrl;
 #[cfg(target_os = "linux")]

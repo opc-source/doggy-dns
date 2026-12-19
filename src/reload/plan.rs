@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) fn enabled(config: &DoggyDnsConfig) -> impl Iterator<Item = &PluginConfig> {
-    config.plugins.iter().filter(|p| p.enabled)
+    config.plugins.iter().filter(|p| p.enabled())
 }
 
 pub(super) struct Plan {
@@ -55,77 +55,108 @@ pub(super) fn plan(
     let rrl = (*rrl != next.rrl).then(|| next.rrl.clone());
     let views = *views != next.views;
 
-    let mut previous: HashMap<_, _> = enabled(old).map(|p| (&p.name, p)).collect();
+    let mut previous: HashMap<_, _> = enabled(old).map(|p| (p.name(), p)).collect();
     let mut resources = Resources::new();
     let mut intervals = Vec::new();
     for new in enabled(next) {
-        let Some(old) = previous.remove(&new.name) else {
+        let Some(old) = previous.remove(new.name()) else {
             ensure!(
                 replaceable(new),
                 "adding {} requires restart",
-                new.kind.as_str()
+                new.kind().as_str()
             );
             continue;
         };
-        if old.kind != new.kind {
+        if old.kind() != new.kind() {
             ensure!(
                 replaceable(old) && replaceable(new),
                 "changing plugin kind requires restart"
             );
             continue;
         }
-        let resource = current.get(&new.name).context("missing active plugin")?;
-        if old == new {
-            resources.insert(new.name.clone(), resource.clone());
-            continue;
-        }
-        let mut reusable = old.clone();
-        if new.kind == PluginKind::Sql {
-            let seconds = new.sql_tuning().metadata_refresh_interval_secs;
-            if seconds != old.sql_tuning().metadata_refresh_interval_secs {
-                let Some(plugins::Resource::Sql(sql)) = current.get(&new.name) else {
-                    anyhow::bail!("missing active SQL plugin");
-                };
-                intervals.push((sql.clone(), u32::try_from(seconds)?.try_into()?));
+        let resource = current.get(new.name()).context("missing active plugin")?;
+        let reusable = match (old, new) {
+            (PluginConfig::Sql(old), PluginConfig::Sql(new)) => {
+                let seconds = new.tuning().metadata_refresh_interval_secs;
+                if seconds != old.tuning().metadata_refresh_interval_secs {
+                    let Some(plugins::Resource::Sql(sql)) = current.get(&new.name) else {
+                        anyhow::bail!("missing active SQL plugin");
+                    };
+                    intervals.push((sql.clone(), u32::try_from(seconds)?.try_into()?));
+                }
+                let mut candidate = old.clone();
+                candidate.metadata_refresh_interval_secs = new.metadata_refresh_interval_secs;
+                if candidate != *new {
+                    anyhow::bail!("changing sql backend requires restart");
+                }
+                true
             }
-            reusable.metadata_refresh_interval_secs = new.metadata_refresh_interval_secs;
-        } else {
-            reusable.authoritative = new.authoritative;
-            reusable.zones.clone_from(&new.zones);
-        }
-        if new.kind == PluginKind::Nacos {
-            reusable.nameservers.clone_from(&new.nameservers);
-            reusable.max_ttl = new.max_ttl;
-            if old.max_subscriptions() == new.max_subscriptions() {
-                reusable.max_subscriptions = new.max_subscriptions;
+            (PluginConfig::Nacos(old), PluginConfig::Nacos(new)) => {
+                let mut candidate = old.clone();
+                candidate.authoritative = new.authoritative;
+                candidate.zones.clone_from(&new.zones);
+                candidate.nameservers.clone_from(&new.nameservers);
+                candidate.max_ttl = new.max_ttl;
+                if old.max_subscriptions() == new.max_subscriptions() {
+                    candidate.max_subscriptions = new.max_subscriptions;
+                }
+                if candidate != *new {
+                    anyhow::bail!("changing nacos backend requires restart");
+                }
+                true
             }
-        }
-        if replaceable(new) {
-            if old.cache_size() == new.cache_size()
-                && old.min_ttl() == new.min_ttl()
-                && old.max_ttl() == new.max_ttl()
-            {
-                reusable.cache_size = new.cache_size;
-                reusable.min_ttl = new.min_ttl;
-                reusable.max_ttl = new.max_ttl;
+            (PluginConfig::Recursive(old), PluginConfig::Recursive(new)) => {
+                let mut candidate = old.clone();
+                candidate.authoritative = new.authoritative;
+                candidate.zones.clone_from(&new.zones);
+                if candidate != *new {
+                    anyhow::bail!("changing recursive backend requires restart");
+                }
+                true
             }
-            if let (Some(a), Some(b)) = (&old.upstream, &new.upstream)
-                && a.len() == b.len()
-                && a.iter()
-                    .zip(b)
-                    .all(|(x, y)| parse_upstream(x).ok() == parse_upstream(y).ok())
-            {
-                reusable.upstream.clone_from(&new.upstream);
+            (PluginConfig::Native(old), PluginConfig::Native(new)) => {
+                let mut candidate = old.clone();
+                candidate.authoritative = new.authoritative;
+                candidate.zones.clone_from(&new.zones);
+                if old.cache_size() == new.cache_size() {
+                    candidate.cache_size = new.cache_size;
+                }
+                if old.min_ttl() == new.min_ttl() {
+                    candidate.min_ttl = new.min_ttl;
+                }
+                if old.max_ttl() == new.max_ttl() {
+                    candidate.max_ttl = new.max_ttl;
+                }
+                candidate == *new
             }
-        }
-        if reusable == *new {
-            resources.insert(new.name.clone(), resource.clone());
-        } else {
-            ensure!(
-                replaceable(new),
-                "changing {} backend requires restart",
-                new.kind.as_str()
-            );
+            (PluginConfig::Forward(old), PluginConfig::Forward(new)) => {
+                let mut candidate = old.clone();
+                candidate.authoritative = new.authoritative;
+                candidate.zones.clone_from(&new.zones);
+                if old.cache_size() == new.cache_size() {
+                    candidate.cache_size = new.cache_size;
+                }
+                if old.min_ttl() == new.min_ttl() {
+                    candidate.min_ttl = new.min_ttl;
+                }
+                if old.max_ttl() == new.max_ttl() {
+                    candidate.max_ttl = new.max_ttl;
+                }
+                if let (Some(a), Some(b)) = (&old.upstream, &new.upstream)
+                    && a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| parse_upstream(x).ok() == parse_upstream(y).ok())
+                {
+                    candidate.upstream.clone_from(&new.upstream);
+                }
+                candidate == *new
+            }
+            // Unreachable: the kind mismatch above already returned.
+            _ => false,
+        };
+        if reusable {
+            resources.insert(new.name().to_string(), resource.clone());
         }
     }
     ensure!(
@@ -142,5 +173,17 @@ pub(super) fn plan(
 }
 
 pub(super) fn replaceable(plugin: &PluginConfig) -> bool {
-    matches!(plugin.kind, PluginKind::Native | PluginKind::Forward)
+    matches!(plugin, PluginConfig::Native(_) | PluginConfig::Forward(_))
+}
+
+/// Fields an active plugin of `kind` accepts in place. `None` means the plugin
+/// is replaceable/reusable as a whole and every field change is allowed.
+/// This table is the single source for dry-run and actual reload decisions.
+pub(super) fn reloadable_fields(kind: &PluginKind) -> Option<&'static [&'static str]> {
+    match kind {
+        PluginKind::Native | PluginKind::Forward => None,
+        PluginKind::Sql => Some(&["metadata_refresh_interval_secs"]),
+        PluginKind::Nacos => Some(&["zones", "authoritative", "nameservers", "max_ttl"]),
+        PluginKind::Recursive => Some(&["zones", "authoritative"]),
+    }
 }

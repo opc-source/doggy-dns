@@ -4,10 +4,10 @@
 use crate::kernel_maps::{clear_lpm, take};
 use anyhow::{Context as _, Result};
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{Array, MapData};
+use aya::maps::{Array, MapData, PerCpuHashMap};
 use doggy_dns_basic::acl::Cidr;
 use doggy_dns_basic::rrl::CompiledRrl;
-use doggy_dns_xdp_abi::RrlRuntimeConfig;
+use doggy_dns_xdp_abi::{RRL_ROW_LEN, RrlKey, RrlRuntimeConfig};
 use std::net::IpAddr;
 
 /// Handles to the kernel RRL maps. [`Self::apply`] replaces the whole policy.
@@ -15,6 +15,9 @@ pub struct XdpRrl {
     config: Array<MapData, RrlRuntimeConfig>,
     exempt_v4: LpmTrie<MapData, [u8; 4], u8>,
     exempt_v6: LpmTrie<MapData, [u8; 16], u8>,
+    /// The non-evicting bucket table. Holding a handle lets a budget reset
+    /// drop its rows, so a table filled at capacity returns to service.
+    buckets: PerCpuHashMap<MapData, RrlKey, [u8; RRL_ROW_LEN]>,
     /// Per-CPU bucket tables split each configured rate. The aggregate rate is
     /// approximate but bounded; see `RRL_BUCKET_MAX_ENTRIES`.
     cpus: u64,
@@ -31,6 +34,8 @@ impl XdpRrl {
                 .context("RRL_EXEMPT_V4 has an unexpected key or value type")?,
             exempt_v6: LpmTrie::try_from(take(ebpf, "RRL_EXEMPT_V6")?)
                 .context("RRL_EXEMPT_V6 has an unexpected key or value type")?,
+            buckets: PerCpuHashMap::try_from(take(ebpf, "RRL_BUCKETS")?)
+                .context("RRL_BUCKETS has an unexpected key or value type")?,
             cpus,
             installed: Self::disabled(),
         })
@@ -82,6 +87,12 @@ impl XdpRrl {
         if reset || next.bytes_per_second != self.installed.bytes_per_second {
             next.byte_epoch = next.byte_epoch.wrapping_add(1);
         }
+        // A re-enable or window change already resets both budgets, so drop
+        // the rows too: a table that filled at capacity reclaims its space.
+        // Other policy changes keep the rows, preserving active balances.
+        if reset {
+            self.clear_buckets()?;
+        }
         self.write_config(&next)?;
         self.installed = next;
         Ok(())
@@ -130,6 +141,23 @@ impl XdpRrl {
                 .insert(&Key::new(prefix, address.octets()), &1u8, 0)
                 .map_err(|error| format!("insert rrl exempt {address}/{prefix}: {error}")),
         }
+    }
+
+    /// Remove every prefix row. The kernel bypass is already active, so no
+    /// packet can allocate a row while this walks the table.
+    fn clear_buckets(&mut self) -> Result<(), String> {
+        let keys = self
+            .buckets
+            .keys()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("list RRL_BUCKETS keys: {error}"))?;
+        for key in keys {
+            match self.buckets.remove(&key) {
+                Ok(()) | Err(aya::maps::MapError::KeyNotFound) => {}
+                Err(error) => return Err(format!("remove RRL_BUCKETS key: {error}")),
+            }
+        }
+        Ok(())
     }
 }
 

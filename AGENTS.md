@@ -133,10 +133,12 @@ docs together. Keep implementation details in the linked guides.
   them with the server per query. A probe stays unconfirmed until a cache hit
   or server answer backs it; only confirmed names use the client-cache path.
 - Sweep the ledger every 60 s and unsubscribe names idle for 15 min (no query
-  touches them), retiring each name while unsubscribe is in flight; a later
-  query confirms and subscribes it again. Skip the sweep until the ledger holds
-  more than a quarter of `max_subscriptions`, and while Nacos is failing (the
-  failure streak is at or past the backoff threshold, until a success resets it).
+  touches them; touch timestamps update at most once per sweep interval and
+  that interval is added as grace), retiring each name while unsubscribe is in
+  flight; a later query confirms and subscribes it again. Skip the sweep until
+  the ledger holds more than a quarter of `max_subscriptions`, and while Nacos
+  is failing (the failure streak is at or past the backoff threshold, until a
+  success resets it).
 - During startup outages use the disk-loaded cache. During backoff, serve
   unsubscribed names from cache or fail fast with `SERVFAIL`. Allow 3 s per
   instance lookup and 50 ms per cache-only read. Three consecutive failures
@@ -198,9 +200,9 @@ docs together. Keep implementation details in the linked guides.
   both carrying the CNAME chain and zone SOA.
   `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
   RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
-  per name, 1024 records per RRset, 4096 records for a full `ANY`
-  and 32 additional targets. Count the synthesized apex SOA as one RRset
-  and one record in a full `ANY` after merging views.
+  per name, 1024 records per RRset, 4096 records for a full `ANY`, 4096
+  additional-section records and 32 additional targets. Count the synthesized
+  apex SOA as one RRset and one record in a full `ANY` after merging views.
 - Include `view` in [names and RRset keys](docs/views.md#sql-storage).
   SQL commits leave XDP entries intact, including unbounded stale replay
   while refresh fails. See [lookup and refresh](docs/architecture.md#sql-zones),
@@ -350,7 +352,8 @@ targeted tests, fixtures, coverage, feature builds and platform requirements.
 
 `doggy-dns-basic` loads and validates `config/doggy-dns.toml`. Core re-exports
 `config`. Follow the [field and validation rules](docs/configuration.md#validation).
-Reject unknown fields at every configuration level.
+Reject unknown fields at every configuration level. Each plugin kind deserializes
+into its own field set, so a field belonging to another kind is unknown.
 Require an enabled plugin and validate ACL/RRL even when disabled. Expand
 `${ENV_VAR}` before deserialization everywhere. Missing variables are fatal.
 MCP `get_config` returns normalized, redacted TOML from the unexpanded source.
@@ -379,7 +382,8 @@ the last completion without interrupting the current round.
 
 - Put integration tests in `tests/` or `crates/*/tests/`. Use a mock upstream
   for forward, a fake Nacos catalog and a fresh SQLite schema per SQL test.
-  Native tests use the network. See [test structure](docs/development.md#test-structure).
+  Native tests use loopback mocks; the public-network case is ignored by
+  default. See [test structure](docs/development.md#test-structure).
 - Use absolute SQL fixture paths. Follow [backend setup](docs/development.md#sql-backend-tests),
   [SQL load tests](docs/development.md#sql-e2e-load-test) and
   [views e2e](docs/development.md#views-e2e) for real-server checks.

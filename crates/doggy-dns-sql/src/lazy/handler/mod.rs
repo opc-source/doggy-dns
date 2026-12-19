@@ -11,7 +11,7 @@ use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
 use async_trait::async_trait;
-use doggy_dns_basic::view::{DEFAULT_VIEW_NAME, ViewPolicy};
+use doggy_dns_basic::view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewPolicy};
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
@@ -248,6 +248,17 @@ impl LazyZoneHandler {
             == crate::LoadMode::Snapshot
     }
 
+    /// Drop cache entries for views the new catalog no longer declares.
+    pub fn purge_views(&self, views: &[u32]) {
+        if views.is_empty() {
+            return;
+        }
+        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        for view in views {
+            cache.remove_view(*view);
+        }
+    }
+
     /// Apply metadata read against a newly published view catalog. A same-serial
     /// update replaces the cut/name view data without retiring cache entries;
     /// a forward serial follows the normal epoch rules.
@@ -333,7 +344,8 @@ impl LazyZoneHandler {
     /// `default`'s (which applies to every view).
     fn route(&self, name: &LowerName, view: u32) -> (Route, Option<LowerName>) {
         let views = self.inner.views.load();
-        let view_name = views.name(view);
+        let view_name = views.data_view_name(view);
+        let view = views.id(view_name).unwrap_or(DEFAULT_VIEW_ID);
         let state = self.inner.state.read().expect("state lock poisoned");
         let cut = crate::query::nearest_cut(
             state.metadata.cuts.get(view_name),

@@ -271,6 +271,104 @@ macro_rules! contract_tests {
             /// compiles, so the id is what a real request would carry.
             #[tokio::test]
             #[ignore = "needs the backend service container"]
+            async fn batched_view_additional_glue_reads_the_selected_view() {
+                use crate::common::suite::build_authority_with_views;
+                use doggy_dns_basic::view::ViewConfig;
+                use doggy_dns_plugin::authority::AuthorityHandler;
+                use doggy_dns_plugin::response::AuthorityResponse;
+                use hickory_server::zone_handler::LookupControlFlow;
+                use hickory_server::zone_handler::LookupOptions;
+
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let zone_id = db
+                    .seed_a_zone(
+                        &mut conn,
+                        "example.com.",
+                        "mail.example.com.",
+                        Ipv4Addr::new(192, 0, 2, 10),
+                    )
+                    .await;
+                db.insert_name(&mut conn, zone_id, "www.example.com.", false)
+                    .await;
+                db.insert_mx(&mut conn, zone_id, "www.example.com.", "mail.example.com.")
+                    .await;
+                db.insert_a_in(
+                    &mut conn,
+                    zone_id,
+                    "city",
+                    "mail.example.com.",
+                    Ipv4Addr::new(10, 1, 0, 10),
+                )
+                .await;
+                drop(conn);
+
+                let views = std::sync::Arc::new(
+                    ViewCatalog::compile(&[ViewConfig {
+                        name: "city".into(),
+                        match_clients: vec!["10.1.0.0/16".into()],
+                    }])
+                    .expect("compile catalog"),
+                );
+                let city = views.id("city").expect("the catalog declares city");
+                let authority = build_authority_with_views(db.url(), Arc::clone(&views)).await;
+                let default_answer = authority
+                    .lookup(
+                        &lower("www.example.com."),
+                        RecordType::MX,
+                        None,
+                        LookupOptions::default(),
+                        doggy_dns_basic::view::DEFAULT_VIEW_ID,
+                    )
+                    .await;
+                let default_additionals = match default_answer {
+                    LookupControlFlow::Break(Ok(AuthorityResponse::Answer {
+                        additionals, ..
+                    }))
+                    | LookupControlFlow::Continue(Ok(AuthorityResponse::Answer {
+                        additionals, ..
+                    })) => additionals,
+                    _ => panic!("expected a default-view MX answer"),
+                };
+                assert!(
+                    default_additionals.iter().any(|record| {
+                        matches!(
+                            &record.data,
+                            RData::A(A(ip)) if *ip == Ipv4Addr::new(192, 0, 2, 10)
+                        )
+                    }),
+                    "batched default-view additional glue: {default_additionals:?}"
+                );
+                let response = authority
+                    .lookup(
+                        &lower("www.example.com."),
+                        RecordType::MX,
+                        None,
+                        LookupOptions::default(),
+                        city,
+                    )
+                    .await;
+                let answer = match response {
+                    LookupControlFlow::Break(Ok(answer))
+                    | LookupControlFlow::Continue(Ok(answer)) => answer,
+                    _ => panic!("expected an MX answer"),
+                };
+                let AuthorityResponse::Answer { additionals, .. } = answer else {
+                    panic!("expected an authoritative MX answer");
+                };
+                assert!(
+                    additionals.iter().any(|record| {
+                        matches!(
+                            &record.data,
+                            RData::A(A(ip)) if *ip == Ipv4Addr::new(10, 1, 0, 10)
+                        )
+                    }),
+                    "batched additional glue must merge the selected view: {additionals:?}"
+                );
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
             async fn a_view_answers_over_the_default_rows() {
                 use crate::common::suite::{
                     answer_aaaa_in, answer_ip_in, build_authority_with_views,

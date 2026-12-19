@@ -115,7 +115,8 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
     let qtype = read_u16_be(wire, qtype_offset)?;
     let qclass = read_u16_be(wire, qtype_offset + 2)?;
     let question_len = name_len + 4;
-    if ADMISSION_DNS_HDR_LEN + question_len > len {
+    let question_end = ADMISSION_DNS_HDR_LEN + question_len;
+    if question_end > len {
         return None;
     }
     if qclass != ADMISSION_CLASS_IN || qtype == DNS_TYPE_IXFR || qtype == DNS_TYPE_AXFR {
@@ -123,10 +124,13 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
     }
 
     let (shape, client_payload) = if arcount == 0 {
+        if question_end != len {
+            return None;
+        }
         (0u32, 0u16)
     } else {
-        let opt_offset = ADMISSION_DNS_HDR_LEN + question_len;
-        if opt_offset + OPT_RR_LEN > len {
+        let opt_offset = question_end;
+        if opt_offset + OPT_RR_LEN != len {
             return None;
         }
         let opt = &wire[opt_offset..opt_offset + OPT_RR_LEN];
@@ -221,6 +225,19 @@ mod tests {
             let wire = query(b"\x03www\x07example\x03com\x00", qtype, 1);
             assert!(classify(&wire).is_none(), "qtype {qtype}");
         }
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_question_or_opt_bypass() {
+        let mut plain = query(b"\x03www\x07example\x03com\x00", 1, 1);
+        plain.push(0);
+        assert!(classify(&plain).is_none(), "trailing byte after question");
+
+        let mut opt = query(b"\x03www\x07example\x03com\x00", 1, 1);
+        opt[11] = 1;
+        opt.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+        opt.push(0);
+        assert!(classify(&opt).is_none(), "trailing byte after OPT");
     }
 
     #[test]

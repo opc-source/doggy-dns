@@ -281,7 +281,7 @@ where
         route: Option<(u32, bool)>,
     ) -> anyhow::Result<LookupResult> {
         let views = self.views.load();
-        let view_name = views.name(view);
+        let view_name = views.data_view_name(view);
         let mut conn = self.pool.acquire().await?;
         let mut tx = conn.begin().await?;
         let Some(zone) = Reads::new(&mut *tx).load_zone(origin).await? else {

@@ -117,9 +117,9 @@ fn main() -> Result<()> {
     for (i, plugin) in config.plugins.iter().enumerate() {
         tracing::info!(
             index = i,
-            name = %plugin.name,
-            kind = ?plugin.kind,
-            enabled = plugin.enabled,
+            name = %plugin.name(),
+            kind = ?plugin.kind(),
+            enabled = plugin.enabled(),
             "plugin configured"
         );
     }

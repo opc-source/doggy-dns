@@ -22,6 +22,7 @@ use sqlx::SqliteConnection;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod common;
 use common::*;
@@ -1658,8 +1659,8 @@ async fn prepare_views_loads_rows_for_a_new_view_without_a_serial_bump() {
     );
     let town = town_of(&next);
     let prepared = authority.prepare_views(&next).await.expect("prepare views");
-    policy.replace_validated(Arc::clone(&next));
     prepared.commit();
+    policy.replace_validated(Arc::clone(&next));
 
     let lazy = lookup(&authority, town, "www.example.com.", RecordType::A).await;
     assert_eq!(
@@ -1676,6 +1677,223 @@ async fn prepare_views_loads_rows_for_a_new_view_without_a_serial_bump() {
         addresses_of(&answer_records(default)),
         vec![Ipv4Addr::new(192, 0, 2, 3)]
     );
+}
+
+#[tokio::test]
+async fn view_additional_glue_uses_the_selected_view() {
+    use hickory_proto::rr::rdata::MX;
+
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 5).await;
+    for name in ["www.example.com.", "mail.example.com."] {
+        insert_name(&mut conn, zone, name, false).await;
+        insert_name_in(&mut conn, zone, CITY, name, false).await;
+    }
+    insert_rrset(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        RecordType::MX,
+        60,
+        &[RData::MX(MX::new(
+            10,
+            Name::from_str("mail.example.com.").unwrap(),
+        ))],
+    )
+    .await;
+    insert_a_record(
+        &mut conn,
+        zone,
+        "mail.example.com.",
+        Ipv4Addr::new(192, 0, 2, 10),
+    )
+    .await;
+    insert_rrset_in(
+        &mut conn,
+        zone,
+        CITY,
+        "mail.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(10, 1, 0, 10)))],
+    )
+    .await;
+    drop(conn);
+
+    let views = catalog();
+    let city = city_of(&views);
+    let authority = authority(&db.url(), Arc::clone(&views)).await;
+    let response = authority
+        .lookup(
+            &lower("www.example.com."),
+            RecordType::MX,
+            None,
+            LookupOptions::default(),
+            city,
+        )
+        .await;
+    let LookupControlFlow::Break(Ok(AuthorityResponse::Answer { additionals, .. })) = response
+    else {
+        panic!("expected an MX answer with glue");
+    };
+    assert_eq!(
+        addresses_of(&additionals),
+        vec![Ipv4Addr::new(10, 1, 0, 10)],
+        "additional-section reads must merge the selected view"
+    );
+}
+
+#[tokio::test]
+async fn removed_view_falls_back_to_default_in_lazy_and_snapshot() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let lazy_zone = insert_zone(&mut conn, "example.com.", 7).await;
+    insert_name(&mut conn, lazy_zone, "www.example.com.", false).await;
+    insert_name_in(&mut conn, lazy_zone, CITY, "www.example.com.", false).await;
+    insert_rrset(
+        &mut conn,
+        lazy_zone,
+        "www.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))],
+    )
+    .await;
+    insert_rrset_in(
+        &mut conn,
+        lazy_zone,
+        CITY,
+        "www.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(10, 1, 0, 1)))],
+    )
+    .await;
+    let snap_zone = insert_zone(&mut conn, "snap.example.com.", 9).await;
+    set_load_mode(&mut conn, snap_zone, "snapshot").await;
+    insert_name(&mut conn, snap_zone, "www.snap.example.com.", false).await;
+    insert_name_in(&mut conn, snap_zone, CITY, "www.snap.example.com.", false).await;
+    insert_rrset(
+        &mut conn,
+        snap_zone,
+        "www.snap.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(192, 0, 2, 2)))],
+    )
+    .await;
+    insert_rrset_in(
+        &mut conn,
+        snap_zone,
+        CITY,
+        "www.snap.example.com.",
+        RecordType::A,
+        60,
+        &[RData::A(A(Ipv4Addr::new(10, 1, 0, 2)))],
+    )
+    .await;
+    drop(conn);
+
+    let first = catalog();
+    let city = city_of(&first);
+    let policy = ViewPolicy::new(Arc::clone(&first));
+    let authority = Arc::new(
+        SqlAuthority::build_with_policy(
+            Arc::new(
+                SqlZoneSource::connect_with_policy(
+                    &db.url(),
+                    2,
+                    source_config(AnyPolicy::Minimal),
+                    policy.clone(),
+                )
+                .expect("connect source"),
+            ),
+            vec![lower("example.com."), lower("snap.example.com.")],
+            LazyZoneConfig::default(),
+            policy.clone(),
+            Arc::new(SourceHealth::default()),
+            true,
+        )
+        .await
+        .expect("build authority"),
+    );
+    assert_eq!(
+        addresses_of(&answer_records(
+            lookup(&authority, city, "www.example.com.", RecordType::A).await
+        )),
+        vec![Ipv4Addr::new(10, 1, 0, 1)]
+    );
+    assert_eq!(
+        addresses_of(&answer_records(
+            lookup(&authority, city, "www.snap.example.com.", RecordType::A).await
+        )),
+        vec![Ipv4Addr::new(10, 1, 0, 2)]
+    );
+
+    let mut next = ViewCatalog::compile(&[ViewConfig {
+        name: "town".into(),
+        match_clients: vec!["10.2.0.0/16".into()],
+    }])
+    .unwrap();
+    next.extend_history(&first).expect("history");
+    let next = Arc::new(next);
+    let prepared = authority.prepare_views(&next).await.expect("prepare views");
+    prepared.commit();
+    policy.replace_validated(Arc::clone(&next));
+
+    assert_eq!(
+        addresses_of(&answer_records(
+            lookup(&authority, city, "www.example.com.", RecordType::A).await
+        )),
+        vec![Ipv4Addr::new(192, 0, 2, 1)],
+        "a removed view's lazy rows are invisible"
+    );
+    assert_eq!(
+        addresses_of(&answer_records(
+            lookup(&authority, city, "www.snap.example.com.", RecordType::A).await
+        )),
+        vec![Ipv4Addr::new(192, 0, 2, 2)],
+        "a removed view's snapshot rows are invisible"
+    );
+}
+
+#[tokio::test]
+async fn metadata_refresh_waits_for_the_reload_barrier() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone = insert_zone(&mut conn, "example.com.", 1).await;
+    insert_name(&mut conn, zone, "www.example.com.", false).await;
+    insert_a_record(
+        &mut conn,
+        zone,
+        "www.example.com.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    let views = catalog();
+    let authority = authority(&db.url(), Arc::clone(&views)).await;
+
+    let barrier = authority.reload_barrier();
+    let guard = barrier.clone().lock_owned().await;
+    let mut refresh_conn = writer(&db.url()).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            authority.refresh_metadata_sqlite(&mut refresh_conn)
+        )
+        .await
+        .is_err(),
+        "a metadata round must wait for the reload barrier"
+    );
+    drop(guard);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        authority.refresh_metadata_sqlite(&mut refresh_conn),
+    )
+    .await
+    .expect("refresh finishes once the barrier is released")
+    .expect("refresh succeeds");
 }
 
 fn town_of(views: &ViewCatalog) -> u32 {

@@ -42,7 +42,7 @@ graph, plugin axes, Nacos integration, protocol ports, log events — in
 ```
 doggy-dns/                    # Binary entrypoint
   crates/
-    doggy-dns-basic/          # Config types, loading & validation (serde/toml/anyhow only)
+    doggy-dns-basic/          # Config types, loading & validation (serde/toml/anyhow/arc-swap)
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
     doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
     doggy-dns-nacos/          # Nacos service discovery backend
@@ -61,7 +61,9 @@ doggy-dns/                    # Binary entrypoint
 - **Protocols** include UDP and TCP on the configured port, DNS over TLS
   (853) and DNS over HTTPS (443, `/dns-query`).
 - **Nacos service discovery** resolves `<service>.<zone>.` to instance
-  addresses. Group and namespace come from the Nacos client configuration.
+  addresses. Every Nacos plugin requires explicit `server_addr`, `namespace`
+  and `group` settings; the service name is every label above the matched
+  zone.
 - **[Authoritative SQL zones](docs/sql-zones.md)** serve SQLite, PostgreSQL 15+
   and MySQL 8.4 data through a bounded lazy cache or in-memory snapshots.
   Zones support wildcards, CNAME chains, delegations with glue and negative
@@ -128,6 +130,10 @@ enabled = true
 Full reference (TLS/HTTPS, observability, Nacos, remote config, MCP):
 [docs/configuration.md](docs/configuration.md).
 
+Cargo features: `nacos` and `otlp` are enabled by default; disable them with
+`--no-default-features` (plus any opt-ins you need) to build without the Nacos
+SDK or OTLP/pprof dependencies. `recursor`, `xdp` and `jemalloc` remain opt-in.
+
 Every plugin now requires a unique `name`, including disabled entries. To
 apply supported changes without rebinding DNS sockets, see
 [local reload](docs/configuration.md#local-reload) and
@@ -178,8 +184,7 @@ cargo tarpaulin --config tarpaulin.toml
 - [ ] Redis backend (`redis-rs`)
 - [x] SQL zone sources via SQLite, PostgreSQL and MySQL (`sqlx`; `kind = "sql"`, read-only)
 - [x] Nacos Config hot reload and same-source offline recovery
-- [x] OTLP HTTP export (`http/protobuf`; OTLP/gRPC is pending)
-- [x] Multi-target OTLP fan-out (use a Collector/Vector today)
+- [x] OTLP HTTP export (`http/protobuf`; OTLP/gRPC is pending); multi-target OTLP fan-out via Collector/Vector
 
 ## License
 

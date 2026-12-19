@@ -1,7 +1,7 @@
 mod convert;
 
-use crate::auth;
-use crate::endpoint::{self, Signal};
+use super::auth;
+use super::endpoint::{self, Signal};
 use anyhow::{Context, Result};
 use doggy_dns_basic::ObservabilityConfig;
 use opentelemetry_sdk::Resource;
