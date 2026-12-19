@@ -109,9 +109,8 @@ pub(crate) async fn async_main(
         middlewares.push(metrics);
     }
 
-    // Compile the client-region policy once. The catalog is immutable for the
-    // process lifetime: it is built from config before any listener exists, so
-    // every request selects from the same rules.
+    // Compile the initial client-region policy before any listener exists; a
+    // reload publishes a replacement through the shared ViewPolicy.
     let view_catalog = Arc::new(ViewCatalog::compile(&config.views)?);
     let views = ViewPolicy::new(Arc::clone(&view_catalog));
 

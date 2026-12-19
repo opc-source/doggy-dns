@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use doggy_dns_basic::Source;
 use serde::{Deserialize, Serialize};
 
-/// Point-in-time reload state for this process.
 /// Where the running configuration came from for reload reporting.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +25,7 @@ impl LoadedFrom {
     }
 }
 
+/// Point-in-time reload state for this process.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReloadStatus {
