@@ -590,7 +590,7 @@ dependencies = [
  "ciborium",
  "clap",
  "criterion-plot",
- "itertools 0.13.0",
+ "itertools",
  "num-traits",
  "oorandom",
  "page_size",
@@ -611,7 +611,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
 dependencies = [
  "cast",
- "itertools 0.13.0",
+ "itertools",
 ]
 
 [[package]]
@@ -824,8 +824,10 @@ dependencies = [
  "nacos-sdk",
  "reqwest",
  "serde_json",
+ "sha2 0.10.9",
  "tikv-jemallocator",
  "tokio",
+ "toml",
  "tracing",
 ]
 
@@ -1833,15 +1835,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2144,9 +2137,9 @@ dependencies = [
 
 [[package]]
 name = "nacos-macro"
-version = "0.4.0-beta"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a792c207d7af7ae09d04fb639879ff8d035c4aba24871e0c959c53d6636dfca2"
+checksum = "06242927485987cbf13057328ee5357331c4471820312a60aa18677cb8b855e4"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -2156,9 +2149,9 @@ dependencies = [
 
 [[package]]
 name = "nacos-sdk"
-version = "0.9.0-beta"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b387dee4575ad70dafa557597b1117350bb98a9331fd68531dc1f4f8c2a5c09"
+checksum = "6c3848a16d0a5b9aa7d824a814e78dc68e268c85da01d0b1d422ea532f13ad19"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -2654,7 +2647,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3811,7 +3804,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4463,7 +4456,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

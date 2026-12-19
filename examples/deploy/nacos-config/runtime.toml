@@ -1,0 +1,11 @@
+# Publish this complete document as doggy-runtime.toml in group DNS.
+[response]
+rotate_answers = true
+
+[middleware]
+logging = false
+
+[[plugins]]
+name = "fallback"
+kind = "forward"
+upstream = ["${DNS_UPSTREAM}"]

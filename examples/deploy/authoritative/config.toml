@@ -10,6 +10,8 @@ worker_threads = 2
 # socket per worker if UDP ingress is the bottleneck.
 reuseport_listen_num = 1
 shutdown_timeout = 5
+
+[response]
 rotate_answers = false   # authoritative deployments keep the stored order
 
 [middleware]

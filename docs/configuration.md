@@ -18,6 +18,8 @@ worker_threads = 1        # default 1 (suitable for DaemonSet, one per node)
                           # restart overlaps the previous process. Above 1 is
                           # Linux-only; recommended: physical core count.
 #cpu_affinity = [0, 2, 4, 6] # one core per worker thread; see "CPU affinity".
+
+[response]
 rotate_answers = true     # default true: cycle the trailing A/AAAA records per response
 
 # Optional: DNS over TLS
@@ -36,10 +38,10 @@ rotate_answers = true     # default true: cycle the trailing A/AAAA records per 
 
 [middleware]
 logging = true
-#log_format = "text"      # stdout log format: "text" (default) or "json"
 
 # Optional OTLP export. See docs/observability.md for per-signal settings.
 [observability]
+#log_format = "text"      # stdout log format: "text" (default) or "json"
 enabled = false
 
 # Plugins are evaluated in order. First Break wins; Continue is a fallback.
@@ -200,19 +202,105 @@ names are trailing-dot FQDNs, canonicalized to lowercase, and exact duplicate
 owner zones are rejected (SQL checks only the configured filter entries). Each
 label is letters, digits and `-` (no `_`, `*`, or edge hyphens).
 
+For migration, move `server.rotate_answers` to `response.rotate_answers` and
+`middleware.log_format` to `observability.log_format`. Remove the former
+`[remote_config]` block.
+
+## Nacos runtime configuration
+
+Use `[config] source = "nacos"` for a locally managed bootstrap and one
+complete runtime document from Nacos Config. The default source is `"local"`.
+This setting is independent of `kind = "nacos"`, which uses Nacos Naming for DNS data.
+
+1. Publish [runtime.toml](../examples/deploy/nacos-config/runtime.toml) as
+   `doggy-runtime.toml` in group `DNS` and namespace `public`.
+2. Mount [bootstrap.toml](../examples/deploy/nacos-config/bootstrap.toml) locally.
+   Set `NACOS_SERVER_ADDR` (for example `127.0.0.1:8848`) and `DNS_UPSTREAM`
+   (for example `10.0.0.53:53`) in the daemon environment.
+3. Give each instance an absolute, private, persistent `cache_dir` (0700).
+   Start `doggy-dns /path/to/bootstrap.toml`. Keep the same file path and
+   state volume across restarts.
+
+| File | Allowed top-level keys |
+|---|---|
+| Local bootstrap | `config`, `server`, `control`, `observability`, `xdp` |
+| Nacos runtime | `response`, `middleware`, `acl`, `rrl`, `views`, `plugins` |
+
+Cross-boundary fields fail even when set to defaults. All five example
+`[config.nacos]` fields are required. The SDK parses `server_addr`. For example, use
+`nacos-a:8848,nacos-b:8848` for two servers. Specify the Nacos base port
+(usually 8848). Allow the SDK to reach its gRPC port (base + 1000, usually
+9848). Configuration access uses only the Nacos SDK `ConfigService`.
+Use a trusted network with a server that allows unauthenticated SDK access.
+The runtime document limit is 8 MiB.
+
+Like Nacos Naming, Config uses the SDK's environment-first settings and
+loads its disk cache at startup by default. Keep the SDK cache private.
+`NACOS_CLIENT_CACHE_DIR` selects its location independently of the LKG
+directory. The SDK can persist rejected documents, including secrets.
+`NACOS_CLIENT_CACHE_KIND=none` disables SDK disk storage for both services.
+
+The daemon initializes observability from the local bootstrap before the first
+Nacos request, so SDK connection and timeout logs reach the configured log
+outputs. It validates the first document returned by `get_config`. This can
+be an older disk snapshot even when Nacos is reachable. After binding DNS it
+registers a listener on the same SDK `ConfigService` and reads again.
+Notifications, SIGHUP and the SDK's own periodic reconciliation update the
+running version with the latest document visible to that service. Once subscribed, reads
+can use the SDK's in-memory snapshot while the gRPC connection recovers.
+Changing the bootstrap requires restart. The [local reload](#local-reload)
+field matrix applies online, including restart-only ACL, RRL and view changes.
+Omitted runtime fields return to their defaults. Rejection preserves the
+running version and the last-known-good file.
+
+### Restart and recovery
+
+A valid SDK document takes precedence, including a rollback. At cold start,
+any read failure, timeout, empty or oversized document, TOML parse error,
+failed environment expansion or configuration validation error triggers a
+second attempt with the same source's last-known-good document (LKG), with
+**no age limit**. It must pass validation against the current bootstrap.
+Startup stops when no valid LKG exists or plugin construction fails. Online
+failures preserve the running version and bootstrap.
+
+The LKG directory under `cache_dir` is keyed by the exact bootstrap values
+of `server_addr`, namespace, group and data ID after `${ENV_VAR}` expansion.
+Reordering addresses or changing case or spacing selects a different LKG.
+The SDK resolves its own environment overrides independently.
+Changing only `NACOS_CLIENT_SERVER_ADDRESS`, `NACOS_CLIENT_ENDPOINT` or
+`NACOS_CLIENT_NAMESPACE` leaves the LKG key unchanged. If an override
+switches clusters or tenants, update the bootstrap or use a separate
+`cache_dir` to avoid loading the previous source's configuration.
+
+The 0600 file `last-known-good.toml` starts with `format_version`, `source_id`,
+`applied_at` and `content_hash` lines, a `---` marker line, then the accepted
+unexpanded runtime TOML, which may include literal credentials. Environment
+references resolve again at startup. A missing or corrupt LKG cannot be used.
+Integrity hashes detect damage and provide no authentication.
+
+An asynchronous writer saves only accepted versions. A crash before the
+atomic replacement can leave an older LKG. Keep the volume private and check
+`/readyz` under `signals.config` for `available`, `rejected`, `lkgActive`
+and `persisted`. The `available` flag reports whether the last SDK read
+succeeded. It can remain true during a disconnect when the SDK serves a
+snapshot. Offline nodes cannot observe revocations. During emergency
+revocation also secure their state volumes and network access.
+
 ## Local reload
 
 Replace the local TOML file atomically and send `kill -HUP <pid>`. The daemon
 reads the path supplied at startup, expands environment references and
 validates the entire file. Check the log for `configuration reload applied`,
-`unchanged` or `rejected`. An invalid, unbuildable or unsupported change
-leaves the previous configuration active, including its MCP representation.
+`unchanged`, `rejected` (invalid, unbuildable or unsupported candidate) or
+`failed` (a remote source read or subscription error). An invalid, unbuildable
+or unsupported change leaves the previous configuration active, including its
+MCP representation.
 Fix the file before restarting. There is no automatic file watcher.
 
 | Change | Effect |
 |---|---|
 | Plugin order | Reuse named instances and their caches in the new order |
-| `server.rotate_answers`, `middleware.logging` | Replace the query policy and keep the rotation cursor |
+| `response.rotate_answers`, `middleware.logging` | Replace the query policy and keep the rotation cursor |
 | Native and forward entries | Add, remove, enable, disable or replace them. Changes to upstream, TTL bounds or cache size replace only the affected resolver |
 | Resolver `zones` or `authoritative` | Update routing and negative handling while keeping the resolver |
 | Nacos `zones`, `authoritative`, `nameservers`, `max_ttl` | Keep the naming client, subscriptions and backoff |
@@ -222,8 +310,7 @@ Renaming an active plugin counts as removal and addition. Active SQL, Nacos
 and recursive backends must keep their names and kinds. Other changes to
 these backends, views, listeners, logging format, ACL/RRL file policies,
 observability, control and XDP settings require restart. Existing runtime
-overrides survive reload. Local reload is disabled with `remote_config.enabled`.
-Remote configuration delivery is still reserved.
+overrides survive reload.
 
 A query in progress may finish with the old chain. XDP entries, including
 late writes from those queries, keep their normal TTL and stale behavior.
@@ -479,7 +566,7 @@ Every `kind = "nacos"` entry requires explicit `server_addr`, `namespace` and
 whitespace-only values after environment expansion. To use the public namespace
 and default group, set `namespace = "public"` and `group = "DEFAULT_GROUP"`.
 
-The bundled client (nacos-sdk 0.9.0-beta) requires a Nacos server of at least
+The bundled client (nacos-sdk 0.9.1) requires a Nacos server of at least
 2.3.0.
 
 The SDK's disk cache can serve a startup outage. See [Nacos integration](architecture.md#nacos-integration)
@@ -540,9 +627,6 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
   SQL reads apex records from the database.
 - Resolver TTLs must satisfy `min_ttl <= max_ttl`. Both SQL and recursive
   plugins accept a positive `max_inflight_lookups`.
-
-`[remote_config]` is reserved. Enabling it validates `server_addr` and
-`data_id`, but the running server does not load updates from Nacos.
 
 Startup and reload reject unknown fields in all configuration sections.
 A typo such as `server.rotate_answer` rejects the entire candidate and leaves

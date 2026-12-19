@@ -512,6 +512,8 @@ enabled = false
 listen_addr = "127.0.0.1"
 port = {dns_port}
 worker_threads = {server_threads}
+
+[response]
 rotate_answers = false
 
 [middleware]

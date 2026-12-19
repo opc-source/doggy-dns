@@ -27,7 +27,7 @@ use serde::Deserialize;
 
 pub use acl::{AclAction, AclConfig, AclDecision, AclDefault, Cidr, CompiledAcl};
 pub use control::{CONTROL_ENDPOINTS, ControlConfig};
-pub use load::{LoadedConfig, load_config};
+pub use load::{Bootstrap, LoadedConfig, StartupFile, load_config, read_startup};
 pub use middleware::MiddlewareConfig;
 pub use observability::{
     BasicAuthConfig, LogsConfig, MetricsConfig, MetricsTemporality, OTLP_SIGNAL_PATHS,
@@ -42,9 +42,9 @@ pub use plugin::{
     SQL_DEFAULT_METADATA_REFRESH_SECS, SQL_DEFAULT_MIN_CACHE_TTL_SECS,
     SQL_DEFAULT_QUERY_TIMEOUT_SECS, SqlTuning,
 };
-pub use remote::RemoteConfig;
+pub use remote::{NacosConfig, Source, SourceConfig};
 pub use rrl::{CompiledRrl, MAX_RATE_PER_SECOND, RrlConfig};
-pub use server::{HttpsConfig, ServerConfig, TlsConfig};
+pub use server::{HttpsConfig, ResponseConfig, ServerConfig, TlsConfig};
 pub use validate::validate_config;
 pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};
 pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
@@ -64,8 +64,10 @@ pub struct DoggyDnsConfig {
     pub plugins: Vec<PluginConfig>,
     #[serde(default)]
     pub views: Vec<ViewConfig>,
+    #[serde(default, rename = "config")]
+    pub delivery: SourceConfig,
     #[serde(default)]
-    pub remote_config: RemoteConfig,
+    pub response: ResponseConfig,
     #[serde(default)]
     pub observability: ObservabilityConfig,
     #[serde(default)]

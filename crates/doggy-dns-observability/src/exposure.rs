@@ -114,7 +114,6 @@ mod tests {
             tcp_timeout: 10,
             shutdown_timeout: 5,
             worker_threads: 1,
-            rotate_answers: true,
             reuseport_listen_num: 1,
             cpu_affinity: None,
             tls: None,

@@ -40,6 +40,7 @@ pub fn validate_otlp_base_url(name: &str, value: &str) -> anyhow::Result<()> {
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ObservabilityConfig {
+    pub log_format: Option<String>,
     pub enabled: bool,
     pub backend: ObservabilityBackend,
     /// OTLP base URL, e.g. `http://127.0.0.1:5080/api/default`. Do not append
@@ -91,6 +92,7 @@ impl fmt::Debug for ObservabilityConfig {
 impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
+            log_format: None,
             enabled: false,
             backend: ObservabilityBackend::default(),
             endpoint: String::new(),

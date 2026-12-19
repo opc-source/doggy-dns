@@ -57,9 +57,9 @@ pub struct Observability {
 
 impl Observability {
     /// Build OTLP providers, install the tracing subscriber and return the
-    /// telemetry guard. `log_format` comes from `middleware.log_format`
+    /// telemetry guard. `log_format` comes from `observability.log_format`
     /// (`json` or anything else for plain text).
-    pub fn init(config: &DoggyDnsConfig, log_format: Option<&str>) -> Result<Self> {
+    pub fn init(config: &DoggyDnsConfig) -> Result<Self> {
         let exposure = exposure::node_attributes(&config.server, &config.control);
         let config = &config.observability;
         let mut observability = Self {
@@ -133,7 +133,7 @@ impl Observability {
 
         observability.log_level = install_subscriber(
             config,
-            log_format,
+            config.log_format.as_deref(),
             observability.logger_provider.as_ref(),
             observability.tracer_provider.as_ref(),
         )?;

@@ -209,11 +209,19 @@ The underlying command is still:
 ```bash
 podman run -d --name doggy-nacos \
   -e MODE=standalone -e JVM_XMS=384m -e JVM_XMX=512m \
-  -p 8848:8848 -p 9848:9848 \
+  -p 127.0.0.1:9848:9848 \
   docker.m.daocloud.io/nacos/nacos-server:v2.5.4
 DOGGY_NACOS_ADDR=127.0.0.1:8848 \
   cargo test --test nacos_e2e_test -- --ignored --nocapture
+DOGGY_NACOS_ADDR=127.0.0.1:8848 \
+  cargo test --test runtime_smoke_test nacos_config::live_configuration_subscription -- --ignored
 ```
+
+The configuration test uses the SDK to publish and delete a disposable document.
+It relays only the gRPC connection and drops it to exercise offline restarts
+with and without SDK disk snapshots. It also checks validation fallback,
+deletion with an existing LKG, source isolation and startup failure when no
+valid LKG exists.
 
 The hermetic recursive case (`crates/doggy-dns-plugin/tests/recursive_hermetic_test.rs`)
 uses a loopback mock root hierarchy; the recursor hardcodes port 53, so it

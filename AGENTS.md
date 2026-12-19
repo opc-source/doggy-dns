@@ -235,7 +235,7 @@ docs together. Keep implementation details in the linked guides.
 
 ### Response shaping
 
-- `[server] rotate_answers` (default `true`) rotates only the trailing A/AAAA
+- `[response] rotate_answers` (default `true`) rotates only the trailing A/AAAA
   run as one tail, one step per rotated response on one process-wide cursor.
   Everything ahead keeps its position (a `CNAME` stays first); a non-address
   tail neither rotates nor advances the cursor. XDP hits replay the order stored
@@ -321,9 +321,22 @@ targeted tests, fixtures, coverage, feature builds and platform requirements.
 Reject unknown fields at every configuration level.
 Require an enabled plugin and validate ACL/RRL even when disabled. Expand
 `${ENV_VAR}` before deserialization everywhere. Missing variables are fatal.
-MCP `get_config` returns normalized, redacted TOML from the unexpanded file.
+MCP `get_config` returns normalized, redacted TOML from the unexpanded source.
 
-Local [SIGHUP reload](docs/configuration.md#local-reload) publishes one snapshot
+[Nacos Config](docs/configuration.md#nacos-runtime-configuration) owns only
+the complete runtime document. Use only SDK `ConfigService` for Nacos Config.
+Read before subscribing and share one service for both operations. Use SDK
+environment precedence and load its disk cache by default. Let the SDK
+parse server addresses and resolve its own overrides. Key the LKG by the exact
+expanded bootstrap `server_addr`, namespace, group and data ID. Recheck the SDK
+snapshot after registration, on notification and before publication.
+SIGHUP reads the startup source. Never modify the bootstrap. At cold start,
+validate the SDK document even on a disk hit. On any read failure, timeout or
+invalid content, revalidate a same-source LKG of any age; fail startup only
+when no valid LKG exists. Persist unexpanded documents after DNS bind or
+successful publication. A live failure preserves memory.
+
+[SIGHUP reload](docs/configuration.md#local-reload) publishes one snapshot
 for new requests and query-facing MCP calls. Reject the whole candidate on
 validation, construction or unsupported changes. Preserve unaffected plugin
 resources, ACL/RRL overrides, rotation cursor and XDP cache. Reschedule SQL

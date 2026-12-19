@@ -125,8 +125,8 @@ and `group`, including disabled entries.
 ### `get_config`
 
 Returns the doggy-dns configuration as a normalized TOML rendering with
-sensitive values redacted. The daemon captures the unexpanded file at
-startup and on each accepted local reload. This tool reads that snapshot
+sensitive values redacted. The daemon captures the unexpanded local file or combined bootstrap
+and runtime document at startup and on each accepted reload. This tool reads that snapshot
 without touching the filesystem. Comments and ordering
 are not preserved, and expanded secrets never leave the process.
 

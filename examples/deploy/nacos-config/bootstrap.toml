@@ -1,0 +1,20 @@
+# Mount this file read-only. Keep cache_dir on a persistent volume per instance.
+[config]
+source = "nacos"
+
+[config.nacos]
+server_addr = "${NACOS_SERVER_ADDR}"
+namespace = "public"
+group = "DNS"
+data_id = "doggy-runtime.toml"
+cache_dir = "/var/lib/doggy-dns/config"
+
+[server]
+listen_addr = "127.0.0.1"
+port = 5353
+
+[control]
+enabled = true
+listen_addr = "127.0.0.1"
+port = 8080
+endpoints = ["healthz", "readyz"]

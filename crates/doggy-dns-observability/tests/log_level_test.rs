@@ -77,8 +77,8 @@ async fn runtime_log_level_retargets_the_otlp_filter() {
     // it at info only run when it is absent.
     let no_rust_log = rust_log.is_none();
 
-    let mut telemetry = Observability::init(&common::full_config(config), None)
-        .expect("observability should initialize");
+    let mut telemetry =
+        Observability::init(&common::full_config(config)).expect("observability should initialize");
     let handle = telemetry.log_level();
 
     let baseline = handle.current();

@@ -7,6 +7,34 @@ use crate::xdp::XdpRefreshMode;
 use std::collections::HashSet;
 
 pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
+    validate_bootstrap(config)?;
+    validate_runtime(config)
+}
+
+pub(crate) fn validate_runtime(config: &DoggyDnsConfig) -> anyhow::Result<()> {
+    config
+        .acl
+        .compile()
+        .map_err(|error| anyhow::anyhow!("acl: {error}"))?;
+    config
+        .rrl
+        .compile()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    validate_plugins(&config.plugins)?;
+    let views = crate::view::ViewCatalog::compile(&config.views)
+        .map_err(|error| anyhow::anyhow!("views: {error}"))?;
+    if !views.is_empty()
+        && !config
+            .plugins
+            .iter()
+            .any(|plugin| plugin.enabled && plugin.kind == PluginKind::Sql)
+    {
+        anyhow::bail!("views require at least one enabled `sql` plugin");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_bootstrap(config: &DoggyDnsConfig) -> anyhow::Result<()> {
     config.server.validate_port()?;
     anyhow::ensure!(
         config.server.worker_threads > 0,
@@ -53,35 +81,7 @@ pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
         ensure_path_exists("HTTPS cert_path", &https.cert_path)?;
         ensure_path_exists("HTTPS key_path", &https.key_path)?;
     }
-    if config.remote_config.enabled {
-        anyhow::ensure!(
-            !config.remote_config.server_addr.is_empty(),
-            "remote_config.server_addr is required when remote_config is enabled"
-        );
-        anyhow::ensure!(
-            !config.remote_config.data_id.is_empty(),
-            "remote_config.data_id is required when remote_config is enabled"
-        );
-    }
-    config
-        .acl
-        .compile()
-        .map_err(|error| anyhow::anyhow!("acl: {error}"))?;
-    config
-        .rrl
-        .compile()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    validate_plugins(&config.plugins)?;
-    let views = crate::view::ViewCatalog::compile(&config.views)
-        .map_err(|error| anyhow::anyhow!("views: {error}"))?;
-    if !views.is_empty()
-        && !config
-            .plugins
-            .iter()
-            .any(|plugin| plugin.enabled && plugin.kind == PluginKind::Sql)
-    {
-        anyhow::bail!("views require at least one enabled `sql` plugin");
-    }
+    config.delivery.validate()?;
     validate_observability(&config.observability)?;
     if config.xdp.enabled {
         anyhow::ensure!(

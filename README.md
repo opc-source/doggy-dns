@@ -130,7 +130,8 @@ Full reference (TLS/HTTPS, observability, Nacos, remote config, MCP):
 
 Every plugin now requires a unique `name`, including disabled entries. To
 apply supported changes without rebinding DNS sockets, see
-[local reload](docs/configuration.md#local-reload).
+[local reload](docs/configuration.md#local-reload) and
+[Nacos runtime configuration](docs/configuration.md#nacos-runtime-configuration).
 
 ## Quick Start
 
@@ -174,7 +175,7 @@ cargo tarpaulin --config tarpaulin.toml
 - [ ] etcd backend (`etcd-rs`)
 - [ ] Redis backend (`redis-rs`)
 - [x] SQL zone sources via SQLite, PostgreSQL and MySQL (`sqlx`; `kind = "sql"`, read-only)
-- [ ] Config hot-reload via Nacos config service (watcher implemented, wiring pending)
+- [x] Nacos Config hot reload and same-source offline recovery
 - [x] OTLP/gRPC export (HTTP/protobuf is supported today)
 - [x] Multi-target OTLP fan-out (use a Collector/Vector today)
 
