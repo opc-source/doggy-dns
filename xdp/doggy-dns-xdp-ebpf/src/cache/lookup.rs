@@ -16,7 +16,10 @@ use crate::dns::{
 };
 use crate::protocol::{COPY_CHUNK, MAX_UDP_DNS_LEN, UDP_HDR_LEN, mapped_v4, read_u16_be};
 use crate::{DNS_CACHE, Outcome, VIEW_KEY_SCRATCH, VIEW_V4, VIEW_V6};
-use aya_ebpf::{helpers::bpf_ktime_get_ns, helpers::bpf_xdp_adjust_tail, maps::lpm_trie::Key, programs::XdpContext};
+use aya_ebpf::{
+    helpers::bpf_ktime_get_ns, helpers::bpf_xdp_adjust_tail, maps::lpm_trie::Key,
+    programs::XdpContext,
+};
 use aya_log_ebpf::warn;
 use doggy_dns_xdp_abi::{
     CACHE_SHAPE_EDNS, CacheKey, CacheValue, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, OPT_RR_LEN,
@@ -391,7 +394,6 @@ pub(crate) fn lookup(
         client_payload,
     }))
 }
-
 
 /// The family-independent tail of a cache hit: resize the frame, replay the
 /// stored reply, patch the echoed OPT and map the entry flags to an outcome.

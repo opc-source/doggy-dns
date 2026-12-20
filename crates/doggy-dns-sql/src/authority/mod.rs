@@ -148,7 +148,7 @@ pub struct SqlSnapshot {
 impl<DB> Inner<DB>
 where
     DB: SqlBackend,
-    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    DB::Arguments: IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'a> &'a str: Encode<'a, DB>,
     for<'a> &'a str: ColumnIndex<DB::Row>,

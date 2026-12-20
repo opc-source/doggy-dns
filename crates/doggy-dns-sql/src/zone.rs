@@ -95,7 +95,7 @@ impl<'a, DB: SqlBackend> Reads<'a, DB> {
 impl<DB> Reads<'_, DB>
 where
     DB: SqlBackend,
-    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    DB::Arguments: IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'a> &'a str: Encode<'a, DB>,
     for<'a> &'a str: ColumnIndex<DB::Row>,
@@ -129,7 +129,7 @@ where
              soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl FROM zones WHERE name = ",
             "",
         ]);
-        let row = sqlx::query::<DB>(&sql)
+        let row = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(key.as_str())
             .fetch_optional(&mut *self.conn)
             .await?;
@@ -220,7 +220,9 @@ where
             "SELECT view, name FROM names WHERE zone_id = ",
             " AND is_cut = 1",
         ]);
-        let mut rows = sqlx::query::<DB>(&sql).bind(zone_id).fetch(&mut *self.conn);
+        let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(zone_id)
+            .fetch(&mut *self.conn);
         // Grouped by view: a view's cut set is checked beside `default`'s, so a
         // view cut applies to that view and default's applies to every view.
         let mut cuts: HashMap<String, HashSet<LowerName>> = HashMap::with_capacity(ESTIMATED_VIEWS);
@@ -259,7 +261,7 @@ where
                 .join(", ")
         );
         let sql = render_sql::<DB>(&["SELECT 1 FROM rrsets WHERE zone_id = ", predicate.as_str()]);
-        let found = sqlx::query::<DB>(&sql)
+        let found = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(zone_id)
             .fetch_optional(&mut *self.conn)
             .await?;
@@ -299,7 +301,9 @@ where
              WHERE r.zone_id = ",
             " ORDER BY r.id, c.ordinal",
         ]);
-        let mut rows = sqlx::query::<DB>(&sql).bind(zone.id).fetch(&mut *self.conn);
+        let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(zone.id)
+            .fetch(&mut *self.conn);
         while let Some(row) = rows.try_next().await? {
             let rrset_id: i64 = row.try_get("id")?;
             let stored_view: String = row.try_get("view")?;
@@ -387,7 +391,9 @@ where
         bytes: &mut usize,
     ) -> Result<HashMap<u32, ViewData>> {
         let sql = render_sql::<DB>(&["SELECT view, name, is_cut FROM names WHERE zone_id = ", ""]);
-        let mut rows = sqlx::query::<DB>(&sql).bind(zone_id).fetch(&mut *self.conn);
+        let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(zone_id)
+            .fetch(&mut *self.conn);
         let mut per_view = HashMap::<u32, ViewData>::with_capacity(ESTIMATED_VIEWS);
         while let Some(row) = rows.try_next().await? {
             let stored_view: String = row.try_get("view")?;

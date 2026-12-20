@@ -61,7 +61,7 @@ impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
 impl<DB> SqlStore<'_, DB>
 where
     DB: SqlBackend,
-    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    DB::Arguments: IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'a> &'a str: Encode<'a, DB>,
     for<'a> &'a str: ColumnIndex<DB::Row>,
@@ -94,7 +94,7 @@ where
                 " LIMIT 1",
             ])
         };
-        let found = sqlx::query::<DB>(&sql)
+        let found = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(self.zone_id)
             .bind(self.view)
             .bind(key.as_str())
@@ -120,7 +120,9 @@ where
         segments.extend(keys.iter().skip(1).map(|_| ", "));
         segments.push(if cuts_only { ") AND is_cut = 1" } else { ")" });
         let sql = render_sql::<DB>(&segments);
-        let mut query = sqlx::query::<DB>(&sql).bind(self.zone_id).bind(self.view);
+        let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(self.zone_id)
+            .bind(self.view);
         for key in &keys {
             query = query.bind(key.as_str());
         }
@@ -182,7 +184,7 @@ where
             segments.push("");
         }
         let sql = render_sql::<DB>(&segments);
-        let mut query = sqlx::query::<DB>(&sql).bind(self.zone_id);
+        let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str())).bind(self.zone_id);
         for name in &names {
             query = query.bind(name.as_str());
         }
@@ -280,7 +282,7 @@ where
                 "",
             ])
         };
-        let mut query = sqlx::query::<DB>(&sql)
+        let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(self.zone_id)
             .bind(name.as_str())
             .bind(i64::from(u16::from(code)))
@@ -330,7 +332,7 @@ where
 impl<DB> ZoneStore for SqlStore<'_, DB>
 where
     DB: SqlBackend,
-    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    DB::Arguments: IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'a> &'a str: Encode<'a, DB>,
     for<'a> &'a str: ColumnIndex<DB::Row>,

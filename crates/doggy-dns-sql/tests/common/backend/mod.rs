@@ -27,7 +27,7 @@ pub struct BackendDb {
 macro_rules! apply_schema {
     ($conn:expr, $path:literal) => {
         for statement in crate::common::schema_statements(include_str!($path)) {
-            sqlx::query(&statement)
+            sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
                 .execute(&mut *$conn)
                 .await
                 .expect("schema");
@@ -46,14 +46,18 @@ impl BackendDb {
         let mut admin = PgConnection::connect(&admin_url)
             .await
             .expect("postgres admin");
-        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {namespace}"))
-            .execute(&mut admin)
-            .await
-            .expect("create schema");
-        sqlx::query(&format!("SET search_path TO {namespace}"))
-            .execute(&mut admin)
-            .await
-            .expect("search_path");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA IF NOT EXISTS {namespace}"
+        )))
+        .execute(&mut admin)
+        .await
+        .expect("create schema");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET search_path TO {namespace}"
+        )))
+        .execute(&mut admin)
+        .await
+        .expect("search_path");
         apply_schema!(&mut admin, "../../../schema.postgres.sql");
         admin.close().await.expect("close admin");
         let url = with_search_path(&admin_url, &namespace);
@@ -75,10 +79,12 @@ impl BackendDb {
         let mut admin = MySqlConnection::connect(&admin_url)
             .await
             .expect("mysql admin");
-        sqlx::query(&format!("CREATE DATABASE IF NOT EXISTS `{namespace}`"))
-            .execute(&mut admin)
-            .await
-            .expect("create database");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE IF NOT EXISTS `{namespace}`"
+        )))
+        .execute(&mut admin)
+        .await
+        .expect("create database");
         let url = with_database(&admin_url, &namespace);
         let mut conn = MySqlConnection::connect(&url)
             .await
