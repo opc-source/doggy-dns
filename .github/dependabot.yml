@@ -5,11 +5,19 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      cargo-dependencies:
+        patterns:
+          - "*"
   - package-ecosystem: cargo
     directory: /xdp
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      xdp-cargo-dependencies:
+        patterns:
+          - "*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
