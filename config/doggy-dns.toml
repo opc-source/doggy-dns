@@ -244,8 +244,8 @@ endpoints = ["mcp", "healthz", "readyz"]
 #ipv6_prefix_len = 56
 #log_only = false           # count over-limit responses without suppressing
 #exempt_clients = []        # CIDRs never limited
-#max_table_size = 200000    # userspace cap on prefix rows
-#                           # the XDP kernel map has its own fixed capacity
+#max_table_size = 200000    # cap on prefix rows; XDP sizes its per-CPU map
+#                           # from this at load (capped at 16,384 per CPU)
 # With [xdp] on, cache hits are charged by the kernel from this policy too;
 # the two tables keep separate budgets and the kernel rate is per-CPU.
 

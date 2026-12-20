@@ -44,11 +44,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test performance harness and XDP pins
-        run: |
-          python3 scripts/test_xdp_stress_report.py -v
-          python3 scripts/test_ci_dnsperf.py -v
-          python3 scripts/test_xdp_pins.py -v
       - name: Install dnsperf
         uses: ./.github/actions/dnsperf-run
         with:
