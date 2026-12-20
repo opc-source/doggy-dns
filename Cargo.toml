@@ -118,7 +118,7 @@ libc = "0.2"
 core_affinity = "0.8"
 
 # Opt-in allocator, non-musl/non-MSVC targets (feature `jemalloc`)
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 
 # Observability (OTLP -> OpenObserve / OTel Collector / Vector)
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
