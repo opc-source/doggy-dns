@@ -172,9 +172,10 @@ where
         Ok(Some(loaded))
     }
 
-    /// One zone's metadata in its own read transaction. A test helper: startup
-    /// and refresh read through [`Self::load`] and [`Self::metadata_on`]
-    /// instead: a snapshot zone needs its row and data from one transaction.
+    /// One zone's metadata under a candidate view catalog, in its own read
+    /// transaction. Used by view reload preparation; startup and refresh read
+    /// through [`Self::load`] and [`Self::metadata_on`] instead, because a
+    /// snapshot zone needs its row and data from one transaction.
     pub(crate) async fn metadata_for_views(
         &self,
         origin: &LowerName,

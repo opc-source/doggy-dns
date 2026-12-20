@@ -203,7 +203,12 @@ filters the key before the SDK sees it.
 For a new name, a cache miss alone cannot confirm an unknown service.
 After an answer, a background task registers the listener. An in-flight
 set prevents duplicate registration. The ledger records successful subscriptions
-only. Pushes replace whole instance lists in the SDK cache.
+only. Pushes replace whole instance lists in the SDK cache. Usable instances are
+parsed from the SDK `Arc` snapshot and memoized per name only while that exact
+allocation is returned; the memo is not consulted for unledgered names, and
+the idle sweep or a failed/cancelled subscribe drops it. Healthy enabled
+instances are preferred; an all-unhealthy or all-disabled snapshot falls back
+to every parseable instance.
 
 The following deadlines and backoff settings are fixed in code.
 Registry calls and subscribed reads have a three-second deadline. Cache-only

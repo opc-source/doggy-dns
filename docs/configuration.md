@@ -159,7 +159,7 @@ ipv4_prefix_len = 24
 ipv6_prefix_len = 56
 log_only = false          # count over-limit responses without suppressing them
 exempt_clients = []       # CIDRs never limited
-max_table_size = 200000   # cap on prefix rows; XDP sizes its map at load
+max_table_size = 200000   # cap on prefix rows (1..=1,000,000); XDP sizes its map at load
 
 # Optional: XDP kernel fast path (Linux, requires `--features xdp` build).
 # Usage, semantics and limits: docs/xdp.md
@@ -552,10 +552,12 @@ subscribed or fetched, and since the authority owns its zone, querying it
 answers `NXDOMAIN` rather than falling through to
 `native`/`forward`/`recursive`.
 
-Empty-push protection is disabled. Losing the last usable instance clears
-the old addresses. An authoritative zone returns `NXDOMAIN` for an unknown
-service or a confirmed empty list. Failed lookups without cached data return
-`SERVFAIL`.
+Empty-push protection is disabled. Losing the last parseable instance clears
+the old addresses. Healthy enabled instances are preferred; when none is
+healthy and enabled, every parseable instance in the snapshot is served as a
+fallback, so a transient all-unhealthy state does not turn the name into
+`NXDOMAIN`. An authoritative zone returns `NXDOMAIN` for an unknown service or
+a confirmed empty list. Failed lookups without cached data return `SERVFAIL`.
 
 `nameservers` gives the zone a public apex: `NS` queries at the apex return the
 configured set, and the first entry becomes the SOA MNAME. Glue belongs to the
@@ -596,6 +598,8 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
 - Resolver TTLs must satisfy `min_ttl <= max_ttl`. Every configured
   `cache_size` must be greater than 0; recursive `worker_threads` and both SQL
   and recursive `max_inflight_lookups` must also be positive.
+- `rrl.max_table_size` must be between 1 and 1,000,000; RRL rates are capped
+  at 1,000,000 per second.
 
 Startup and reload reject unknown fields in all configuration sections.
 A typo such as `server.rotate_answer` rejects the entire candidate and leaves

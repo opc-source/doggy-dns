@@ -147,8 +147,6 @@ async fn single_handler_hit_returns_break() {
         "my-svc".to_string(),
         vec![CachedInstance {
             ip: "10.0.0.1".parse().unwrap(),
-            port: 8080,
-            healthy: true,
         }],
     );
 
@@ -205,8 +203,6 @@ async fn first_skips_second_resolves() {
         "web".to_string(),
         vec![CachedInstance {
             ip: "192.168.1.1".parse().unwrap(),
-            port: 80,
-            healthy: true,
         }],
     );
     let second = NacosAuthority::new(populated_cache, zones(&["zone-b.local."]), 30);

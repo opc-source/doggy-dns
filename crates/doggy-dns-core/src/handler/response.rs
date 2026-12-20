@@ -5,9 +5,10 @@ use super::rotation::rotated;
 use super::security::rrl_category;
 use super::xdp_payload::{serialize_for_xdp_with_shape, xdp_error_payload};
 use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
+use doggy_dns_basic::CompiledRrl;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
-use doggy_dns_plugin::{XdpCacheShape, xdp_cache_shape};
+use doggy_dns_plugin::{XdpCacheShape, xdp_cache_admission};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
 use hickory_proto::rr::{RData, Record};
 use hickory_server::net::xfer::Protocol;
@@ -124,8 +125,10 @@ impl DoggyDnsHandler {
         request: &Request,
         sections: &Sections<'_>,
         xdp_shape: Option<XdpCacheShape>,
+        rrl_policy: Option<&CompiledRrl>,
     ) -> (Option<u16>, bool) {
-        let bytes_budget = self.rrl.bytes_budget_active();
+        let bytes_budget =
+            rrl_policy.is_some_and(|compiled| compiled.config().bytes_per_second > 0);
         let cheap_size = bytes_budget
             .then(|| cheap_candidate_size(request, sections))
             .flatten();
@@ -154,13 +157,20 @@ impl DoggyDnsHandler {
                 sections.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             );
-        let xdp_shape = xdp_cacheable.then(|| xdp_cache_shape(request)).flatten();
+        let xdp_admission = xdp_cacheable
+            .then(|| xdp_cache_admission(request))
+            .flatten();
+        let xdp_shape = xdp_admission.map(|admission| admission.shape);
+        // One snapshot covers the size probe and the charge; a concurrent
+        // `set_rrl` applies to later replies rather than midway through this one.
+        let rrl_policy = self.rrl.policy_snapshot();
         // When a byte budget needs the response size and the encoder must
         // decide it anyway, serialize the XDP probe once and feed its length
         // to RRL instead of encoding a second time in `candidate_size`.
         // hickory's ResponseHandler takes a MessageResponse and encodes it
         // internally, so the cache probe and the final send remain two encodes.
-        let (cheap_size, probe_early) = self.reply_probe(request, sections, xdp_shape);
+        let (cheap_size, probe_early) =
+            self.reply_probe(request, sections, xdp_shape, rrl_policy.as_deref());
         let (mut tail_start, mut offset) = if probe_early {
             self.rotation.turn(sections.answers)
         } else {
@@ -187,7 +197,15 @@ impl DoggyDnsHandler {
         };
         let size_hint = reply_size_hint(cheap_size, early_bytes.as_deref());
         let limited = match self
-            .rrl_gate(request, response_handle, sections, ctx, category, size_hint)
+            .rrl_gate(
+                request,
+                response_handle,
+                sections,
+                ctx,
+                category,
+                size_hint,
+                rrl_policy.as_deref(),
+            )
             .await
         {
             Ok(limited) => limited,
@@ -248,7 +266,7 @@ impl DoggyDnsHandler {
                     outcome.answers = answer_count;
                     outcome.negative = true;
                     outcome.response_bytes = resp_bytes;
-                    outcome.xdp_shape = xdp_shape;
+                    outcome.xdp_admission = xdp_admission;
                     outcome
                 } else {
                     let mut outcome = RequestOutcome::success(
@@ -257,7 +275,7 @@ impl DoggyDnsHandler {
                         resp_bytes,
                         min_ttl,
                     );
-                    outcome.xdp_shape = xdp_shape;
+                    outcome.xdp_admission = xdp_admission;
                     outcome
                 };
                 // A `log_only` verdict is the only one that reaches here: an
@@ -335,7 +353,13 @@ impl DoggyDnsHandler {
         };
         let category = rrl_category(&sections);
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
-        let xdp_shape = xdp_cacheable.then(|| xdp_cache_shape(request)).flatten();
+        let xdp_admission = xdp_cacheable
+            .then(|| xdp_cache_admission(request))
+            .flatten();
+        let xdp_shape = xdp_admission.map(|admission| admission.shape);
+        // One snapshot covers the size probe and the charge; a concurrent
+        // `set_rrl` applies to later replies rather than midway through this one.
+        let rrl_policy = self.rrl.policy_snapshot();
         let edns = response_edns(request);
         let error_payload = |shape| {
             xdp_error_payload(
@@ -347,7 +371,8 @@ impl DoggyDnsHandler {
                 soa.as_ref(),
             )
         };
-        let (cheap_size, probe_early) = self.reply_probe(request, &sections, xdp_shape);
+        let (cheap_size, probe_early) =
+            self.reply_probe(request, &sections, xdp_shape, rrl_policy.as_deref());
         let early_bytes = if probe_early {
             xdp_shape.and_then(error_payload)
         } else {
@@ -362,6 +387,7 @@ impl DoggyDnsHandler {
                 ctx,
                 category,
                 size_hint,
+                rrl_policy.as_deref(),
             )
             .await
         {
@@ -400,7 +426,7 @@ impl DoggyDnsHandler {
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
-        outcome.xdp_shape = xdp_shape;
+        outcome.xdp_admission = xdp_admission;
         outcome.rrl = limited;
         outcome.xdp_rrl_category = Some(category);
         (info, outcome)
@@ -418,9 +444,16 @@ impl DoggyDnsHandler {
         ctx: &QueryContext<'_>,
         category: RrlCategory,
         size_hint: Option<u16>,
+        rrl_policy: Option<&CompiledRrl>,
     ) -> Result<Option<RrlLimited>, (ResponseInfo, RequestOutcome)> {
-        let limited =
-            self.check_udp_sized(request, ctx.client_traffic, sections, category, size_hint);
+        let limited = self.check_udp_sized(
+            request,
+            ctx.client_traffic,
+            sections,
+            category,
+            size_hint,
+            rrl_policy,
+        );
         match limited.filter(|limited| !limited.log_only) {
             Some(limited) => Err(match limited.action {
                 RrlAction::Truncate => {
@@ -440,13 +473,16 @@ impl DoggyDnsHandler {
         sections: &Sections<'_>,
         category: RrlCategory,
         size_hint: Option<u16>,
+        rrl_policy: Option<&CompiledRrl>,
     ) -> Option<RrlLimited> {
         if !client || request.protocol() != Protocol::Udp {
             return None;
         }
-        self.rrl.limit_sized(request.src().ip(), category, || {
-            size_hint.unwrap_or_else(|| candidate_size(request, sections))
-        })
+        let policy = rrl_policy?;
+        self.rrl
+            .limit_sized_with(policy, request.src().ip(), category, || {
+                size_hint.unwrap_or_else(|| candidate_size(request, sections))
+            })
     }
 
     pub(super) async fn bare_error<R: ResponseHandler>(

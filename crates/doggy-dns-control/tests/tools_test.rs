@@ -971,3 +971,13 @@ async fn get_runtime_status_reports_rrl() {
     assert_eq!(json["rrl"]["truncated"], 0);
     assert_eq!(json["rrl"]["logged"], 0);
 }
+
+#[test]
+fn server_info_version_matches_crate_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/server.rs"));
+    assert!(
+        source.contains(&format!("version = \"{version}\"")),
+        "the rmcp tool_handler literal in server.rs must match CARGO_PKG_VERSION ({version})"
+    );
+}

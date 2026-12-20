@@ -590,9 +590,9 @@ defaults (including `enabled = false`), so send the whole policy you mean.
 - `"reset": true` — restore the policy loaded at startup.
 - With `[xdp]` enabled, the same call also rewrites the kernel RRL config and
   exempt LPM tries. The kernel bucket map capacity is fixed at load time from
-  `ceil(max_table_size / CPUs)` (capped at 16,384 per CPU), so changing
-  `max_table_size` at runtime affects the userspace table until the next
-  restart. A failed kernel write is logged; until a background retry succeeds
+  `ceil(max_table_size / CPUs)` (capped at 16,384 per CPU and at 262,144 rows
+  total across CPUs), so changing `max_table_size` at runtime affects the
+  userspace table until the next restart. A failed kernel write is logged; until a background retry succeeds
   the kernel sends queries to userspace, unless the first bypass write failed
   and left the previous policy active.
 

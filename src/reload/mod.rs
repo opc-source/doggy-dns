@@ -32,6 +32,11 @@ impl Deadline {
         Self(tokio::time::Instant::now() + RELOAD_BUDGET)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_budget(budget: Duration) -> Self {
+        Self(tokio::time::Instant::now() + budget)
+    }
+
     pub(crate) fn remaining(&self, stage: &'static str) -> Result<Duration, ReloadError> {
         let now = tokio::time::Instant::now();
         if now >= self.0 {

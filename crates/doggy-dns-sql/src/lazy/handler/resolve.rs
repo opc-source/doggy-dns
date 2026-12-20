@@ -9,6 +9,14 @@ use hickory_proto::rr::{LowerName, RecordType};
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
+#[derive(Clone, Copy)]
+enum CachedServe {
+    Hit,
+    Stale,
+    OutageStale,
+    RetiredHit,
+}
+
 impl LazyZoneHandler {
     pub(super) async fn resolve(
         &self,
@@ -152,27 +160,40 @@ impl LazyZoneHandler {
                 .fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if retired {
-            self.inner
-                .stats
-                .retired_hits
-                .fetch_add(1, Ordering::Relaxed);
+        let serve = if retired {
+            CachedServe::RetiredHit
         } else if now < entry.expires_at {
-            self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+            CachedServe::Hit
         } else if down {
-            return Some(self.outage_answer(&entry));
+            CachedServe::OutageStale
         } else {
-            self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(entry.value.to_response())
+            CachedServe::Stale
+        };
+        Some(self.serve_cached(&entry, serve))
     }
 
-    fn outage_answer(&self, entry: &CachedEntry) -> AuthorityResponse {
-        self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .stats
-            .outage_stale_hits
-            .fetch_add(1, Ordering::Relaxed);
+    fn serve_cached(&self, entry: &CachedEntry, serve: CachedServe) -> AuthorityResponse {
+        match serve {
+            CachedServe::Hit => {
+                self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            CachedServe::Stale => {
+                self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            CachedServe::OutageStale => {
+                self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .outage_stale_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            CachedServe::RetiredHit => {
+                self.inner
+                    .stats
+                    .retired_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         entry.value.to_response()
     }
 
@@ -189,7 +210,7 @@ impl LazyZoneHandler {
         let now = Instant::now();
         let refresh = crate::refreshing();
         if !refresh && now < entry.expires_at {
-            self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+            let response = self.serve_cached(&entry, CachedServe::Hit);
             // A near-expiry hit is served from the cache; the refresh runs off
             // the request path and must not delay this answer.
             if !self.inner.health.is_down()
@@ -203,7 +224,7 @@ impl LazyZoneHandler {
                     route,
                 );
             }
-            return Ok(entry.value.to_response());
+            return Ok(response);
         }
         // A confirmed source outage suspends the staleness bound: the entry is
         // still the best data this process has, and clearing it would turn the
@@ -212,13 +233,12 @@ impl LazyZoneHandler {
             return if refresh {
                 Err(ResponseCode::ServFail)
             } else {
-                Ok(self.outage_answer(&entry))
+                Ok(self.serve_cached(&entry, CachedServe::OutageStale))
             };
         }
         let over_age = entry.stale_for(now) > self.inner.config.max_stale;
         if !refresh && !over_age && now < entry.next_attempt_at {
-            self.inner.stats.stale_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(entry.value.to_response());
+            return Ok(self.serve_cached(&entry, CachedServe::Stale));
         }
         match self
             .resolve_miss(

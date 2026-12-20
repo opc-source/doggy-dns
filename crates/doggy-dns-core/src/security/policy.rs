@@ -7,7 +7,7 @@
 
 use arc_swap::{ArcSwap, Guard};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 pub(super) struct PolicyState<T> {
     pub(super) baseline: Arc<T>,
@@ -72,6 +72,14 @@ impl<T> PolicyCell<T> {
                 .expect("policy writer lock is not poisoned"),
         }
     }
+
+    pub(super) fn try_writer(&self) -> Option<PolicyWriter<'_, T>> {
+        match self.writer.try_lock() {
+            Ok(state) => Some(PolicyWriter { state }),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(_)) => panic!("policy writer lock is not poisoned"),
+        }
+    }
 }
 
 impl<T> PolicyWriter<'_, T> {
@@ -90,5 +98,20 @@ impl<T> PolicyWriter<'_, T> {
     pub(super) fn install_baseline(&mut self, baseline: Arc<T>) -> Arc<T> {
         self.state.baseline = baseline;
         self.active()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_writer_returns_none_while_held() {
+        let cell = PolicyCell::new(Arc::new(()), true);
+        assert!(cell.try_writer().is_some());
+        let held = cell.writer();
+        assert!(cell.try_writer().is_none());
+        drop(held);
+        assert!(cell.try_writer().is_some());
     }
 }

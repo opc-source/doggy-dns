@@ -14,7 +14,22 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::warn;
 
+/// Minimum interval between source-failure warnings for one zone handler.
+const SOURCE_FAILURE_WARN_INTERVAL_SECS: u64 = 5;
+
 impl LazyZoneHandler {
+    fn source_failure_warn_allowed(&self) -> bool {
+        let now = u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0);
+        let last = self.inner.last_source_warn_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < SOURCE_FAILURE_WARN_INTERVAL_SECS {
+            return false;
+        }
+        self.inner
+            .last_source_warn_secs
+            .store(now, Ordering::Relaxed);
+        true
+    }
+
     /// Fetch one miss through the singleflight group: the leader reads the
     /// source and stores the result, a follower waits for the leader's outcome.
     /// A source failure returns its code; the caller may still fall back to a
@@ -318,18 +333,24 @@ impl LazyZoneHandler {
         match tokio::time::timeout(remaining, lookup).await {
             Err(_) => {
                 self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);
-                warn!(name = %name, "zone source timed out");
+                if self.source_failure_warn_allowed() {
+                    warn!(name = %name, "zone source timed out");
+                }
                 Err(FetchError::Unavailable)
             }
             Ok(Err(error)) => {
                 self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);
-                warn!(name = %name, error = %error, "zone source lookup failed");
+                if self.source_failure_warn_allowed() {
+                    warn!(name = %name, error = %error, "zone source lookup failed");
+                }
                 Err(FetchError::Unavailable)
             }
             Ok(Ok(result)) => {
                 if matches!(result.response, AuthorityResponse::External(_)) {
                     self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);
-                    warn!(name = %name, "zone source returned an external response");
+                    if self.source_failure_warn_allowed() {
+                        warn!(name = %name, "zone source returned an external response");
+                    }
                     return Err(FetchError::Unavailable);
                 }
                 // Only NXDOMAIN and NODATA are negative answers; anything else
@@ -343,11 +364,13 @@ impl LazyZoneHandler {
                     )
                 {
                     self.inner.stats.failures.fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        name = %name,
-                        code = %response_code,
-                        "zone source returned an error as a negative response"
-                    );
+                    if self.source_failure_warn_allowed() {
+                        warn!(
+                            name = %name,
+                            code = %response_code,
+                            "zone source returned an error as a negative response"
+                        );
+                    }
                     return Err(FetchError::Unavailable);
                 }
                 Ok(result)

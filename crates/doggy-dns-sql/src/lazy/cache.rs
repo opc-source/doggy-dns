@@ -195,7 +195,7 @@ impl CachedEntry {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Commit {
-    // Valid results can be shared even if they exceed the LRU budget.
+    /// The result may be used by the caller even when it is too large to store.
     Accepted,
     Superseded,
 }

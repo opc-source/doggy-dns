@@ -126,8 +126,12 @@ docs together. Keep implementation details in the linked guides.
 - Every Nacos plugin, including a disabled entry, requires explicit nonblank
   `server_addr`, `namespace` and `group`. The client and MCP use the configured values.
 - Match the longest zone suffix. Everything above it is the service name.
-  Group and namespace are client settings. Use the SDK naming cache without
-  a separate instance table. Serve A/AAAA, with apex SOA/NS from config.
+  Group and namespace are client settings. Use the SDK naming cache as the
+  source of truth; a derived parsed-instance memo is allowed only while bound
+  to the exact SDK snapshot and the subscription ledger, and must be dropped
+  with an unsubscribed or failed attempt. Serve A/AAAA, with apex SOA/NS from
+  config. Prefer healthy enabled instances; when none is healthy and enabled,
+  fall back to every parseable instance in the snapshot.
 - Unknown service or confirmed empty instance list gives `NXDOMAIN`. A known
   service lacking the type or family gives `NODATA`. Overlay negatives `Skip`.
   A cache miss alone proves neither. Failed or timed-out lookups give `SERVFAIL`.

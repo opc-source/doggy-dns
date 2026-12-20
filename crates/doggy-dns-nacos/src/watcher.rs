@@ -1,5 +1,6 @@
 use crate::authority::{CatalogAnswer, ServiceCatalog};
 use crate::bounded::{CallFailure, bounded_call};
+use dashmap::mapref::entry::Entry;
 use dashmap::{DashMap, DashSet};
 use doggy_dns_basic::PLUGIN_DEFAULT_MAX_SUBSCRIPTIONS;
 use nacos_sdk::api::naming::{
@@ -142,6 +143,52 @@ pub struct NacosServiceWatcher {
     backoff: FailureBackoff,
 }
 
+#[derive(Default)]
+struct ParsedCache {
+    entries: DashMap<String, ParsedSnapshot>,
+}
+
+struct ParsedSnapshot {
+    source: Arc<Vec<ServiceInstance>>,
+    usable: Arc<[CachedInstance]>,
+}
+
+impl ParsedCache {
+    fn answer(
+        &self,
+        service: &str,
+        instances: &Arc<Vec<ServiceInstance>>,
+        memoize: bool,
+    ) -> Option<CatalogAnswer> {
+        if memoize
+            && let Some(entry) = self.entries.get(service)
+            && Arc::ptr_eq(&entry.source, instances)
+        {
+            return (!entry.usable.is_empty())
+                .then(|| CatalogAnswer::Instances(Arc::clone(&entry.usable)));
+        }
+        let usable = usable_instances(instances);
+        let answer = (!usable.is_empty()).then(|| CatalogAnswer::Instances(Arc::clone(&usable)));
+        if memoize {
+            self.entries.insert(
+                service.to_string(),
+                ParsedSnapshot {
+                    source: Arc::clone(instances),
+                    usable,
+                },
+            );
+        }
+        if answer.is_none() {
+            tracing::debug!("nacos has no usable instance of '{}'", service);
+        }
+        answer
+    }
+
+    fn remove(&self, service: &str) {
+        self.entries.remove(service);
+    }
+}
+
 /// Named subscriptions and in-flight subscription attempts.
 ///
 /// The SDK offers no way to ask whether a name is subscribed and keeps every
@@ -168,6 +215,9 @@ pub(crate) struct SubscriptionLedger {
     /// Names removed from `subscribed` whose SDK unsubscribe is in flight.
     /// New arms skip them so a resubscribe cannot race the unsubscribe.
     retiring: Arc<DashSet<String>>,
+    /// Derived parsed-instance memo, owned by the ledger so its lifetime
+    /// matches subscriptions and failed attempts.
+    parsed: Arc<ParsedCache>,
     warned_full: AtomicBool,
     limit: usize,
 }
@@ -178,6 +228,7 @@ impl Default for SubscriptionLedger {
             subscribed: Arc::default(),
             in_flight: Arc::default(),
             retiring: Arc::default(),
+            parsed: Arc::new(ParsedCache::default()),
             warned_full: AtomicBool::new(false),
             limit: PLUGIN_DEFAULT_MAX_SUBSCRIPTIONS,
         }
@@ -197,12 +248,17 @@ impl SubscriptionLedger {
 /// including a panic or an aborted task, so a failed attempt can be retried.
 struct InFlightGuard {
     in_flight: Arc<DashMap<String, bool>>,
+    subscribed: Arc<DashMap<String, SubscriptionEntry>>,
+    parsed: Arc<ParsedCache>,
     service: String,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.in_flight.remove(&self.service);
+        if !self.subscribed.contains_key(&self.service) {
+            self.parsed.remove(&self.service);
+        }
     }
 }
 
@@ -233,6 +289,17 @@ impl SubscriptionLedger {
         self.subscribed
             .get(service)
             .is_some_and(|entry| entry.confirmed)
+    }
+
+    /// Parse the current SDK snapshot, consulting the derived memo only for
+    /// ledgered or in-flight names.
+    pub(crate) fn parsed_answer(
+        &self,
+        service: &str,
+        instances: &Arc<Vec<ServiceInstance>>,
+    ) -> Option<CatalogAnswer> {
+        let memoize = self.contains(service) || self.is_in_flight(service);
+        self.parsed.answer(service, instances, memoize)
     }
 
     /// Mark a subscription as backed by a confirmed answer. A pre-armed cache
@@ -287,6 +354,7 @@ impl SubscriptionLedger {
                 .remove_if(&name, |_, entry| idle(entry.last_used))
                 .is_some()
             {
+                self.parsed.remove(&name);
                 expired.push(name);
             } else {
                 self.retiring.remove(&name);
@@ -323,14 +391,18 @@ impl SubscriptionLedger {
         {
             return false;
         }
-        if self.in_flight.insert(service.to_string(), false).is_some() {
-            return false;
+        match self.in_flight.entry(service.to_string()) {
+            Entry::Occupied(_) => return false,
+            Entry::Vacant(slot) => {
+                slot.insert(false);
+            }
         }
         // Re-check after reserving so concurrent first queries cannot push the
         // combined set past the limit; a reservation that loses the race is
         // withdrawn before any subscription work is spawned.
         if self.subscribed.len() + self.in_flight.len() > self.limit {
             self.in_flight.remove(service);
+            self.parsed.remove(service);
             if !self.warned_full.swap(true, Ordering::AcqRel) {
                 tracing::warn!(
                     limit = self.limit,
@@ -342,6 +414,8 @@ impl SubscriptionLedger {
         let name = service.to_string();
         let guard = InFlightGuard {
             in_flight: Arc::clone(&self.in_flight),
+            subscribed: Arc::clone(&self.subscribed),
+            parsed: Arc::clone(&self.parsed),
             service: name.clone(),
         };
         // A previous registration may have finished between the two set operations.
@@ -580,6 +654,20 @@ impl NacosServiceWatcher {
     /// failure. A name that gets here and answers is therefore served from the
     /// server's own list, and the reply is what credits the registry for
     /// [`entry_of`] from then on.
+    /// Parse `instances` once per SDK snapshot and return its usable entries.
+    ///
+    /// The memo is valid only while the SDK hands back the same `Arc` snapshot;
+    /// a push replaces that allocation and the next query reparses. Entries are
+    /// kept only for ledgered names and dropped when the sweep unsubscribes or
+    /// a subscribe attempt fails or is cancelled.
+    fn parsed_answer(
+        &self,
+        service: &str,
+        instances: &Arc<Vec<ServiceInstance>>,
+    ) -> Option<CatalogAnswer> {
+        self.subscriptions.parsed_answer(service, instances)
+    }
+
     async fn answer_from_server(&self, service: &str) -> CatalogAnswer {
         let confirmed = match bounded_call(
             NACOS_LOOKUP_TIMEOUT,
@@ -618,7 +706,8 @@ impl NacosServiceWatcher {
         self.subscribe_name(service);
         self.subscriptions.confirm(service);
 
-        cache_hit_of(service, &confirmed).unwrap_or(CatalogAnswer::Unknown)
+        self.parsed_answer(service, &confirmed)
+            .unwrap_or(CatalogAnswer::Unknown)
     }
 
     /// What the client's own view answers for `service` right now, if anything.
@@ -672,7 +761,7 @@ impl NacosServiceWatcher {
             Err(CallFailure::Timeout) => return None,
         };
 
-        let hit = cache_hit_of(service, &instances);
+        let hit = self.parsed_answer(service, &instances);
         if hit.is_some() {
             self.subscriptions.confirm(service);
             self.subscribe_name(service);
@@ -743,7 +832,8 @@ impl NacosServiceWatcher {
             }
         };
 
-        cache_hit_of(service, &instances).unwrap_or(CatalogAnswer::Unknown)
+        self.parsed_answer(service, &instances)
+            .unwrap_or(CatalogAnswer::Unknown)
     }
 
     /// Arm the subscription for `service` without waiting on it.
@@ -964,6 +1054,115 @@ mod tests {
         assert_eq!(
             ledger.subscribed.get("active").expect("present").last_used,
             70
+        );
+    }
+
+    fn service_instance(ip: &str) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: None,
+            ip: ip.to_string(),
+            port: 8080,
+            weight: 1.0,
+            healthy: true,
+            enabled: true,
+            ephemeral: true,
+            cluster_name: None,
+            service_name: None,
+            metadata: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn parsed_snapshot_is_reused_only_for_the_same_sdk_allocation() {
+        let cache = ParsedCache::default();
+        let first = Arc::new(vec![service_instance("10.0.0.1")]);
+        assert!(cache.answer("svc", &first, false).is_some());
+        assert!(
+            cache.entries.get("svc").is_none(),
+            "unledgered names must not populate the memo"
+        );
+        let CatalogAnswer::Instances(one) =
+            cache.answer("svc", &first, true).expect("usable instance")
+        else {
+            panic!("expected instances");
+        };
+        let CatalogAnswer::Instances(two) =
+            cache.answer("svc", &first, true).expect("cached snapshot")
+        else {
+            panic!("expected instances");
+        };
+        assert!(
+            Arc::ptr_eq(&one, &two),
+            "same SDK snapshot reuses parsed entries"
+        );
+
+        let second = Arc::new(vec![service_instance("10.0.0.2")]);
+        let CatalogAnswer::Instances(three) =
+            cache.answer("svc", &second, true).expect("new snapshot")
+        else {
+            panic!("expected instances");
+        };
+        assert_eq!(three[0].ip.to_string(), "10.0.0.2");
+        assert!(
+            !Arc::ptr_eq(&one, &three),
+            "a push replaces the SDK snapshot and forces a reparse"
+        );
+
+        cache.remove("svc");
+        assert!(cache.answer("svc", &first, false).is_some());
+        assert!(
+            cache.entries.get("svc").is_none(),
+            "unledgered reads must not repopulate the memo"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_drops_the_parsed_snapshot() {
+        let ledger = Arc::new(SubscriptionLedger::with_limit(8));
+        let instances = Arc::new(vec![service_instance("10.0.0.1")]);
+        assert!(ledger.parsed.answer("probe", &instances, true).is_some());
+        assert!(ledger.arm("probe", || async { Err::<(), &'static str>("boom") }));
+        for _ in 0..20 {
+            if !ledger.is_in_flight("probe") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!ledger.contains("probe"));
+        assert!(
+            ledger.parsed.entries.get("probe").is_none(),
+            "a failed or cancelled attempt must drop its derived memo"
+        );
+    }
+
+    #[test]
+    fn sweeping_a_subscription_drops_its_parsed_snapshot() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        ledger.subscribed.insert(
+            "probe".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: true,
+            },
+        );
+        let instances = Arc::new(vec![service_instance("10.0.0.1")]);
+        assert!(ledger.parsed_answer("probe", &instances).is_some());
+        assert!(ledger.parsed.entries.get("probe").is_some());
+        assert_eq!(ledger.take_idle(10_000, 900), vec!["probe".to_string()]);
+        assert!(ledger.parsed.entries.get("probe").is_none());
+    }
+
+    #[test]
+    fn arming_an_existing_pending_attempt_keeps_its_confirmation() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        ledger.in_flight.insert("probe".to_string(), true);
+        assert!(!ledger.arm("probe", || async { Ok::<(), &'static str>(()) }));
+        assert!(
+            ledger
+                .in_flight
+                .get("probe")
+                .is_some_and(|pending| *pending),
+            "a duplicate arm must not clear a pending confirmation"
         );
     }
 }

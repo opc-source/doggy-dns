@@ -106,7 +106,8 @@ pub(crate) fn copy_chunk(dst: usize, src: *const u8, src_off: usize) {
 /// unaligned packet and map accesses and emits one `ldxh`/`stxh` or
 /// `ldxw`/`stxw`; `read_unaligned` would be lowered to byte loads instead.
 /// They are only ever used on packet memory inside the bounds checks in
-/// `main.rs`, which is why no alignment-bearing reference is formed.
+/// `dns.rs` and the cache rewrite modules (`cache/v4.rs`, `cache/v6.rs`), which
+/// is why no alignment-bearing reference is formed.
 #[inline(always)]
 pub(crate) fn swap_u16(p: *mut u8, a: usize, b: usize) {
     unsafe {

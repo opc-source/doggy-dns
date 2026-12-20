@@ -18,7 +18,7 @@
 //! make the count meaningless.
 
 use dashmap::DashMap;
-use doggy_dns_nacos::authority::NacosAuthority;
+use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use hickory_proto::rr::{LowerName, Name, RecordType};
@@ -50,17 +50,26 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-type MapCatalog = DashMap<String, Vec<CachedInstance>>;
+struct ArcSliceCatalog(DashMap<String, Arc<[CachedInstance]>>);
+
+impl ServiceCatalog for ArcSliceCatalog {
+    async fn instances(&self, service: &str) -> CatalogAnswer {
+        match self.0.get(service) {
+            Some(entry) => CatalogAnswer::Instances(Arc::clone(entry.value())),
+            None => CatalogAnswer::Unknown,
+        }
+    }
+}
+
+type MapCatalog = ArcSliceCatalog;
 
 fn authority() -> NacosAuthority<MapCatalog> {
-    let cache = Arc::new(DashMap::new());
-    cache.insert(
+    let cache = Arc::new(ArcSliceCatalog(DashMap::new()));
+    cache.0.insert(
         "user-service".to_string(),
-        vec![CachedInstance {
+        Arc::from(vec![CachedInstance {
             ip: IpAddr::from([10, 0, 1, 5]),
-            port: 8080,
-            healthy: true,
-        }],
+        }]),
     );
     NacosAuthority::new(
         cache,

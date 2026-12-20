@@ -174,7 +174,8 @@ fn baseline_update_preserves_override_and_reset_uses_the_latest_baseline() {
     acl.set(override_policy.clone()).expect("valid override");
 
     let new_baseline = policy(AclDefault::Deny, &["192.0.2.0/24"], &[]);
-    acl.apply_baseline(new_baseline.clone())
+    acl.writer()
+        .replace_baseline(new_baseline.clone())
         .expect("valid baseline");
     assert_eq!(
         acl.status().config,

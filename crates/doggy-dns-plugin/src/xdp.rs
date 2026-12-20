@@ -23,19 +23,46 @@ pub enum XdpCacheShape {
     Edns,
 }
 
+/// The cache-key fields classified once from a cacheable request.
+///
+/// Carrying the ABI's admission model output lets the handler prepare the
+/// reply and the cache middleware build the kernel key without hashing the
+/// raw wire a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XdpCacheAdmission {
+    pub shape: XdpCacheShape,
+    pub name_hash: u64,
+    pub question_len: u32,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
 /// Classify a request for the XDP cache, or return `None` when its reply must
 /// not be shared through a question-keyed entry. The wire checks are the ABI's
 /// kernel admission model, so userspace and eBPF never drift.
-pub fn xdp_cache_shape(request: &Request) -> Option<XdpCacheShape> {
+pub fn xdp_cache_admission(request: &Request) -> Option<XdpCacheAdmission> {
     if request.protocol() != Protocol::Udp {
         return None;
     }
     let admission = classify(request.as_slice())?;
-    if admission.shape == CACHE_SHAPE_EDNS {
-        Some(XdpCacheShape::Edns)
+    let shape = if admission.shape == CACHE_SHAPE_EDNS {
+        XdpCacheShape::Edns
     } else {
-        Some(XdpCacheShape::Plain)
-    }
+        XdpCacheShape::Plain
+    };
+    Some(XdpCacheAdmission {
+        shape,
+        name_hash: admission.name_hash,
+        question_len: u32::try_from(admission.question_len).ok()?,
+        qtype: admission.qtype,
+        qclass: admission.qclass,
+    })
+}
+
+/// Classify a request for the XDP cache, or return `None` when its reply must
+/// not be shared through a question-keyed entry.
+pub fn xdp_cache_shape(request: &Request) -> Option<XdpCacheShape> {
+    xdp_cache_admission(request).map(|admission| admission.shape)
 }
 
 #[cfg(test)]

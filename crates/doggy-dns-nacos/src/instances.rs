@@ -2,13 +2,12 @@ use crate::authority::CatalogAnswer;
 use nacos_sdk::api::naming::ServiceInstance;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Simplified service instance for DNS resolution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedInstance {
     pub ip: IpAddr,
-    pub port: i32,
-    pub healthy: bool,
 }
 
 impl CachedInstance {
@@ -18,11 +17,7 @@ impl CachedInstance {
     /// address is dropped before the family filter walks the list.
     pub fn from_service_instance(instance: &ServiceInstance) -> Option<Self> {
         match IpAddr::from_str(instance.ip()) {
-            Ok(ip) => Some(Self {
-                ip,
-                port: instance.port(),
-                healthy: instance.healthy(),
-            }),
+            Ok(ip) => Some(Self { ip }),
             Err(e) => {
                 tracing::warn!("skipping invalid IP '{}': {}", instance.ip(), e);
                 None
@@ -31,30 +26,50 @@ impl CachedInstance {
     }
 }
 
-/// The instances worth answering with: healthy, enabled, and carrying an address
-/// that parses. The client keeps instances this resolver cannot use; they are
-/// dropped when a query reads the list.
-pub fn usable_instances(instances: &[ServiceInstance]) -> Vec<CachedInstance> {
-    // The filter drops entries, so the hint over-allocates for a list with
-    // unhealthy ones — still one allocation instead of the 0→4→8→16 regrowth
-    // a bare `collect` pays on a ten-instance service.
-    let mut usable = Vec::with_capacity(instances.len());
-    usable.extend(
+/// The instances worth answering with: healthy and enabled addresses that
+/// parse. When the snapshot has none, fall back to every parseable instance so
+/// a transient all-unhealthy or all-disabled state keeps the service
+/// resolvable instead of turning it into an empty answer. Unparsable addresses
+/// are always dropped.
+pub fn usable_instances(instances: &[ServiceInstance]) -> Arc<[CachedInstance]> {
+    let mut healthy = Vec::with_capacity(instances.len());
+    healthy.extend(
         instances
             .iter()
             .filter(|instance| instance.healthy() && instance.enabled())
             .filter_map(CachedInstance::from_service_instance),
     );
-    usable
+    if !healthy.is_empty() {
+        return healthy.into();
+    }
+    // No healthy enabled address exists, so every parseable healthy enabled
+    // entry was already tried and rejected above; parse only the rest to keep
+    // the common path to one allocation and each invalid address logged once.
+    let mut all = Vec::with_capacity(instances.len());
+    all.extend(
+        instances
+            .iter()
+            .filter(|instance| !(instance.healthy() && instance.enabled()))
+            .filter_map(CachedInstance::from_service_instance),
+    );
+    if !all.is_empty() {
+        tracing::debug!(
+            count = all.len(),
+            "nacos has no healthy enabled instance; falling back to all parseable instances"
+        );
+    }
+    all.into()
 }
 
 /// What a list of instances can answer for `service`, if anything.
 ///
-/// Some only when the list holds an instance worth serving. The list carries no
-/// presence flag, so an empty result cannot distinguish an unknown name from a
-/// known service with nothing healthy: both would read as authoritative NXDOMAIN
-/// rather than NODATA. A cache miss therefore stays a miss; the caller asks the
-/// server or refuses, instead of turning absence into a negative answer.
+/// Some when the list holds at least one parseable address: healthy enabled
+/// instances are preferred, and an all-unhealthy or all-disabled list falls
+/// back to every parseable instance. The list carries no presence flag, so an
+/// empty result cannot distinguish an unknown name from a known service with
+/// no parseable address: both read as authoritative NXDOMAIN rather than
+/// NODATA. A cache miss therefore stays a miss; the caller asks the server or
+/// refuses, instead of turning absence into a negative answer.
 pub fn cache_hit_of(service: &str, instances: &[ServiceInstance]) -> Option<CatalogAnswer> {
     let usable = usable_instances(instances);
     if usable.is_empty() {

@@ -14,6 +14,7 @@ use dashmap::DashMap;
 use hickory_proto::rr::{LowerName, Name};
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// A plain map is a catalog as well: the authority tests and benchmarks fill one
 /// directly instead of standing up a Nacos client. Production always hands in
@@ -22,7 +23,7 @@ use std::str::FromStr;
 impl ServiceCatalog for DashMap<String, Vec<CachedInstance>> {
     async fn instances(&self, service: &str) -> CatalogAnswer {
         match self.get(service) {
-            Some(entry) => CatalogAnswer::Instances(entry.value().clone()),
+            Some(entry) => CatalogAnswer::Instances(Arc::from(entry.value().as_slice())),
             None => CatalogAnswer::Unknown,
         }
     }
@@ -33,15 +34,14 @@ pub fn qname(text: &str) -> LowerName {
     LowerName::from(Name::from_str(text).expect("valid test name"))
 }
 
-/// `ips` as cache instances on the port every test uses.
-pub fn instances(ips: &[&str]) -> Vec<CachedInstance> {
+/// `ips` as cache instances.
+pub fn instances(ips: &[&str]) -> Arc<[CachedInstance]> {
     ips.iter()
         .map(|ip| CachedInstance {
             ip: ip.parse().expect("test address"),
-            port: 8080,
-            healthy: true,
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The watcher's subscription ledger without a Nacos client behind it.

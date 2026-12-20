@@ -3,7 +3,10 @@
 use crate::plugins::{self, Resources};
 use anyhow::{Context, Result};
 use doggy_dns_basic::net::parse_upstream;
-use doggy_dns_basic::{AclConfig, DoggyDnsConfig, PluginConfig, PluginKind, RrlConfig};
+use doggy_dns_basic::{
+    AclConfig, DoggyDnsConfig, ForwardPluginConfig, NacosPluginConfig, NativePluginConfig,
+    PluginConfig, PluginKind, RecursivePluginConfig, RrlConfig, SqlPluginConfig,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -92,84 +95,35 @@ pub(super) fn plan(
             continue;
         }
         let resource = current.get(new.name()).context("missing active plugin")?;
+        let fields = reload_fields(old, new);
         let reusable = match (old, new) {
-            (PluginConfig::Sql(old), PluginConfig::Sql(new)) => {
-                let seconds = new.tuning().metadata_refresh_interval_secs;
-                if seconds != old.tuning().metadata_refresh_interval_secs {
-                    let Some(plugins::Resource::Sql(sql)) = current.get(&new.name) else {
+            (PluginConfig::Sql(old_sql), PluginConfig::Sql(new_sql)) => {
+                check_reloadable(new, &fields)?;
+                if new_sql.tuning().metadata_refresh_interval_secs
+                    != old_sql.tuning().metadata_refresh_interval_secs
+                {
+                    let Some(plugins::Resource::Sql(sql)) = current.get(new.name()) else {
                         anyhow::bail!("missing active SQL plugin");
                     };
+                    let seconds = new_sql.tuning().metadata_refresh_interval_secs;
                     intervals.push((sql.clone(), u32::try_from(seconds)?.try_into()?));
                 }
-                let mut candidate = old.clone();
-                candidate.metadata_refresh_interval_secs = new.metadata_refresh_interval_secs;
-                if candidate != *new {
-                    return Err(restart_required("changing sql backend requires restart"));
-                }
                 true
             }
-            (PluginConfig::Nacos(old), PluginConfig::Nacos(new)) => {
-                let mut candidate = old.clone();
-                candidate.authoritative = new.authoritative;
-                candidate.zones.clone_from(&new.zones);
-                candidate.nameservers.clone_from(&new.nameservers);
-                candidate.max_ttl = new.max_ttl;
-                if old.max_subscriptions() == new.max_subscriptions() {
-                    candidate.max_subscriptions = new.max_subscriptions;
-                }
-                if candidate != *new {
-                    return Err(restart_required("changing nacos backend requires restart"));
-                }
+            (PluginConfig::Nacos(..), PluginConfig::Nacos(..))
+            | (PluginConfig::Recursive(..), PluginConfig::Recursive(..)) => {
+                check_reloadable(new, &fields)?;
                 true
             }
-            (PluginConfig::Recursive(old), PluginConfig::Recursive(new)) => {
-                let mut candidate = old.clone();
-                candidate.authoritative = new.authoritative;
-                candidate.zones.clone_from(&new.zones);
-                if candidate != *new {
-                    return Err(restart_required(
-                        "changing recursive backend requires restart",
-                    ));
-                }
-                true
+            (PluginConfig::Native(..), PluginConfig::Native(..)) => {
+                fields.iter().all(|field| in_place_resolver_field(field))
             }
-            (PluginConfig::Native(old), PluginConfig::Native(new)) => {
-                let mut candidate = old.clone();
-                candidate.authoritative = new.authoritative;
-                candidate.zones.clone_from(&new.zones);
-                if old.cache_size() == new.cache_size() {
-                    candidate.cache_size = new.cache_size;
-                }
-                if old.min_ttl() == new.min_ttl() {
-                    candidate.min_ttl = new.min_ttl;
-                }
-                if old.max_ttl() == new.max_ttl() {
-                    candidate.max_ttl = new.max_ttl;
-                }
-                candidate == *new
-            }
-            (PluginConfig::Forward(old), PluginConfig::Forward(new)) => {
-                let mut candidate = old.clone();
-                candidate.authoritative = new.authoritative;
-                candidate.zones.clone_from(&new.zones);
-                if old.cache_size() == new.cache_size() {
-                    candidate.cache_size = new.cache_size;
-                }
-                if old.min_ttl() == new.min_ttl() {
-                    candidate.min_ttl = new.min_ttl;
-                }
-                if old.max_ttl() == new.max_ttl() {
-                    candidate.max_ttl = new.max_ttl;
-                }
-                if let (Some(a), Some(b)) = (&old.upstream, &new.upstream)
-                    && a.len() == b.len()
-                    && a.iter()
-                        .zip(b)
-                        .all(|(x, y)| parse_upstream(x).ok() == parse_upstream(y).ok())
-                {
-                    candidate.upstream.clone_from(&new.upstream);
-                }
-                candidate == *new
+            (PluginConfig::Forward(old_forward), PluginConfig::Forward(new_forward)) => {
+                fields.iter().all(|field| match field.as_str() {
+                    "authoritative" | "zones" => true,
+                    "upstream" => upstream_equivalent(old_forward, new_forward),
+                    _ => false,
+                })
             }
             // Unreachable: the kind mismatch above already returned.
             _ => false,
@@ -196,6 +150,38 @@ pub(super) fn replaceable(plugin: &PluginConfig) -> bool {
     matches!(plugin, PluginConfig::Native(_) | PluginConfig::Forward(_))
 }
 
+/// The resolver fields that keep the existing resource when changed in place.
+/// Other field changes are allowed but rebuild the resolver instead.
+fn in_place_resolver_field(field: &str) -> bool {
+    matches!(field, "authoritative" | "zones")
+}
+
+fn upstream_equivalent(old: &ForwardPluginConfig, new: &ForwardPluginConfig) -> bool {
+    match (&old.upstream, &new.upstream) {
+        (Some(left), Some(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| parse_upstream(a).ok() == parse_upstream(b).ok())
+        }
+        _ => false,
+    }
+}
+
+fn check_reloadable(new: &PluginConfig, fields: &[String]) -> Result<()> {
+    let Some(allowed) = reloadable_fields(&new.kind()) else {
+        return Ok(());
+    };
+    if fields.iter().all(|field| allowed.contains(&field.as_str())) {
+        return Ok(());
+    }
+    Err(restart_required(format!(
+        "changing {} backend requires restart",
+        new.kind().as_str()
+    )))
+}
+
 /// Fields an active plugin of `kind` accepts in place. `None` means the plugin
 /// is replaceable/reusable as a whole and every field change is allowed.
 /// This table is the single source for dry-run and actual reload decisions.
@@ -206,4 +192,122 @@ pub(super) fn reloadable_fields(kind: &PluginKind) -> Option<&'static [&'static 
         PluginKind::Nacos => Some(&["zones", "authoritative", "nameservers", "max_ttl"]),
         PluginKind::Recursive => Some(&["zones", "authoritative"]),
     }
+}
+
+/// Every field that differs between two same-kind plugin entries.
+///
+/// Each field list drives both the exhaustive destructure and the diff, so a
+/// new config field fails to compile until it is added here. Both the reload
+/// planner and the dry-run report consume this one diff.
+/// Plugin fields that matter to a reload decision. Nacos `max_subscriptions`
+/// is compared by its effective value, so omitting the default and spelling it
+/// out are equivalent for reload just as they are for the runtime policy.
+pub(super) fn reload_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
+    let mut fields = changed_plugin_fields(old, new);
+    if let (PluginConfig::Nacos(old_nacos), PluginConfig::Nacos(new_nacos)) = (old, new)
+        && old_nacos.max_subscriptions() == new_nacos.max_subscriptions()
+    {
+        fields.retain(|field| field != "max_subscriptions");
+    }
+    fields
+}
+
+pub(super) fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
+    macro_rules! diff {
+        ($variant:ident, $ty:ident, [$($field:ident),* $(,)?]) => {
+            if let (PluginConfig::$variant(old), PluginConfig::$variant(new)) = (old, new) {
+                let $ty { $($field: _),* } = old;
+                let mut fields = Vec::new();
+                $(
+                    if old.$field != new.$field {
+                        fields.push(stringify!($field).to_string());
+                    }
+                )*
+                return fields;
+            }
+        };
+    }
+    diff!(
+        Nacos,
+        NacosPluginConfig,
+        [
+            name,
+            enabled,
+            authoritative,
+            server_addr,
+            namespace,
+            group,
+            service_pattern,
+            max_subscriptions,
+            nameservers,
+            max_ttl,
+            zones,
+        ]
+    );
+    diff!(
+        Native,
+        NativePluginConfig,
+        [
+            name,
+            enabled,
+            authoritative,
+            cache_size,
+            min_ttl,
+            max_ttl,
+            zones
+        ]
+    );
+    diff!(
+        Forward,
+        ForwardPluginConfig,
+        [
+            name,
+            enabled,
+            authoritative,
+            cache_size,
+            min_ttl,
+            max_ttl,
+            upstream,
+            zones,
+        ]
+    );
+    diff!(
+        Sql,
+        SqlPluginConfig,
+        [
+            name,
+            enabled,
+            authoritative,
+            cache_size,
+            database_url,
+            any,
+            zones,
+            metadata_refresh_interval_secs,
+            query_timeout_secs,
+            max_connections,
+            max_inflight_lookups,
+            max_cache_bytes,
+            max_stale_secs,
+            min_cache_ttl_secs,
+            negative_cache_ttl_secs,
+        ]
+    );
+    diff!(
+        Recursive,
+        RecursivePluginConfig,
+        [
+            name,
+            enabled,
+            authoritative,
+            cache_size,
+            min_ttl,
+            max_ttl,
+            roots,
+            case_randomization,
+            worker_threads,
+            zones,
+            max_inflight_lookups,
+        ]
+    );
+    vec!["kind".to_string()]
 }

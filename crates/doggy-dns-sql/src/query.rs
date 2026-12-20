@@ -597,9 +597,10 @@ async fn additionals_for<S: ZoneStore>(
     answers: &[Record],
 ) -> Result<Vec<Record>> {
     // Most answers are A/AAAA/CNAME and carry no additional target; allocate
-    // the target list and seen set only on the first matching record.
+    // the target list only on the first matching record. The list is capped at
+    // MAX_ADDITIONAL_TARGETS, so a linear duplicate check beats a second set
+    // allocation.
     let mut targets: Vec<LowerName> = Vec::new();
-    let mut seen: HashSet<LowerName> = HashSet::new();
     'collect: for record in answers {
         let Some(target) = targets_of(&record.data) else {
             continue;
@@ -609,10 +610,9 @@ async fn additionals_for<S: ZoneStore>(
         }
         if targets.is_empty() {
             targets.reserve(MAX_ADDITIONAL_TARGETS + 1);
-            seen.reserve(MAX_ADDITIONAL_TARGETS + 1);
         }
         let target = LowerName::from(target.clone());
-        if !seen.insert(target.clone()) {
+        if targets.contains(&target) {
             continue;
         }
         targets.push(target);

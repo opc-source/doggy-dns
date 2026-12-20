@@ -118,7 +118,8 @@ impl AuthorityChain {
         }
     }
 
-    /// Read-only routing explain for the first chain entry that claims `name`.
+    /// Test/bench convenience: whether the chain has no entries.
+    #[doc(hidden)]
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
     }

@@ -46,7 +46,40 @@ fn usable_instances_keeps_healthy_enabled_addresses() {
 
     assert_eq!(usable.len(), 1);
     assert_eq!(usable[0].ip, IpAddr::from([10, 0, 0, 1]));
-    assert_eq!(usable[0].port, 8080);
+}
+
+#[test]
+fn usable_instances_falls_back_to_all_parseable_when_none_is_healthy_enabled() {
+    let instances = vec![
+        make_service_instance("10.0.0.2", 8080, false, true), // unhealthy
+        make_service_instance("10.0.0.3", 8080, true, false), // disabled
+        make_service_instance("10.0.0.4", 8080, false, false),
+        make_service_instance("not-an-ip", 8080, false, true),
+        make_service_instance("also-bad", 8080, true, true),
+    ];
+
+    let usable = usable_instances(&instances);
+
+    let ips: Vec<IpAddr> = usable.iter().map(|instance| instance.ip).collect();
+    assert_eq!(
+        ips,
+        vec![
+            IpAddr::from([10, 0, 0, 2]),
+            IpAddr::from([10, 0, 0, 3]),
+            IpAddr::from([10, 0, 0, 4]),
+        ],
+        "with no healthy enabled instance every parseable instance answers"
+    );
+}
+
+#[test]
+fn usable_instances_without_any_parseable_address_stays_empty() {
+    let instances = vec![
+        make_service_instance("not-an-ip", 8080, false, true),
+        make_service_instance("also-bad", 8080, true, true),
+    ];
+
+    assert!(usable_instances(&instances).is_empty());
 }
 
 #[test]
@@ -54,8 +87,6 @@ fn cached_instance_parses_the_address_once() {
     let si = make_service_instance("192.168.1.100", 9090, true, true);
     let cached = CachedInstance::from_service_instance(&si).expect("valid IPv4");
     assert_eq!(cached.ip, IpAddr::from([192, 168, 1, 100]));
-    assert_eq!(cached.port, 9090);
-    assert!(cached.healthy);
 }
 
 #[test]
@@ -519,9 +550,17 @@ fn a_cache_read_answers_only_with_instances() {
         "an empty list must fall through, not be answered as NXDOMAIN"
     );
     let unhealthy = vec![make_service_instance("10.0.0.2", 8080, false, true)];
+    match cache_hit_of("order", &unhealthy).expect("an all-unhealthy list is a fallback answer") {
+        CatalogAnswer::Instances(instances) => {
+            assert_eq!(instances.len(), 1);
+            assert_eq!(instances[0].ip, IpAddr::from([10, 0, 0, 2]));
+        }
+        other => panic!("expected the fallback instance to be served, got {other:?}"),
+    }
+    let unparsable = vec![make_service_instance("not-an-ip", 8080, false, true)];
     assert!(
-        cache_hit_of("order", &unhealthy).is_none(),
-        "a list with nothing usable says as little as an empty one"
+        cache_hit_of("order", &unparsable).is_none(),
+        "a list with no parseable address says as little as an empty one"
     );
 }
 

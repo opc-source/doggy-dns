@@ -36,12 +36,8 @@ pub fn payload_ends_with_clean_opt(bytes: &[u8]) -> bool {
 /// recorded RR TTLs are replayed unchanged. `None` means the reply is larger
 /// than the cache slot and must not be stored.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_cache_entry(
-    qname: &Name,
-    qtype: u16,
-    qclass: u16,
-    shape: u32,
-    view_id: u32,
+pub fn compute_cache_entry_with_key(
+    key: CacheKey,
     negative: bool,
     category: u8,
     resp_bytes: &[u8],
@@ -60,14 +56,41 @@ pub fn compute_cache_entry(
 
     let expires_at = now_ns.saturating_add(ttl.saturating_mul(1_000_000_000));
 
-    let has_opt = shape & doggy_dns_xdp_abi::CACHE_SHAPE_EDNS != 0;
+    let has_opt = key.shape & doggy_dns_xdp_abi::CACHE_SHAPE_EDNS != 0;
     let value = if negative {
         CacheValue::new_negative(resp_bytes, expires_at, category, has_opt)?
     } else {
         CacheValue::new_positive(resp_bytes, expires_at, category, has_opt)?
     };
+    Some((key, value))
+}
 
-    Some((make_cache_key(qname, qtype, qclass, shape, view_id), value))
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cache_entry(
+    qname: &Name,
+    qtype: u16,
+    qclass: u16,
+    shape: u32,
+    view_id: u32,
+    negative: bool,
+    category: u8,
+    resp_bytes: &[u8],
+    min_answer_ttl: Option<u32>,
+    positive_ttl: u64,
+    negative_ttl: u64,
+    now_ns: u64,
+) -> Option<(CacheKey, CacheValue)> {
+    let key = make_cache_key(qname, qtype, qclass, shape, view_id);
+    compute_cache_entry_with_key(
+        key,
+        negative,
+        category,
+        resp_bytes,
+        min_answer_ttl,
+        positive_ttl,
+        negative_ttl,
+        now_ns,
+    )
 }
 
 // ---------------------------------------------------------------------------
