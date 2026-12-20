@@ -162,7 +162,7 @@ jobs:
 
       - name: Log in to ghcr.io
         if: github.ref == 'refs/heads/main' && github.event.inputs.dry_run != 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -253,7 +253,7 @@ jobs:
             suffix: "-xdp-jemalloc"
     steps:
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
