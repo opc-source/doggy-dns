@@ -282,8 +282,9 @@ pub struct XdpRuntimeConfig {
 pub const RRL_TOKEN_SCALE: u64 = 1000;
 
 /// Default per-CPU cap declared in the eBPF ELF. The loader overrides it at
-/// load time with `ceil(rrl.max_table_size / CPUs)` so the kernel table tracks
-/// the configured size.
+/// load time from `rrl.max_table_size`, split across CPUs and also bounded by
+/// the loader's total-row budget, so the kernel table tracks the configured
+/// size without growing with CPU count.
 pub const RRL_BUCKET_MAX_ENTRIES: u32 = 16_384;
 
 /// Size of one kernel RRL prefix row. Userspace treats the row as opaque

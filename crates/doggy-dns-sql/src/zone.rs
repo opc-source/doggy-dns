@@ -15,7 +15,20 @@ use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Row, Type};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::LazyLock;
 use tracing::warn;
+
+/// Constant `IN (...)` predicate for DNSSEC type codes, built once.
+static DNSSEC_PREDICATE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        " AND record_type IN ({}) LIMIT 1",
+        crate::query::DNSSEC_TYPE_CODES
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+});
 
 // Per-view maps start at a small estimate rather than counting the catalog on
 // every load.
@@ -252,15 +265,10 @@ where
     }
 
     pub(crate) async fn zone_has_dnssec(&mut self, zone_id: i64) -> Result<bool> {
-        let predicate = format!(
-            " AND record_type IN ({}) LIMIT 1",
-            crate::query::DNSSEC_TYPE_CODES
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let sql = render_sql::<DB>(&["SELECT 1 FROM rrsets WHERE zone_id = ", predicate.as_str()]);
+        let sql = render_sql::<DB>(&[
+            "SELECT 1 FROM rrsets WHERE zone_id = ",
+            DNSSEC_PREDICATE.as_str(),
+        ]);
         let found = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(zone_id)
             .fetch_optional(&mut *self.conn)

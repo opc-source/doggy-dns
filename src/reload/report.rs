@@ -1,13 +1,12 @@
 //! Redacted field/cache report helpers for dry-run reload planning.
 
-use doggy_dns_basic::{
-    DoggyDnsConfig, ForwardPluginConfig, NacosPluginConfig, NativePluginConfig, PluginConfig,
-    RecursivePluginConfig, SqlPluginConfig,
-};
+use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use std::collections::HashMap;
 
-use super::plan::{Plan, enabled, reloadable_fields, replaceable};
+use super::plan::{
+    Plan, changed_plugin_fields, enabled, reload_fields, reloadable_fields, replaceable,
+};
 
 pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) -> ReloadOutcome {
     ReloadOutcome {
@@ -18,108 +17,6 @@ pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) ->
         restart_required: Vec::new(),
         message,
     }
-}
-
-fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
-    // Each field list drives both the exhaustive destructure and the diff, so
-    // a new config field fails to compile until it is added here.
-    macro_rules! diff {
-        ($variant:ident, $ty:ident, [$($field:ident),* $(,)?]) => {
-            if let (PluginConfig::$variant(old), PluginConfig::$variant(new)) = (old, new) {
-                let $ty { $($field: _),* } = old;
-                let mut fields = Vec::new();
-                $(
-                    if old.$field != new.$field {
-                        fields.push(stringify!($field).to_string());
-                    }
-                )*
-                return fields;
-            }
-        };
-    }
-    diff!(
-        Nacos,
-        NacosPluginConfig,
-        [
-            name,
-            enabled,
-            authoritative,
-            server_addr,
-            namespace,
-            group,
-            service_pattern,
-            max_subscriptions,
-            nameservers,
-            max_ttl,
-            zones,
-        ]
-    );
-    diff!(
-        Native,
-        NativePluginConfig,
-        [
-            name,
-            enabled,
-            authoritative,
-            cache_size,
-            min_ttl,
-            max_ttl,
-            zones
-        ]
-    );
-    diff!(
-        Forward,
-        ForwardPluginConfig,
-        [
-            name,
-            enabled,
-            authoritative,
-            cache_size,
-            min_ttl,
-            max_ttl,
-            upstream,
-            zones,
-        ]
-    );
-    diff!(
-        Sql,
-        SqlPluginConfig,
-        [
-            name,
-            enabled,
-            authoritative,
-            cache_size,
-            database_url,
-            any,
-            zones,
-            metadata_refresh_interval_secs,
-            query_timeout_secs,
-            max_connections,
-            max_inflight_lookups,
-            max_cache_bytes,
-            max_stale_secs,
-            min_cache_ttl_secs,
-            negative_cache_ttl_secs,
-        ]
-    );
-    diff!(
-        Recursive,
-        RecursivePluginConfig,
-        [
-            name,
-            enabled,
-            authoritative,
-            cache_size,
-            min_ttl,
-            max_ttl,
-            roots,
-            case_randomization,
-            worker_threads,
-            zones,
-            max_inflight_lookups,
-        ]
-    );
-    vec!["kind".to_string()]
 }
 
 fn global_change_fields(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {
@@ -214,7 +111,7 @@ pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Ve
                 let Some(allowed) = reloadable_fields(&new_plugin.kind()) else {
                     continue;
                 };
-                let fields = changed_plugin_fields(old_plugin, new_plugin);
+                let fields = reload_fields(old_plugin, new_plugin);
                 for field in fields {
                     if !allowed.contains(&field.as_str()) {
                         reasons.push(format!("plugins.{name}.{field}"));

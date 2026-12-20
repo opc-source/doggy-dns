@@ -45,7 +45,7 @@ pub use plugin::{
     SQL_DEFAULT_QUERY_TIMEOUT_SECS, SqlPluginConfig, SqlTuning,
 };
 pub use remote::{NacosConfig, Source, SourceConfig};
-pub use rrl::{CompiledRrl, MAX_RATE_PER_SECOND, RrlConfig};
+pub use rrl::{CompiledRrl, MAX_RATE_PER_SECOND, MAX_TABLE_SIZE, RrlConfig};
 pub use server::{HttpsConfig, ResponseConfig, ServerConfig, TlsConfig};
 pub use sql::{SqlBackendKind, classify_sql_url};
 pub use validate::validate_config;

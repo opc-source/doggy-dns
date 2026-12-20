@@ -16,13 +16,23 @@ pub mod types;
 #[cfg(target_os = "linux")]
 mod views;
 
+/// Total rows the kernel RRL bucket table may hold across all CPUs. Keeps a
+/// large `max_table_size` on a many-CPU host from inflating map memory and
+/// memlock (262,144 rows at 184 bytes is about 48 MB).
+pub const RRL_BUCKET_TOTAL_MAX_ENTRIES: usize = 262_144;
+
 /// Per-CPU capacity for the kernel RRL bucket table: the configured userspace
-/// table size divided across the CPUs, capped at the ELF's default cap so a
-/// huge or disabled-policy configuration never inflates map memory.
+/// table size divided across the CPUs, capped by the ELF's per-CPU default and
+/// by the total-row budget so map memory stays bounded regardless of CPU count.
 pub fn rrl_bucket_entries(max_table_size: usize, cpus: usize) -> u32 {
     let cpus = cpus.max(1);
     let cap = doggy_dns_xdp_abi::RRL_BUCKET_MAX_ENTRIES as usize;
-    max_table_size.div_ceil(cpus).clamp(1, cap) as u32
+    let total_cap = (RRL_BUCKET_TOTAL_MAX_ENTRIES / cpus).max(1);
+    max_table_size
+        .div_ceil(cpus)
+        .min(cap)
+        .min(total_cap)
+        .clamp(1, cap) as u32
 }
 
 #[cfg(target_os = "linux")]
@@ -50,6 +60,8 @@ mod tests {
         assert_eq!(rrl_bucket_entries(200_000, 0), 16_384);
         assert_eq!(rrl_bucket_entries(1, 64), 1);
         assert_eq!(rrl_bucket_entries(usize::MAX, 1), 16_384);
+        assert_eq!(rrl_bucket_entries(1_000_000, 64), 4_096);
+        assert_eq!(rrl_bucket_entries(1_000_000, 4), 16_384);
     }
 }
 

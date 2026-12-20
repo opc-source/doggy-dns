@@ -3,7 +3,7 @@
 //! Shared admission differential corpus and model/userspace comparison used by
 //! both the host differential test and the Linux kernel integration test.
 
-use doggy_dns_plugin::xdp::{XdpCacheShape, xdp_cache_shape};
+use doggy_dns_plugin::xdp::{XdpCacheShape, xdp_cache_admission};
 use doggy_dns_xdp::cache::make_cache_key;
 use doggy_dns_xdp::types::CACHE_SHAPE_EDNS;
 use doggy_dns_xdp_abi::admission::{Admission, classify};
@@ -62,16 +62,28 @@ pub fn userspace_classify(wire: &[u8], view_id: u32) -> Option<UserspaceAdmissio
     if matches!(info.query.query_type(), RecordType::AXFR | RecordType::IXFR) {
         return None;
     }
-    let shape = match xdp_cache_shape(&request)? {
+    let admission = xdp_cache_admission(&request)?;
+    let shape = match admission.shape {
         XdpCacheShape::Plain => 0u32,
         XdpCacheShape::Edns => CACHE_SHAPE_EDNS,
     };
-    let key = make_cache_key(
+    let key = doggy_dns_xdp_abi::CacheKey {
+        name_hash: admission.name_hash,
+        qtype_class: ((admission.qtype as u32) << 16) | admission.qclass as u32,
+        question_len: admission.question_len,
+        shape,
+        view_id,
+    };
+    let hickory_key = make_cache_key(
         info.query.name(),
         u16::from(info.query.query_type()),
         u16::from(info.query.query_class()),
         shape,
         view_id,
+    );
+    assert_eq!(
+        key, hickory_key,
+        "admission-derived key and hickory-derived key must agree"
     );
     Some(UserspaceAdmission { key, shape })
 }

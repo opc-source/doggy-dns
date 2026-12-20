@@ -155,11 +155,13 @@ impl Acl {
         }
     }
 
-    /// Replace the configured baseline while preserving a runtime override.
-    /// Callers that own kernel synchronization use this through [`Self::writer`].
-    pub fn apply_baseline(&self, config: AclConfig) -> Result<CompiledAcl, String> {
-        let mut writer = self.writer();
-        writer.replace_baseline(config)
+    /// Non-blocking [`Self::writer`] used by async callers that cannot block
+    /// the management runtime waiting for a competing policy writer.
+    pub fn try_writer(&self) -> Option<AclWriter<'_>> {
+        Some(AclWriter {
+            acl: self,
+            policy: self.policy.try_writer()?,
+        })
     }
 
     /// Attach the kernel sync sink. Called once at startup; later `set`/`reset`

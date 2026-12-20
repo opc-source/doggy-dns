@@ -87,6 +87,7 @@ struct Inner {
     flights: Flights<(Owner, RecordType)>,
     permits: Semaphore,
     stats: Stats,
+    last_source_warn_secs: AtomicU64,
 }
 
 /// Monotonic counters for one lazy zone, read without the cache lock.
@@ -128,6 +129,7 @@ impl LazyZoneHandler {
                 flights: Flights::new(),
                 permits: Semaphore::new(config.max_inflight_lookups),
                 stats: Stats::default(),
+                last_source_warn_secs: AtomicU64::new(0),
                 origin,
                 source,
                 config,
@@ -260,6 +262,21 @@ impl LazyZoneHandler {
         }
     }
 
+    /// Publish a forward serial and bump the epoch. The caller still holds the
+    /// state write guard; it must lock the cache before releasing that guard
+    /// and retire the old epoch under the cache lock, so a reader of the new
+    /// route cannot reach the cache before retirement finishes.
+    fn advance_epoch(state: &mut State, metadata: ZoneMetadata) -> (u32, u32, u64) {
+        let old = state.metadata.serial();
+        let new = metadata.serial();
+        let old_epoch = state.epoch;
+        state.metadata = metadata;
+        state.epoch += 1;
+        state.retired_epoch = Some(old_epoch);
+        state.loaded_at = Instant::now();
+        (old, new, old_epoch)
+    }
+
     /// Apply metadata read against a newly published view catalog. A same-serial
     /// update replaces the cut/name view data without retiring cache entries;
     /// a forward serial follows the normal epoch rules.
@@ -268,12 +285,9 @@ impl LazyZoneHandler {
         let old = state.metadata.serial();
         match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
             Some(CmpOrdering::Greater) => {
-                let new = metadata.serial();
-                let old_epoch = state.epoch;
-                state.metadata = metadata;
-                state.epoch += 1;
-                state.retired_epoch = Some(old_epoch);
-                state.loaded_at = Instant::now();
+                let (old, new, old_epoch) = Self::advance_epoch(&mut state, metadata);
+                // A reader of the new route must see the matching retired keys:
+                // take the cache lock before releasing the state guard.
                 let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
                 drop(state);
                 cache.retire(old_epoch);
@@ -304,13 +318,9 @@ impl LazyZoneHandler {
         let old = state.metadata.serial();
         match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
             Some(CmpOrdering::Greater) => {
-                let new = metadata.serial();
-                let old_epoch = state.epoch;
-                state.metadata = metadata;
-                state.epoch += 1;
-                state.retired_epoch = Some(old_epoch);
-                state.loaded_at = Instant::now();
-                // A reader of the new route must see the matching retired keys.
+                let (old, new, old_epoch) = Self::advance_epoch(&mut state, metadata);
+                // A reader of the new route must see the matching retired keys:
+                // take the cache lock before releasing the state guard.
                 let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
                 drop(state);
                 cache.retire(old_epoch);
@@ -462,7 +472,7 @@ fn cached_form(
 }
 
 /// Exponential backoff after `failures` consecutive refresh failures: 1s, 2s,
-/// 4s, 8s, 16s, then 30s (capped at 1 << 5 == 32).
+/// 4s, 8s, 16s, then 30s.
 fn backoff(failures: u8) -> Duration {
     let exponent = failures.saturating_sub(1).min(5);
     Duration::from_secs((1u64 << exponent).min(30))

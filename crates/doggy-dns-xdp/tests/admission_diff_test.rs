@@ -2,7 +2,7 @@
 
 //! Differential + deterministic mutation fuzzing between the kernel admission
 //! model (`doggy_dns_xdp_abi::admission`) and the userspace request classifier
-//! (`xdp_cache_shape` + `make_cache_key`).
+//! (`xdp_cache_admission` + `make_cache_key`).
 //!
 //! Every wire packet produced here must land on the same side:
 //!

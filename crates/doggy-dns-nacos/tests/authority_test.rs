@@ -38,13 +38,9 @@ fn make_test_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
         vec![
             CachedInstance {
                 ip: "10.0.1.5".parse().unwrap(),
-                port: 8080,
-                healthy: true,
             },
             CachedInstance {
                 ip: "10.0.1.6".parse().unwrap(),
-                port: 8080,
-                healthy: true,
             },
         ],
     );
@@ -85,8 +81,6 @@ async fn resolves_dotted_service_name() {
         "com.example.api".to_string(),
         vec![CachedInstance {
             ip: "10.0.2.7".parse().unwrap(),
-            port: 8080,
-            healthy: true,
         }],
     );
     let authority = NacosAuthority::new(cache, zones(), 6).into_authority(true);
@@ -291,13 +285,9 @@ async fn a_query_returns_only_a_records() {
         vec![
             CachedInstance {
                 ip: "10.0.1.5".parse().unwrap(),
-                port: 8080,
-                healthy: true,
             },
             CachedInstance {
                 ip: "2001:db8::1".parse().unwrap(),
-                port: 8080,
-                healthy: true,
             },
         ],
     );
@@ -323,13 +313,9 @@ async fn aaaa_query_returns_only_aaaa_records() {
         vec![
             CachedInstance {
                 ip: "10.0.1.5".parse().unwrap(),
-                port: 8080,
-                healthy: true,
             },
             CachedInstance {
                 ip: "2001:db8::1".parse().unwrap(),
-                port: 8080,
-                healthy: true,
             },
         ],
     );
@@ -480,7 +466,7 @@ impl ServiceCatalog for FakeCatalog {
 }
 
 fn catalog_authority(
-    answer: Option<Vec<CachedInstance>>,
+    answer: Option<Arc<[CachedInstance]>>,
 ) -> (NacosAuthority<FakeCatalog>, Arc<FakeCatalog>) {
     let answer = match answer {
         Some(instances) => CatalogAnswer::Instances(instances),
@@ -609,7 +595,7 @@ async fn a_catalog_backend_failure_answers_servfail() {
 /// adapter branch for a catalog that does carry the distinction.
 #[tokio::test]
 async fn a_catalog_answer_with_no_usable_instance_is_nodata() {
-    let (authority, _catalog) = catalog_authority(Some(Vec::new()));
+    let (authority, _catalog) = catalog_authority(Some(Arc::from(Vec::<CachedInstance>::new())));
     let authority = authority.into_authority(true);
 
     let result = lookup(

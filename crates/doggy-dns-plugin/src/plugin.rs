@@ -1,4 +1,4 @@
-use crate::xdp::XdpCacheShape;
+use crate::xdp::XdpCacheAdmission;
 use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
 use std::sync::Arc;
@@ -117,9 +117,10 @@ pub struct RequestOutcome {
     /// or RRL-truncated response does carry the selected view, though neither is
     /// ever cached: they have no response payload.
     pub xdp_view_id: u32,
-    /// Cache shape classified once when the XDP payload was prepared, so the
-    /// cache middleware does not re-parse the request's raw wire.
-    pub xdp_shape: Option<XdpCacheShape>,
+    /// Cache admission and key fields classified once when the XDP payload
+    /// was prepared, so the cache middleware does not re-parse the raw wire or
+    /// hash the QNAME again.
+    pub xdp_admission: Option<XdpCacheAdmission>,
 }
 
 impl RequestOutcome {
@@ -135,7 +136,7 @@ impl RequestOutcome {
             rrl: None,
             xdp_rrl_category: None,
             xdp_view_id: 0,
-            xdp_shape: None,
+            xdp_admission: None,
         }
     }
 
@@ -151,7 +152,7 @@ impl RequestOutcome {
             rrl: None,
             xdp_rrl_category: None,
             xdp_view_id: 0,
-            xdp_shape: None,
+            xdp_admission: None,
         }
     }
 
@@ -172,7 +173,7 @@ impl RequestOutcome {
             rrl: None,
             xdp_rrl_category: None,
             xdp_view_id: 0,
-            xdp_shape: None,
+            xdp_admission: None,
         }
     }
 }

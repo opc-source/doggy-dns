@@ -2,7 +2,8 @@
 //!
 //! The query path only touches the published [`ZoneSnapshot`]; the database is
 //! read by the plugin-level refresh task when the zone is built or its serial
-//! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
+//! moves. Cache purge targets the lazy cache; immutable snapshot data is
+//! untouched.
 
 use crate::query::{
     RecordSet, SqlSourceConfig, ZoneStore, answer, ensure_any_limits, nearest_cut, negative_soa,

@@ -20,7 +20,7 @@ pub struct XdpRrl {
     buckets: PerCpuHashMap<MapData, RrlKey, [u8; RRL_ROW_LEN]>,
     /// Per-CPU bucket tables split each configured rate. The aggregate rate is
     /// approximate but bounded; the loader sizes the map from
-    /// `rrl.max_table_size`, capped by `RRL_BUCKET_MAX_ENTRIES`.
+    /// `rrl.max_table_size`, capped per CPU and by a total-row budget.
     cpus: u64,
     installed: RrlRuntimeConfig,
 }

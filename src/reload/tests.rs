@@ -138,6 +138,7 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         ("nacos.test.", "max_ttl=9", true),
         ("nacos.test.", "service_pattern='^dns-'", false),
         ("nacos.test.", "max_subscriptions=128", false),
+        ("nacos.test.", "max_subscriptions=65536", true),
     ] {
         let next = config("", &nacos(zones, extra));
         let result = plan_with(&old, &next, &resource);
@@ -157,6 +158,17 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
             );
         }
     }
+
+    let old_explicit = config("", &nacos("nacos.test.", "max_subscriptions=65536"));
+    let next_omitted = config("", &nacos("nacos.test.", ""));
+    assert!(
+        plan_with(&old_explicit, &next_omitted, &resource).is_ok(),
+        "removing an explicit default max_subscriptions is an equivalent reload"
+    );
+    assert!(
+        super::report::restart_reasons(&old_explicit, &next_omitted).is_empty(),
+        "report must agree that default-equivalent max_subscriptions is reloadable"
+    );
 
     let recursive = |zones: &str, roots: &str, extra: &str| {
         format!(
@@ -190,6 +202,14 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         let next = config("", &recursive(zones, roots, extra));
         let result = plan_with(&old, &next, &resource);
         assert_eq!(result.is_ok(), allowed, "recursive {zones} {extra}");
+        let reasons = super::report::restart_reasons(&old, &next);
+        assert_eq!(
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("plugins.iter.")),
+            !allowed,
+            "reload plan and report must agree for recursive {zones} {extra}: {reasons:?}"
+        );
         if allowed {
             assert!(reuses(&result.expect("allowed"), "iter"));
         }
@@ -210,6 +230,14 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         );
         let result = plan_with(&old, &next, &resource);
         assert_eq!(result.is_ok(), allowed, "sql {change}");
+        let reasons = super::report::restart_reasons(&old, &next);
+        assert_eq!(
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("plugins.catalog.")),
+            !allowed,
+            "reload plan and report must agree for sql {change}: {reasons:?}"
+        );
     }
 
     let forward = |upstream: &str, extra: &str| {
@@ -244,6 +272,12 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         let next = config("", &plugins);
         let result = plan_with(&old, &next, &resource);
         assert_eq!(result.is_ok(), allowed, "{plugins}");
+        let reasons = super::report::restart_reasons(&old, &next);
+        assert_eq!(
+            reasons.is_empty(),
+            allowed,
+            "reload plan and report must agree for {plugins}: {reasons:?}"
+        );
         if let Ok(plan) = result {
             assert_eq!(reuses(&plan, "fallback"), reused, "{plugins}");
         }
@@ -360,6 +394,135 @@ impl crate::kernel::KernelPort for FailingKernel {
     fn finish_reload(&self, _update: crate::kernel::KernelUpdate) -> Result<(), String> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn policy_writer_acquisition_is_bounded_and_does_not_block_the_runtime() {
+    let acl = doggy_dns_core::security::Acl::new(Default::default()).expect("acl");
+    let rrl = doggy_dns_core::security::Rrl::disabled();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let acl_for_thread = Arc::clone(&acl);
+    let holder = std::thread::spawn(move || {
+        let _guard = acl_for_thread.writer();
+        locked_tx.send(()).expect("signal lock held");
+        release_rx.recv().expect("release signal");
+    });
+    locked_rx.await.expect("writer held");
+
+    let deadline = super::Deadline::with_budget(Duration::from_millis(50));
+    let started = tokio::time::Instant::now();
+    let error = super::coordinator::acquire_policy_writers(&acl, &rrl, deadline)
+        .await
+        .err()
+        .expect("writer acquisition must time out");
+    assert_eq!(error.kind(), "failed");
+    assert!(
+        error.message().contains("policy writer acquisition"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "writer wait must be bounded"
+    );
+
+    release_tx.send(()).expect("release writer");
+    holder.join().expect("holder thread");
+}
+
+#[tokio::test]
+async fn policy_writer_acquisition_times_out_when_only_rrl_is_held() {
+    let acl = doggy_dns_core::security::Acl::new(Default::default()).expect("acl");
+    let rrl = doggy_dns_core::security::Rrl::disabled();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let rrl_for_thread = Arc::clone(&rrl);
+    let holder = std::thread::spawn(move || {
+        let _guard = rrl_for_thread.writer();
+        locked_tx.send(()).expect("signal lock held");
+        release_rx.recv().expect("release signal");
+    });
+    locked_rx.await.expect("writer held");
+
+    let deadline = super::Deadline::with_budget(Duration::from_millis(50));
+    let error = super::coordinator::acquire_policy_writers(&acl, &rrl, deadline)
+        .await
+        .err()
+        .expect("writer acquisition must time out");
+    assert!(
+        error.message().contains("policy writer acquisition"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        acl.try_writer().is_some(),
+        "a failed RRL wait must not leave the ACL writer held"
+    );
+
+    release_tx.send(()).expect("release writer");
+    holder.join().expect("holder thread");
+}
+
+#[tokio::test]
+async fn plugin_only_reload_does_not_wait_for_a_held_policy_writer() {
+    let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+    let path = dir.path().join("doggy-dns.toml");
+    let base = "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+                [[plugins]]\nname='upstream'\nkind='forward'\n\
+                upstream=['127.0.0.1:9']\n";
+    std::fs::write(&path, base).expect("write config");
+    let loaded = doggy_dns_basic::load_config(&path).expect("load config");
+    let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
+    let handle = tokio::runtime::Handle::current();
+    let build = crate::plugins::build_authority_chain(
+        &loaded.config,
+        crate::plugins::Resources::new(),
+        &views,
+        &handle,
+    )
+    .await
+    .expect("build chain");
+    let acl = doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl");
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let acl_for_thread = Arc::clone(&acl);
+    let holder = std::thread::spawn(move || {
+        let _guard = acl_for_thread.writer();
+        locked_tx.send(()).expect("signal lock held");
+        release_rx.recv().expect("release signal");
+    });
+    locked_rx.await.expect("writer held");
+
+    let factory = crate::reload::Factory {
+        middleware: Vec::new(),
+        acl,
+        rrl: doggy_dns_core::security::Rrl::disabled(),
+        views,
+        kernel: None,
+        xdp_enabled: false,
+        purge: None,
+        rotation: AnswerRotation::new(false),
+        dns_handle: handle.clone(),
+    };
+    let status = crate::reload_admin::ReloadState::new(
+        loaded.config.delivery.source,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    );
+    let mut coordinator =
+        crate::reload::Coordinator::new(factory, loaded, build, view_catalog, Arc::clone(&status));
+
+    std::fs::write(&path, format!("{base}zones=['corp.test.']\n")).expect("write candidate");
+    let outcome = tokio::time::timeout(Duration::from_secs(2), coordinator.reload(&handle, None))
+        .await
+        .expect("plugin-only reload must not wait for policy writers");
+    assert!(outcome.is_ok(), "{outcome:?}");
+
+    release_tx.send(()).expect("release writer");
+    holder.join().expect("holder thread");
 }
 
 #[tokio::test]

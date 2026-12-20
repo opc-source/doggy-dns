@@ -654,6 +654,8 @@ where
         .map_err(admin_error)
 }
 
+// rmcp requires a literal here; keep it in sync with CARGO_PKG_VERSION
+// (guarded by tools_test::server_info_version_matches_crate_version).
 #[tool_handler(name = "doggy-dns-control", version = "0.1.0")]
 impl ServerHandler for DoggyMcpServer {
     fn get_info(&self) -> ServerConfig {

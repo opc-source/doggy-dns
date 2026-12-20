@@ -2599,6 +2599,13 @@ fn rrl_rejects_out_of_range_prefixes_and_an_empty_window() {
                 ..Default::default()
             },
         ),
+        (
+            "max_table_size",
+            doggy_dns_basic::RrlConfig {
+                max_table_size: doggy_dns_basic::MAX_TABLE_SIZE + 1,
+                ..Default::default()
+            },
+        ),
     ] {
         let error = config.compile().expect_err(field);
         assert!(error.contains(field), "{field}: {error}");
@@ -3015,4 +3022,21 @@ enabled = true
         validate_config(&empty).is_err(),
         "an empty configured token must be rejected"
     );
+}
+
+#[test]
+fn compiled_rrl_looks_up_exempt_clients_by_prefix() {
+    use std::net::IpAddr;
+    let compiled = doggy_dns_basic::RrlConfig {
+        exempt_clients: vec!["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()],
+        ..Default::default()
+    }
+    .compile()
+    .expect("policy compiles");
+    let ip = |value: &str| value.parse::<IpAddr>().expect("test address");
+    assert!(compiled.is_exempt(ip("10.1.2.3")));
+    assert!(compiled.is_exempt(ip("::ffff:10.1.2.3")));
+    assert!(compiled.is_exempt(ip("2001:db8::1")));
+    assert!(!compiled.is_exempt(ip("11.0.0.1")));
+    assert!(!compiled.is_exempt(ip("2001:db9::1")));
 }

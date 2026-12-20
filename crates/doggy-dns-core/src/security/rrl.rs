@@ -170,23 +170,19 @@ impl Rrl {
         Self::new(RrlConfig::default()).expect("the built-in default RRL compiles")
     }
 
-    /// Whether an enabled policy has a configured byte budget, so the caller
-    /// should know the response size before charging.
-    pub(crate) fn bytes_budget_active(&self) -> bool {
+    /// One immutable policy snapshot for a response, loaded once and reused
+    /// for the size probe and the charge.
+    pub(crate) fn policy_snapshot(&self) -> Option<Arc<doggy_dns_basic::CompiledRrl>> {
         if !self.policy.enabled() {
-            return false;
+            return None;
         }
-        let compiled = self.policy.load();
-        let config = compiled.config();
-        config.enabled && config.bytes_per_second > 0
+        let compiled = self.policy.load_full();
+        compiled.config().enabled.then_some(compiled)
     }
 
-    /// Charge one response, reserving the maximum DNS size if size is unknown.
-    ///
-    /// Returns `None` when the response is under the limit, the client is exempt,
-    /// or RRL is off. Aggregate limits also cover zero-rate categories. A
-    /// returned verdict may still be `log_only`, in which case the caller sends
-    /// the normal response and only records the verdict.
+    /// Test/bench convenience wrapper that reserves the maximum DNS size.
+    /// Production paths charge with a known response size.
+    #[doc(hidden)]
     pub fn limit(&self, ip: IpAddr, category: RrlCategory) -> Option<RrlLimited> {
         self.limit_sized(ip, category, || u16::MAX)
     }
@@ -198,19 +194,34 @@ impl Rrl {
         category: RrlCategory,
         size: impl FnOnce() -> u16,
     ) -> Option<RrlLimited> {
-        if !self.policy.enabled() {
-            return None;
-        }
-        self.charge_enabled(ip, category, size)
+        let compiled = self.policy_snapshot()?;
+        self.limit_sized_with(&compiled, ip, category, size)
     }
 
-    fn charge_enabled(
+    /// Charge one response against an already-loaded policy snapshot.
+    ///
+    /// Returns `None` when the response is under the limit, the client is
+    /// exempt, or RRL is off. Aggregate limits also cover zero-rate categories.
+    /// A returned verdict may still be `log_only`, in which case the caller
+    /// sends the normal response and only records the verdict.
+    #[inline]
+    pub(crate) fn limit_sized_with(
         &self,
+        compiled: &doggy_dns_basic::CompiledRrl,
         ip: IpAddr,
         category: RrlCategory,
         size: impl FnOnce() -> u16,
     ) -> Option<RrlLimited> {
-        let compiled = self.policy.load();
+        self.charge_enabled(compiled, ip, category, size)
+    }
+
+    fn charge_enabled(
+        &self,
+        compiled: &doggy_dns_basic::CompiledRrl,
+        ip: IpAddr,
+        category: RrlCategory,
+        size: impl FnOnce() -> u16,
+    ) -> Option<RrlLimited> {
         let config = compiled.config();
         // The fast-path flag is stored with release ordering after the policy,
         // so a reader can see the old flag over a disabled replacement;
@@ -221,7 +232,8 @@ impl Rrl {
         self.candidates[STRIPE.with(|i| *i)]
             .0
             .fetch_add(1, Ordering::Relaxed);
-        if compiled.exempt().iter().any(|cidr| cidr.contains(ip)) {
+        let ip = normalize_ip(ip);
+        if compiled.is_exempt(ip) {
             self.exempt.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -230,7 +242,6 @@ impl Rrl {
             return None;
         }
 
-        let ip = normalize_ip(ip);
         let prefix = match ip {
             IpAddr::V4(_) => config.ipv4_prefix_len,
             IpAddr::V6(_) => config.ipv6_prefix_len,
@@ -329,6 +340,15 @@ impl Rrl {
             rrl: self,
             policy: self.policy.writer(),
         }
+    }
+
+    /// Non-blocking [`Self::writer`] used by async callers that cannot block
+    /// the management runtime waiting for a competing policy writer.
+    pub fn try_writer(&self) -> Option<RrlWriter<'_>> {
+        Some(RrlWriter {
+            rrl: self,
+            policy: self.policy.try_writer()?,
+        })
     }
 
     /// Publish a replacement runtime override. The current one stays in force,

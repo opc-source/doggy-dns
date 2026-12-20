@@ -416,8 +416,10 @@ diagram leaves out:
   stamped at write time. One per-CPU row per masked prefix holds five category
   buckets and the next available transmission times for the aggregate response
   and payload limits. Each row costs 184 bytes. The map is created with
-  `ceil(rrl.max_table_size / CPUs)` rows per CPU (1..=16,384), so its
-  worst-case row count tracks the configured table instead of a fixed constant.
+  `min(ceil(rrl.max_table_size / CPUs), 16,384, floor(262,144 / CPUs))` rows
+  per CPU (at least 1), so it tracks the configured table while capping the
+  total across CPUs at 262,144 rows (about 48 MB); a machine with more than
+  262,144 CPUs still gets one row per CPU.
   `exempt_clients` is matched against the client's
   own address before the prefix mask, like the userspace `cidr.contains`, so an
   exemption narrower than the prefix length still applies. Over the limit it is

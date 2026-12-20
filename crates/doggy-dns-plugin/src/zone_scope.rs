@@ -21,10 +21,6 @@ impl ZoneSet {
         Self { zones }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.zones.is_empty()
-    }
-
     /// Whether this entry claims `name`. An empty set claims every name.
     pub fn contains(&self, name: &LowerName) -> bool {
         self.zones.is_empty() || self.zones.iter().any(|zone| zone.zone_of(name))

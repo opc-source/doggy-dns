@@ -20,8 +20,6 @@ fn make_populated_cache(count: usize) -> Arc<DashMap<String, Vec<CachedInstance>
         let key = format!("service-{}", i);
         let instances = vec![CachedInstance {
             ip: IpAddr::V4(Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8)),
-            port: 8080,
-            healthy: true,
         }];
         cache.insert(key, instances);
     }
@@ -147,8 +145,6 @@ fn bench_to_dns_records_10_ips(c: &mut Criterion) {
     let instances: Vec<CachedInstance> = (0..10)
         .map(|i| CachedInstance {
             ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
-            port: 8080,
-            healthy: true,
         })
         .collect();
     c.bench_function("to_dns_records_10_ips", |b| {

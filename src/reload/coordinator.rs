@@ -11,12 +11,13 @@ use doggy_dns_control::state::RuntimeTools;
 use doggy_dns_control::{ConfigSnapshot, snapshots_from};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::middleware::logging::LoggingMiddleware;
-use doggy_dns_core::security::{Acl, Rrl};
+use doggy_dns_core::security::{Acl, AclWriter, Rrl, RrlWriter};
 use doggy_dns_plugin::Middleware;
 use doggy_dns_sql::PreparedViews;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::plan::{Plan, RestartRequired, plan};
 use super::report::{describe_changes, outcome, restart_reasons};
@@ -184,6 +185,35 @@ struct Change {
     views: Arc<ViewCatalog>,
     sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews)>,
     _sql_reload_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Acquire both policy writers without blocking the management runtime.
+///
+/// A timed-out kernel task can hold these writers from a blocking thread for
+/// longer than a reload step; polling with `try_writer` keeps `/readyz`, MCP
+/// callers and shutdown responsive while waiting up to the reload deadline.
+pub(super) async fn acquire_policy_writers<'a>(
+    acl: &'a Acl,
+    rrl: &'a Rrl,
+    deadline: Deadline,
+) -> Result<(AclWriter<'a>, RrlWriter<'a>), ReloadError> {
+    let wait = deadline.remaining("policy writer acquisition")?;
+    let acquire = async {
+        loop {
+            if let Some(acl_writer) = acl.try_writer() {
+                if let Some(rrl_writer) = rrl.try_writer() {
+                    return (acl_writer, rrl_writer);
+                }
+                drop(acl_writer);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(wait, acquire).await.map_err(|_| {
+        ReloadError::failed(anyhow::anyhow!(
+            "reload deadline exceeded during policy writer acquisition"
+        ))
+    })
 }
 
 /// Reconcile the kernel to the current active policies after a timed-out
@@ -438,11 +468,14 @@ impl Coordinator {
             .clone()
             .filter(|kernel| acl_changed || rrl_changed || views_changed || kernel.pending());
         // Same order as MCP overrides: ACL writer, RRL writer, kernel maps.
-        // Competing writers run on blocking threads (`run_policy_task`), so
-        // holding these guards across the kernel spawn_blocking awaits cannot
-        // stall the management runtime.
-        let mut acl_writer = self.factory.acl.writer();
-        let mut rrl_writer = self.factory.rrl.writer();
+        // Only a kernel publication or an ACL/RRL change needs them; a pure
+        // plugin/middleware reload must not wait on a stuck policy writer.
+        let needs_writers = kernel.is_some() || acl_changed || rrl_changed;
+        let mut writers = if needs_writers {
+            Some(acquire_policy_writers(&self.factory.acl, &self.factory.rrl, deadline).await?)
+        } else {
+            None
+        };
         if let Some(kernel) = kernel.clone() {
             let task_kernel = Arc::clone(&kernel);
             let mut begin = tokio::task::spawn_blocking(move || task_kernel.begin_reload());
@@ -475,14 +508,14 @@ impl Coordinator {
                 }
             }
         }
-        let acl_active = match acl {
-            Some((config, compiled)) => acl_writer.replace_baseline_compiled(config, compiled),
-            None => acl_writer.active_compiled(),
-        };
-        let rrl_active = match rrl {
-            Some(compiled) => rrl_writer.replace_baseline_compiled(compiled),
-            None => rrl_writer.active_compiled(),
-        };
+        if let Some((acl_writer, rrl_writer)) = writers.as_mut() {
+            if let Some((config, compiled)) = acl {
+                acl_writer.replace_baseline_compiled(config, compiled);
+            }
+            if let Some(compiled) = rrl {
+                rrl_writer.replace_baseline_compiled(compiled);
+            }
+        }
         // Publish SQL data first, then the shared catalog and handler snapshot:
         // a request still on the old chain keeps its old view ids while the new
         // catalog takes effect with the data prepared for it.
@@ -499,14 +532,17 @@ impl Coordinator {
         for (sql, seconds) in intervals {
             sql.set_refresh_interval_secs(seconds);
         }
-        let update = crate::kernel::KernelUpdate {
-            acl: acl_active,
-            rrl: rrl_active,
-            acl_changed,
-            rrl_changed,
-            views: views_changed.then(|| Arc::clone(&views)),
-        };
         if let Some(kernel) = kernel {
+            let (acl_writer, rrl_writer) = writers
+                .as_mut()
+                .expect("kernel publication holds the policy writers");
+            let update = crate::kernel::KernelUpdate {
+                acl: acl_writer.active_compiled(),
+                rrl: rrl_writer.active_compiled(),
+                acl_changed,
+                rrl_changed,
+                views: views_changed.then(|| Arc::clone(&views)),
+            };
             let task_kernel = Arc::clone(&kernel);
             let mut finish = tokio::task::spawn_blocking(move || task_kernel.finish_reload(update));
             match tokio::time::timeout(KERNEL_SYNC_TIMEOUT, &mut finish).await {
@@ -536,8 +572,7 @@ impl Coordinator {
                 }
             }
         }
-        drop(rrl_writer);
-        drop(acl_writer);
+        drop(writers);
         self.config = next;
         self.resources = resources;
         self.views = views;

@@ -19,9 +19,12 @@ use std::sync::Arc;
 /// What a [`ServiceCatalog`] knows about one service.
 #[derive(Debug, Clone)]
 pub enum CatalogAnswer {
-    /// The service exists. An empty list is a service with no usable instance
-    /// right now, which the authority answers as NODATA.
-    Instances(Vec<CachedInstance>),
+    /// The service exists with at least one usable instance. The production
+    /// watcher maps a confirmed empty list, or one with no parseable address,
+    /// to [`Self::Unknown`] (NXDOMAIN) per the Nacos contract; a custom catalog
+    /// that returns an empty list is still answered as NODATA. A known service
+    /// lacking the queried family is NODATA.
+    Instances(Arc<[CachedInstance]>),
     /// The catalog does not know the name (authoritative NXDOMAIN).
     Unknown,
     /// The catalog could not answer because its backend failed. Never report

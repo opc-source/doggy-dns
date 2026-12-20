@@ -87,8 +87,6 @@ fn make_nacos_authority_with_ips(ips: &[&str]) -> Arc<dyn AuthorityHandler> {
         ips.iter()
             .map(|ip| CachedInstance {
                 ip: ip.parse().unwrap(),
-                port: 8080,
-                healthy: true,
             })
             .collect(),
     );

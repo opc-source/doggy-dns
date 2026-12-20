@@ -4,14 +4,14 @@
 //! without per-item `cfg` attributes.
 
 use crate::cache::{DnsCacheMap, now_ktime_ns};
-use crate::middleware::{compute_cache_entry, payload_ends_with_clean_opt};
+use crate::middleware::{compute_cache_entry_with_key, payload_ends_with_clean_opt};
 use crate::types::{
-    CACHE_SHAPE_EDNS, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
+    CACHE_SHAPE_EDNS, CacheKey, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
     RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL,
 };
 use doggy_dns_basic::XdpConfig;
 use doggy_dns_plugin::{
-    Middleware, MiddlewareAction, RequestOutcome, RrlCategory, XdpCacheShape, xdp_cache_shape,
+    Middleware, MiddlewareAction, RequestOutcome, RrlCategory, XdpCacheShape, xdp_cache_admission,
 };
 use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
@@ -36,8 +36,13 @@ pub struct XdpCacheMiddleware {
     /// process instead of once per query: the failure repeats on every write
     /// that worker attempts, and the diagnostic value is in the first.
     warned_clone_failure: AtomicBool,
-    // A failed admission must not delete a concurrently refreshed answer.
-    stale_writers: Option<[std::sync::Mutex<()>; 64]>,
+    /// In stale mode a request without a cacheable payload may retire an
+    /// expired entry while a refresh rewrites it.
+    stale_mode: bool,
+    /// Per-key writer locks: serializes refreshes and stale retirements for
+    /// the same name hash across worker threads in every mode, so a rewrite
+    /// never competes with itself through the EEXIST remove-and-retry path.
+    writers: [std::sync::Mutex<()>; 64],
 }
 
 /// Sharing the template across threads is the whole point of the field, so
@@ -70,8 +75,8 @@ impl XdpCacheMiddleware {
             positive_ttl: config.positive_ttl,
             negative_ttl: config.negative_ttl,
             warned_clone_failure: AtomicBool::new(false),
-            stale_writers: matches!(config.refresh_mode, doggy_dns_basic::XdpRefreshMode::Stale)
-                .then(|| std::array::from_fn(|_| std::sync::Mutex::new(()))),
+            stale_mode: matches!(config.refresh_mode, doggy_dns_basic::XdpRefreshMode::Stale),
+            writers: std::array::from_fn(|_| std::sync::Mutex::new(())),
         }
     }
 }
@@ -102,7 +107,7 @@ impl Middleware for XdpCacheMiddleware {
 
         let payload = outcome.response_bytes.as_deref();
         if payload.is_none()
-            && (self.stale_writers.is_none()
+            && (!self.stale_mode
                 || outcome.xdp_rrl_category.is_none()
                 || outcome.rrl.is_some_and(|v| !v.log_only))
         {
@@ -118,21 +123,28 @@ impl Middleware for XdpCacheMiddleware {
         };
 
         let qname = request_info.query.name();
-        let qtype = u16::from(request_info.query.query_type());
-        let qclass = u16::from(request_info.query.query_class());
 
         // The handler classified the request once while preparing the
-        // payload; reuse that shape instead of reparsing the raw wire. A
-        // caller that builds RequestOutcome directly leaves it unset, so fall
-        // back to classifying the request here.
-        let shape = match outcome.xdp_shape {
-            Some(XdpCacheShape::Plain) => 0,
-            Some(XdpCacheShape::Edns) => CACHE_SHAPE_EDNS,
-            None => match xdp_cache_shape(request) {
-                Some(XdpCacheShape::Plain) => 0,
-                Some(XdpCacheShape::Edns) => CACHE_SHAPE_EDNS,
-                None => return,
-            },
+        // payload; reuse its admission hash and question length instead of
+        // reparsing or hashing the raw wire again. A caller that builds
+        // RequestOutcome directly leaves it unset, so fall back to classifying
+        // the request here.
+        let Some(admission) = outcome
+            .xdp_admission
+            .or_else(|| xdp_cache_admission(request))
+        else {
+            return;
+        };
+        let shape = match admission.shape {
+            XdpCacheShape::Plain => 0,
+            XdpCacheShape::Edns => CACHE_SHAPE_EDNS,
+        };
+        let key = CacheKey {
+            name_hash: admission.name_hash,
+            qtype_class: ((admission.qtype as u32) << 16) | (admission.qclass as u32),
+            question_len: admission.question_len,
+            shape,
+            view_id: outcome.xdp_view_id,
         };
         if shape == CACHE_SHAPE_EDNS
             && payload.is_some_and(|bytes| !payload_ends_with_clean_opt(bytes))
@@ -148,12 +160,8 @@ impl Middleware for XdpCacheMiddleware {
         let now_ns = now_ktime_ns();
 
         let (key, value) = if let Some(resp_bytes) = payload {
-            let Some((key, value)) = compute_cache_entry(
-                qname,
-                qtype,
-                qclass,
-                shape,
-                outcome.xdp_view_id,
+            let Some((key, value)) = compute_cache_entry_with_key(
+                key,
                 outcome.negative,
                 rrl_category_code(outcome.xdp_rrl_category),
                 resp_bytes,
@@ -171,10 +179,7 @@ impl Middleware for XdpCacheMiddleware {
             };
             (key, Some(value))
         } else {
-            (
-                crate::cache::make_cache_key(qname, qtype, qclass, shape, outcome.xdp_view_id),
-                None,
-            )
+            (key, None)
         };
 
         // The thread-local is borrowed and released inside this one synchronous
@@ -209,11 +214,9 @@ impl Middleware for XdpCacheMiddleware {
             }
             let (_, cache) = slot.as_mut().expect("handle initialised above");
 
-            let _guard = self.stale_writers.as_ref().map(|locks| {
-                locks[key.name_hash as usize % locks.len()]
-                    .lock()
-                    .expect("cache writer lock")
-            });
+            let _guard = self.writers[key.name_hash as usize % self.writers.len()]
+                .lock()
+                .expect("cache writer lock");
             let Some(value) = value else {
                 if let Err(error) = cache.retire_stale(&key, now_ns) {
                     tracing::warn!(%error, %qname, "failed to retire stale XDP entry");

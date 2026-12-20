@@ -9,7 +9,7 @@
 //! `doggy-dns-core`; this crate only validates and parses the policy, so the
 //! config stays usable without hickory or tokio.
 
-use crate::acl::Cidr;
+use crate::acl::{Cidr, CidrIndex, normalize_ip};
 
 /// The largest configured rate per category, in responses per second.
 ///
@@ -17,6 +17,11 @@ use crate::acl::Cidr;
 /// value would limit less than the operator asked for. Validation rejects
 /// anything above it; `0` still means unlimited.
 pub const MAX_RATE_PER_SECOND: u32 = 1_000_000;
+
+/// The largest configured prefix-row table. Bounds memory for both the
+/// userspace limiter and the kernel bucket map (which also caps its total
+/// rows across CPUs).
+pub const MAX_TABLE_SIZE: usize = 1_000_000;
 
 // The JsonSchema derive generates internal unwrap calls that the workspace
 // lint bans; a definitions-only module keeps the allow off hand-written code.
@@ -76,7 +81,8 @@ mod wire {
         /// rejected for the same reason.
         pub exempt_clients: Vec<String>,
         /// Maximum userspace prefix rows. At capacity, admitting a new prefix
-        /// evicts the oldest admitted prefix (FIFO). Must be greater than 0.
+        /// evicts the oldest admitted prefix (FIFO). Greater than 0 and at most
+        /// [`MAX_TABLE_SIZE`](super::MAX_TABLE_SIZE).
         pub max_table_size: usize,
     }
 }
@@ -110,6 +116,7 @@ impl Default for RrlConfig {
 pub struct CompiledRrl {
     config: RrlConfig,
     exempt: Vec<Cidr>,
+    exempt_index: CidrIndex<()>,
 }
 
 impl RrlConfig {
@@ -151,6 +158,12 @@ impl RrlConfig {
         if self.max_table_size == 0 {
             return Err("rrl.max_table_size must be greater than 0".to_string());
         }
+        if self.max_table_size > MAX_TABLE_SIZE {
+            return Err(format!(
+                "rrl.max_table_size must be at most {MAX_TABLE_SIZE}, got {}",
+                self.max_table_size
+            ));
+        }
         let exempt = self
             .exempt_clients
             .iter()
@@ -159,9 +172,11 @@ impl RrlConfig {
                     .map_err(|error| format!("rrl.exempt_clients entry '{value}': {error}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let exempt_index = CidrIndex::from_rules(exempt.iter().map(|cidr| (*cidr, ())));
         Ok(CompiledRrl {
             config: self.clone(),
             exempt,
+            exempt_index,
         })
     }
 }
@@ -173,5 +188,14 @@ impl CompiledRrl {
 
     pub fn exempt(&self) -> &[Cidr] {
         &self.exempt
+    }
+
+    /// Whether `ip` matches an exempt CIDR. IPv4-mapped IPv6 addresses are
+    /// normalized first, and the indexed lookup costs one probe per configured
+    /// prefix length instead of a scan over every rule.
+    pub fn is_exempt(&self, ip: std::net::IpAddr) -> bool {
+        self.exempt_index
+            .lookup_normalized(normalize_ip(ip))
+            .is_some()
     }
 }
