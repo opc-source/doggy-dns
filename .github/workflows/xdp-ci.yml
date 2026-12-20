@@ -15,6 +15,10 @@ on:
       - 'crates/doggy-dns-plugin/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
+      - 'crates/doggy-dns-observability/**'
+      - 'crates/doggy-dns-control/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       # This workflow's jobs now install their toolchain through a local
       # composite action and post through another: an edit there must rerun
       # them, or a broken action can land green.
@@ -37,6 +41,10 @@ on:
       - 'crates/doggy-dns-plugin/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
+      - 'crates/doggy-dns-observability/**'
+      - 'crates/doggy-dns-control/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'config/doggy-dns-stress*.toml'
       - 'scripts/ci_dnsperf.py'
       - 'scripts/perf_ab.py'

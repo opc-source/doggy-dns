@@ -99,9 +99,14 @@ fn bench_forward_negative(c: &mut Criterion) {
                         true
                     })
                     .await;
-                ForwardAuthority::new(vec![addr], 128, Duration::ZERO, Duration::from_secs(300))
-                    .await
-                    .unwrap()
+                ForwardAuthority::forward_new(
+                    vec![addr],
+                    128,
+                    Duration::ZERO,
+                    Duration::from_secs(300),
+                )
+                .await
+                .unwrap()
             });
             let lookup = || forward.lookup(&name, RecordType::A, None, LookupOptions::default());
             let warm = rt.block_on(lookup());

@@ -186,11 +186,12 @@ diagram leaves out:
   Under the ACL writer lock, `set_acl`, reset and a reload baseline update
   disable the filter with `bypass_cache`, rebuild the tries, then enable the
   effective policy. A failed initial write preserves the previous header. A
-  later failure keeps both families in userspace until a successful sync.
-  Reload coordinates ACL, RRL and view maps behind that same bypass: an initial
-  bypass failure rejects the candidate before userspace publication, and a
-  post-publication rebuild failure keeps the bypass active while retrying the
-  latest version in the background.
+  later failure keeps both families in userspace and retries the latest policy
+  in the background. Reload coordinates ACL, RRL and view maps behind that
+  same bypass: an initial bypass failure rejects the candidate before userspace
+  publication, and a post-publication rebuild failure keeps the bypass active
+  while retrying the latest version in the background. Runtime ACL/RRL
+  overrides follow the same keep-bypass-and-retry path.
 - **View maps.** `VIEW_V4`/`VIEW_V6` are LPM tries keyed by the parsed source
   address and valued by the view id, seeded from `[[views]]` before attach.
   Selection and normalization: [views.md](views.md#xdp-fast-path). These maps

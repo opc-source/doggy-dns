@@ -24,7 +24,7 @@ use tokio::net::UdpSocket;
 
 #[tokio::test]
 async fn forward_has_metrics_label() {
-    let authority = ForwardAuthority::new(
+    let authority = ForwardAuthority::forward_new(
         vec!["127.0.0.1:53".parse().expect("valid upstream")],
         128,
         Duration::from_secs(1),
@@ -51,7 +51,7 @@ async fn forward_without_cache_asks_the_configured_upstream_each_time() {
     })
     .await;
     let authority =
-        ForwardAuthority::new(vec![upstream], 0, Duration::ZERO, Duration::from_secs(60))
+        ForwardAuthority::forward_new(vec![upstream], 0, Duration::ZERO, Duration::from_secs(60))
             .await
             .unwrap();
     let name = LowerName::from(Name::from_ascii("www.example.com.").unwrap());
@@ -81,7 +81,7 @@ async fn spawn_mock_dns(rcode: ResponseCode, answer: Option<(Ipv4Addr, u32)>) ->
 }
 
 async fn forward_to(upstream: SocketAddr) -> ForwardAuthority {
-    ForwardAuthority::new(
+    ForwardAuthority::forward_new(
         vec![upstream],
         128,
         Duration::from_secs(1),
@@ -116,7 +116,8 @@ async fn forward_uses_configured_upstream_port() {
 #[tokio::test]
 async fn forward_rejects_empty_upstream_list() {
     let result =
-        ForwardAuthority::new(vec![], 128, Duration::from_secs(1), Duration::from_secs(60)).await;
+        ForwardAuthority::forward_new(vec![], 128, Duration::from_secs(1), Duration::from_secs(60))
+            .await;
     assert!(result.is_err(), "an empty upstream list must be rejected");
 }
 
@@ -380,7 +381,7 @@ fn short_timeout_forward(port: u16) -> ForwardAuthority {
     let options = builder.options_mut();
     options.timeout = Duration::from_millis(250);
     options.attempts = 1;
-    ForwardAuthority::from_resolver(
+    ForwardAuthority::forward_from_resolver(
         builder.build().expect("failed to build test resolver"),
         1,
         Duration::from_secs(60),

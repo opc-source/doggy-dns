@@ -19,7 +19,7 @@ pub(crate) struct ReloadState {
     inner: Mutex<ReloadStatus>,
     /// Serializes a commit's generation check and publication against runtime
     /// override changes, so `expected_generation` cannot go stale mid-commit.
-    mutation: Mutex<()>,
+    mutation: tokio::sync::Mutex<()>,
     kernel: Option<Arc<dyn KernelPort>>,
     persisted_probe: Mutex<Option<DeliveryProbe>>,
     metrics: Mutex<Option<Arc<ConfigMetrics>>>,
@@ -46,7 +46,7 @@ impl ReloadState {
                 persisted: matches!(source, Source::Local),
                 ..ReloadStatus::default()
             }),
-            mutation: Mutex::new(()),
+            mutation: tokio::sync::Mutex::new(()),
             kernel,
             persisted_probe: Mutex::new(None),
             metrics: Mutex::new(None),
@@ -226,19 +226,38 @@ impl ReloadState {
         status.last_error = None;
     }
 
-    pub(crate) fn lock_mutation(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.mutation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub(crate) fn lock_mutation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutation.blocking_lock()
+    }
+
+    pub(crate) async fn lock_mutation_async(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutation.lock().await
     }
 
     /// Serialize publication against override writes and recheck the caller's
     /// expected generation. Returns the current generation on conflict.
+    #[cfg(test)]
     pub(crate) fn begin_commit(
         &self,
         expected_generation: Option<u64>,
     ) -> Result<CommitGuard<'_>, u64> {
         let guard = self.lock_mutation();
+        self.check_expected_generation(expected_generation, guard)
+    }
+
+    pub(crate) async fn begin_commit_async(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Result<CommitGuard<'_>, u64> {
+        let guard = self.lock_mutation_async().await;
+        self.check_expected_generation(expected_generation, guard)
+    }
+
+    fn check_expected_generation<'a>(
+        &self,
+        expected_generation: Option<u64>,
+        guard: tokio::sync::MutexGuard<'a, ()>,
+    ) -> Result<CommitGuard<'a>, u64> {
         if let Some(expected) = expected_generation {
             let current = self.generation();
             if current != expected {
@@ -326,7 +345,7 @@ impl ReloadState {
     /// itself was made under, so generation and policy cannot drift apart.
     pub(crate) fn set_override_locked(
         &self,
-        _guard: &std::sync::MutexGuard<'_, ()>,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
         field: &str,
         active: bool,
     ) -> u64 {
@@ -352,7 +371,7 @@ impl ReloadState {
 }
 
 pub(crate) struct CommitGuard<'a> {
-    _guard: std::sync::MutexGuard<'a, ()>,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
 }
 
 pub(crate) struct ReloadRequest {

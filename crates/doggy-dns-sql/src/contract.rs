@@ -89,7 +89,7 @@ pub trait ZoneSource: Send + Sync {
         view: u32,
         name: &LowerName,
         record_type: RecordType,
-        _route: Option<(u32, bool)>,
+        _route: Option<(u32, bool, bool)>,
     ) -> anyhow::Result<LookupResult> {
         self.lookup(origin, view, name, record_type).await
     }

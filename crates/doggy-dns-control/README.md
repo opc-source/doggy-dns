@@ -2,7 +2,7 @@
 
 Node-side service control plane for doggy-dns: one HTTP listener exposing the
 MCP (Model Context Protocol) endpoint — introspection tools, the `explain_query`
-diagnostic and four runtime controls — and plain health probes backed by live
+diagnostic and runtime controls — and plain health probes backed by live
 runtime signals.
 
 ## Overview
@@ -189,10 +189,11 @@ unchanged, failed, rejected and dry-run attempts do not increment it.
 Returns the runtime signals the control plane currently holds — the same
 `signals` object `/readyz` serves over GET (the Nacos and XDP probes are
 sampled at call time; a `sql` signal reads the collector's last snapshot) —
-plus the current log filter directives under `logs` and the effective ACL
-policy under `acl`. Only this tool carries `logs` and `acl`: `/readyz` serves
-`signals` alone, because it reports whether the instance serves, not how it
-filters logs or refuses clients. One signal per registered source:
+plus the current log filter directives under `logs`, the effective ACL policy
+under `acl` and the effective RRL policy under `rrl`. Only this tool carries
+`logs`, `acl` and `rrl`: `/readyz` serves `signals` alone, because it reports
+whether the instance serves, not how it filters logs or refuses clients. One
+signal per registered source:
 
 **Input:** `{}` (no arguments)
 
@@ -255,6 +256,15 @@ filters logs or refuses clients. One signal per registered source:
     },
     "denied": 12,
     "dropped": 0
+  },
+  "rrl": {
+    "policy": {},
+    "candidates": 0,
+    "exempt": 0,
+    "overLimit": 0,
+    "dropped": 0,
+    "truncated": 0,
+    "logged": 0
   }
 }
 ```
@@ -582,9 +592,9 @@ defaults (including `enabled = false`), so send the whole policy you mean.
   exempt LPM tries. The kernel bucket map capacity is fixed at load time from
   `ceil(max_table_size / CPUs)` (capped at 16,384 per CPU), so changing
   `max_table_size` at runtime affects the userspace table until the next
-  restart. A failed kernel write is logged. Until a later success the kernel
-  sends queries to userspace, unless the first bypass write failed and left the
-  previous policy active.
+  restart. A failed kernel write is logged; until a background retry succeeds
+  the kernel sends queries to userspace, unless the first bypass write failed
+  and left the previous policy active.
 
 **Output:** the effective policy and userspace counters (`candidates`, `exempt`, `overLimit`,
 `dropped`, `truncated`, `logged`). Kernel-side limits are exported as
@@ -687,7 +697,7 @@ and overwrite cacheable plain XDP replies, and `reload_config` can publish a new
 configuration unless `dry_run = true`. These six declare
 `readOnlyHint = false`, `destructiveHint = false` and `idempotentHint = true`;
 the other five tools declare `readOnlyHint = true`.
-`flush_cache` does not touch the Nacos naming cache. None of the five modifies
+`flush_cache` does not touch the Nacos naming cache. None of these six modifies
 configuration on disk, restarts services or performs a destructive action —
 purged entries refill from the next query, an ACL/RRL change is undone by
 `"reset": true` or a restart, and a resolved explanation leaves no state that

@@ -17,14 +17,9 @@ pub struct ExplainRequest {
     pub resolve: bool,
 }
 
-/// Why `explain_query` could not produce an outcome. `Invalid` carries caller
-/// input errors (`invalid_params`); `Internal` is a node-side failure
-/// (`internal_error`) such as an adapter that is not wired.
-#[derive(Debug)]
-pub enum ExplainAdminError {
-    Invalid(String),
-    Internal(String),
-}
+/// Why `explain_query` could not produce an outcome; shares the admin error
+/// shape (`Invalid` → `invalid_params`, `Internal` → `internal_error`).
+pub use crate::admin::AdminError as ExplainAdminError;
 
 /// Top-level `explain_query` body. `reason` is a top-level classification for
 /// a `null` route or SQL detail; it stays `null` for an ACL denial and never

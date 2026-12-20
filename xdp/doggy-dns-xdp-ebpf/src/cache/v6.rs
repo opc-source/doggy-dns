@@ -1,7 +1,6 @@
 //! IPv6 cache stage and its checksum tail-call target.
 
-use super::lookup::{Decision, lookup};
-use crate::dns::{DNS_HDR_LEN, patch_replayed_opt, write_cached_reply};
+use super::lookup::{Decision, lookup, resize_and_replay};
 use crate::protocol::{
     COPY_CHUNK, ETH_HDR_LEN, ETH_P_IPV6, EthHdr, IPPROTO_UDP, IPV6_DADDR_OFF, IPV6_HDR_LEN,
     IPV6_PAYLOAD_LEN_OFF, IPV6_SADDR_OFF, Ipv6Hdr, MAX_UDP_DNS_LEN, UDP_HDR_LEN, UdpHdr,
@@ -9,7 +8,7 @@ use crate::protocol::{
 };
 
 use crate::{Outcome, PROGS, XDP_CONFIG};
-use aya_ebpf::{bindings::xdp_action, helpers::bpf_xdp_adjust_tail, programs::XdpContext};
+use aya_ebpf::{bindings::xdp_action, programs::XdpContext};
 use doggy_dns_xdp_abi::{PROG_INDEX_CACHE_V6_FINISH, fold16};
 
 /// IPv6 cache stage: the tail-call target selected for IPv6 traffic.
@@ -92,60 +91,16 @@ pub(crate) fn run_v6(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         Decision::Replay(replay) => replay,
     };
 
-    // 8. Resize the frame to the new DNS message length, with one `COPY_CHUNK`
-    // of headroom past the question so the tail copy keeps its constant-sized
-    // guard even for a short tail; the extra bytes stay past the published DNS
-    // length and are only Ethernet padding.
-    let frame_dns_len = replay
-        .resp_len
-        .max(DNS_HDR_LEN + replay.question_len + COPY_CHUNK);
-    let delta = frame_dns_len as i32 - old_dns_len as i32;
-    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
+    // 8-9. Resize, replay the cached reply and rewrite the IPv6/UDP headers.
+    let Some(done) = resize_and_replay(ctx, replay, dns_offset, old_dns_len)? else {
         return Ok((xdp_action::XDP_PASS, None));
-    }
-
-    // Past this point the frame has been resized, so every failure returns
-    // `Err` and the packet is dropped instead of being passed on: the original
-    // query no longer exists.
-    let data = ctx.data();
-    let end = ctx.data_end();
-    let dns = data + dns_offset;
-
-    write_cached_reply(
-        dns,
-        end,
-        replay.entry,
-        replay.resp_len,
-        replay.question_len,
-        replay.query_flags,
-    )?;
-
-    // Publish no lengths until the whole rewritten message is in the frame:
-    // the verifier needs `resp_len` proven from the resized frame, and a
-    // no-tail reply would otherwise expose a length past the data.
-    if dns + replay.resp_len > end {
-        return Err(());
-    }
-    if let Some(opt_offset) = replay.opt_offset {
-        patch_replayed_opt(dns, end, opt_offset, replay.client_payload)?;
-    }
-
-    // 9. Swap headers and fix lengths, then hand the frame to the checksum
-    // stage. Its payload loop needs its own verifier budget: the replay loop
-    // and a checksum loop in one program exceed the 1M processed-instruction
-    // limit even with a folded accumulator.
-    finalize_headers_v6(ctx, udp_offset, replay.resp_len)?;
-
-    let outcome = match (replay.negative, replay.stale) {
-        (true, true) => Outcome::StaleNegativeHit,
-        (true, false) => Outcome::NegativeHit,
-        (false, true) => Outcome::StaleHit,
-        (false, false) => Outcome::Hit,
     };
+    finalize_headers_v6(ctx, udp_offset, done.resp_len)?;
+
     // The checksum stage records this after it transmits. A successful tail
     // call never returns; a failed one leaves a rewritten frame without a
     // checksum, so it is dropped and counted as such.
-    crate::set_pending(outcome);
+    crate::set_pending(done.outcome);
     unsafe { PROGS.tail_call(ctx, PROG_INDEX_CACHE_V6_FINISH) };
     Ok((xdp_action::XDP_DROP, Some(Outcome::Drop)))
 }

@@ -47,10 +47,11 @@ docs together. Keep implementation details in the linked guides.
   MCP writes and reload commits serialize through the policy writer, and
   effective policies are re-read under that lock before kernel publication.
   During kernel sync and after failure, pass affected queries to userspace
-  until success. If an override's initial bypass write fails, the previous
-  kernel policy stays active. For a reload, an initial bypass failure rejects
-  the whole candidate; a map rebuild failure after publication keeps the
-  bypass active and retries the latest version. Log failures.
+  until success. A failed map rebuild (override or reload) keeps the bypass
+  active and retries the latest effective policies in the background; an
+  override's initial bypass failure still leaves the previous kernel policy
+  active until a retry succeeds. For a reload, an initial bypass failure
+  rejects the whole candidate. Log failures.
 
 #### XDP cache
 

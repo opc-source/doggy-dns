@@ -52,3 +52,32 @@ mod tests {
         assert_eq!(rrl_bucket_entries(usize::MAX, 1), 16_384);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod aya_layout_tests {
+    use aya::maps::lpm_trie::Key;
+
+    /// `cache/lookup.rs` writes the address at byte offset 4 of aya's private
+    /// `Key` layout. Pin that layout so an aya upgrade fails here instead of
+    /// silently looking up the wrong view address.
+    #[test]
+    fn lpm_key_data_starts_at_offset_four() {
+        let key = Key::new(7, [1u8, 2, 3, 4]);
+        let bytes = unsafe {
+            core::slice::from_raw_parts(&key as *const _ as *const u8, core::mem::size_of_val(&key))
+        };
+        let prefix = bytes[0..4].try_into().expect("four prefix bytes");
+        assert_eq!(u32::from_ne_bytes(prefix), 7);
+        assert_eq!(&bytes[4..], &[1, 2, 3, 4]);
+        let key6 = Key::new(128, [9u8; 16]);
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                &key6 as *const _ as *const u8,
+                core::mem::size_of_val(&key6),
+            )
+        };
+        let prefix = bytes[0..4].try_into().expect("four prefix bytes");
+        assert_eq!(u32::from_ne_bytes(prefix), 128);
+        assert_eq!(&bytes[4..20], &[9u8; 16]);
+    }
+}

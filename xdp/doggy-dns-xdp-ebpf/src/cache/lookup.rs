@@ -12,11 +12,11 @@
 use super::rrl::{RrlStage, apply_rrl};
 use crate::dns::{
     DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, DNS_TYPE_AXFR, DNS_TYPE_IXFR,
-    MIN_CACHED_LEN, parse_clean_opt, parse_dns_question,
+    MIN_CACHED_LEN, parse_clean_opt, parse_dns_question, patch_replayed_opt, write_cached_reply,
 };
-use crate::protocol::{MAX_UDP_DNS_LEN, UDP_HDR_LEN, mapped_v4, read_u16_be};
+use crate::protocol::{COPY_CHUNK, MAX_UDP_DNS_LEN, UDP_HDR_LEN, mapped_v4, read_u16_be};
 use crate::{DNS_CACHE, Outcome, VIEW_KEY_SCRATCH, VIEW_V4, VIEW_V6};
-use aya_ebpf::{helpers::bpf_ktime_get_ns, maps::lpm_trie::Key, programs::XdpContext};
+use aya_ebpf::{helpers::bpf_ktime_get_ns, helpers::bpf_xdp_adjust_tail, maps::lpm_trie::Key, programs::XdpContext};
 use aya_log_ebpf::warn;
 use doggy_dns_xdp_abi::{
     CACHE_SHAPE_EDNS, CacheKey, CacheValue, FLAG_NEGATIVE, MAX_RESPONSE_SIZE, OPT_RR_LEN,
@@ -389,5 +389,65 @@ pub(crate) fn lookup(
         stale,
         opt_offset,
         client_payload,
+    }))
+}
+
+
+/// The family-independent tail of a cache hit: resize the frame, replay the
+/// stored reply, patch the echoed OPT and map the entry flags to an outcome.
+/// Both L2/L3 stages call this inline so the verifier sees the same packet
+/// ranges as before; only header finalization/checksum stays family-specific.
+pub(crate) struct ReplayDone {
+    pub(crate) resp_len: usize,
+    pub(crate) outcome: Outcome,
+}
+
+#[inline(always)]
+pub(crate) fn resize_and_replay(
+    ctx: &XdpContext,
+    replay: Replay,
+    dns_offset: usize,
+    old_dns_len: usize,
+) -> Result<Option<ReplayDone>, ()> {
+    let frame_dns_len = replay
+        .resp_len
+        .max(DNS_HDR_LEN + replay.question_len + COPY_CHUNK);
+    let delta = frame_dns_len as i32 - old_dns_len as i32;
+    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
+        return Ok(None);
+    }
+
+    // Past this point the frame has been resized, so every failure returns
+    // `Err` and the packet is dropped instead of being passed on: the original
+    // query no longer exists.
+    let data = ctx.data();
+    let end = ctx.data_end();
+    let dns = data + dns_offset;
+
+    write_cached_reply(
+        dns,
+        end,
+        replay.entry,
+        replay.resp_len,
+        replay.question_len,
+        replay.query_flags,
+    )?;
+
+    if dns + replay.resp_len > end {
+        return Err(());
+    }
+    if let Some(opt_offset) = replay.opt_offset {
+        patch_replayed_opt(dns, end, opt_offset, replay.client_payload)?;
+    }
+
+    let outcome = match (replay.negative, replay.stale) {
+        (true, true) => Outcome::StaleNegativeHit,
+        (true, false) => Outcome::NegativeHit,
+        (false, true) => Outcome::StaleHit,
+        (false, false) => Outcome::Hit,
+    };
+    Ok(Some(ReplayDone {
+        resp_len: replay.resp_len,
+        outcome,
     }))
 }

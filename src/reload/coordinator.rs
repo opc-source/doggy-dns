@@ -18,8 +18,8 @@ use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseI
 use std::future::Future;
 use std::sync::Arc;
 
-use super::plan::{Plan, plan};
-use super::report::{describe_changes, is_restart_required, outcome, restart_reasons};
+use super::plan::{Plan, RestartRequired, plan};
+use super::report::{describe_changes, outcome, restart_reasons};
 use super::{CONFIG_READ_TIMEOUT, Deadline, KERNEL_SYNC_TIMEOUT, PREPARE_TIMEOUT};
 
 struct Snapshot {
@@ -60,6 +60,7 @@ pub(crate) struct Factory {
     pub(crate) xdp_enabled: bool,
     pub(crate) purge: Option<Arc<dyn XdpCachePurge>>,
     pub(crate) rotation: AnswerRotation,
+    pub(crate) dns_handle: tokio::runtime::Handle,
 }
 
 impl Factory {
@@ -88,7 +89,12 @@ impl Factory {
         let tools = Arc::new(RuntimeTools {
             plugins: snapshots_from(&config.plugins),
             config: ConfigSnapshot::capture(content),
-            cache_control: build_cache_admin(self.purge.clone(), build.caches, handler.clone()),
+            cache_control: build_cache_admin(
+                self.purge.clone(),
+                build.caches,
+                handler.clone(),
+                self.dns_handle.clone(),
+            ),
             explain_control: build_explain_admin(handler.clone()),
         });
         Snapshot { handler, tools }
@@ -125,7 +131,7 @@ impl ReloadError {
     }
 
     pub(crate) fn classify(error: anyhow::Error) -> Self {
-        if is_restart_required(&error.to_string()) {
+        if error.downcast_ref::<RestartRequired>().is_some() {
             Self::RestartRequired(error)
         } else {
             Self::Rejected(error)
@@ -379,7 +385,8 @@ impl Coordinator {
         deadline.check("commit")?;
         let _commit_guard = self
             .status
-            .begin_commit(expected_generation)
+            .begin_commit_async(expected_generation)
+            .await
             .map_err(ReloadError::Superseded)?;
         let Some(change) = candidate.change else {
             self.last_changes.clear();
@@ -595,7 +602,7 @@ impl Coordinator {
             },
             Err(error) => {
                 let message = error.to_string();
-                let result = if is_restart_required(&message) {
+                let result = if error.downcast_ref::<RestartRequired>().is_some() {
                     "restart_required"
                 } else {
                     "rejected"

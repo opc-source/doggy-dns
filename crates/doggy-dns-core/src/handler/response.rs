@@ -6,8 +6,8 @@ use super::security::rrl_category;
 use super::xdp_payload::{serialize_for_xdp_with_shape, xdp_error_payload};
 use super::{DoggyDnsHandler, QueryContext, ResponseClass, Sections};
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::xdp_cache_shape;
 use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
+use doggy_dns_plugin::{XdpCacheShape, xdp_cache_shape};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
 use hickory_proto::rr::{RData, Record};
 use hickory_server::net::xfer::Protocol;
@@ -117,6 +117,22 @@ impl DoggyDnsHandler {
         }
     }
 
+    /// Whether an RRL byte budget needs the encoded size before the response
+    /// is built, and whether the XDP probe is the cheapest way to get it.
+    fn reply_probe(
+        &self,
+        request: &Request,
+        sections: &Sections<'_>,
+        xdp_shape: Option<XdpCacheShape>,
+    ) -> (Option<u16>, bool) {
+        let bytes_budget = self.rrl.bytes_budget_active();
+        let cheap_size = bytes_budget
+            .then(|| cheap_candidate_size(request, sections))
+            .flatten();
+        let probe_early = bytes_budget && cheap_size.is_none() && xdp_shape.is_some();
+        (cheap_size, probe_early)
+    }
+
     /// Emit one response from borrowed sections. The response message and the
     /// XDP payload are built from the same slices, so a cache hit and a miss
     /// cannot disagree.
@@ -144,11 +160,7 @@ impl DoggyDnsHandler {
         // to RRL instead of encoding a second time in `candidate_size`.
         // hickory's ResponseHandler takes a MessageResponse and encodes it
         // internally, so the cache probe and the final send remain two encodes.
-        let bytes_budget = self.rrl.bytes_budget_active();
-        let cheap_size = bytes_budget
-            .then(|| cheap_candidate_size(request, sections))
-            .flatten();
-        let probe_early = bytes_budget && cheap_size.is_none() && xdp_shape.is_some();
+        let (cheap_size, probe_early) = self.reply_probe(request, sections, xdp_shape);
         let (mut tail_start, mut offset) = if probe_early {
             self.rotation.turn(sections.answers)
         } else {
@@ -344,11 +356,7 @@ impl DoggyDnsHandler {
         let category = rrl_category(&sections);
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
         let xdp_shape = xdp_cacheable.then(|| xdp_cache_shape(request)).flatten();
-        let bytes_budget = self.rrl.bytes_budget_active();
-        let cheap_size = bytes_budget
-            .then(|| cheap_candidate_size(request, &sections))
-            .flatten();
-        let probe_early = bytes_budget && cheap_size.is_none() && xdp_shape.is_some();
+        let (cheap_size, probe_early) = self.reply_probe(request, &sections, xdp_shape);
         let early_bytes = if probe_early {
             xdp_shape.and_then(|shape| {
                 let edns = response_edns(request);

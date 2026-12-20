@@ -13,6 +13,13 @@ use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Row, Type};
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
+/// The view merge rule shared by the batched glue query and the per-name read:
+/// a view RRset shadows `default` only when it actually holds records.
+const VIEW_MERGE_OVERLAY: &str = ", 'default') AND (r.view <> 'default' OR NOT EXISTS (\
+                    SELECT 1 FROM rrsets v JOIN records d ON d.rrset_id = v.id \
+                    WHERE v.zone_id = r.zone_id AND v.name = r.name \
+                    AND v.record_type = r.record_type AND v.view = ";
+
 // The bounds are explained in `zone.rs`, and every read here needs the same
 // `render_sql`-then-`sqlx::query` shape: one literal segment list, one bind list.
 pub(crate) struct SqlStore<'a, DB: SqlBackend> {
@@ -20,6 +27,9 @@ pub(crate) struct SqlStore<'a, DB: SqlBackend> {
     zone_id: i64,
     origin: &'a LowerName,
     view: &'a str,
+    /// False when the handler's routing metadata already knows the zone has
+    /// no delegation cuts, so cut probes skip the SQL round trip.
+    has_cuts: bool,
 }
 
 impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
@@ -28,13 +38,21 @@ impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
         zone_id: i64,
         origin: &'a LowerName,
         view: &'a str,
+        has_cuts: bool,
     ) -> Self {
         Self {
             conn,
             zone_id,
             origin,
             view,
+            has_cuts,
         }
+    }
+
+    /// Force cut probes for a serial-change revalidation even when the cached
+    /// routing metadata had no cuts.
+    pub(crate) fn enable_cut_probes(&mut self) {
+        self.has_cuts = true;
     }
 }
 
@@ -155,12 +173,7 @@ where
             segments.push("");
         } else {
             segments.push(") AND r.view IN (");
-            segments.push(
-                ", 'default') AND (r.view <> 'default' OR NOT EXISTS (\
-                    SELECT 1 FROM rrsets v JOIN records d ON d.rrset_id = v.id \
-                    WHERE v.zone_id = r.zone_id AND v.name = r.name \
-                    AND v.record_type = r.record_type AND v.view = ",
-            );
+            segments.push(VIEW_MERGE_OVERLAY);
             segments.push(
                 ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id)\
                  ) s JOIN records c ON c.rrset_id = s.id \
@@ -261,10 +274,7 @@ where
                 " AND r.name = ",
                 predicate,
                 " AND r.view IN (",
-                ", 'default') AND (r.view <> 'default' OR NOT EXISTS (\
-                    SELECT 1 FROM rrsets v JOIN records d ON d.rrset_id = v.id \
-                    WHERE v.zone_id = r.zone_id AND v.name = r.name \
-                    AND v.record_type = r.record_type AND v.view = ",
+                VIEW_MERGE_OVERLAY,
                 ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT ",
                 ") s JOIN records c ON c.rrset_id = s.id ORDER BY s.record_type, c.ordinal LIMIT ",
                 "",
@@ -333,6 +343,9 @@ where
     str: Type<DB>,
 {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool> {
+        if !self.has_cuts {
+            return Ok(false);
+        }
         self.load_name_present(name, true).await
     }
 
@@ -341,7 +354,7 @@ where
     }
 
     async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {
-        if !origin.zone_of(name) {
+        if !self.has_cuts || !origin.zone_of(name) {
             return Ok(false);
         }
         let mut ancestors = Vec::new();

@@ -235,6 +235,24 @@ async fn skips_names_outside_the_zone() {
 }
 
 #[tokio::test]
+async fn same_serial_view_metadata_keeps_the_zone_mode() {
+    let source = FakeSource::new(1, answer);
+    let handler = LazyZoneHandler::new(
+        name("example.com."),
+        source,
+        metadata("example.com.", 1, &[]),
+        LazyZoneConfig::default(),
+        Arc::new(SourceHealth::default()),
+        Arc::new(ViewCatalog::empty()),
+    );
+    handler.apply_view_metadata(overlay_metadata("example.com.", 1, &[]));
+    assert!(
+        handler.is_authoritative(),
+        "a view-only metadata refresh must not flip authoritative to overlay without a serial bump"
+    );
+}
+
+#[tokio::test]
 async fn answers_from_the_source() {
     let source = FakeSource::new(1, answer);
     let handler = LazyZoneHandler::new(

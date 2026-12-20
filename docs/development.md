@@ -85,7 +85,7 @@ DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
 
 > **Note:** `cargo bench` prints "running 0 tests" before criterion's results;
 > benchmarks inherit `[profile.release]` (fat LTO, one codegen unit).
-> `perf-bench-ci.yml` runs the three criterion benches as parallel base-vs-PR
+> `perf-bench-ci.yml` runs the four criterion benches as parallel base-vs-PR
 > jobs; `perf-e2e-ci.yml` runs two 30-second dnsperf passes (system and
 > jemalloc) on the same runner, so read the pair as a same-run comparison.
 > Timing differences are informational. Build failures, allocator mismatches
@@ -160,7 +160,7 @@ at startup.
 | **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check and the `--no-default-features` check |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
-| **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
+| **Perf bench (core/chain/nacos/rrl)** | four parallel criterion-bench jobs, base-vs-PR on the same runner |
 | **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`) |
 | **Perf bundle** | builds and packages the release binaries and `perf-upstream` that `scripts/perf_ab.py` consumes |
 | **Script Unit Tests** | `python3 -m unittest discover -s scripts -p 'test_*.py'` across every harness script |

@@ -16,7 +16,7 @@ use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType, SerialNumber};
+use hickory_proto::rr::{LowerName, Name, RecordType, SerialNumber};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use std::cmp::Ordering as CmpOrdering;
@@ -40,6 +40,7 @@ struct Route {
     serial: u32,
     authoritative: bool,
     epoch: u64,
+    has_cuts: bool,
 }
 
 impl Route {
@@ -279,7 +280,10 @@ impl LazyZoneHandler {
                 warn!(old, new, "zone epoch advanced after view change");
             }
             Some(CmpOrdering::Equal) => {
-                state.metadata = metadata;
+                // A same-serial view preparation refreshes cuts only; the zone
+                // mode and SOA still require a serial increment like any other
+                // metadata round.
+                state.metadata.cuts = metadata.cuts;
                 state.loaded_at = Instant::now();
             }
             Some(CmpOrdering::Less) | None => {
@@ -347,12 +351,11 @@ impl LazyZoneHandler {
         let view_name = views.data_view_name(view);
         let view = views.id(view_name).unwrap_or(DEFAULT_VIEW_ID);
         let state = self.inner.state.read().expect("state lock poisoned");
-        let cut = crate::query::nearest_cut(
-            state.metadata.cuts.get(view_name),
-            state.metadata.cuts.get(DEFAULT_VIEW_NAME),
-            &self.inner.origin,
-            name,
-        );
+        let view_cuts = state.metadata.cuts.get(view_name);
+        let default_cuts = state.metadata.cuts.get(DEFAULT_VIEW_NAME);
+        let cut = crate::query::nearest_cut(view_cuts, default_cuts, &self.inner.origin, name);
+        let has_cuts = view_cuts.is_some_and(|cuts| !cuts.is_empty())
+            || default_cuts.is_some_and(|cuts| !cuts.is_empty());
         (
             Route {
                 delegated: cut.is_some(),
@@ -360,6 +363,7 @@ impl LazyZoneHandler {
                 serial: state.metadata.serial(),
                 authoritative: state.metadata.authoritative,
                 epoch: state.epoch,
+                has_cuts,
             },
             cut,
         )
@@ -370,10 +374,10 @@ impl LazyZoneHandler {
     /// clamps the entry — so the wire TTL and the cache expiry agree.
     fn apex_nodata(&self, metadata: &ZoneMetadata) -> AuthorityResponse {
         let mut soa = metadata.soa.clone();
-        let mut negative_ttl = negative_ttl(&soa);
-        if let Some(cap) = self.inner.config.negative_ttl_cap {
-            negative_ttl = negative_ttl.min(cap);
-        }
+        let negative_ttl = crate::query::negative_ttl(
+            crate::query::negative_ttl_of_soa(&soa),
+            self.inner.config.negative_ttl_cap,
+        );
         soa.ttl = negative_ttl;
         AuthorityResponse::Negative {
             response_code: ResponseCode::NoError,
@@ -454,13 +458,6 @@ fn cached_form(
         )),
         AuthorityResponse::External(_) => None,
         AuthorityResponse::Overlay { .. } => None,
-    }
-}
-
-fn negative_ttl(soa: &Record) -> u32 {
-    match &soa.data {
-        RData::SOA(data) => data.minimum.min(soa.ttl),
-        _ => soa.ttl,
     }
 }
 

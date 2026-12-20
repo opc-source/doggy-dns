@@ -465,7 +465,7 @@ traffic. All series carry the labels documented in
 |--------|-----------|----------------|
 | `dns.xdp.*` hit/miss/expired and `dns.rrl.*` drops | Sudden miss or drop ratio change after a deploy | Cache bypass, policy sync failure or rate policy mismatch |
 | `sql.source.down`, `sql.refresh.failures`, `sql.poll.age` | `source.down = 1` or polling age growing | SQL zones are serving stale or failing lookups |
-| `sql.lazy.rejected_stale` / `lazy.in_flight` | Sustained non-zero | Lookups are hitting the stale or in-flight guards |
+| `sql.lazy.rejected_stale` / `sql.lazy.in_flight` | Sustained non-zero | Lookups are hitting the stale or in-flight guards |
 | `dns.config.reload` (`dns.config.result` = failed/rejected) and `dns.config.generation` | Failures increasing or generation stuck | Bad config candidate or failed kernel publication |
 | `/readyz` `reload.kernelPending` | Stuck `true` | Kernel maps did not accept the latest policy; bypass remains active |
 | `tokio.runtime.*` worker metrics | `global_queue_depth` sustained near saturation or `alive_tasks` growing without bound | DNS workers are under-provisioned or blocked |

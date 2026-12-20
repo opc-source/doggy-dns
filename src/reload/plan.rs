@@ -1,11 +1,26 @@
 //! Candidate planning and the redacted field/cache report for reload.
 
 use crate::plugins::{self, Resources};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use doggy_dns_core::config::net::parse_upstream;
 use doggy_dns_core::config::{AclConfig, DoggyDnsConfig, PluginConfig, PluginKind, RrlConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+#[derive(Debug)]
+pub(super) struct RestartRequired(pub(super) String);
+
+impl std::fmt::Display for RestartRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RestartRequired {}
+
+pub(super) fn restart_required(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(RestartRequired(message.into()))
+}
 
 pub(super) fn enabled(config: &DoggyDnsConfig) -> impl Iterator<Item = &PluginConfig> {
     config.plugins.iter().filter(|p| p.enabled())
@@ -43,14 +58,16 @@ pub(super) fn plan(
         xdp,
         control,
     } = old;
-    ensure!(
-        *server == next.server
-            && *delivery == next.delivery
-            && *observability == next.observability
-            && *xdp == next.xdp
-            && *control == next.control,
-        "configuration contains changes requiring restart"
-    );
+    if !(*server == next.server
+        && *delivery == next.delivery
+        && *observability == next.observability
+        && *xdp == next.xdp
+        && *control == next.control)
+    {
+        return Err(restart_required(
+            "configuration contains changes requiring restart",
+        ));
+    }
     let acl = (*acl != next.acl).then(|| next.acl.clone());
     let rrl = (*rrl != next.rrl).then(|| next.rrl.clone());
     let views = *views != next.views;
@@ -60,18 +77,18 @@ pub(super) fn plan(
     let mut intervals = Vec::new();
     for new in enabled(next) {
         let Some(old) = previous.remove(new.name()) else {
-            ensure!(
-                replaceable(new),
-                "adding {} requires restart",
-                new.kind().as_str()
-            );
+            if !replaceable(new) {
+                return Err(restart_required(format!(
+                    "adding {} requires restart",
+                    new.kind().as_str()
+                )));
+            }
             continue;
         };
         if old.kind() != new.kind() {
-            ensure!(
-                replaceable(old) && replaceable(new),
-                "changing plugin kind requires restart"
-            );
+            if !(replaceable(old) && replaceable(new)) {
+                return Err(restart_required("changing plugin kind requires restart"));
+            }
             continue;
         }
         let resource = current.get(new.name()).context("missing active plugin")?;
@@ -87,7 +104,7 @@ pub(super) fn plan(
                 let mut candidate = old.clone();
                 candidate.metadata_refresh_interval_secs = new.metadata_refresh_interval_secs;
                 if candidate != *new {
-                    anyhow::bail!("changing sql backend requires restart");
+                    return Err(restart_required("changing sql backend requires restart"));
                 }
                 true
             }
@@ -101,7 +118,7 @@ pub(super) fn plan(
                     candidate.max_subscriptions = new.max_subscriptions;
                 }
                 if candidate != *new {
-                    anyhow::bail!("changing nacos backend requires restart");
+                    return Err(restart_required("changing nacos backend requires restart"));
                 }
                 true
             }
@@ -110,7 +127,9 @@ pub(super) fn plan(
                 candidate.authoritative = new.authoritative;
                 candidate.zones.clone_from(&new.zones);
                 if candidate != *new {
-                    anyhow::bail!("changing recursive backend requires restart");
+                    return Err(restart_required(
+                        "changing recursive backend requires restart",
+                    ));
                 }
                 true
             }
@@ -159,10 +178,11 @@ pub(super) fn plan(
             resources.insert(new.name().to_string(), resource.clone());
         }
     }
-    ensure!(
-        previous.into_values().all(replaceable),
-        "removing a managed backend requires restart"
-    );
+    if !previous.into_values().all(replaceable) {
+        return Err(restart_required(
+            "removing a managed backend requires restart",
+        ));
+    }
     Ok(Plan {
         resources,
         intervals,

@@ -62,7 +62,7 @@ async fn spawn_mock(rcode: ResponseCode, answer: bool) -> (SocketAddr, Arc<Atomi
 }
 
 async fn handler_with(upstream: SocketAddr) -> Arc<DoggyDnsHandler> {
-    let forward = ForwardAuthority::new(
+    let forward = ForwardAuthority::forward_new(
         vec![upstream],
         128,
         Duration::from_secs(30),

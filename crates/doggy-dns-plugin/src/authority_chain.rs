@@ -119,6 +119,10 @@ impl AuthorityChain {
     }
 
     /// Read-only routing explain for the first chain entry that claims `name`.
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
+
     pub async fn explain(
         &self,
         name: &LowerName,
@@ -131,9 +135,5 @@ impl AuthorityChain {
             }
         }
         None
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.handlers.is_empty()
     }
 }

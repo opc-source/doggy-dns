@@ -3,12 +3,19 @@
 //! negative SOA, and deciding whether a failure is final or provisional.
 
 use crate::builtin::wire_query_name;
+use anyhow::Result;
+use async_trait::async_trait;
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::{LowerName, RecordType};
+use hickory_proto::rr::{LowerName, Name, RecordType, TSigResponseContext};
 use hickory_resolver::Resolver;
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_server::net::{DnsError, NetError, NoRecords};
-use hickory_server::zone_handler::{AuthLookup, LookupControlFlow, LookupError};
+use hickory_server::server::{Request, RequestInfo};
+use hickory_server::zone_handler::{
+    AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler, ZoneType,
+};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tracing::Instrument;
 
@@ -157,5 +164,205 @@ pub(crate) async fn resolve_lookup(
             };
             resolver_flow(response_code, lookup_error)
         }
+    }
+}
+
+/// Shared implementation of the two locally configured hickory resolvers.
+/// Their constructors and span/log flavor differ; everything else is one path.
+pub struct ResolverAuthority {
+    resolver: Resolver<TokioRuntimeProvider>,
+    origin: LowerName,
+    flavor: ResolverFlavor,
+}
+
+enum ResolverFlavor {
+    Native,
+    Forward {
+        upstream_count: usize,
+        max_ttl: Duration,
+    },
+}
+
+impl ResolverAuthority {
+    pub async fn native_new(cache_size: u64, min_ttl: Duration, max_ttl: Duration) -> Result<Self> {
+        let mut builder = Resolver::builder_tokio()?;
+        let opts = builder.options_mut();
+        opts.cache_size = cache_size;
+        opts.positive_min_ttl = Some(min_ttl);
+        opts.positive_max_ttl = Some(max_ttl);
+        opts.negative_max_ttl = Some(max_ttl);
+        opts.use_hosts_file = ResolveHosts::Always;
+        let resolver = builder.build()?;
+        Ok(Self::native_from_resolver(resolver))
+    }
+
+    pub fn native_from_resolver(resolver: Resolver<TokioRuntimeProvider>) -> Self {
+        Self {
+            resolver,
+            origin: LowerName::from(Name::root()),
+            flavor: ResolverFlavor::Native,
+        }
+    }
+
+    pub async fn forward_new(
+        upstream: Vec<SocketAddr>,
+        cache_size: u64,
+        min_ttl: Duration,
+        max_ttl: Duration,
+    ) -> Result<Self> {
+        if upstream.is_empty() {
+            anyhow::bail!("forward authority requires at least one upstream server");
+        }
+        let upstream_count = upstream.len();
+        let name_servers: Vec<NameServerConfig> = upstream
+            .iter()
+            .map(|socket_addr| {
+                let mut udp = ConnectionConfig::udp();
+                udp.port = socket_addr.port();
+                let mut tcp = ConnectionConfig::tcp();
+                tcp.port = socket_addr.port();
+                NameServerConfig::new(socket_addr.ip(), true, vec![udp, tcp])
+            })
+            .collect();
+        let mut builder = Resolver::builder_with_config(
+            ResolverConfig::from_name_servers(name_servers),
+            TokioRuntimeProvider::default(),
+        );
+        let opts = builder.options_mut();
+        opts.cache_size = cache_size;
+        opts.positive_min_ttl = Some(min_ttl);
+        opts.positive_max_ttl = Some(max_ttl);
+        opts.negative_max_ttl = Some(max_ttl);
+        opts.use_hosts_file = ResolveHosts::Never;
+        let resolver = builder.build()?;
+        Ok(Self::forward_from_resolver(
+            resolver,
+            upstream_count,
+            max_ttl,
+        ))
+    }
+
+    pub fn forward_from_resolver(
+        resolver: Resolver<TokioRuntimeProvider>,
+        upstream_count: usize,
+        max_ttl: Duration,
+    ) -> Self {
+        Self {
+            resolver,
+            origin: LowerName::from(Name::root()),
+            flavor: ResolverFlavor::Forward {
+                upstream_count,
+                max_ttl,
+            },
+        }
+    }
+}
+
+impl crate::CachePurge for ResolverAuthority {
+    fn clear_all(&self) {
+        self.resolver.clear_cache();
+    }
+
+    fn clear_name(&self, name: &Name, record_types: &[RecordType]) {
+        crate::cache_purge::clear_resolver_name(&self.resolver, name, record_types);
+    }
+}
+
+#[async_trait]
+impl ZoneHandler for ResolverAuthority {
+    fn zone_type(&self) -> ZoneType {
+        ZoneType::External
+    }
+
+    fn metrics_label(&self) -> &'static str {
+        match self.flavor {
+            ResolverFlavor::Native => "native",
+            ResolverFlavor::Forward { .. } => "forward",
+        }
+    }
+
+    fn axfr_policy(&self) -> AxfrPolicy {
+        AxfrPolicy::Deny
+    }
+
+    fn origin(&self) -> &LowerName {
+        &self.origin
+    }
+
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        rtype: RecordType,
+        _request_info: Option<&RequestInfo<'_>>,
+        _lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        match &self.flavor {
+            ResolverFlavor::Native => {
+                let span = tracing::info_span!(
+                    "dns.native",
+                    otel.kind = "client",
+                    "dns.question.name" = %name,
+                    "dns.question.type" = tracing::field::display(rtype),
+                    "dns.answers.count" = tracing::field::Empty,
+                    otel.status_code = tracing::field::Empty,
+                );
+                resolve_lookup(
+                    &self.resolver,
+                    name,
+                    rtype,
+                    span,
+                    None,
+                    ResolverMessages {
+                        empty: "system resolver returned an empty answer",
+                        negative: "system resolver returned a negative answer",
+                        failure: "system resolver lookup failed",
+                    },
+                )
+                .await
+            }
+            ResolverFlavor::Forward {
+                upstream_count,
+                max_ttl,
+            } => {
+                let span = tracing::info_span!(
+                    "dns.forward",
+                    otel.kind = "client",
+                    "dns.question.name" = %name,
+                    "dns.question.type" = tracing::field::display(rtype),
+                    "dns.upstream.count" = *upstream_count as u64,
+                    "dns.answers.count" = tracing::field::Empty,
+                    otel.status_code = tracing::field::Empty,
+                );
+                resolve_lookup(
+                    &self.resolver,
+                    name,
+                    rtype,
+                    span,
+                    Some(*max_ttl),
+                    ResolverMessages {
+                        empty: "upstream returned an empty answer",
+                        negative: "upstream returned a negative answer",
+                        failure: "upstream forward lookup failed",
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn search(
+        &self,
+        request: &Request,
+        lookup_options: LookupOptions,
+    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
+        crate::zone_handler::search_via_lookup(self, request, lookup_options).await
+    }
+
+    async fn nsec_records(
+        &self,
+        _name: &LowerName,
+        _lookup_options: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        LookupControlFlow::Skip
     }
 }

@@ -476,7 +476,7 @@ impl BoundedCache {
 /// shares the cut's referral entry, so clearing the name must drop it too;
 /// an empty `types` means every type at that name. The view is deliberately
 /// ignored: a purge has no view dimension, so it clears the name in every
-/// view at once (spec §8.4).
+/// view at once (see `docs/views.md#control-plane`).
 fn key_matches(owner: &Owner, slot: Slot, name: &LowerName, types: &[RecordType]) -> bool {
     match slot {
         Slot::Referral => owner.name.zone_of(name),

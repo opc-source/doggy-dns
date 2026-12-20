@@ -18,6 +18,7 @@ use doggy_dns_control::{
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::ErrorCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The raw config the fixture reports; `get_config` reads it back.
 const CONFIG_TEXT: &str = "[server]\nlisten_addr = \"0.0.0.0\"\nport = 15353\n";
@@ -284,6 +285,44 @@ async fn set_log_level_errors_when_no_output_is_enabled() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+}
+
+struct TrackingNoOutputs(Arc<AtomicUsize>);
+
+impl LogLevelAdmin for TrackingNoOutputs {
+    fn current(&self) -> LogLevelState {
+        LogLevelState {
+            stdout: None,
+            otlp: None,
+        }
+    }
+
+    fn set(&self, _directives: &str) -> Result<LogLevelState, String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(self.current())
+    }
+
+    fn reset(&self) -> Result<LogLevelState, String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(self.current())
+    }
+}
+
+#[tokio::test]
+async fn set_log_level_refuses_no_outputs_before_changing_them() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let control: Arc<dyn LogLevelAdmin> = Arc::new(TrackingNoOutputs(Arc::clone(&calls)));
+    let server = server_with_logs(control);
+    let error = server
+        .set_log_level(log_level_args(Some("debug"), false))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "a refused call must not mutate the log control or record an override"
+    );
 }
 
 fn flush_args(

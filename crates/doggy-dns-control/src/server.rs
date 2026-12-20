@@ -396,6 +396,13 @@ impl DoggyMcpServer {
                 ));
             }
             (Some(directives), false) => {
+                let current = self.state.log_control.current();
+                if current.stdout.is_none() && current.otlp.is_none() {
+                    return Err(ErrorData::internal_error(
+                        "no log output is enabled; check the observability.logs settings",
+                        None,
+                    ));
+                }
                 let control = Arc::clone(&self.state.log_control);
                 // The override takes the reload mutation writer; a commit can
                 // hold it while awaiting a kernel task, so never block the
@@ -408,6 +415,13 @@ impl DoggyMcpServer {
                     .map_err(|message| ErrorData::invalid_params(message, None))?
             }
             (None, true) => {
+                let current = self.state.log_control.current();
+                if current.stdout.is_none() && current.otlp.is_none() {
+                    return Err(ErrorData::internal_error(
+                        "no log output is enabled; check the observability.logs settings",
+                        None,
+                    ));
+                }
                 let control = Arc::clone(&self.state.log_control);
                 tokio::task::spawn_blocking(move || control.reset())
                     .await

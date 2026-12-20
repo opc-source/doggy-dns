@@ -46,17 +46,22 @@ struct Caches {
     /// Shared with the DNS runtime, so a refresh resolves through the same
     /// chain — and the same cache — queries use.
     handler: Arc<DoggyDnsHandler>,
+    /// Resolutions and their XDP writes run on the DNS runtime, never on the
+    /// single-threaded management runtime that serves the control plane.
+    dns_handle: tokio::runtime::Handle,
 }
 
 pub(crate) fn build_cache_admin(
     xdp: Option<Arc<dyn XdpCachePurge>>,
     layers: Vec<(String, Arc<dyn CachePurge>)>,
     handler: Arc<DoggyDnsHandler>,
+    dns_handle: tokio::runtime::Handle,
 ) -> Arc<dyn CacheAdmin> {
     Arc::new(Caches {
         xdp,
         layers,
         handler,
+        dns_handle,
     })
 }
 
@@ -225,10 +230,13 @@ impl Caches {
                 let handler = Arc::clone(&self.handler);
                 let name = names[i].clone();
                 let rtype = record_types[j];
-                jobs.spawn(async move {
-                    let lookup = resolve_in_process(&handler, &name, rtype, Some(view));
-                    ((i, j), doggy_dns_sql::refresh_lookup(lookup).await)
-                });
+                jobs.spawn_on(
+                    async move {
+                        let lookup = resolve_in_process(&handler, &name, rtype, Some(view));
+                        ((i, j), doggy_dns_sql::refresh_lookup(lookup).await)
+                    },
+                    &self.dns_handle,
+                );
             }
             let Some(joined) = jobs.join_next().await else {
                 break;

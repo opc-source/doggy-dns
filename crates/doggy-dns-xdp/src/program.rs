@@ -101,10 +101,9 @@ impl XdpManager {
 
         // The capacity to declare for DNS_CACHE. The eBPF program only declares
         // the default size, so a new map takes the configured value. A pinned
-        // map keeps the capacity it was created with, and the loader refuses to
-        // reuse one whose capacity differs from the declaration, so a restart
-        // has to declare the pinned capacity to come up at all; a difference
-        // from the configuration is reported by `log_cache_provenance`.
+        // map keeps the capacity it was created with and wins on reuse, so a
+        // restart declares the pinned capacity; a difference from the
+        // configuration is reported by `log_cache_provenance`.
         let declared_cache_size = if reused_pinned_map {
             match MapInfo::from_pin(&pin_path) {
                 Ok(info) => info.max_entries(),

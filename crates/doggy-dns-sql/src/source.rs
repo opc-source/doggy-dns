@@ -295,7 +295,7 @@ where
         view: u32,
         name: &LowerName,
         record_type: RecordType,
-        route: Option<(u32, bool)>,
+        route: Option<(u32, bool, bool)>,
     ) -> anyhow::Result<LookupResult> {
         let views = self.views.load();
         let view_name = views.data_view_name(view);
@@ -305,17 +305,20 @@ where
             anyhow::bail!("zone {origin} not found");
         };
         let serial = zone.serial;
+        let has_cuts = route.is_none_or(|(_, _, has_cuts)| has_cuts);
         let response = {
-            let mut store = SqlStore::new(&mut *tx, zone.id, &zone.origin_lower, view_name);
+            let mut store =
+                SqlStore::new(&mut *tx, zone.id, &zone.origin_lower, view_name, has_cuts);
             // A commit can introduce a delegation before the next metadata poll.
             // Only a changed serial pays for a walk of the merged view's cuts.
             let mut cut = None;
-            if let Some((previous, authoritative)) = route {
+            if let Some((previous, authoritative, _)) = route {
                 anyhow::ensure!(
                     zone.authoritative == authoritative,
                     "zone authority changed before refresh"
                 );
                 if previous != serial && origin.zone_of(name) {
+                    store.enable_cut_probes();
                     let mut probe = name.clone();
                     while probe != *origin {
                         if store.is_cut(&probe).await? {
@@ -465,7 +468,7 @@ impl ZoneSource for SqlZoneSource {
         view: u32,
         name: &LowerName,
         record_type: RecordType,
-        route: Option<(u32, bool)>,
+        route: Option<(u32, bool, bool)>,
     ) -> anyhow::Result<LookupResult> {
         on_source!(self, inner => inner.lookup_routed(origin, view, name, record_type, route).await)
     }

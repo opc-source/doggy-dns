@@ -201,6 +201,7 @@ pub(crate) async fn async_main(
         xdp_enabled: xdp.enabled(),
         purge: xdp.take_cache_purge(),
         rotation: AnswerRotation::new(config.response.rotate_answers),
+        dns_handle: dns_handle.clone(),
     };
     let mut coordinator = reload::Coordinator::new(
         factory,

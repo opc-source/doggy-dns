@@ -123,16 +123,33 @@ fn collect(
     store.store(snapshots);
 }
 
-fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_zone: bool) {
-    let zones: Vec<SqlZoneSample> = snapshot
+/// One zone's neutral projection, shared by OTLP metrics and `/readyz`.
+pub(crate) struct ProjectedZone {
+    pub(crate) origin: String,
+    pub(crate) serial: u32,
+    pub(crate) authoritative: bool,
+    pub(crate) mode: SqlZoneMode,
+    pub(crate) epoch: u64,
+    pub(crate) metadata_age_secs: u64,
+    pub(crate) counters: SqlCounters,
+    pub(crate) gauges: SqlGauges,
+}
+
+pub(crate) fn project_zones(snapshot: &SqlSnapshot) -> Vec<ProjectedZone> {
+    snapshot
         .zones
         .iter()
         .map(|zone| {
-            let zone_name = zone.origin.to_string();
+            let metadata_age_secs = zone.metadata_age.as_secs();
+            let metadata_age_secs_f64 = zone.metadata_age.as_secs_f64();
             match &zone.stats {
-                ZoneStats::Lazy(stats) => SqlZoneSample {
-                    zone: zone_name,
+                ZoneStats::Lazy(stats) => ProjectedZone {
+                    origin: zone.origin.to_string(),
+                    serial: stats.serial,
+                    authoritative: stats.authoritative,
                     mode: SqlZoneMode::Lazy,
+                    epoch: stats.epoch,
+                    metadata_age_secs,
                     counters: SqlCounters {
                         lazy_hits: stats.hits,
                         lazy_misses: stats.misses,
@@ -151,13 +168,17 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
                         lazy_retired_entries: stats.retired_entries as u64,
                         lazy_retired_bytes: stats.retired_bytes as u64,
                         lazy_in_flight: stats.in_flight as u64,
-                        metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
+                        metadata_age_secs: Some(metadata_age_secs_f64),
                         ..SqlGauges::default()
                     },
                 },
-                ZoneStats::Snapshot(stats) => SqlZoneSample {
-                    zone: zone_name,
+                ZoneStats::Snapshot(stats) => ProjectedZone {
+                    origin: zone.origin.to_string(),
+                    serial: stats.serial,
+                    authoritative: stats.authoritative,
                     mode: SqlZoneMode::Snapshot,
+                    epoch: stats.epoch,
+                    metadata_age_secs,
                     counters: SqlCounters {
                         snapshot_builds: stats.builds,
                         snapshot_build_failures: stats.build_failures,
@@ -168,11 +189,23 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
                     gauges: SqlGauges {
                         snapshot_records: stats.records as u64,
                         snapshot_bytes: stats.bytes as u64,
-                        metadata_age_secs: Some(zone.metadata_age.as_secs_f64()),
+                        metadata_age_secs: Some(metadata_age_secs_f64),
                         ..SqlGauges::default()
                     },
                 },
             }
+        })
+        .collect()
+}
+
+fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_zone: bool) {
+    let zones: Vec<SqlZoneSample> = project_zones(snapshot)
+        .into_iter()
+        .map(|zone| SqlZoneSample {
+            zone: zone.origin,
+            mode: zone.mode,
+            counters: zone.counters,
+            gauges: zone.gauges,
         })
         .collect();
     metrics.record_plugin(label, &zones, per_zone);

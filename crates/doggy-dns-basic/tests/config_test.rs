@@ -814,6 +814,24 @@ pin_path = "/sys/fs/bpf/custom/dns_cache"
 }
 
 #[test]
+fn resolver_cache_size_zero_is_rejected() {
+    for kind in ["native", "forward"] {
+        let extra = if kind == "forward" {
+            "upstream = ['127.0.0.1:9']\n"
+        } else {
+            ""
+        };
+        let toml = format!(
+            "[server]\nlisten_addr = \"127.0.0.1\"\nport = 53\n\n[[plugins]]\n\
+             name = \"resolver\"\nkind = \"{kind}\"\nenabled = true\n{extra}cache_size = 0\n"
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml).expect("parse failed");
+        let error = validate_config(&config).expect_err("zero cache_size must fail");
+        assert!(error.to_string().contains("cache_size"), "{kind}: {error}");
+    }
+}
+
+#[test]
 fn validate_xdp_cache_size_zero_rejected() {
     let toml = r#"
 [server]

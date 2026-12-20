@@ -64,5 +64,5 @@ pub async fn native_to(upstream: SocketAddr) -> NativeAuthority {
     let options = builder.options_mut();
     options.timeout = Duration::from_millis(250);
     options.attempts = 1;
-    NativeAuthority::from_resolver(builder.build().expect("failed to build test resolver"))
+    NativeAuthority::native_from_resolver(builder.build().expect("failed to build test resolver"))
 }

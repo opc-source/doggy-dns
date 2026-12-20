@@ -142,24 +142,29 @@ pub struct NacosServiceWatcher {
     backoff: FailureBackoff,
 }
 
-/// Names whose subscription this process has registered and names with an
-/// attempt currently in flight.
+/// Named subscriptions and in-flight subscription attempts.
 ///
 /// The SDK offers no way to ask whether a name is subscribed and keeps every
 /// listener it is handed, so this ledger is what makes the first answer for a
-/// name the only one that subscribes it. It holds no instance data. The two
-/// sets are separate because a name is entered in `subscribed` only once an
-/// attempt succeeded, while `in_flight` keeps a concurrent query from spawning
-/// a duplicate attempt in the meantime.
+/// name the only one that subscribes it. It holds no instance data.
+/// `subscribed` carries the confirmation flag; `in_flight` maps an attempt to
+/// whether a cache/server answer already confirmed it while the subscribe was
+/// still running, so that intent survives a successful subscribe and is simply
+/// dropped with the guard when the attempt fails.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubscriptionEntry {
+    /// Last query or subscription timestamp (Unix seconds), for the sweep.
+    pub(crate) last_used: i64,
+    /// Whether a registry answer or cache hit has confirmed this name; only
+    /// confirmed names take the ClientCache path.
+    pub(crate) confirmed: bool,
+}
+
 pub(crate) struct SubscriptionLedger {
-    /// Subscribed names mapped to the last query or subscription timestamp
-    /// (Unix seconds), used by the periodic idle sweep.
-    subscribed: Arc<DashMap<String, i64>>,
-    /// Names with a confirmed registry answer or cache hit; only these take
-    /// the ClientCache path. A cache probe reserves a subscription but stays
-    /// unconfirmed until it observes a usable answer.
-    confirmed: Arc<DashSet<String>>,
-    in_flight: Arc<DashSet<String>>,
+    /// Subscribed names with their idle timestamp and confirmation flag. One
+    /// map keeps confirmation tied to the subscription's lifetime.
+    subscribed: Arc<DashMap<String, SubscriptionEntry>>,
+    in_flight: Arc<DashMap<String, bool>>,
     /// Names removed from `subscribed` whose SDK unsubscribe is in flight.
     /// New arms skip them so a resubscribe cannot race the unsubscribe.
     retiring: Arc<DashSet<String>>,
@@ -171,7 +176,6 @@ impl Default for SubscriptionLedger {
     fn default() -> Self {
         Self {
             subscribed: Arc::default(),
-            confirmed: Arc::default(),
             in_flight: Arc::default(),
             retiring: Arc::default(),
             warned_full: AtomicBool::new(false),
@@ -192,7 +196,7 @@ impl SubscriptionLedger {
 /// Removes a name from the in-flight set when its task ends for any reason,
 /// including a panic or an aborted task, so a failed attempt can be retried.
 struct InFlightGuard {
-    in_flight: Arc<DashSet<String>>,
+    in_flight: Arc<DashMap<String, bool>>,
     service: String,
 }
 
@@ -218,7 +222,7 @@ impl SubscriptionLedger {
     }
 
     pub(crate) fn is_in_flight(&self, service: &str) -> bool {
-        self.in_flight.contains(service)
+        self.in_flight.contains_key(service)
     }
 
     pub(crate) fn is_retiring(&self, service: &str) -> bool {
@@ -226,14 +230,18 @@ impl SubscriptionLedger {
     }
 
     pub(crate) fn is_confirmed(&self, service: &str) -> bool {
-        self.confirmed.contains(service) && self.subscribed.contains_key(service)
+        self.subscribed
+            .get(service)
+            .is_some_and(|entry| entry.confirmed)
     }
 
     /// Mark a subscription as backed by a confirmed answer. A pre-armed cache
     /// probe stays unconfirmed until this is called.
     pub(crate) fn confirm(&self, service: &str) {
-        if self.subscribed.contains_key(service) || self.in_flight.contains(service) {
-            self.confirmed.insert(service.to_string());
+        if let Some(mut entry) = self.subscribed.get_mut(service) {
+            entry.confirmed = true;
+        } else if let Some(mut pending) = self.in_flight.get_mut(service) {
+            *pending = true;
         }
     }
 
@@ -245,26 +253,26 @@ impl SubscriptionLedger {
         let Some(last_used) = self.subscribed.get(service) else {
             return;
         };
-        let stale = now.saturating_sub(*last_used) >= SUBSCRIPTION_TOUCH_INTERVAL_SECS;
+        let stale = now.saturating_sub(last_used.last_used) >= SUBSCRIPTION_TOUCH_INTERVAL_SECS;
         drop(last_used);
         if !stale {
             return;
         }
-        if let Some(mut last_used) = self.subscribed.get_mut(service)
-            && now > *last_used
+        if let Some(mut entry) = self.subscribed.get_mut(service)
+            && now > entry.last_used
         {
-            *last_used = now;
+            entry.last_used = now;
         }
     }
 
     /// Remove names idle for at least `idle_ttl_secs`, marking them retiring
     /// until the SDK unsubscribe finishes.
     pub(crate) fn take_idle(&self, now: i64, idle_ttl_secs: i64) -> Vec<String> {
-        let idle = |last_used: &i64| now.saturating_sub(*last_used) >= idle_ttl_secs;
+        let idle = |last_used: i64| now.saturating_sub(last_used) >= idle_ttl_secs;
         let candidates: Vec<String> = self
             .subscribed
             .iter()
-            .filter(|entry| idle(entry.value()))
+            .filter(|entry| idle(entry.value().last_used))
             .map(|entry| entry.key().clone())
             .collect();
         let mut expired = Vec::with_capacity(candidates.len());
@@ -276,10 +284,9 @@ impl SubscriptionLedger {
             }
             if self
                 .subscribed
-                .remove_if(&name, |_, last| idle(last))
+                .remove_if(&name, |_, entry| idle(entry.last_used))
                 .is_some()
             {
-                self.confirmed.remove(&name);
                 expired.push(name);
             } else {
                 self.retiring.remove(&name);
@@ -311,12 +318,12 @@ impl SubscriptionLedger {
         // Check with the borrowed `&str` first: in steady state the name is
         // already subscribed, and this avoids allocating a `String` per query.
         if self.subscribed.contains_key(service)
-            || self.in_flight.contains(service)
+            || self.in_flight.contains_key(service)
             || self.retiring.contains(service)
         {
             return false;
         }
-        if !self.in_flight.insert(service.to_string()) {
+        if self.in_flight.insert(service.to_string(), false).is_some() {
             return false;
         }
         // Re-check after reserving so concurrent first queries cannot push the
@@ -333,9 +340,6 @@ impl SubscriptionLedger {
             return false;
         }
         let name = service.to_string();
-        // A new attempt starts unconfirmed until an answer or server reply
-        // backs it.
-        self.confirmed.remove(service);
         let guard = InFlightGuard {
             in_flight: Arc::clone(&self.in_flight),
             service: name.clone(),
@@ -352,12 +356,24 @@ impl SubscriptionLedger {
             return false;
         };
         let subscribed = Arc::clone(&self.subscribed);
+        let in_flight = Arc::clone(&self.in_flight);
         let call = call();
         handle.spawn(async move {
             let _guard = guard;
             match call.await {
                 Ok(()) => {
-                    subscribed.insert(name.clone(), doggy_dns_basic::time::unix_now_secs());
+                    subscribed.insert(
+                        name.clone(),
+                        SubscriptionEntry {
+                            last_used: doggy_dns_basic::time::unix_now_secs(),
+                            confirmed: false,
+                        },
+                    );
+                    if in_flight.get(&name).is_some_and(|pending| *pending)
+                        && let Some(mut entry) = subscribed.get_mut(&name)
+                    {
+                        entry.confirmed = true;
+                    }
                     tracing::info!("asked the nacos client to subscribe service '{}'", name);
                 }
                 // Defensive. The SDK's `subscribe` registers the listener and
@@ -624,13 +640,7 @@ impl NacosServiceWatcher {
         if self.subscriptions.is_retiring(service) {
             return None;
         }
-        if self.subscriptions.contains(service) {
-            // A subscription exists only as an unconfirmed cache probe: its
-            // earlier read missed and the SDK has nothing new to serve locally.
-            if !self.subscriptions.is_confirmed(service) {
-                return None;
-            }
-        } else {
+        if !self.subscriptions.contains(service) {
             let already_in_flight = self.subscriptions.is_in_flight(service);
             // `get_all_instances(subscribe = true)` subscribes the SDK on a
             // cache miss, which would bypass the ledger and grow the SDK's
@@ -803,9 +813,27 @@ mod tests {
     #[test]
     fn idle_subscriptions_are_removed_and_retired() {
         let ledger = SubscriptionLedger::with_limit(8);
-        ledger.subscribed.insert("old".to_string(), 10);
-        ledger.subscribed.insert("fresh".to_string(), 100);
-        ledger.subscribed.insert("edge".to_string(), 50);
+        ledger.subscribed.insert(
+            "old".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
+        ledger.subscribed.insert(
+            "fresh".to_string(),
+            SubscriptionEntry {
+                last_used: 100,
+                confirmed: false,
+            },
+        );
+        ledger.subscribed.insert(
+            "edge".to_string(),
+            SubscriptionEntry {
+                last_used: 50,
+                confirmed: false,
+            },
+        );
 
         let expired = ledger.take_idle(100, 50);
         assert!(expired.contains(&"old".to_string()));
@@ -827,17 +855,35 @@ mod tests {
     fn sweep_runs_only_above_a_quarter_of_the_cap() {
         let ledger = SubscriptionLedger::with_limit(8);
         for index in 0..2 {
-            ledger.subscribed.insert(format!("svc-{index}"), 10);
+            ledger.subscribed.insert(
+                format!("svc-{index}"),
+                SubscriptionEntry {
+                    last_used: 10,
+                    confirmed: false,
+                },
+            );
         }
         assert!(!ledger.over_sweep_threshold());
-        ledger.subscribed.insert("svc-2".to_string(), 10);
+        ledger.subscribed.insert(
+            "svc-2".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
         assert!(ledger.over_sweep_threshold());
     }
 
     #[test]
     fn unconfirmed_subscriptions_need_a_confirmed_answer() {
         let ledger = SubscriptionLedger::with_limit(8);
-        ledger.subscribed.insert("probe".to_string(), 10);
+        ledger.subscribed.insert(
+            "probe".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
         assert!(!ledger.is_confirmed("probe"));
         ledger.confirm("probe");
         assert!(ledger.is_confirmed("probe"));
@@ -846,9 +892,48 @@ mod tests {
     }
 
     #[test]
+    fn an_in_flight_confirmation_is_kept_until_the_attempt_ends() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        ledger.in_flight.insert("probe".to_string(), false);
+        ledger.confirm("probe");
+        assert!(
+            ledger
+                .in_flight
+                .get("probe")
+                .is_some_and(|pending| *pending)
+        );
+        assert!(ledger.subscribed.get("probe").is_none());
+    }
+
+    #[tokio::test]
+    async fn in_flight_confirmation_survives_subscribe_success() {
+        let ledger = Arc::new(SubscriptionLedger::with_limit(8));
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        assert!(ledger.arm("probe", || async move {
+            let _ = wait.await;
+            Ok::<(), &'static str>(())
+        }));
+        ledger.confirm("probe");
+        let _ = release.send(());
+        for _ in 0..20 {
+            if ledger.contains("probe") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(ledger.is_confirmed("probe"));
+    }
+
+    #[test]
     fn touching_a_subscription_postpones_eviction() {
         let ledger = SubscriptionLedger::with_limit(8);
-        ledger.subscribed.insert("active".to_string(), 10);
+        ledger.subscribed.insert(
+            "active".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
         ledger.touch("active", 90);
         assert!(ledger.take_idle(120, 60).is_empty());
         assert!(ledger.contains("active"));
@@ -858,12 +943,27 @@ mod tests {
     #[test]
     fn touch_writes_at_most_once_per_sweep_interval() {
         let ledger = SubscriptionLedger::with_limit(8);
-        ledger.subscribed.insert("active".to_string(), 10);
+        ledger.subscribed.insert(
+            "active".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
         ledger.touch("active", 20);
-        assert_eq!(*ledger.subscribed.get("active").expect("present"), 10);
+        assert_eq!(
+            ledger.subscribed.get("active").expect("present").last_used,
+            10
+        );
         ledger.touch("active", 70);
-        assert_eq!(*ledger.subscribed.get("active").expect("present"), 70);
+        assert_eq!(
+            ledger.subscribed.get("active").expect("present").last_used,
+            70
+        );
         ledger.touch("active", 75);
-        assert_eq!(*ledger.subscribed.get("active").expect("present"), 70);
+        assert_eq!(
+            ledger.subscribed.get("active").expect("present").last_used,
+            70
+        );
     }
 }

@@ -90,7 +90,7 @@ async fn an_emptied_view_rrset_falls_back_to_default_under_any() {
             .execute(&mut conn)
             .await
             .expect("remove records");
-        let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city");
+        let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city", true);
         let typed = store
             .rrset(&name, &name, RecordType::A)
             .await
@@ -112,4 +112,42 @@ async fn an_emptied_view_rrset_falls_back_to_default_under_any() {
             None => assert!(all.is_empty()),
         }
     }
+}
+
+/// Batched glue reads obey the same empty-view fallback as typed reads.
+#[tokio::test]
+async fn emptied_view_glue_falls_back_to_default() {
+    let mut conn = memory_db().await;
+    let origin = LowerName::from(Name::from_str("example.com.").expect("origin"));
+    let name = LowerName::from(Name::from_str("www.example.com.").expect("name"));
+    insert_rrset(
+        &mut conn,
+        1,
+        DEFAULT_VIEW_NAME,
+        &name,
+        RecordType::A,
+        &RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+    )
+    .await;
+    insert_rrset(
+        &mut conn,
+        2,
+        "city",
+        &name,
+        RecordType::A,
+        &RData::A(A(Ipv4Addr::new(10, 0, 0, 1))),
+    )
+    .await;
+    sqlx::query("DELETE FROM records WHERE rrset_id = 2")
+        .execute(&mut conn)
+        .await
+        .expect("empty view rrset");
+    let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city", true);
+    let glue = store
+        .additional_records(std::slice::from_ref(&name), 8)
+        .await
+        .expect("glue lookup");
+    assert_eq!(glue.len(), 1);
+    assert_eq!(glue[0].len(), 1);
+    assert_eq!(glue[0][0].data, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
 }

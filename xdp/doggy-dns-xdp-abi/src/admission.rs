@@ -13,8 +13,6 @@ use crate::{CACHE_SHAPE_EDNS, FNV_OFFSET_BASIS, OPT_RR_LEN, OPT_TYPE, fnv1a_word
 
 pub const ADMISSION_DNS_HDR_LEN: usize = 12;
 pub const ADMISSION_MAX_QNAME_LEN: usize = 255;
-pub const ADMISSION_MAX_PLAIN_QUERY_LEN: usize =
-    ADMISSION_DNS_HDR_LEN + ADMISSION_MAX_QNAME_LEN + 4;
 pub const ADMISSION_MAX_UDP_DNS_LEN: usize = 1500;
 pub const ADMISSION_UDP_HDR_LEN: usize = 8;
 pub const ADMISSION_CLASS_IN: u16 = 1;

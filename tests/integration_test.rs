@@ -30,7 +30,7 @@ fn setup_nacos_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
 /// The forward plugin behind the external adapter, the shape the runtime wires.
 async fn forward_authority() -> Arc<dyn AuthorityHandler> {
     let forward = Arc::new(
-        ForwardAuthority::new(
+        ForwardAuthority::forward_new(
             vec!["8.8.8.8:53".parse().expect("valid upstream")],
             256,
             Duration::from_secs(30),

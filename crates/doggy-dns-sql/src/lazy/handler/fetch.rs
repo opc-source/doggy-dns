@@ -231,6 +231,12 @@ impl LazyZoneHandler {
         observed: Option<u64>,
     ) -> FlightResult {
         let epoch = route.epoch;
+        let views = self.inner.views.load();
+        if route.view != doggy_dns_basic::view::DEFAULT_VIEW_ID
+            && views.data_view_name(route.view) == doggy_dns_basic::view::DEFAULT_VIEW_NAME
+        {
+            return Err(FetchError::Unavailable);
+        }
         let prepared = cached_form(name, record_type, route, response).map(|(key, value, ttl)| {
             // Overlay negatives are shared fall-through markers. Empty
             // answers have no TTL and only reach singleflight followers.
@@ -257,15 +263,12 @@ impl LazyZoneHandler {
     }
 
     fn cache_ttl(&self, value: &CachedValue, ttl: u32) -> Duration {
-        let ttl = Duration::from_secs(u64::from(ttl));
         match value {
             CachedValue::Negative { .. } | CachedValue::ChainedNegative { .. } => {
-                match self.inner.config.negative_ttl_cap {
-                    Some(cap) => ttl.min(Duration::from_secs(u64::from(cap))),
-                    None => ttl,
-                }
+                let secs = crate::query::negative_ttl(ttl, self.inner.config.negative_ttl_cap);
+                Duration::from_secs(u64::from(secs))
             }
-            _ => ttl.max(self.inner.config.min_cache_ttl),
+            _ => Duration::from_secs(u64::from(ttl)).max(self.inner.config.min_cache_ttl),
         }
     }
 
@@ -310,7 +313,7 @@ impl LazyZoneHandler {
             route.view,
             name,
             record_type,
-            Some((route.serial, route.authoritative)),
+            Some((route.serial, route.authoritative, route.has_cuts)),
         );
         match tokio::time::timeout(remaining, lookup).await {
             Err(_) => {

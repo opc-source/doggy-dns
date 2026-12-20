@@ -186,7 +186,7 @@ where
     /// The metadata of a row already read on this connection, so a caller that
     /// read the row itself does not read it twice.
     ///
-    /// Spec §8.4: this phase serves unsigned zones only, so a zone carrying any
+    /// `docs/sql-zones.md#the-writers-contract`: this phase serves unsigned zones only, so a zone carrying any
     /// DNSSEC RRset is refused here, in the same transaction that read the zone.
     pub(crate) async fn metadata_for(
         &mut self,
@@ -250,10 +250,15 @@ where
     }
 
     pub(crate) async fn zone_has_dnssec(&mut self, zone_id: i64) -> Result<bool> {
-        let sql = render_sql::<DB>(&[
-            "SELECT 1 FROM rrsets WHERE zone_id = ",
-            " AND record_type IN (43, 46, 47, 48, 50, 51) LIMIT 1",
-        ]);
+        let predicate = format!(
+            " AND record_type IN ({}) LIMIT 1",
+            crate::query::DNSSEC_TYPE_CODES
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let sql = render_sql::<DB>(&["SELECT 1 FROM rrsets WHERE zone_id = ", predicate.as_str()]);
         let found = sqlx::query::<DB>(&sql)
             .bind(zone_id)
             .fetch_optional(&mut *self.conn)

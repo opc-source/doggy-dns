@@ -1,14 +1,13 @@
 //! IPv4 cache stage: parse, look up, replay, and rewrite the reply headers.
 
-use super::lookup::{Decision, lookup};
-use crate::dns::{DNS_HDR_LEN, patch_replayed_opt, write_cached_reply};
+use super::lookup::{Decision, lookup, resize_and_replay};
 use crate::protocol::{
-    COPY_CHUNK, ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
+    ETH_HDR_LEN, ETH_P_IP, EthHdr, IPPROTO_UDP, IPV4_SADDR_OFF, IpHdr, MAX_UDP_DNS_LEN,
     UDP_HDR_LEN, UdpHdr, read_u16_be, swap_mac, swap_u16, swap_u32, write_u16_be,
 };
 
 use crate::{Outcome, XDP_CONFIG};
-use aya_ebpf::{bindings::xdp_action, helpers::bpf_xdp_adjust_tail, programs::XdpContext};
+use aya_ebpf::{bindings::xdp_action, programs::XdpContext};
 
 pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let data = ctx.data();
@@ -104,62 +103,12 @@ pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
         Decision::Replay(replay) => replay,
     };
 
-    // 8. Resize the frame to the new DNS message length.
-    //
-    // `lookup` has already bounded the claimed length to the frame and
-    // rejected an overclaim, so a hit's frame carries at least `old_dns_len`
-    // bytes. `bpf_xdp_adjust_tail` refuses a resize that leaves the frame
-    // invalid, and the check below proves the write range from the
-    // constant-bounded response length instead. One `COPY_CHUNK` of headroom
-    // past the question lets the tail copy use a constant-sized guard even for
-    // a short tail; the extra bytes stay past the published DNS length, so
-    // they are only Ethernet padding.
-    let frame_dns_len = replay
-        .resp_len
-        .max(DNS_HDR_LEN + replay.question_len + COPY_CHUNK);
-    let delta = frame_dns_len as i32 - old_dns_len as i32;
-    if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
+    // 8-9. Resize, replay the cached reply and rewrite the IPv4/UDP headers.
+    let Some(done) = resize_and_replay(ctx, replay, dns_offset, old_dns_len)? else {
         return Ok((xdp_action::XDP_PASS, None));
-    }
-
-    // Past this point the frame has been resized, so every failure returns
-    // `Err` and the packet is dropped instead of being passed on: the original
-    // query no longer exists.
-    let data = ctx.data();
-    let end = ctx.data_end();
-    let dns = data + dns_offset;
-
-    write_cached_reply(
-        dns,
-        end,
-        replay.entry,
-        replay.resp_len,
-        replay.question_len,
-        replay.query_flags,
-    )?;
-
-    // The verifier needs the whole resized frame proven from the
-    // constant-bounded response length: the tail guards cover a reply with a
-    // tail, but a no-tail reply writes only the header, so prove it before
-    // finalize_headers publishes its lengths.
-    if dns + replay.resp_len > end {
-        return Err(());
-    }
-    if let Some(opt_offset) = replay.opt_offset {
-        patch_replayed_opt(dns, end, opt_offset, replay.client_payload)?;
-    }
-
-    // 9. Swap headers for reply, fix lengths, and recompute checksums.
-    finalize_headers_v4(ctx, ip_hdr_len, udp_offset, replay.resp_len)?;
-
-    let outcome = match (replay.negative, replay.stale) {
-        (true, true) => Outcome::StaleNegativeHit,
-        (true, false) => Outcome::NegativeHit,
-        (false, true) => Outcome::StaleHit,
-        (false, false) => Outcome::Hit,
     };
-
-    Ok((xdp_action::XDP_TX, Some(outcome)))
+    finalize_headers_v4(ctx, ip_hdr_len, udp_offset, done.resp_len)?;
+    Ok((xdp_action::XDP_TX, Some(done.outcome)))
 }
 
 // ---------------------------------------------------------------------------

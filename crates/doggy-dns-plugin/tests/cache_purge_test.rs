@@ -54,7 +54,7 @@ async fn spawn_counting_mock() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 async fn build_authority(upstream: SocketAddr) -> ForwardAuthority {
-    ForwardAuthority::new(
+    ForwardAuthority::forward_new(
         vec![upstream],
         128,
         Duration::from_secs(30),
@@ -79,7 +79,7 @@ async fn build_native_authority(upstream: SocketAddr) -> NativeAuthority {
     )
     .build()
     .expect("failed to build test resolver");
-    NativeAuthority::from_resolver(resolver)
+    NativeAuthority::native_from_resolver(resolver)
 }
 
 async fn lookup_a<H: ZoneHandler>(authority: &H) -> usize {

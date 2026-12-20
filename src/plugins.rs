@@ -8,7 +8,7 @@ use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use doggy_dns_plugin::builtin::native::NativeAuthority;
-use doggy_dns_plugin::zone_scope::{ZoneScopedAuthority, ZoneSet};
+use doggy_dns_plugin::zone_scope::ZoneSet;
 use doggy_dns_sql::SourceHealth;
 use doggy_dns_sql::authority::SqlAuthority;
 use doggy_dns_sql::lazy::LazyZoneConfig;
@@ -45,16 +45,6 @@ pub(super) fn parse_zone_list(index: usize, configured: &[String]) -> Result<Vec
         zones.push(LowerName::from(name));
     }
     Ok(zones)
-}
-
-/// Wrap an entry with its zone scope. An empty set claims every name, so the
-/// wrapper is unnecessary and the entry is registered directly.
-fn zone_scoped(entry: Arc<dyn AuthorityHandler>, zones: ZoneSet) -> Arc<dyn AuthorityHandler> {
-    if zones.is_empty() {
-        entry
-    } else {
-        Arc::new(ZoneScopedAuthority::new(entry, zones))
-    }
 }
 
 /// Long-lived plugin resources. Routing wrappers are built from these for
@@ -132,7 +122,7 @@ pub(crate) async fn build_authority_chain(
                 match plugin {
                     PluginConfig::Nacos(settings) => nacos::build_resource(settings, i).await?,
                     PluginConfig::Native(settings) => Resource::resolver(
-                        NativeAuthority::new(
+                        NativeAuthority::native_new(
                             settings.cache_size() as u64,
                             Duration::from_secs(settings.min_ttl() as u64),
                             Duration::from_secs(settings.max_ttl() as u64),
@@ -148,7 +138,7 @@ pub(crate) async fn build_authority_chain(
                             .map(|value| parse_upstream(value))
                             .collect::<Result<Vec<_>>>()?;
                         Resource::resolver(
-                            ForwardAuthority::new(
+                            ForwardAuthority::forward_new(
                                 addrs,
                                 settings.cache_size() as u64,
                                 Duration::from_secs(settings.min_ttl() as u64),
@@ -246,11 +236,10 @@ pub(crate) async fn build_authority_chain(
             }
             Resource::Resolver { handler, cache } => {
                 let zones = ZoneSet::new(parse_zone_list(i, plugin.zones())?);
-                let entry = Arc::new(ZoneAuthority::external_with_authoritative(
-                    handler,
-                    plugin.authoritative(),
-                ));
-                handlers.push((name.clone(), zone_scoped(entry, zones)));
+                let entry =
+                    ZoneAuthority::external_with_authoritative(handler, plugin.authoritative())
+                        .in_zones(zones);
+                handlers.push((name.clone(), Arc::new(entry)));
                 caches.push((name, cache));
             }
         }

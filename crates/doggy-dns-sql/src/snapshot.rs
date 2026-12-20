@@ -33,7 +33,7 @@ pub struct ZoneSnapshot {
     zone: ZoneRow,
     /// Every view's rows, keyed by the view id the configuration assigned.
     /// `default` is always present (possibly empty) and answers whatever a
-    /// selected view does not hold (spec §7.1).
+    /// selected view does not hold (see `docs/views.md#merged-read`).
     views: HashMap<u32, ViewData>,
     /// The zone's SOA at its uncapped negative TTL: NXDOMAIN and NODATA reuse
     /// this allocation instead of rebuilding the record on every query.
@@ -123,7 +123,7 @@ impl ZoneStore for MergedSnapshotStore<'_> {
 
     fn negative_soa(&self, config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
         let base_ttl = zone.minimum.min(zone.soa_ttl);
-        if config.negative_ttl_cap.is_some_and(|cap| cap < base_ttl) {
+        if crate::query::negative_ttl(base_ttl, config.negative_ttl_cap) < base_ttl {
             negative_soa(config, zone)
         } else {
             Arc::clone(self.negative_soa)

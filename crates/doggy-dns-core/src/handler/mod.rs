@@ -1,4 +1,5 @@
-//! Request pipeline: ACL → middleware chain → authority chain → RRL → response.
+//! Request pipeline: view → ACL → early refusals → middleware chain →
+//! authority chain → RRL → response.
 //!
 //! The pieces around that spine live in their own submodules: `security` for
 //! ACL admission and RRL, `response` for wire/XDP shaping, `rotation` for answer
@@ -78,7 +79,7 @@ impl QueryContext<'_> {
 pub(crate) enum ResponseClass {
     Authoritative,
     Recursive,
-    /// AA=0, RA=0: a referral, or an error that never reached a handler.
+    /// AA=0, RA=0: an error that never reached a handler.
     NoFlags,
     Referral,
 }

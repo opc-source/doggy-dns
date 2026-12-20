@@ -195,16 +195,13 @@ pub(crate) async fn route_cut<S: ZoneStore>(
     referral(store, zone, cut).await
 }
 
+/// DS, RRSIG, NSEC, DNSKEY, NSEC3, NSEC3PARAM. The SQL predicate and the
+/// Rust-side check share this list so a signed zone cannot slip past one of
+/// them.
+pub(crate) const DNSSEC_TYPE_CODES: [u16; 6] = [43, 46, 47, 48, 50, 51];
+
 fn is_dnssec_type(record_type: RecordType) -> bool {
-    matches!(
-        record_type,
-        RecordType::DS
-            | RecordType::RRSIG
-            | RecordType::NSEC
-            | RecordType::DNSKEY
-            | RecordType::NSEC3
-            | RecordType::NSEC3PARAM
-    )
+    DNSSEC_TYPE_CODES.contains(&u16::from(record_type))
 }
 
 /// One in-zone name, in this order: a delegation cut (the NS call yields the
@@ -221,7 +218,7 @@ pub(crate) async fn answer<S: ZoneStore>(
     name: &LowerName,
     record_type: RecordType,
 ) -> Result<AuthorityResponse> {
-    // Spec §8.4: signatures committed after load must fail closed, not be
+    // `docs/sql-zones.md#the-writers-contract`: signatures committed after load must fail closed, not be
     // served as ordinary data. A lazy zone re-reads this on every DNSSEC/`ANY`
     // source read, so a cache miss answers `SERVFAIL` while the rows exist (a
     // cached answer, a stale one within `max_stale_secs` included, keeps
@@ -242,7 +239,7 @@ pub(crate) async fn answer<S: ZoneStore>(
     if record_type == RecordType::NS && store.is_cut(name).await? {
         return referral(store, zone, name).await;
     }
-    // The `zones` row is the only SOA source (spec §6.4/§7.3), so an apex `SOA`
+    // The `zones` row is the only SOA source (see `docs/sql-zones.md`), so an apex `SOA`
     // query is answered from it before the `names` check: the apex need not have
     // a `names` row of its own, and a stored SOA RRset is ignored.
     let at_apex = name == &zone.origin_lower;
@@ -666,14 +663,22 @@ fn negative(soa: Arc<Record>, response_code: ResponseCode) -> AuthorityResponse 
     AuthorityResponse::Negative { response_code, soa }
 }
 
-pub(crate) fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
-    let mut negative_ttl = zone.minimum.min(zone.soa_ttl);
-    if let Some(cap) = config.negative_ttl_cap {
-        negative_ttl = negative_ttl.min(cap);
+pub(crate) fn negative_ttl(base: u32, cap: Option<u32>) -> u32 {
+    cap.map_or(base, |cap| base.min(cap))
+}
+
+pub(crate) fn negative_ttl_of_soa(soa: &Record) -> u32 {
+    match &soa.data {
+        RData::SOA(data) => data.minimum.min(soa.ttl),
+        _ => soa.ttl,
     }
+}
+
+pub(crate) fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
+    let ttl = negative_ttl(zone.minimum.min(zone.soa_ttl), config.negative_ttl_cap);
     Arc::new(Record::from_rdata(
         zone.origin.clone(),
-        negative_ttl,
+        ttl,
         RData::SOA(zone.soa.clone()),
     ))
 }

@@ -183,12 +183,9 @@ impl Remote {
     }
 
     pub(crate) async fn dry_run_candidate(&self) -> Result<LoadedConfig, ReloadError> {
-        let observed = match self.updates_rx.borrow().clone() {
-            Some(content) => content,
-            None => read_config(&self.client)
-                .await
-                .map_err(|error| ReloadError::failed(error.context("Nacos read failed")))?,
-        };
+        let observed = read_config(&self.client)
+            .await
+            .map_err(|error| ReloadError::failed(error.context("Nacos read failed")))?;
         compose(self.bootstrap.clone(), observed)
             .await
             .map_err(ReloadError::failed)?

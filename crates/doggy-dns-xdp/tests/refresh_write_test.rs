@@ -177,7 +177,7 @@ mod linux_tests {
         f.cache.insert(&key, &stale).expect("insert stale entry");
 
         let upstream = spawn_mock().await;
-        let forward = ForwardAuthority::new(
+        let forward = ForwardAuthority::forward_new(
             vec![upstream],
             128,
             Duration::from_secs(30),
@@ -226,7 +226,7 @@ mod linux_tests {
         let name = Name::from_str("clamp.example.com.").expect("name");
 
         let upstream = spawn_mock().await;
-        let forward = ForwardAuthority::new(
+        let forward = ForwardAuthority::forward_new(
             vec![upstream],
             128,
             Duration::from_secs(30),

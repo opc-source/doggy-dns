@@ -2,6 +2,7 @@
 
 use crate::explain::AuthorityExplain;
 use crate::response::AuthorityResponse;
+use crate::zone_scope::ZoneSet;
 use async_trait::async_trait;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{LowerName, RData, Record, RecordType};
@@ -74,6 +75,8 @@ enum Kind {
 pub struct ZoneAuthority {
     handler: Arc<dyn ZoneHandler>,
     kind: Kind,
+    /// Optional zone scope; empty claims every name, matching a bare resolver.
+    zones: ZoneSet,
 }
 
 impl ZoneAuthority {
@@ -90,6 +93,7 @@ impl ZoneAuthority {
             kind: Kind::Authoritative {
                 soa: Arc::new(clamp_soa(&soa, negative_ttl)),
             },
+            zones: ZoneSet::default(),
         }
     }
 
@@ -106,6 +110,7 @@ impl ZoneAuthority {
             kind: Kind::External {
                 owns_negatives: authoritative,
             },
+            zones: ZoneSet::default(),
         }
     }
 
@@ -116,7 +121,18 @@ impl ZoneAuthority {
         Self {
             handler,
             kind: Kind::Overlay,
+            zones: ZoneSet::default(),
         }
+    }
+
+    /// Restrict this adapter to a configured zone suffix set.
+    pub fn in_zones(mut self, zones: ZoneSet) -> Self {
+        self.zones = zones;
+        self
+    }
+
+    fn claims(&self, name: &LowerName) -> bool {
+        self.zones.contains(name)
     }
 
     /// Map one handler result into the chain's response. A non-authoritative
@@ -354,6 +370,9 @@ impl AuthorityHandler for ZoneAuthority {
         options: LookupOptions,
         _view: u32,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        if !self.claims(name) {
+            return LookupControlFlow::Skip;
+        }
         // `self.handler` is hickory's `ZoneHandler`, whose `lookup` has no view
         // argument: nothing behind this adapter is view-aware yet.
         let result = self
@@ -385,17 +404,28 @@ impl AuthorityHandler for ZoneAuthority {
         matches!(self.kind, Kind::External { .. })
     }
 
+    fn is_authoritative_for(&self, name: &LowerName) -> bool {
+        self.claims(name) && self.is_authoritative()
+    }
+
     async fn explain(
         &self,
-        _name: &LowerName,
+        name: &LowerName,
         _record_type: RecordType,
         _view: u32,
     ) -> Option<AuthorityExplain> {
+        if !self.claims(name) {
+            return None;
+        }
         let authoritative = match &self.kind {
             Kind::Authoritative { .. } => true,
             Kind::Overlay => false,
             Kind::External { owns_negatives } => *owns_negatives,
         };
-        Some(AuthorityExplain::unsupported(Some(authoritative)))
+        let mut explain = AuthorityExplain::unsupported(Some(authoritative));
+        if explain.matched_zone.is_none() {
+            explain.matched_zone = self.zones.longest_match(name).cloned();
+        }
+        Some(explain)
     }
 }

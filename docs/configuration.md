@@ -458,8 +458,9 @@ Reapplying an identical policy preserves both deadlines.
 The change is process state, not the file; it
 swaps the userspace limiter and the kernel config/exempt tries in one call. A
 failed sync leaves the kernel forwarding untouched queries to the userspace
-limiter until a later sync succeeds. If the initial bypass write fails the
-previous kernel policy remains active. Cache hits and kernel ACL refusals
+limiter and retries the latest policy in the background. If the initial bypass
+write fails the previous kernel policy remains active until a retry succeeds.
+Cache hits and kernel ACL refusals
 otherwise use kernel budgets, including both aggregate limits. Rates in bytes
 are rounded up to whole bytes per CPU. Response budgets permit a minimum
 burst of one reply per CPU and refill at the fractional per-CPU rate.
@@ -668,8 +669,9 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
   its optional `service_pattern` must contain non-whitespace and its optional
   `max_subscriptions` must be greater than 0. SQL reads apex records from the
   database.
-- Resolver TTLs must satisfy `min_ttl <= max_ttl`. Both SQL and recursive
-  plugins accept a positive `max_inflight_lookups`.
+- Resolver TTLs must satisfy `min_ttl <= max_ttl`. Every configured
+  `cache_size` must be greater than 0; recursive `worker_threads` and both SQL
+  and recursive `max_inflight_lookups` must also be positive.
 
 Startup and reload reject unknown fields in all configuration sections.
 A typo such as `server.rotate_answer` rejects the entire candidate and leaves

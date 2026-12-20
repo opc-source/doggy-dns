@@ -218,10 +218,12 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 }
             }
             PluginConfig::Native(native) => {
+                validate_resolver_cache_size(&label, native.cache_size)?;
                 validate_resolver_ttls(&label, native.min_ttl(), native.max_ttl())?;
                 validate_zone_list(&label, &native.zones, true)?;
             }
             PluginConfig::Forward(forward) => {
+                validate_resolver_cache_size(&label, forward.cache_size)?;
                 validate_resolver_ttls(&label, forward.min_ttl(), forward.max_ttl())?;
                 validate_upstream(&label, forward.upstream.as_deref())?;
                 validate_zone_list(&label, &forward.zones, true)?;
@@ -380,6 +382,14 @@ fn validate_dns_name(field: &str, name: &str) -> anyhow::Result<()> {
             "{field} label '{part}' may only contain letters, digits, '-' and '_'"
         );
     }
+    Ok(())
+}
+
+fn validate_resolver_cache_size(label: &str, cache_size: Option<u32>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cache_size.is_none_or(|value| value > 0),
+        "{label}.cache_size must be greater than 0"
+    );
     Ok(())
 }
 

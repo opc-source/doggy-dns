@@ -3,6 +3,7 @@
 use crate::plugins::NacosWatcher;
 use crate::reload_admin::ReloadState;
 use crate::sql_metrics::SqlSnapshotStore;
+use crate::sql_metrics::project_zones;
 use doggy_dns_control::acl_control::{AclAdmin, AclAdminError, AclPolicy, AclState};
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
@@ -11,8 +12,9 @@ use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_control::rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_core::security::{Acl, AclStatus, Rrl, RrlStatus};
+use doggy_dns_observability::SqlZoneMode;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
-use doggy_dns_sql::{SqlSnapshot, ZoneStats};
+use doggy_dns_sql::SqlSnapshot;
 use std::sync::Arc;
 
 /// Register the live runtime signals the control plane reports: one per
@@ -53,49 +55,48 @@ pub(crate) fn build_live_state(
 
 /// Render one collector snapshot. The zone list is already sorted by origin.
 fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
-    let zones = snapshot
-        .zones
-        .iter()
+    let zones = project_zones(snapshot)
+        .into_iter()
         .map(|zone| {
-            let (lazy, snapshot) = match &zone.stats {
-                ZoneStats::Lazy(stats) => (
+            let (lazy, snapshot) = match zone.mode {
+                SqlZoneMode::Lazy => (
                     Some(LazyZoneSignal {
-                        entries: stats.entries,
-                        bytes: stats.bytes,
-                        retired_entries: stats.retired_entries,
-                        retired_bytes: stats.retired_bytes,
-                        hits: stats.hits,
-                        misses: stats.misses,
-                        stale_hits: stats.stale_hits,
-                        outage_stale_hits: stats.outage_stale_hits,
-                        retired_hits: stats.retired_hits,
-                        refreshes: stats.refreshes,
-                        failures: stats.failures,
-                        rejected_stale: stats.rejected_stale,
-                        rejected_inflight: stats.rejected_inflight,
-                        in_flight: stats.in_flight,
+                        entries: zone.gauges.lazy_entries as usize,
+                        bytes: zone.gauges.lazy_bytes as usize,
+                        retired_entries: zone.gauges.lazy_retired_entries as usize,
+                        retired_bytes: zone.gauges.lazy_retired_bytes as usize,
+                        hits: zone.counters.lazy_hits,
+                        misses: zone.counters.lazy_misses,
+                        stale_hits: zone.counters.lazy_stale_hits,
+                        outage_stale_hits: zone.counters.lazy_outage_stale_hits,
+                        retired_hits: zone.counters.lazy_retired_hits,
+                        refreshes: zone.counters.lazy_refreshes,
+                        failures: zone.counters.lazy_failures,
+                        rejected_stale: zone.counters.lazy_rejected_stale,
+                        rejected_inflight: zone.counters.lazy_rejected_inflight,
+                        in_flight: zone.gauges.lazy_in_flight as usize,
                     }),
                     None,
                 ),
-                ZoneStats::Snapshot(stats) => (
+                SqlZoneMode::Snapshot => (
                     None,
                     Some(SnapshotZoneSignal {
-                        records: stats.records,
-                        bytes: stats.bytes,
-                        builds: stats.builds,
-                        build_failures: stats.build_failures,
-                        lookups: stats.lookups,
-                        lookup_failures: stats.lookup_failures,
+                        records: zone.gauges.snapshot_records as usize,
+                        bytes: zone.gauges.snapshot_bytes as usize,
+                        builds: zone.counters.snapshot_builds,
+                        build_failures: zone.counters.snapshot_build_failures,
+                        lookups: zone.counters.snapshot_lookups,
+                        lookup_failures: zone.counters.snapshot_lookup_failures,
                     }),
                 ),
             };
             SqlZoneSignal {
-                origin: zone.origin.to_string(),
-                serial: zone.stats.serial(),
-                authoritative: zone.stats.authoritative(),
-                mode: zone.stats.mode().as_str().to_string(),
-                epoch: zone.stats.epoch(),
-                metadata_age_secs: zone.metadata_age.as_secs(),
+                origin: zone.origin,
+                serial: zone.serial,
+                authoritative: zone.authoritative,
+                mode: zone.mode.as_str().to_string(),
+                epoch: zone.epoch,
+                metadata_age_secs: zone.metadata_age_secs,
                 lazy,
                 snapshot,
             }
@@ -309,6 +310,12 @@ impl LogLevelAdmin for ObservabilityLogs {
     }
 
     fn set(&self, directives: &str) -> Result<LogLevelState, String> {
+        let current = self.handle.current();
+        if current.stdout.is_none() && current.otlp.is_none() {
+            return Err(
+                "no log output is enabled; check the observability.logs settings".to_string(),
+            );
+        }
         let guard = self.reload.lock_mutation();
         let state = self.handle.set(directives).map(to_control)?;
         self.reload.set_override_locked(&guard, "log_level", true);
@@ -316,6 +323,12 @@ impl LogLevelAdmin for ObservabilityLogs {
     }
 
     fn reset(&self) -> Result<LogLevelState, String> {
+        let current = self.handle.current();
+        if current.stdout.is_none() && current.otlp.is_none() {
+            return Err(
+                "no log output is enabled; check the observability.logs settings".to_string(),
+            );
+        }
         let guard = self.reload.lock_mutation();
         let state = self.handle.reset().map(to_control)?;
         self.reload.set_override_locked(&guard, "log_level", false);

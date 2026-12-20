@@ -53,6 +53,10 @@ struct KernelTarget {
 struct KernelState {
     maps: KernelMaps,
     target: Option<KernelTarget>,
+    /// Latest effective ACL policy, kept so a failed RRL-only rebuild can
+    /// still finish the ACL switch on retry (and vice versa).
+    acl: CompiledAcl,
+    rrl: doggy_dns_core::config::rrl::CompiledRrl,
 }
 
 struct KernelShared {
@@ -124,27 +128,53 @@ fn spawn_retry(shared: Arc<KernelShared>, version: u64) {
     });
 }
 
-/// Apply one runtime override. A pending publication already owes the kernel
-/// tables, so fold the override into that target and republish it; otherwise
-/// write the changed map directly.
-fn apply_override(
-    shared: &KernelShared,
-    update: impl FnOnce(&mut KernelTarget),
-    direct: impl FnOnce(&mut KernelMaps) -> Result<(), String>,
-) -> Result<(), String> {
+enum KernelPolicy {
+    Acl(CompiledAcl),
+    Rrl(doggy_dns_core::config::rrl::CompiledRrl),
+}
+
+/// Apply one runtime override. A pending publication or a failed rebuild keeps
+/// the latest effective policies in `target` and schedules a retry, the same
+/// way a reload publication does; a successful write clears the pending flag.
+fn apply_override(shared: &Arc<KernelShared>, policy: KernelPolicy) -> Result<(), String> {
+    let version = shared.generation.load(Ordering::Acquire);
     let mut state = shared
         .state
         .lock()
         .map_err(|_| "XDP policy handle poisoned".to_string())?;
-    let Some(mut target) = state.target.take() else {
-        return direct(&mut state.maps);
+    let had_pending = state.target.is_some();
+    let mut target = match state.target.take() {
+        Some(target) => target,
+        None => KernelTarget {
+            acl: state.acl.clone(),
+            rrl: state.rrl.clone(),
+            acl_dirty: false,
+            rrl_dirty: false,
+            views: None,
+        },
     };
-    update(&mut target);
+    match &policy {
+        KernelPolicy::Acl(acl) => {
+            state.acl = acl.clone();
+            target.acl = acl.clone();
+            target.acl_dirty = true;
+        }
+        KernelPolicy::Rrl(rrl) => {
+            state.rrl = rrl.clone();
+            target.rrl = rrl.clone();
+            target.rrl_dirty = true;
+        }
+    }
     let result = publish_target(&mut state.maps, &target);
     if result.is_ok() {
         shared.pending.store(false, Ordering::Release);
-    } else {
-        state.target = Some(target);
+        return Ok(());
+    }
+    state.target = Some(target);
+    shared.pending.store(true, Ordering::Release);
+    drop(state);
+    if !had_pending {
+        spawn_retry(Arc::clone(shared), version);
     }
     result
 }
@@ -154,14 +184,7 @@ struct KernelAcl(Arc<KernelShared>);
 
 impl AclKernelSink for KernelAcl {
     fn apply(&self, policy: &CompiledAcl) -> Result<(), String> {
-        apply_override(
-            &self.0,
-            |target| {
-                target.acl = policy.clone();
-                target.acl_dirty = true;
-            },
-            |maps| maps.acl.apply(policy),
-        )
+        apply_override(&self.0, KernelPolicy::Acl(policy.clone()))
     }
 }
 
@@ -170,14 +193,7 @@ struct KernelRrl(Arc<KernelShared>);
 
 impl RrlKernelSink for KernelRrl {
     fn apply(&self, policy: &doggy_dns_core::config::rrl::CompiledRrl) -> Result<(), String> {
-        apply_override(
-            &self.0,
-            |target| {
-                target.rrl = policy.clone();
-                target.rrl_dirty = true;
-            },
-            |maps| maps.rrl.apply(policy),
-        )
+        apply_override(&self.0, KernelPolicy::Rrl(policy.clone()))
     }
 }
 
@@ -222,6 +238,8 @@ impl KernelPort for KernelReload {
                 rrl_dirty: update.rrl_changed || rrl_dirty,
                 views: update.views.or(inherited_views),
             };
+            state.acl = target.acl.clone();
+            state.rrl = target.rrl.clone();
             let result = publish_target(&mut state.maps, &target);
             if result.is_ok() {
                 state.target = None;
@@ -361,6 +379,14 @@ pub fn init(
                 acl_enabled = config.acl.enabled,
                 "XDP fast path enabled"
             );
+            let compiled_acl = config
+                .acl
+                .compile()
+                .expect("validated ACL policy compiles for XDP");
+            let compiled_rrl = config
+                .rrl
+                .compile()
+                .expect("validated RRL policy compiles for XDP");
             Xdp {
                 manager: Some(mgr),
                 purge,
@@ -373,6 +399,8 @@ pub fn init(
                             runtime: runtime_config,
                         },
                         target: None,
+                        acl: compiled_acl,
+                        rrl: compiled_rrl,
                     }),
                     generation: AtomicU64::new(0),
                     pending: AtomicBool::new(false),

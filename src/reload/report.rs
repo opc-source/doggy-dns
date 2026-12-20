@@ -1,14 +1,13 @@
 //! Redacted field/cache report helpers for dry-run reload planning.
 
 use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
-use doggy_dns_core::config::{DoggyDnsConfig, PluginConfig};
+use doggy_dns_core::config::{
+    DoggyDnsConfig, ForwardPluginConfig, NacosPluginConfig, NativePluginConfig, PluginConfig,
+    RecursivePluginConfig, SqlPluginConfig,
+};
 use std::collections::HashMap;
 
 use super::plan::{Plan, enabled, reloadable_fields, replaceable};
-
-pub(super) fn is_restart_required(message: &str) -> bool {
-    message.contains("requires restart") || message.contains("requiring restart")
-}
 
 pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) -> ReloadOutcome {
     ReloadOutcome {
@@ -21,7 +20,78 @@ pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) ->
     }
 }
 
+/// Every field of every plugin kind, listed without `..`: adding a field to a
+/// config struct breaks this and forces the diff list below to be updated.
+fn check_plugin_fields_are_tracked(config: &PluginConfig) {
+    match config {
+        PluginConfig::Nacos(NacosPluginConfig {
+            name: _,
+            enabled: _,
+            authoritative: _,
+            server_addr: _,
+            namespace: _,
+            group: _,
+            service_pattern: _,
+            max_subscriptions: _,
+            nameservers: _,
+            max_ttl: _,
+            zones: _,
+        }) => {}
+        PluginConfig::Native(NativePluginConfig {
+            name: _,
+            enabled: _,
+            authoritative: _,
+            cache_size: _,
+            min_ttl: _,
+            max_ttl: _,
+            zones: _,
+        }) => {}
+        PluginConfig::Forward(ForwardPluginConfig {
+            name: _,
+            enabled: _,
+            authoritative: _,
+            cache_size: _,
+            min_ttl: _,
+            max_ttl: _,
+            upstream: _,
+            zones: _,
+        }) => {}
+        PluginConfig::Sql(SqlPluginConfig {
+            name: _,
+            enabled: _,
+            authoritative: _,
+            zones: _,
+            database_url: _,
+            any: _,
+            metadata_refresh_interval_secs: _,
+            query_timeout_secs: _,
+            max_connections: _,
+            max_inflight_lookups: _,
+            max_cache_bytes: _,
+            max_stale_secs: _,
+            min_cache_ttl_secs: _,
+            negative_cache_ttl_secs: _,
+            cache_size: _,
+        }) => {}
+        PluginConfig::Recursive(RecursivePluginConfig {
+            name: _,
+            enabled: _,
+            authoritative: _,
+            zones: _,
+            roots: _,
+            case_randomization: _,
+            worker_threads: _,
+            cache_size: _,
+            min_ttl: _,
+            max_ttl: _,
+            max_inflight_lookups: _,
+        }) => {}
+    }
+}
+
 fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
+    check_plugin_fields_are_tracked(old);
+    check_plugin_fields_are_tracked(new);
     macro_rules! diff {
         ($old:expr, $new:expr, $($field:ident),* $(,)?) => {{
             let mut fields = Vec::new();

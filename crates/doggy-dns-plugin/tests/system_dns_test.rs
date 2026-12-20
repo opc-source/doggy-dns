@@ -14,9 +14,10 @@ use tokio::net::UdpSocket;
 
 #[tokio::test]
 async fn native_has_metrics_label() {
-    let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
-        .await
-        .expect("failed to create NativeAuthority");
+    let authority =
+        NativeAuthority::native_new(256, Duration::from_secs(10), Duration::from_secs(300))
+            .await
+            .expect("failed to create NativeAuthority");
 
     assert_eq!(authority.metrics_label(), "native");
 }
@@ -24,9 +25,10 @@ async fn native_has_metrics_label() {
 #[tokio::test]
 #[ignore = "queries the public network; use the loopback mock tests in this suite"]
 async fn native_resolves_known_domain() {
-    let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
-        .await
-        .expect("failed to create NativeAuthority");
+    let authority =
+        NativeAuthority::native_new(256, Duration::from_secs(10), Duration::from_secs(300))
+            .await
+            .expect("failed to create NativeAuthority");
 
     let name = LowerName::from(Name::from_str("www.google.com.").unwrap());
     let result = authority
@@ -49,9 +51,10 @@ async fn native_answers_from_the_hosts_file() {
         eprintln!("skipped: /etc/hosts has no non-special IPv4 entry");
         return;
     };
-    let authority = NativeAuthority::new(256, Duration::from_secs(10), Duration::from_secs(300))
-        .await
-        .expect("failed to create NativeAuthority");
+    let authority =
+        NativeAuthority::native_new(256, Duration::from_secs(10), Duration::from_secs(300))
+            .await
+            .expect("failed to create NativeAuthority");
 
     let name = LowerName::from(Name::from_str(&host).expect("hosts name"));
     let result = authority

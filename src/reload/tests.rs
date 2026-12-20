@@ -18,7 +18,7 @@ fn config(extra: &str, plugins: &str) -> DoggyDnsConfig {
 
 async fn forward_resource() -> Resource {
     let instance = Arc::new(
-        ForwardAuthority::new(
+        ForwardAuthority::forward_new(
             vec![parse_upstream("127.0.0.1:9").expect("upstream")],
             16,
             Duration::from_secs(1),
@@ -79,6 +79,23 @@ fn reload_errors_distinguish_source_failures_from_rejected_candidates() {
     assert!(matches!(
         ReloadError::rejected(anyhow::anyhow!("invalid")),
         ReloadError::Rejected(_)
+    ));
+    let restart = plan(
+        &config("", ""),
+        &toml::from_str::<DoggyDnsConfig>("[server]\nlisten_addr='127.0.0.1'\nport=54\n")
+            .expect("next config"),
+        &Resources::new(),
+    )
+    .err()
+    .expect("a port change needs a restart");
+    assert!(
+        restart
+            .downcast_ref::<super::plan::RestartRequired>()
+            .is_some()
+    );
+    assert!(matches!(
+        ReloadError::classify(restart),
+        ReloadError::RestartRequired(_)
     ));
 }
 
@@ -377,6 +394,7 @@ async fn kernel_bypass_failure_rejects_the_whole_reload() {
         xdp_enabled: false,
         purge: None,
         rotation: AnswerRotation::new(false),
+        dns_handle: handle.clone(),
     };
     let status = crate::reload_admin::ReloadState::new(
         loaded.config.delivery.source,
