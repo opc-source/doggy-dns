@@ -45,7 +45,14 @@ pub(crate) enum Verdict {
 /// variable offset into the packet (`src + prefix_bytes`) drops the verifier's
 /// packet range, so the mask runs on the scratch key instead.
 #[inline(always)]
-pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size: u16) -> Verdict {
+pub(crate) fn charge(
+    family: u8,
+    src: *const u8,
+    end: usize,
+    category: u8,
+    size: u16,
+    now: Option<u64>,
+) -> Verdict {
     let Some(config) = RRL_CONFIG.get(0) else {
         return Verdict::Fallback;
     };
@@ -153,7 +160,10 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
         row.next_byte = 0;
         row.byte_epoch = config.byte_epoch;
     }
-    let now = unsafe { bpf_ktime_get_ns() };
+    let now = match now {
+        Some(now) => now,
+        None => unsafe { bpf_ktime_get_ns() },
+    };
     let window_ns = u64::from(config.window_secs) * 1_000_000_000;
     let interval = config.response_interval_ns;
     let next_response = row.next_response.max(now) + interval;

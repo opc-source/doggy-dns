@@ -1,6 +1,6 @@
 use super::{Resource, parse_zone_list};
 use anyhow::{Context, Result};
-use doggy_dns_core::config::NacosPluginConfig;
+use doggy_dns_basic::NacosPluginConfig;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::watcher::{NacosServiceWatcher, ServiceFilter};
 use doggy_dns_plugin::authority::AuthorityHandler;

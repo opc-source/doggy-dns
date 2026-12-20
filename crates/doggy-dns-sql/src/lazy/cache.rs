@@ -201,7 +201,7 @@ pub(super) enum Commit {
 }
 
 pub(crate) struct BoundedCache {
-    map: LruCache<CacheKey, CachedEntry>,
+    map: LruCache<CacheKey, Arc<CachedEntry>>,
     revision: u64,
     owners: HashMap<Owner, OwnerState>,
     /// Resident entries and bytes per era epoch, maintained on every mutation
@@ -241,7 +241,7 @@ impl BoundedCache {
         }
     }
 
-    pub(super) fn question(&mut self, key: &CacheKey) -> Option<(Slot, CachedEntry)> {
+    pub(super) fn question(&mut self, key: &CacheKey) -> Option<(Slot, Arc<CachedEntry>)> {
         if let Some(entry) = self.get(key) {
             return Some((key.slot, entry));
         }
@@ -255,13 +255,29 @@ impl BoundedCache {
         self.get(&shared).map(|entry| (Slot::NxDomain, entry))
     }
 
-    pub(crate) fn get(&mut self, key: &CacheKey) -> Option<CachedEntry> {
+    /// `question` for a caller that owns the key: tries the shared NXDOMAIN
+    /// slot by rewriting and restoring `key.slot` instead of cloning `Owner`.
+    pub(super) fn question_mut(&mut self, key: &mut CacheKey) -> Option<(Slot, Arc<CachedEntry>)> {
+        if let Some(entry) = self.get(key) {
+            return Some((key.slot, entry));
+        }
+        if !matches!(key.slot, Slot::Typed(_)) {
+            return None;
+        }
+        let original = key.slot;
+        key.slot = Slot::NxDomain;
+        let entry = self.get(key);
+        key.slot = original;
+        entry.map(|entry| (Slot::NxDomain, entry))
+    }
+
+    pub(crate) fn get(&mut self, key: &CacheKey) -> Option<Arc<CachedEntry>> {
         self.map.get(key).cloned()
     }
 
     /// Non-promoting `question`: same slot fallback as `question`, but an
     /// LRU peek so diagnostics never change eviction order.
-    pub(super) fn peek_question(&self, key: &CacheKey) -> Option<(Slot, CachedEntry)> {
+    pub(super) fn peek_question(&self, key: &CacheKey) -> Option<(Slot, Arc<CachedEntry>)> {
         if let Some(entry) = self.peek(key) {
             return Some((key.slot, entry));
         }
@@ -277,7 +293,7 @@ impl BoundedCache {
 
     /// Read without promoting the key in the LRU: a retired entry served as a
     /// fallback must not crowd out the current generation.
-    pub(crate) fn peek(&self, key: &CacheKey) -> Option<CachedEntry> {
+    pub(crate) fn peek(&self, key: &CacheKey) -> Option<Arc<CachedEntry>> {
         self.map.peek(key).cloned()
     }
 
@@ -323,6 +339,7 @@ impl BoundedCache {
                 },
                 slot: Slot::Referral,
             };
+            let entry = Arc::try_unwrap(entry).unwrap_or_else(|entry| (*entry).clone());
             self.commit(target, serial.get(), None, Some(entry));
         }
     }
@@ -332,9 +349,11 @@ impl BoundedCache {
         key: &CacheKey,
         revision: u64,
     ) -> Option<&mut CachedEntry> {
-        self.map
+        let entry = self
+            .map
             .peek_mut(key)
-            .filter(|entry| entry.revision == revision)
+            .filter(|entry| entry.revision == revision)?;
+        Some(Arc::make_mut(entry))
     }
 
     /// The caller holds the routing epoch guard. All verdicts for this name
@@ -387,7 +406,7 @@ impl BoundedCache {
         self.bytes += entry.bytes;
         let epoch = key.owner.epoch;
         let entry_bytes = entry.bytes;
-        if let Some((old_key, old)) = self.map.push(key, entry) {
+        if let Some((old_key, old)) = self.map.push(key, Arc::new(entry)) {
             self.bytes -= old.bytes;
             epoch_sub(&mut self.epoch_stats, old_key.owner.epoch, old.bytes);
         }

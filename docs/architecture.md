@@ -87,9 +87,9 @@ See [selection and merged reads](views.md#selection).
 | Layer | Trait | Purpose | Implementations |
 |-------|-------|---------|-----------------|
 | Middleware | `Middleware` | Cross-cutting concerns | `LoggingMiddleware`, OTel metrics in `doggy-dns-observability` |
-| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NativeAuthority`/`ForwardAuthority`/`RecursiveAuthority`, `ZoneScopedAuthority` over any of them, `NacosAuthority`, `SqlAuthority` (its own entry, several zones) |
+| Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NativeAuthority`/`ForwardAuthority`/`RecursiveAuthority`, `ZoneAuthority::in_zones` over any of them, `NacosAuthority`, `SqlAuthority` (its own entry, several zones) |
 
-`ZoneScopedAuthority` checks label suffixes before invoking a resolver.
+`ZoneAuthority::in_zones` checks label suffixes before invoking a resolver.
 `ZoneAuthority` adapts Hickory's `ZoneHandler` to the plugin chain and applies
 the [resolver policy](resolvers.md#shared-semantics).
 

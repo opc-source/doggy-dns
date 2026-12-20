@@ -2,8 +2,8 @@
 
 use crate::plugins::{self, Resources};
 use anyhow::{Context, Result};
-use doggy_dns_core::config::net::parse_upstream;
-use doggy_dns_core::config::{AclConfig, DoggyDnsConfig, PluginConfig, PluginKind, RrlConfig};
+use doggy_dns_basic::net::parse_upstream;
+use doggy_dns_basic::{AclConfig, DoggyDnsConfig, PluginConfig, PluginKind, RrlConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 

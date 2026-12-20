@@ -5,9 +5,9 @@
 
 use crate::cache_admin::XdpCachePurge;
 use crate::kernel::{KernelPort, KernelUpdate};
-use doggy_dns_core::config::DoggyDnsConfig;
-use doggy_dns_core::config::ViewCatalog;
-use doggy_dns_core::config::acl::CompiledAcl;
+use doggy_dns_basic::DoggyDnsConfig;
+use doggy_dns_basic::ViewCatalog;
+use doggy_dns_basic::acl::CompiledAcl;
 use doggy_dns_core::security::{AclKernelSink, RrlKernelSink};
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
@@ -43,7 +43,7 @@ struct KernelMaps {
 /// effective ACL header plus the tables whose rebuild has not completed yet.
 struct KernelTarget {
     acl: CompiledAcl,
-    rrl: doggy_dns_core::config::rrl::CompiledRrl,
+    rrl: doggy_dns_basic::rrl::CompiledRrl,
     acl_dirty: bool,
     rrl_dirty: bool,
     /// `Some` means the view tables still owe a rewrite.
@@ -56,7 +56,7 @@ struct KernelState {
     /// Latest effective ACL policy, kept so a failed RRL-only rebuild can
     /// still finish the ACL switch on retry (and vice versa).
     acl: CompiledAcl,
-    rrl: doggy_dns_core::config::rrl::CompiledRrl,
+    rrl: doggy_dns_basic::rrl::CompiledRrl,
 }
 
 struct KernelShared {
@@ -83,6 +83,23 @@ fn publish_target(maps: &mut KernelMaps, target: &KernelTarget) -> Result<(), St
         maps.runtime.set_views_enabled(!views.is_empty())?;
     }
     maps.acl.finish_policy(&target.acl)
+}
+
+/// Publish one target and record whether it is now active or still pending.
+fn publish_and_record(
+    shared: &KernelShared,
+    state: &mut KernelState,
+    target: KernelTarget,
+) -> Result<(), String> {
+    let result = publish_target(&mut state.maps, &target);
+    if result.is_ok() {
+        state.target = None;
+        shared.pending.store(false, Ordering::Release);
+    } else {
+        state.target = Some(target);
+        shared.pending.store(true, Ordering::Release);
+    }
+    result
 }
 
 fn spawn_retry(shared: Arc<KernelShared>, version: u64) {
@@ -130,7 +147,7 @@ fn spawn_retry(shared: Arc<KernelShared>, version: u64) {
 
 enum KernelPolicy {
     Acl(CompiledAcl),
-    Rrl(doggy_dns_core::config::rrl::CompiledRrl),
+    Rrl(doggy_dns_basic::rrl::CompiledRrl),
 }
 
 /// Apply one runtime override. A pending publication or a failed rebuild keeps
@@ -165,13 +182,10 @@ fn apply_override(shared: &Arc<KernelShared>, policy: KernelPolicy) -> Result<()
             target.rrl_dirty = true;
         }
     }
-    let result = publish_target(&mut state.maps, &target);
+    let result = publish_and_record(shared, &mut state, target);
     if result.is_ok() {
-        shared.pending.store(false, Ordering::Release);
         return Ok(());
     }
-    state.target = Some(target);
-    shared.pending.store(true, Ordering::Release);
     drop(state);
     if !had_pending {
         spawn_retry(Arc::clone(shared), version);
@@ -192,7 +206,7 @@ impl AclKernelSink for KernelAcl {
 struct KernelRrl(Arc<KernelShared>);
 
 impl RrlKernelSink for KernelRrl {
-    fn apply(&self, policy: &doggy_dns_core::config::rrl::CompiledRrl) -> Result<(), String> {
+    fn apply(&self, policy: &doggy_dns_basic::rrl::CompiledRrl) -> Result<(), String> {
         apply_override(&self.0, KernelPolicy::Rrl(policy.clone()))
     }
 }
@@ -240,15 +254,7 @@ impl KernelPort for KernelReload {
             };
             state.acl = target.acl.clone();
             state.rrl = target.rrl.clone();
-            let result = publish_target(&mut state.maps, &target);
-            if result.is_ok() {
-                state.target = None;
-                self.0.pending.store(false, Ordering::Release);
-            } else {
-                state.target = Some(target);
-                self.0.pending.store(true, Ordering::Release);
-            }
-            result
+            publish_and_record(&self.0, &mut state, target)
         };
         if let Err(error) = &result {
             spawn_retry(Arc::clone(&self.0), version);

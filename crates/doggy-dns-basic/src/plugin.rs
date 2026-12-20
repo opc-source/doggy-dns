@@ -46,6 +46,22 @@ pub struct SqlTuning {
     pub negative_cache_ttl_secs: Option<u32>,
 }
 
+impl Default for SqlTuning {
+    fn default() -> Self {
+        Self {
+            metadata_refresh_interval_secs: SQL_DEFAULT_METADATA_REFRESH_SECS,
+            query_timeout_secs: SQL_DEFAULT_QUERY_TIMEOUT_SECS,
+            max_connections: SQL_DEFAULT_MAX_CONNECTIONS,
+            max_inflight_lookups: SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS,
+            cache_size: PLUGIN_DEFAULT_CACHE_SIZE,
+            max_cache_bytes: SQL_DEFAULT_MAX_CACHE_BYTES,
+            max_stale_secs: SQL_DEFAULT_MAX_STALE_SECS,
+            min_cache_ttl_secs: SQL_DEFAULT_MIN_CACHE_TTL_SECS,
+            negative_cache_ttl_secs: None,
+        }
+    }
+}
+
 /// The TTL on the RFC 8482 minimal `ANY` answer. RFC 8482 §4.2 leaves the value
 /// to the operator: long enough that a resolver caches it and stops repeating
 /// the query, short enough that a policy change is not pinned for long.
@@ -318,24 +334,27 @@ pub struct SqlPluginConfig {
 impl SqlPluginConfig {
     /// Effective SQL tuning: the configured value or its default.
     pub fn tuning(&self) -> SqlTuning {
+        let defaults = SqlTuning::default();
         SqlTuning {
             metadata_refresh_interval_secs: self
                 .metadata_refresh_interval_secs
-                .unwrap_or(SQL_DEFAULT_METADATA_REFRESH_SECS),
+                .unwrap_or(defaults.metadata_refresh_interval_secs),
             query_timeout_secs: self
                 .query_timeout_secs
-                .unwrap_or(SQL_DEFAULT_QUERY_TIMEOUT_SECS),
-            max_connections: self.max_connections.unwrap_or(SQL_DEFAULT_MAX_CONNECTIONS),
+                .unwrap_or(defaults.query_timeout_secs),
+            max_connections: self.max_connections.unwrap_or(defaults.max_connections),
             max_inflight_lookups: self
                 .max_inflight_lookups
-                .unwrap_or(SQL_DEFAULT_MAX_INFLIGHT_LOOKUPS),
-            cache_size: self.cache_size(),
-            max_cache_bytes: self.max_cache_bytes.unwrap_or(SQL_DEFAULT_MAX_CACHE_BYTES),
-            max_stale_secs: self.max_stale_secs.unwrap_or(SQL_DEFAULT_MAX_STALE_SECS),
+                .unwrap_or(defaults.max_inflight_lookups),
+            cache_size: self.cache_size.unwrap_or(defaults.cache_size),
+            max_cache_bytes: self.max_cache_bytes.unwrap_or(defaults.max_cache_bytes),
+            max_stale_secs: self.max_stale_secs.unwrap_or(defaults.max_stale_secs),
             min_cache_ttl_secs: self
                 .min_cache_ttl_secs
-                .unwrap_or(SQL_DEFAULT_MIN_CACHE_TTL_SECS),
-            negative_cache_ttl_secs: self.negative_cache_ttl_secs,
+                .unwrap_or(defaults.min_cache_ttl_secs),
+            negative_cache_ttl_secs: self
+                .negative_cache_ttl_secs
+                .or(defaults.negative_cache_ttl_secs),
         }
     }
 

@@ -1,7 +1,7 @@
-use crate::config::net::socket_addr;
-use crate::config::{HttpsConfig, ServerConfig, TlsConfig};
 use crate::reuseport;
 use anyhow::{Context, Result};
+use doggy_dns_basic::net::socket_addr;
+use doggy_dns_basic::{HttpsConfig, ServerConfig, TlsConfig};
 use hickory_server::Server;
 use hickory_server::server::RequestHandler;
 use std::fs;

@@ -2,8 +2,8 @@ use super::coordinator::ReloadError;
 use super::plan::{Plan, enabled, plan};
 use crate::plugins::{Resource, Resources};
 use anyhow::Result;
-use doggy_dns_core::config::net::parse_upstream;
-use doggy_dns_core::config::{DoggyDnsConfig, ViewCatalog, ViewPolicy};
+use doggy_dns_basic::net::parse_upstream;
+use doggy_dns_basic::{DoggyDnsConfig, ViewCatalog, ViewPolicy};
 use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use std::sync::Arc;
@@ -290,7 +290,7 @@ async fn plan_rejects_restart_only_sections() {
 #[test]
 fn reload_status_sanitizes_error_messages_at_storage() {
     let state = crate::reload_admin::ReloadState::new(
-        doggy_dns_core::config::Source::Local,
+        doggy_dns_basic::Source::Local,
         doggy_dns_control::reload_control::LoadedFrom::File,
         None,
         None,
@@ -308,7 +308,7 @@ fn reload_status_sanitizes_error_messages_at_storage() {
 #[test]
 fn commit_rechecks_expected_generation_after_prepare() {
     let state = crate::reload_admin::ReloadState::new(
-        doggy_dns_core::config::Source::Local,
+        doggy_dns_basic::Source::Local,
         doggy_dns_control::reload_control::LoadedFrom::File,
         None,
         None,
@@ -332,7 +332,7 @@ fn commit_rechecks_expected_generation_after_prepare() {
 #[test]
 fn unchanged_overrides_keep_the_generation() {
     let state = crate::reload_admin::ReloadState::new(
-        doggy_dns_core::config::Source::Local,
+        doggy_dns_basic::Source::Local,
         doggy_dns_control::reload_control::LoadedFrom::File,
         None,
         None,
@@ -370,7 +370,7 @@ async fn kernel_bypass_failure_rejects_the_whole_reload() {
                 [[plugins]]\nname='upstream'\nkind='forward'\n\
                 upstream=['127.0.0.1:9']\n";
     std::fs::write(&path, base).expect("write config");
-    let loaded = doggy_dns_core::config::load_config(&path).expect("load config");
+    let loaded = doggy_dns_basic::load_config(&path).expect("load config");
     let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
     let views = ViewPolicy::new(Arc::clone(&view_catalog));
     let handle = tokio::runtime::Handle::current();

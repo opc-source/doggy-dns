@@ -17,6 +17,6 @@ pub use plugin::{
 };
 pub use response::AuthorityResponse;
 pub use xdp::{XdpCacheShape, xdp_cache_shape};
-pub use zone_scope::{ZoneScopedAuthority, ZoneSet};
+pub use zone_scope::ZoneSet;
 
 pub const APP_NAME: &str = "doggy-dns";

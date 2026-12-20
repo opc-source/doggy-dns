@@ -1,7 +1,7 @@
 name: Perf bench (reusable)
 
 # One component benchmark, compared base (main) vs PR on the same runner.
-# perf-bench-ci.yml calls this three times, once per bench, and deliberately
+# perf-bench-ci.yml calls this once per matrix entry, and deliberately
 # runs unfiltered on every PR to main and every push to main.
 #
 # Comparison design mirrors xdp-ci.yml: the base run is a plain --save-baseline,
@@ -46,9 +46,14 @@ jobs:
       - name: Run benchmark (base)
         if: github.event_name == 'pull_request'
         run: |
-          set -o pipefail
+          set -euo pipefail
           git checkout origin/main
           rm -rf target/criterion
+          manifest="crates/$PACKAGE/Cargo.toml"
+          if [ ! -f "$manifest" ] || ! grep -Eq "^name[[:space:]]*=[[:space:]]*\"$BENCH\"" "$manifest"; then
+            echo "bench target $BENCH is new on this PR; base unavailable on main" | tee /tmp/bench-base.txt
+            exit 0
+          fi
           cargo bench -p "$PACKAGE" --bench "$BENCH" -- --save-baseline base | tee /tmp/bench-base.txt
         env:
           PACKAGE: ${{ inputs.package }}
@@ -66,7 +71,11 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           set -o pipefail
-          cargo bench -p "$PACKAGE" --bench "$BENCH" -- --baseline-lenient base | tee /tmp/bench-pr.txt
+          if grep -q "base unavailable on main" /tmp/bench-base.txt 2>/dev/null; then
+            cargo bench -p "$PACKAGE" --bench "$BENCH" | tee /tmp/bench-pr.txt
+          else
+            cargo bench -p "$PACKAGE" --bench "$BENCH" -- --baseline-lenient base | tee /tmp/bench-pr.txt
+          fi
         env:
           PACKAGE: ${{ inputs.package }}
           BENCH: ${{ inputs.bench }}

@@ -23,7 +23,8 @@ cargo bench --workspace                        # Run all benchmarks
 cargo bench -p doggy-dns-core                 # Handler pipeline benchmarks only
 cargo bench --bench nacos_bench                # Single benchmark file
 cargo bench --bench handler_bench -- handler_pipeline_nacos_hit  # Filter by name
-cargo bench -p doggy-dns-core --bench rrl_bench  # Shared, spread, over-limit and eviction throughput
+cargo bench -p doggy-dns-core --bench rrl_bench  # Shared, spread, over-limit, eviction and budget throughput
+cargo bench -p doggy-dns-sql --bench lazy_bench  # Lazy cache hit, NXDOMAIN fallback and miss/insert
 cargo tarpaulin --config tarpaulin.toml        # Coverage (XML + HTML reports)
 cargo tarpaulin --workspace --out Stdout       # Coverage quick summary
 
@@ -85,7 +86,7 @@ DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
 
 > **Note:** `cargo bench` prints "running 0 tests" before criterion's results;
 > benchmarks inherit `[profile.release]` (fat LTO, one codegen unit).
-> `perf-bench-ci.yml` runs the four criterion benches as parallel base-vs-PR
+> `perf-bench-ci.yml` runs the five criterion benches as parallel base-vs-PR
 > jobs; `perf-e2e-ci.yml` runs two 30-second dnsperf passes (system and
 > jemalloc) on the same runner, so read the pair as a same-run comparison.
 > Timing differences are informational. Build failures, allocator mismatches
@@ -158,18 +159,20 @@ at startup.
 |-----|-------------|
 | **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
 | **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check and the `--no-default-features` check |
+| **Build & Test (macOS arm64)** | `cargo build --workspace` + `cargo test --workspace` on `macos-latest` |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
-| **Perf bench (core/chain/nacos/rrl)** | four parallel criterion-bench jobs, base-vs-PR on the same runner |
+| **Perf bench (core/chain/nacos/rrl/sql)** | five parallel matrix criterion-bench jobs, base-vs-PR on the same runner |
 | **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`) |
-| **Perf bundle** | builds and packages the release binaries and `perf-upstream` that `scripts/perf_ab.py` consumes |
+| **Perf bundle** | manual/`perf/**` runs that build and package the release binaries and `perf-upstream` that `scripts/perf_ab.py` consumes |
+| **Dependency audit** | `rustsec/audit-check` on lockfile changes and weekly for the root and `xdp/` workspaces |
 | **Script Unit Tests** | `python3 -m unittest discover -s scripts -p 'test_*.py'` across every harness script |
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
-| **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
+| **XDP CI** | integration tests (`--ignored`, root), component benches vs. base, dnsperf stress on non-PR runs (xdp fmt runs in **Lint**) |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
 | **SQL backends** | PostgreSQL 15 + MySQL 8.4 service containers + `--ignored` contract suites |
 | **Recursive Live Roots** | scheduled/non-blocking live-root e2e against IANA root hints |
-| **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io |
+| **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io on `main` and creates a GitHub Release plus `:v*` images on tags |
 
 Every job that compiles Rust caches the dependency build
 (`Swatinem/rust-cache@v2`); the format-only checks do not need it. The Image

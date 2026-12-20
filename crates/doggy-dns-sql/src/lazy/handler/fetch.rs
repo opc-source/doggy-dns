@@ -68,7 +68,7 @@ impl LazyZoneHandler {
     /// between a successful commit and delivery of the notification.
     fn shared_answer(
         &self,
-        key: CacheKey,
+        mut key: CacheKey,
         result: FlightResult,
     ) -> Result<AuthorityResponse, FetchError> {
         let state = self.inner.state.read().expect("state lock poisoned");
@@ -81,7 +81,7 @@ impl LazyZoneHandler {
                 Ok(value.to_response())
             }
             Ok(_) | Err(FetchError::Superseded) => cache
-                .question(&key)
+                .question_mut(&mut key)
                 .filter(|(_, entry)| Instant::now() < entry.expires_at)
                 .map(|(_, entry)| entry.value.to_response())
                 .ok_or(FetchError::Superseded),

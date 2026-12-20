@@ -1,6 +1,6 @@
 use super::Resource;
 use anyhow::{Result, anyhow};
-use doggy_dns_core::config::NacosPluginConfig;
+use doggy_dns_basic::NacosPluginConfig;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use std::sync::Arc;
 

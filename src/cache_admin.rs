@@ -4,11 +4,11 @@
 //! refresh that overwrites XDP entries.
 
 use async_trait::async_trait;
+use doggy_dns_basic::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME};
 use doggy_dns_control::cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
 };
 use doggy_dns_control::server::FlushStrategy;
-use doggy_dns_core::config::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME};
 use doggy_dns_core::handler::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_plugin::CachePurge;
 use hickory_server::proto::rr::{Name, RecordType};

@@ -1,7 +1,7 @@
 //! One writer per instance. A pending revision supersedes failed older writes.
 use anyhow::{Context, Result, ensure};
-use doggy_dns_core::config::Source;
-use doggy_dns_core::config::remote::{LKG_FILE_NAME, MAX_RUNTIME_BYTES, NacosConfig};
+use doggy_dns_basic::Source;
+use doggy_dns_basic::remote::{LKG_FILE_NAME, MAX_RUNTIME_BYTES, NacosConfig};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

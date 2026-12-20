@@ -4,7 +4,7 @@
 use super::rotation::rotated;
 use super::security::rrl_category;
 use super::xdp_payload::{serialize_for_xdp_with_shape, xdp_error_payload};
-use super::{DoggyDnsHandler, QueryContext, ResponseClass, Sections};
+use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
 use doggy_dns_plugin::{XdpCacheShape, xdp_cache_shape};
@@ -35,9 +35,9 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Authoritative,
                     response_code: ResponseCode::NoError,
-                    answers: &answers,
-                    authorities: &[],
-                    additionals: &additionals,
+                    answers: Records::borrowed(&answers),
+                    authorities: Records::empty(),
+                    additionals: Records::borrowed(&additionals),
                     soa: None,
                 };
                 self.emit(request, response_handle, &sections, ctx).await
@@ -48,9 +48,9 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Authoritative,
                     response_code,
-                    answers: &[],
-                    authorities: &[],
-                    additionals: &[],
+                    answers: Records::empty(),
+                    authorities: Records::empty(),
+                    additionals: Records::empty(),
                     soa: Some(&soa),
                 };
                 self.emit(request, response_handle, &sections, ctx).await
@@ -63,9 +63,9 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Authoritative,
                     response_code,
-                    answers: &answers,
-                    authorities: &[],
-                    additionals: &[],
+                    answers: Records::borrowed(&answers),
+                    authorities: Records::empty(),
+                    additionals: Records::empty(),
                     soa: Some(&soa),
                 };
                 self.emit(request, response_handle, &sections, ctx).await
@@ -77,9 +77,9 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Referral,
                     response_code: ResponseCode::NoError,
-                    answers: &[],
-                    authorities: &authorities,
-                    additionals: &additionals,
+                    answers: Records::empty(),
+                    authorities: Records::borrowed(&authorities),
+                    additionals: Records::borrowed(&additionals),
                     soa: None,
                 };
                 self.emit(request, response_handle, &sections, ctx).await
@@ -91,9 +91,9 @@ impl DoggyDnsHandler {
                 let sections = Sections {
                     class: ResponseClass::Recursive,
                     response_code: ResponseCode::NoError,
-                    answers: &answers,
-                    authorities: &[],
-                    additionals: &additionals,
+                    answers: Records::borrowed(&answers),
+                    authorities: Records::empty(),
+                    additionals: Records::borrowed(&additionals),
                     soa: None,
                 };
                 self.emit(request, response_handle, &sections, ctx).await
@@ -166,40 +166,33 @@ impl DoggyDnsHandler {
         } else {
             (0, 0)
         };
-        let early_bytes = if probe_early {
-            xdp_shape.and_then(|shape| {
-                serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
-                    response_builder(request, edns)
-                        .build(
-                            metadata,
-                            rotated(sections.answers, tail_start, offset),
-                            sections.authorities,
-                            sections.soa,
-                            sections.additionals,
-                        )
-                        .destructive_emit(probe)
-                        .is_ok()
-                })
+        let xdp_probe = |shape, tail_start, offset| {
+            serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
+                response_builder(request, edns)
+                    .build(
+                        metadata,
+                        rotated(sections.answers, tail_start, offset),
+                        sections.authorities,
+                        sections.soa,
+                        sections.additionals,
+                    )
+                    .destructive_emit(probe)
+                    .is_ok()
             })
+        };
+        let early_bytes = if probe_early {
+            xdp_shape.and_then(|shape| xdp_probe(shape, tail_start, offset))
         } else {
             None
         };
-        let size_hint = cheap_size.or_else(|| {
-            early_bytes
-                .as_ref()
-                .and_then(|bytes| u16::try_from(bytes.len()).ok())
-        });
-        let limited =
-            self.check_udp_sized(request, ctx.client_traffic, sections, category, size_hint);
-        if let Some(limited) = limited.filter(|limited| !limited.log_only) {
-            return match limited.action {
-                RrlAction::Truncate => {
-                    self.emit_truncated(request, response_handle, sections, ctx, limited)
-                        .await
-                }
-                RrlAction::Drop => self.emit_dropped(request, sections, ctx, limited),
-            };
-        }
+        let size_hint = reply_size_hint(cheap_size, early_bytes.as_deref());
+        let limited = match self
+            .rrl_gate(request, response_handle, sections, ctx, category, size_hint)
+            .await
+        {
+            Ok(limited) => limited,
+            Err(response) => return response,
+        };
 
         if !probe_early {
             (tail_start, offset) = self.rotation.turn(sections.answers);
@@ -211,20 +204,7 @@ impl DoggyDnsHandler {
         let resp_bytes = if probe_early {
             early_bytes
         } else {
-            xdp_shape.and_then(|shape| {
-                serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
-                    response_builder(request, edns)
-                        .build(
-                            metadata,
-                            rotated(sections.answers, tail_start, offset),
-                            sections.authorities,
-                            sections.soa,
-                            sections.additionals,
-                        )
-                        .destructive_emit(probe)
-                        .is_ok()
-                })
-            })
+            xdp_shape.and_then(|shape| xdp_probe(shape, tail_start, offset))
         };
 
         let min_ttl = if self.xdp_enabled && !negative {
@@ -348,46 +328,46 @@ impl DoggyDnsHandler {
         let sections = Sections {
             class,
             response_code,
-            answers: &[],
-            authorities: &[],
-            additionals: &[],
+            answers: Records::empty(),
+            authorities: Records::empty(),
+            additionals: Records::empty(),
             soa: soa.as_ref(),
         };
         let category = rrl_category(&sections);
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
         let xdp_shape = xdp_cacheable.then(|| xdp_cache_shape(request)).flatten();
+        let edns = response_edns(request);
+        let error_payload = |shape| {
+            xdp_error_payload(
+                request,
+                shape,
+                edns.as_ref(),
+                response_code,
+                class,
+                soa.as_ref(),
+            )
+        };
         let (cheap_size, probe_early) = self.reply_probe(request, &sections, xdp_shape);
         let early_bytes = if probe_early {
-            xdp_shape.and_then(|shape| {
-                let edns = response_edns(request);
-                xdp_error_payload(
-                    request,
-                    shape,
-                    edns.as_ref(),
-                    response_code,
-                    class,
-                    soa.as_ref(),
-                )
-            })
+            xdp_shape.and_then(error_payload)
         } else {
             None
         };
-        let size_hint = cheap_size.or_else(|| {
-            early_bytes
-                .as_ref()
-                .and_then(|bytes| u16::try_from(bytes.len()).ok())
-        });
-        let limited =
-            self.check_udp_sized(request, ctx.client_traffic, &sections, category, size_hint);
-        if let Some(limited) = limited.filter(|limited| !limited.log_only) {
-            return match limited.action {
-                RrlAction::Truncate => {
-                    self.emit_truncated(request, response_handle, &sections, ctx, limited)
-                        .await
-                }
-                RrlAction::Drop => self.emit_dropped(request, &sections, ctx, limited),
-            };
-        }
+        let size_hint = reply_size_hint(cheap_size, early_bytes.as_deref());
+        let limited = match self
+            .rrl_gate(
+                request,
+                response_handle,
+                &sections,
+                ctx,
+                category,
+                size_hint,
+            )
+            .await
+        {
+            Ok(limited) => limited,
+            Err(response) => return response,
+        };
 
         if response_code == ResponseCode::ServFail {
             tracing::warn!(
@@ -414,17 +394,7 @@ impl DoggyDnsHandler {
         let resp_bytes = if probe_early {
             early_bytes
         } else {
-            xdp_shape.and_then(|shape| {
-                let edns = response_edns(request);
-                xdp_error_payload(
-                    request,
-                    shape,
-                    edns.as_ref(),
-                    response_code,
-                    class,
-                    soa.as_ref(),
-                )
-            })
+            xdp_shape.and_then(error_payload)
         };
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
@@ -434,6 +404,33 @@ impl DoggyDnsHandler {
         outcome.rrl = limited;
         outcome.xdp_rrl_category = Some(category);
         (info, outcome)
+    }
+
+    /// Charge one client UDP reply against RRL and return an enforcing
+    /// verdict's truncated or dropped response; a carried `Some` verdict is
+    /// the `log_only` case that still sends normally.
+    #[allow(clippy::too_many_arguments)]
+    async fn rrl_gate<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: &mut R,
+        sections: &Sections<'_>,
+        ctx: &QueryContext<'_>,
+        category: RrlCategory,
+        size_hint: Option<u16>,
+    ) -> Result<Option<RrlLimited>, (ResponseInfo, RequestOutcome)> {
+        let limited =
+            self.check_udp_sized(request, ctx.client_traffic, sections, category, size_hint);
+        match limited.filter(|limited| !limited.log_only) {
+            Some(limited) => Err(match limited.action {
+                RrlAction::Truncate => {
+                    self.emit_truncated(request, response_handle, sections, ctx, limited)
+                        .await
+                }
+                RrlAction::Drop => self.emit_dropped(request, sections, ctx, limited),
+            }),
+            None => Ok(limited),
+        }
     }
 
     fn check_udp_sized(
@@ -525,7 +522,8 @@ fn cheap_candidate_size(request: &Request, sections: &Sections<'_>) -> Option<u1
     }
     // Hickory seeds compression with the entire question including QTYPE and
     // QCLASS. A shorter first owner cannot match that byte string.
-    if let [rr] = sections.answers {
+    let mut answers = sections.answers.iter();
+    if let (Some(rr), None) = (answers.next(), answers.next()) {
         let owner = rr.name.len() + usize::from(!rr.name.is_root());
         if request.queries.as_bytes().len() > owner {
             let data = match rr.data {
@@ -577,6 +575,10 @@ fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
     })
 }
 
+fn reply_size_hint(cheap_size: Option<u16>, early_bytes: Option<&[u8]>) -> Option<u16> {
+    cheap_size.or_else(|| early_bytes.and_then(|bytes| u16::try_from(bytes.len()).ok()))
+}
+
 /// Map an authority lookup error to the DNS response code it represents.
 fn response_code_for_lookup_error(error: &LookupError) -> ResponseCode {
     match error {
@@ -607,9 +609,9 @@ fn log_negative(ctx: &QueryContext<'_>, view: &str, response_code: ResponseCode)
 enum ExternalView<'a> {
     Lookup(&'a Lookup),
     Message(&'a Message),
-    Owned {
-        answers: Vec<Record>,
-        additionals: Vec<Record>,
+    Records {
+        answers: Vec<&'a Record>,
+        additionals: Vec<&'a Record>,
     },
     Empty,
 }
@@ -622,28 +624,38 @@ impl<'a> ExternalView<'a> {
             AuthLookup::Records {
                 answers,
                 additionals,
-            } => Self::Owned {
-                answers: answers.iter().cloned().collect(),
+            } => Self::Records {
+                answers: answers.iter().collect(),
                 additionals: additionals
                     .as_ref()
-                    .map(|records| records.iter().cloned().collect())
+                    .map(|records| records.iter().collect())
                     .unwrap_or_default(),
             },
             _ => Self::Empty,
         }
     }
 
-    fn parts(&self) -> (&[Record], &[Record], &[Record]) {
+    fn parts(&self) -> (Records<'_>, Records<'_>, Records<'_>) {
         match self {
-            Self::Lookup(lookup) => (lookup.answers(), lookup.authorities(), lookup.additionals()),
-            Self::Message(message) => {
-                (&message.answers, &message.authorities, &message.additionals)
-            }
-            Self::Owned {
+            Self::Lookup(lookup) => (
+                Records::borrowed(lookup.answers()),
+                Records::borrowed(lookup.authorities()),
+                Records::borrowed(lookup.additionals()),
+            ),
+            Self::Message(message) => (
+                Records::borrowed(&message.answers),
+                Records::borrowed(&message.authorities),
+                Records::borrowed(&message.additionals),
+            ),
+            Self::Records {
                 answers,
                 additionals,
-            } => (answers, &[], additionals),
-            Self::Empty => (&[], &[], &[]),
+            } => (
+                Records::refs(answers),
+                Records::empty(),
+                Records::refs(additionals),
+            ),
+            Self::Empty => (Records::empty(), Records::empty(), Records::empty()),
         }
     }
 }
@@ -652,8 +664,8 @@ fn min_ttl_from_sections(sections: &Sections<'_>) -> Option<u32> {
     sections
         .answers
         .iter()
-        .chain(sections.authorities)
-        .chain(sections.additionals)
+        .chain(sections.authorities.iter())
+        .chain(sections.additionals.iter())
         .map(|record| record.ttl)
         .min()
 }

@@ -1,8 +1,8 @@
 //! Kernel policy publication shared by MCP overrides and coordinated reloads.
 
-use doggy_dns_core::config::ViewCatalog;
-use doggy_dns_core::config::acl::CompiledAcl;
-use doggy_dns_core::config::rrl::CompiledRrl;
+use doggy_dns_basic::ViewCatalog;
+use doggy_dns_basic::acl::CompiledAcl;
+use doggy_dns_basic::rrl::CompiledRrl;
 use std::sync::Arc;
 
 /// Complete user-space policy state to push into the kernel after publication.

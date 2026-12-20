@@ -84,14 +84,105 @@ pub(crate) enum ResponseClass {
     Referral,
 }
 
+/// One response section, either a borrowed record slice or borrowed
+/// references into hickory's iterator-backed lookup records.
+#[derive(Clone, Copy)]
+pub(super) enum Records<'a> {
+    Borrowed(&'a [Record]),
+    Refs(&'a [&'a Record]),
+}
+
+impl<'a> Records<'a> {
+    pub(super) fn empty() -> Self {
+        Self::Borrowed(&[])
+    }
+
+    pub(super) fn borrowed(records: &'a [Record]) -> Self {
+        Self::Borrowed(records)
+    }
+
+    pub(super) fn refs(records: &'a [&'a Record]) -> Self {
+        Self::Refs(records)
+    }
+
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Borrowed(records) => records.len(),
+            Self::Refs(records) => records.len(),
+        }
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn iter(self) -> RecordsIter<'a> {
+        match self {
+            Self::Borrowed(records) => RecordsIter::Borrowed(records.iter()),
+            Self::Refs(records) => RecordsIter::Refs(records.iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for Records<'a> {
+    type Item = &'a Record;
+    type IntoIter = RecordsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum RecordsIter<'a> {
+    Borrowed(std::slice::Iter<'a, Record>),
+    Refs(std::slice::Iter<'a, &'a Record>),
+}
+
+impl<'a> Iterator for RecordsIter<'a> {
+    type Item = &'a Record;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Borrowed(records) => records.next(),
+            Self::Refs(records) => records.next().copied(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Borrowed(records) => records.size_hint(),
+            Self::Refs(records) => records.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for RecordsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Borrowed(records) => records.next_back(),
+            Self::Refs(records) => records.next_back().copied(),
+        }
+    }
+}
+
+impl ExactSizeIterator for RecordsIter<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(records) => records.len(),
+            Self::Refs(records) => records.len(),
+        }
+    }
+}
+
 /// The sections and flags one response emits. `soa` goes into the authority
 /// section through the builder's dedicated slot.
 struct Sections<'a> {
     class: ResponseClass,
     response_code: ResponseCode,
-    answers: &'a [Record],
-    authorities: &'a [Record],
-    additionals: &'a [Record],
+    answers: Records<'a>,
+    authorities: Records<'a>,
+    additionals: Records<'a>,
     soa: Option<&'a Record>,
 }
 

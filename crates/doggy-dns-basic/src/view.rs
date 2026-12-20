@@ -6,7 +6,7 @@
 //! FNV-1a hash of its name, so adding or reordering views does not renumber the
 //! ones already pinned in an XDP map across a restart.
 
-use crate::acl::Cidr;
+use crate::acl::{Cidr, CidrIndex};
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use serde::Deserialize;
@@ -51,6 +51,7 @@ struct ViewRule {
 #[derive(Debug)]
 pub struct ViewCatalog {
     rules: Vec<ViewRule>,
+    index: CidrIndex<u32>,
     by_id: HashMap<u32, String>,
     by_name: HashMap<String, u32>,
 }
@@ -60,6 +61,7 @@ impl ViewCatalog {
     pub fn empty() -> Self {
         Self {
             rules: Vec::new(),
+            index: CidrIndex::default(),
             by_id: HashMap::new(),
             by_name: HashMap::new(),
         }
@@ -129,8 +131,10 @@ impl ViewCatalog {
             }
         }
         rules.sort_by_key(|rule| std::cmp::Reverse(rule.cidr.prefix()));
+        let index = CidrIndex::from_rules(rules.iter().map(|rule| (rule.cidr, rule.id)));
         Ok(Self {
             rules,
+            index,
             by_id,
             by_name,
         })
@@ -144,10 +148,7 @@ impl ViewCatalog {
     /// plain IPv4 form.
     pub fn select(&self, ip: IpAddr) -> u32 {
         let ip = crate::acl::normalize_ip(ip);
-        self.rules
-            .iter()
-            .find(|rule| rule.cidr.matches(ip))
-            .map_or(DEFAULT_VIEW_ID, |rule| rule.id)
+        self.index.lookup_normalized(ip).unwrap_or(DEFAULT_VIEW_ID)
     }
 
     /// The name of `id`; both the default id and an unknown id answer `default`.

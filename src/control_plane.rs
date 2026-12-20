@@ -4,13 +4,13 @@ use crate::plugins::NacosWatcher;
 use crate::reload_admin::ReloadState;
 use crate::sql_metrics::SqlSnapshotStore;
 use crate::sql_metrics::project_zones;
+use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_control::acl_control::{AclAdmin, AclAdminError, AclPolicy, AclState};
 use doggy_dns_control::live::{
     LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
 };
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_control::rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
-use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_core::security::{Acl, AclStatus, Rrl, RrlStatus};
 use doggy_dns_observability::SqlZoneMode;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
@@ -256,12 +256,11 @@ pub(crate) fn start_control_plane(
             // resource derives the same value for `host.name`.
             doggy_dns_observability::detect_hostname(),
             env!("CARGO_PKG_VERSION").to_string(),
-            doggy_dns_core::config::net::socket_addr(
-                &config.server.listen_addr,
-                config.server.port,
-            )
-            .map(|addr| addr.to_string())
-            .unwrap_or_else(|_| format!("{}:{}", config.server.listen_addr, config.server.port)),
+            doggy_dns_basic::net::socket_addr(&config.server.listen_addr, config.server.port)
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|_| {
+                    format!("{}:{}", config.server.listen_addr, config.server.port)
+                }),
             doggy_dns_control::state::McpState::enabled_protocols(config),
             current,
             Arc::new(ObservabilityLogs {

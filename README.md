@@ -98,7 +98,8 @@ doggy-dns/                    # Binary entrypoint
 - **[Service control plane](crates/doggy-dns-control/README.md)** exposes
   health and readiness probes at `/healthz` and `/readyz`. MCP tools at
   `/mcp` inspect status and configuration, flush caches, and change logging,
-  ACL and RRL policies at runtime. Runtime changes last until restart.
+  ACL and RRL policies at runtime. Runtime overrides survive reload; `reset`
+  restores the latest configured baseline and a restart clears overrides.
 - **[OTLP observability](docs/observability.md)** exports logs, metrics and
   traces when enabled (opt-in), with CPU profiles and presets for OpenObserve,
   OpenTelemetry Collector and Vector.

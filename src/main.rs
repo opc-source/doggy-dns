@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use doggy_dns_core::config::{StartupFile, read_startup};
+use doggy_dns_basic::{StartupFile, read_startup};
 use doggy_dns_observability::Observability;
 use remote::Startup;
 use std::time::Duration;

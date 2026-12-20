@@ -1,5 +1,6 @@
 //! Answer-record rotation for the trailing A/AAAA tail of a response.
 
+use super::Records;
 use hickory_proto::rr::{Record, RecordType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -44,7 +45,7 @@ impl AnswerRotation {
     /// Advances the cursor and returns the start of the rotating tail and the offset into it, so
     /// its first entry walks the instance list. Tails of one record and empty answers are left
     /// alone; one instance is the common case.
-    pub fn turn(&self, answers: &[Record]) -> (usize, usize) {
+    pub(crate) fn turn(&self, answers: Records<'_>) -> (usize, usize) {
         if !self.enabled {
             return (0, 0);
         }
@@ -65,15 +66,20 @@ impl AnswerRotation {
 /// the question's final name, so an adjacent same-type run of another owner only appears in
 /// non-compliant upstream data. A and AAAA are separate RRsets whose order carries no meaning
 /// either way (RFC 4034 §6.3), so one RRset can end up split across the wrap point.
-fn rotating_tail(answers: &[Record]) -> usize {
-    let Some(last) = answers.last() else {
+fn rotating_tail(answers: Records<'_>) -> usize {
+    let len = answers.len();
+    let mut backwards = answers.iter().rev();
+    let Some(last) = backwards.next() else {
         return 0;
     };
     if !is_address(last.record_type()) {
-        return answers.len();
+        return len;
     }
-    let mut start = answers.len() - 1;
-    while start > 0 && is_address(answers[start - 1].record_type()) {
+    let mut start = len - 1;
+    for record in backwards {
+        if !is_address(record.record_type()) {
+            break;
+        }
         start -= 1;
     }
     start
@@ -85,13 +91,13 @@ fn is_address(record_type: RecordType) -> bool {
 
 /// The answer records with the tail starting at `tail_start` rotated to begin at `offset`;
 /// everything ahead of the tail keeps its place.
-pub(super) fn rotated(
-    records: &[Record],
+pub(super) fn rotated<'a>(
+    records: Records<'a>,
     tail_start: usize,
     offset: usize,
-) -> impl Iterator<Item = &Record> {
-    let (head, tail) = records.split_at(tail_start);
-    head.iter()
-        .chain(tail[offset..].iter())
-        .chain(tail[..offset].iter())
+) -> impl Iterator<Item = &'a Record> {
+    let head = records.iter().take(tail_start);
+    let tail = records.iter().skip(tail_start);
+    head.chain(tail.clone().skip(offset))
+        .chain(tail.take(offset))
 }

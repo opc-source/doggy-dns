@@ -1,5 +1,5 @@
 use super::*;
-use doggy_dns_core::config::remote::LKG_FILE_NAME;
+use doggy_dns_basic::remote::LKG_FILE_NAME;
 use doggy_dns_testutil::TempDir;
 use nacos_sdk::api::config::{ConfigService, ConfigServiceBuilder};
 use nacos_sdk::api::props::{CacheKind, ClientProps};

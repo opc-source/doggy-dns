@@ -36,9 +36,10 @@ pub(crate) fn apply_rrl(
     old_dns_len: usize,
     question_len: usize,
     query_flags: u16,
+    now: u64,
 ) -> Result<RrlStage, ()> {
     let category = rrl_category_from_cache_flags(entry.flags);
-    match rrl::charge(family, src, end, category, entry.resp_len as u16) {
+    match rrl::charge(family, src, end, category, entry.resp_len as u16, Some(now)) {
         Verdict::Fallback => Ok(RrlStage::Fallback),
         Verdict::Pass => Ok(RrlStage::Continue),
         Verdict::Logged => {

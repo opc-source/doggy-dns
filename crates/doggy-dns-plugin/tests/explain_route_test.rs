@@ -5,7 +5,7 @@ use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID, ZoneAuthori
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail};
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::zone_scope::{ZoneScopedAuthority, ZoneSet};
+use doggy_dns_plugin::zone_scope::ZoneSet;
 use doggy_dns_testutil::MockZoneHandler;
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
@@ -94,16 +94,13 @@ async fn chain_returns_first_matching_explain() {
 
 #[tokio::test]
 async fn zone_scope_filters_and_fills_matched_zone() {
-    let inner = Arc::new(Fixed(Some(AuthorityExplain {
-        matched_zone: None,
-        authoritative: Some(true),
-        detail: ExplainDetail::Unsupported,
-        reason: Some("plugin_not_inspectable"),
-    }))) as Arc<dyn AuthorityHandler>;
-    let scoped = ZoneScopedAuthority::new(
-        inner,
-        ZoneSet::new(vec![lower("example.com."), lower("sub.example.com.")]),
-    );
+    let handler = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Skip
+    });
+    let scoped = ZoneAuthority::external(Arc::new(handler)).in_zones(ZoneSet::new(vec![
+        lower("example.com."),
+        lower("sub.example.com."),
+    ]));
 
     assert!(
         scoped

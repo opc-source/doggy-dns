@@ -1,10 +1,10 @@
 //! Redacted field/cache report helpers for dry-run reload planning.
 
-use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
-use doggy_dns_core::config::{
+use doggy_dns_basic::{
     DoggyDnsConfig, ForwardPluginConfig, NacosPluginConfig, NativePluginConfig, PluginConfig,
     RecursivePluginConfig, SqlPluginConfig,
 };
+use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use std::collections::HashMap;
 
 use super::plan::{Plan, enabled, reloadable_fields, replaceable};
@@ -20,93 +20,28 @@ pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) ->
     }
 }
 
-/// Every field of every plugin kind, listed without `..`: adding a field to a
-/// config struct breaks this and forces the diff list below to be updated.
-fn check_plugin_fields_are_tracked(config: &PluginConfig) {
-    match config {
-        PluginConfig::Nacos(NacosPluginConfig {
-            name: _,
-            enabled: _,
-            authoritative: _,
-            server_addr: _,
-            namespace: _,
-            group: _,
-            service_pattern: _,
-            max_subscriptions: _,
-            nameservers: _,
-            max_ttl: _,
-            zones: _,
-        }) => {}
-        PluginConfig::Native(NativePluginConfig {
-            name: _,
-            enabled: _,
-            authoritative: _,
-            cache_size: _,
-            min_ttl: _,
-            max_ttl: _,
-            zones: _,
-        }) => {}
-        PluginConfig::Forward(ForwardPluginConfig {
-            name: _,
-            enabled: _,
-            authoritative: _,
-            cache_size: _,
-            min_ttl: _,
-            max_ttl: _,
-            upstream: _,
-            zones: _,
-        }) => {}
-        PluginConfig::Sql(SqlPluginConfig {
-            name: _,
-            enabled: _,
-            authoritative: _,
-            zones: _,
-            database_url: _,
-            any: _,
-            metadata_refresh_interval_secs: _,
-            query_timeout_secs: _,
-            max_connections: _,
-            max_inflight_lookups: _,
-            max_cache_bytes: _,
-            max_stale_secs: _,
-            min_cache_ttl_secs: _,
-            negative_cache_ttl_secs: _,
-            cache_size: _,
-        }) => {}
-        PluginConfig::Recursive(RecursivePluginConfig {
-            name: _,
-            enabled: _,
-            authoritative: _,
-            zones: _,
-            roots: _,
-            case_randomization: _,
-            worker_threads: _,
-            cache_size: _,
-            min_ttl: _,
-            max_ttl: _,
-            max_inflight_lookups: _,
-        }) => {}
-    }
-}
-
 fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
-    check_plugin_fields_are_tracked(old);
-    check_plugin_fields_are_tracked(new);
+    // Each field list drives both the exhaustive destructure and the diff, so
+    // a new config field fails to compile until it is added here.
     macro_rules! diff {
-        ($old:expr, $new:expr, $($field:ident),* $(,)?) => {{
-            let mut fields = Vec::new();
-            $(
-                if $old.$field != $new.$field {
-                    fields.push(stringify!($field).to_string());
-                }
-            )*
-            fields
-        }};
+        ($variant:ident, $ty:ident, [$($field:ident),* $(,)?]) => {
+            if let (PluginConfig::$variant(old), PluginConfig::$variant(new)) = (old, new) {
+                let $ty { $($field: _),* } = old;
+                let mut fields = Vec::new();
+                $(
+                    if old.$field != new.$field {
+                        fields.push(stringify!($field).to_string());
+                    }
+                )*
+                return fields;
+            }
+        };
     }
-    match (old, new) {
-        (PluginConfig::Nacos(old), PluginConfig::Nacos(new)) => diff!(
-            old,
-            new,
+    diff!(
+        Nacos,
+        NacosPluginConfig,
+        [
+            name,
             enabled,
             authoritative,
             server_addr,
@@ -117,20 +52,26 @@ fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> 
             nameservers,
             max_ttl,
             zones,
-        ),
-        (PluginConfig::Native(old), PluginConfig::Native(new)) => diff!(
-            old,
-            new,
+        ]
+    );
+    diff!(
+        Native,
+        NativePluginConfig,
+        [
+            name,
             enabled,
             authoritative,
             cache_size,
             min_ttl,
             max_ttl,
-            zones,
-        ),
-        (PluginConfig::Forward(old), PluginConfig::Forward(new)) => diff!(
-            old,
-            new,
+            zones
+        ]
+    );
+    diff!(
+        Forward,
+        ForwardPluginConfig,
+        [
+            name,
             enabled,
             authoritative,
             cache_size,
@@ -138,10 +79,13 @@ fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> 
             max_ttl,
             upstream,
             zones,
-        ),
-        (PluginConfig::Sql(old), PluginConfig::Sql(new)) => diff!(
-            old,
-            new,
+        ]
+    );
+    diff!(
+        Sql,
+        SqlPluginConfig,
+        [
+            name,
             enabled,
             authoritative,
             cache_size,
@@ -156,10 +100,13 @@ fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> 
             max_stale_secs,
             min_cache_ttl_secs,
             negative_cache_ttl_secs,
-        ),
-        (PluginConfig::Recursive(old), PluginConfig::Recursive(new)) => diff!(
-            old,
-            new,
+        ]
+    );
+    diff!(
+        Recursive,
+        RecursivePluginConfig,
+        [
+            name,
             enabled,
             authoritative,
             cache_size,
@@ -170,9 +117,9 @@ fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> 
             worker_threads,
             zones,
             max_inflight_lookups,
-        ),
-        _ => vec!["kind".to_string()],
-    }
+        ]
+    );
+    vec!["kind".to_string()]
 }
 
 fn global_change_fields(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {

@@ -19,7 +19,7 @@ lru = { workspace = true }
 # Runtime query API only: no macros, so the crate needs no compile-time
 # database connection or macro expansion. No TLS feature: a PostgreSQL or MySQL
 # connection is opened with TLS disabled (see `backend.rs`).
-sqlx = { version = "0.9", default-features = false, features = [
+sqlx = { workspace = true, features = [
     "runtime-tokio",
     "sqlite",
     "postgres",
@@ -35,4 +35,9 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 futures-util = "0.3"
 
 [dev-dependencies]
+criterion = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "test-util"] }
+
+[[bench]]
+name = "lazy_bench"
+harness = false

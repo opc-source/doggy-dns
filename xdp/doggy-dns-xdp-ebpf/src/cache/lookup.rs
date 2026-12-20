@@ -374,6 +374,7 @@ pub(crate) fn lookup(
         old_dns_len,
         question_len,
         flags,
+        now,
     )? {
         RrlStage::Fallback => return Ok(Decision::Pass(None)),
         RrlStage::Continue => {}

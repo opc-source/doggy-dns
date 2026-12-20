@@ -811,6 +811,7 @@ dependencies = [
  "async-trait",
  "core_affinity",
  "dashmap",
+ "doggy-dns-basic",
  "doggy-dns-control",
  "doggy-dns-core",
  "doggy-dns-nacos",
@@ -956,6 +957,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "criterion",
  "doggy-dns-basic",
  "doggy-dns-plugin",
  "futures-util",
