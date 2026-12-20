@@ -32,9 +32,11 @@ impl XdpViews {
 
     /// Replace the kernel tables with `catalog`'s rules.
     ///
-    /// The catalog is immutable for the process lifetime, so this runs once,
-    /// before the program is attached. Both tries are cleared first, so the
-    /// tables always state exactly the configured policy.
+    /// The first call seeds the tables before the program is attached. A
+    /// runtime `match_clients` reload calls it again while the ACL bypass is
+    /// active (see `publish_target` in the binary), so no packet can select a
+    /// view while the tries are momentarily empty. Both tries are cleared
+    /// first, so the tables always state exactly the configured policy.
     pub fn apply(&mut self, catalog: &ViewCatalog) -> Result<(), String> {
         clear_lpm(&mut self.v4, "view v4")?;
         clear_lpm(&mut self.v6, "view v6")?;

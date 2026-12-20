@@ -21,6 +21,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
 arc-swap = { workspace = true, optional = true }
 
 [dev-dependencies]

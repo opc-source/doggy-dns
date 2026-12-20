@@ -60,7 +60,8 @@ fn view_x_edns_x_negative_x_category_matrix_pins_key_flags_and_lifetime() {
                         30, // positive_ttl
                         60, // negative_ttl
                         now,
-                    );
+                    )
+                    .expect("cache entry");
 
                     assert_eq!(key.view_id, view_id, "view stays in the key");
                     assert_eq!(key.shape, shape, "EDNS shape stays in the key");
@@ -121,7 +122,8 @@ fn positive_without_an_exposed_ttl_falls_back_to_negative_ttl_across_views() {
             30,
             60,
             0,
-        );
+        )
+        .expect("cache entry");
         assert_eq!(value.expires_at, 60 * 1_000_000_000);
         assert_eq!(
             value.flags,
@@ -170,7 +172,8 @@ fn edns_shape_does_not_change_the_question_or_name_hash() {
         30,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
     let (edns, _) = compute_cache_entry(
         &name("WWW.EXAMPLE.COM."),
         1,
@@ -184,7 +187,8 @@ fn edns_shape_does_not_change_the_question_or_name_hash() {
         30,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
     assert_eq!(plain.name_hash, edns.name_hash);
     assert_eq!(plain.question_len, edns.question_len);
     assert_eq!(plain.view_id, edns.view_id);

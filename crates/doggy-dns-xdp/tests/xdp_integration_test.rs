@@ -90,6 +90,7 @@ mod linux_tests {
             negative_ttl,
             now_ns,
         )
+        .expect("cache entry")
     }
 
     /// A positive entry written into an explicit view. The cache key carries
@@ -119,6 +120,7 @@ mod linux_tests {
             negative_ttl,
             now_ns,
         )
+        .expect("cache entry")
     }
 
     /// A positive reply for `name` whose answer section holds one A record for
@@ -1869,7 +1871,8 @@ mod linux_tests {
             u64::MAX,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert NODATA entry");
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
@@ -3393,7 +3396,8 @@ mod linux_tests {
             u64::MAX,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert positive entry");
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
@@ -3616,7 +3620,8 @@ mod linux_tests {
             u64::MAX,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert positive entry");
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
@@ -3701,7 +3706,8 @@ mod linux_tests {
             u64::MAX,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert positive entry");
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
@@ -3792,7 +3798,8 @@ mod linux_tests {
             u64::MAX,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert positive entry");
         let qname = Name::from_str(name).expect("name");
 
@@ -3932,7 +3939,8 @@ mod linux_tests {
             u64::MAX,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert positive entry");
 
         // `::ffff:127.0.0.1` — the mapped form of the exempted IPv4 address.
@@ -4404,7 +4412,7 @@ mod linux_tests {
         let mut edns_trailing = query_bytes_with_edns(name, 0x1008);
         edns_trailing.push(0);
 
-        let cases: Vec<(&str, Vec<u8>)> = vec![
+        let mut cases: Vec<(String, Vec<u8>)> = vec![
             ("plain hit", plain_query.clone()),
             ("clean edns hit", query_bytes_with_edns(name, 0x1001)),
             (
@@ -4442,7 +4450,68 @@ mod linux_tests {
             ("qdcount=0 bypass", qd_zero),
             ("qdcount=2 bypass", qd_two),
             ("truncated bypass", plain_query[..10].to_vec()),
-        ];
+        ]
+        .into_iter()
+        .map(|(label, wire)| (label.to_string(), wire))
+        .collect();
+
+        // Seeded wire mutations over both shapes catch parser drift the
+        // hand-picked boundary cases miss: truncation, header flag/count
+        // edits, question type/class changes and OPT field changes.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for index in 0..96u16 {
+            seed = seed
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814Fu64);
+            let mut wire = if index % 2 == 0 {
+                plain_query.clone()
+            } else {
+                query_bytes_with_edns(name, 0x3000 + index)
+            };
+            match (seed >> 33) % 8 {
+                0 => {
+                    let keep = usize::try_from((seed >> 17) % (wire.len() as u64)).unwrap_or(0);
+                    wire.truncate(keep);
+                }
+                1 => wire.push((seed & 0xFF) as u8),
+                2 => wire[2] ^= 1 << (seed % 8),
+                3 => wire[10..12].copy_from_slice(&((seed % 4) as u16).to_be_bytes()),
+                4 => {
+                    let len = wire.len();
+                    let pos = 12
+                        + (usize::try_from((seed >> 8) % 5).unwrap_or(0)
+                            % len.saturating_sub(12).max(1));
+                    if pos < len {
+                        wire[pos] = wire[pos].wrapping_add(1);
+                    }
+                }
+                5 => {
+                    // Same QNAME in both shapes, so the plain question's
+                    // QTYPE/QCLASS offsets also address the EDNS question.
+                    let qtype_at = plain_query.len() - 8;
+                    if qtype_at + 4 <= wire.len() {
+                        match seed % 3 {
+                            0 => wire[qtype_at..qtype_at + 2].copy_from_slice(&[0, 28]),
+                            1 => wire[qtype_at + 2..qtype_at + 4].copy_from_slice(&[0, 3]),
+                            _ => wire[qtype_at..qtype_at + 2].copy_from_slice(&[0, 251]),
+                        }
+                    }
+                }
+                6 => {
+                    let len = wire.len();
+                    if len >= 4 {
+                        wire[len - 2] = (seed % 3) as u8;
+                    }
+                }
+                _ => {
+                    let len = wire.len();
+                    if len >= 2 {
+                        wire[len - 1] = (seed & 0x7F) as u8;
+                    }
+                }
+            }
+            cases.push((format!("corpus-{index}"), wire));
+        }
 
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
         let mut expected_hits = 0u64;
@@ -4453,9 +4522,16 @@ mod linux_tests {
             let admission = classify(wire);
             let expected_hit = admission.is_some_and(|admission| {
                 let key = cache_key(&admission, 0);
-                if key == plain_key || key == edns_key {
+                let fits_stored_reply = key == plain_key
+                    || (key == edns_key
+                        && usize::from(admission.client_payload) >= edns_reply.len());
+                if fits_stored_reply {
                     expected_hits += 1;
                     true
+                } else if key == plain_key || key == edns_key {
+                    // Admission matches a stored shape, but the client's EDNS
+                    // payload cannot hold the reply, so the kernel passes it up.
+                    false
                 } else {
                     expected_misses += 1;
                     false

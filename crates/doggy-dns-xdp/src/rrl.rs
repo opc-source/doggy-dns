@@ -19,7 +19,8 @@ pub struct XdpRrl {
     /// drop its rows, so a table filled at capacity returns to service.
     buckets: PerCpuHashMap<MapData, RrlKey, [u8; RRL_ROW_LEN]>,
     /// Per-CPU bucket tables split each configured rate. The aggregate rate is
-    /// approximate but bounded; see `RRL_BUCKET_MAX_ENTRIES`.
+    /// approximate but bounded; the loader sizes the map from
+    /// `rrl.max_table_size`, capped by `RRL_BUCKET_MAX_ENTRIES`.
     cpus: u64,
     installed: RrlRuntimeConfig,
 }
@@ -165,7 +166,7 @@ impl XdpRrl {
 /// process's affinity/cgroup limit, which can be lower than the machine's
 /// configured CPU count; the kernel allocates per-CPU map slots for the
 /// configured CPUs, so Linux reads that count instead.
-fn cpu_count() -> u64 {
+pub(crate) fn cpu_count() -> u64 {
     #[cfg(target_os = "linux")]
     {
         // Safety: `sysconf` has no preconditions for `_SC_NPROCESSORS_CONF`.

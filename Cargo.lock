@@ -941,6 +941,7 @@ dependencies = [
  "dashmap",
  "doggy-dns-nacos",
  "doggy-dns-testutil",
+ "doggy-dns-xdp-abi",
  "hickory-proto",
  "hickory-resolver",
  "hickory-server",

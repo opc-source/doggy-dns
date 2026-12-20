@@ -28,7 +28,8 @@ fn compute_cache_entry_caps_a_positive_ttl() {
         30, // positive_ttl
         60, // negative_ttl
         1_000_000_000,
-    );
+    )
+    .expect("cache entry");
 
     assert_eq!(key.qtype_class, (1 << 16) | 1);
     assert_eq!(value.resp_len, 64);
@@ -52,7 +53,8 @@ fn compute_cache_entry_keeps_a_shorter_answer_ttl() {
         30,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
 
     assert_eq!(value.expires_at, 10 * 1_000_000_000);
 }
@@ -75,7 +77,8 @@ fn compute_cache_entry_negative_uses_negative_ttl() {
         30,
         60,
         2_000_000_000,
-    );
+    )
+    .expect("cache entry");
 
     assert_eq!(
         value.flags,
@@ -99,7 +102,8 @@ fn compute_cache_entry_positive_without_ttl_falls_back_to_negative_ttl() {
         30,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
 
     assert_eq!(value.flags, rrl_category_flag_bits(RRL_CATEGORY_POSITIVE));
     assert_eq!(value.expires_at, 60 * 1_000_000_000);
@@ -120,7 +124,8 @@ fn compute_cache_entry_saturates_an_overflowing_negative_ttl() {
         30,
         u64::MAX,
         0,
-    );
+    )
+    .expect("cache entry");
     assert_eq!(value.expires_at, u64::MAX);
 }
 
@@ -141,7 +146,8 @@ fn cache_key_carries_the_view_id() {
         300,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
     assert_eq!(default_key.view_id, 0);
 
     let (city_key, _value) = compute_cache_entry(
@@ -157,7 +163,8 @@ fn cache_key_carries_the_view_id() {
         300,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
     assert_eq!(city_key.view_id, 0x1234_5678);
     assert_ne!(default_key, city_key, "the view must separate the keys");
 }
@@ -179,7 +186,8 @@ fn compute_cache_entry_stamps_the_edns_shape() {
         30,
         60,
         0,
-    );
+    )
+    .expect("cache entry");
     assert_eq!(key.shape, CACHE_SHAPE_EDNS);
     assert_eq!(value.flags & FLAG_HAS_OPT, FLAG_HAS_OPT);
 }
@@ -207,21 +215,47 @@ fn payload_must_end_with_a_clean_opt_to_claim_the_flag() {
 }
 
 #[test]
-fn compute_cache_entry_truncates_large_response() {
+fn compute_cache_entry_rejects_large_response() {
     let resp_bytes = vec![0xAB; 1024]; // larger than MAX_RESPONSE_SIZE
-    let (_key, value) = compute_cache_entry(
-        &name("large.example.com."),
-        1,
-        1,
-        0,
-        0,
-        false,
-        RRL_CATEGORY_POSITIVE,
-        &resp_bytes,
-        Some(60),
-        60,
-        30,
-        0,
+    assert!(
+        compute_cache_entry(
+            &name("large.example.com."),
+            1,
+            1,
+            0,
+            0,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &resp_bytes,
+            Some(60),
+            60,
+            30,
+            0,
+        )
+        .is_none()
     );
-    assert_eq!(value.resp_len as usize, MAX_RESPONSE_SIZE);
+
+    let mut edns = vec![0xCD; MAX_RESPONSE_SIZE + 1];
+    let start = edns.len() - OPT_RR_LEN;
+    edns[start] = 0;
+    edns[start + 1..start + 3].copy_from_slice(&OPT_TYPE.to_be_bytes());
+    edns[start + 5..start + 11].fill(0);
+    assert!(
+        compute_cache_entry(
+            &name("large-edns.example.com."),
+            1,
+            1,
+            CACHE_SHAPE_EDNS,
+            0,
+            false,
+            RRL_CATEGORY_POSITIVE,
+            &edns,
+            Some(60),
+            60,
+            30,
+            0,
+        )
+        .is_none(),
+        "an oversized EDNS reply must never be stored truncated"
+    );
 }

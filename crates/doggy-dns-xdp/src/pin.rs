@@ -10,6 +10,7 @@
 //! test either rule.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use crate::types::{CacheKey, CacheValue};
 
@@ -24,6 +25,36 @@ pub use doggy_dns_xdp_abi::CACHE_FORMAT_VERSION;
 /// inherits the same rule; `validate_config` rejects a `pin_path` with a dot.
 pub fn versioned_pin_path(base: &str) -> String {
     format!("{base}_v{CACHE_FORMAT_VERSION}")
+}
+
+/// Other versioned pins of the same configured base in `dir`, so an operator
+/// can see leftovers from an older cache layout. Sorted, never includes
+/// `current`.
+pub fn stale_pin_paths(dir: &Path, base: &str, current: &Path) -> Vec<PathBuf> {
+    let base = Path::new(base)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(base);
+    let prefix = format!("{base}_v");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix)
+            && name[prefix.len()..].chars().all(|c| c.is_ascii_digit())
+            && path != current
+        {
+            stale.push(path);
+        }
+    }
+    stale.sort();
+    stale
 }
 
 /// What this build requires of the map behind that path.

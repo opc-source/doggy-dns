@@ -5,7 +5,6 @@ pub mod cache_purge;
 pub mod explain;
 pub mod naming;
 pub mod plugin;
-pub mod registry;
 pub mod response;
 pub mod xdp;
 pub mod zone_handler;

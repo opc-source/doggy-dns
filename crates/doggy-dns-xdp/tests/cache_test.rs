@@ -146,10 +146,10 @@ fn make_cache_key_separates_the_edns_shape() {
 
 #[test]
 fn cache_value_stamps_the_opt_flag() {
-    let value = CacheValue::new_positive(&[0; 32], 1, 0, true);
+    let value = CacheValue::new_positive(&[0; 32], 1, 0, true).expect("fits cache");
     assert_eq!(value.flags, FLAG_HAS_OPT);
     assert!(cache_flags_have_opt(value.flags));
-    let plain = CacheValue::new_positive(&[0; 32], 1, 0, false);
+    let plain = CacheValue::new_positive(&[0; 32], 1, 0, false).expect("fits cache");
     assert!(!cache_flags_have_opt(plain.flags));
 }
 
@@ -228,7 +228,7 @@ fn fnv1a_word_folds_one_eight_byte_word() {
 
 #[test]
 fn cache_value_zeroes_the_tail_beyond_the_payload() {
-    let value = CacheValue::new_positive(&[0xAB; 64], 42, 0, false);
+    let value = CacheValue::new_positive(&[0xAB; 64], 42, 0, false).expect("fits cache");
     assert_eq!(&value.resp_data[..64], &[0xAB; 64]);
     assert!(value.resp_data[64..].iter().all(|&b| b == 0));
     assert_eq!(value.resp_len, 64);
@@ -239,18 +239,21 @@ fn cache_value_zeroes_the_tail_beyond_the_payload() {
 
 #[test]
 fn cache_value_negative_stamps_the_flag() {
-    let value = CacheValue::new_negative(b"\x00\x01", 7, 0, false);
+    let value = CacheValue::new_negative(b"\x00\x01", 7, 0, false).expect("fits cache");
     assert_eq!(value.resp_len, 2);
     assert_eq!(value.flags, FLAG_NEGATIVE);
     assert!(value.resp_data[2..].iter().all(|&b| b == 0));
 }
 
 #[test]
-fn cache_value_truncates_oversized_payloads() {
+fn cache_value_rejects_oversized_payloads() {
     let resp = vec![0xCD; MAX_RESPONSE_SIZE + 16];
-    let value = CacheValue::new_positive(&resp, 1, 0, false);
-    assert_eq!(value.resp_len as usize, MAX_RESPONSE_SIZE);
-    assert_eq!(&value.resp_data[..], &resp[..MAX_RESPONSE_SIZE]);
+    assert!(CacheValue::new_positive(&resp, 1, 0, false).is_none());
+    assert!(CacheValue::new_negative(&resp, 1, 0, true).is_none());
+    assert!(
+        CacheValue::new_positive(&resp[..MAX_RESPONSE_SIZE], 1, 0, false).is_some(),
+        "exactly the slot size is still cacheable"
+    );
 }
 
 #[test]

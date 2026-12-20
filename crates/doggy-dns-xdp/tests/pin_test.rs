@@ -9,7 +9,7 @@
 
 use doggy_dns_xdp::pin::{
     CACHE_FORMAT_VERSION, CacheShapeMismatch, PinnedCacheShape, cache_shape_mismatch,
-    declared_cache_shape, versioned_pin_path,
+    declared_cache_shape, stale_pin_paths, versioned_pin_path,
 };
 use doggy_dns_xdp::types::{CacheKey, CacheValue};
 
@@ -166,4 +166,32 @@ fn every_mismatch_is_listed_in_a_fixed_order() {
             },
         ]
     );
+}
+
+#[test]
+fn stale_pin_paths_lists_older_versions_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "doggy-dns-pin-test-{}-{}",
+        std::process::id(),
+        CACHE_FORMAT_VERSION
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let base = dir.join("dns_cache");
+    let current = dir.join(format!("dns_cache_v{CACHE_FORMAT_VERSION}"));
+    let older = dir.join(format!(
+        "dns_cache_v{}",
+        CACHE_FORMAT_VERSION.saturating_sub(1)
+    ));
+    let unrelated = dir.join("other_map_v1");
+    std::fs::write(&current, b"").expect("write current");
+    std::fs::write(&older, b"").expect("write older");
+    std::fs::write(&unrelated, b"").expect("write unrelated");
+
+    assert_eq!(
+        stale_pin_paths(&dir, base.to_str().expect("path"), &current),
+        vec![older],
+        "the configured pin path is a full path, not a bare file name"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
