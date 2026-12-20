@@ -6,8 +6,9 @@
 //!
 //! The crate must stay `no_std`, and the eBPF build (`bpfel-unknown-none`,
 //! `-Z build-std=core,alloc`) must stay free of runtime dependencies. The
-//! `aya::Pod` impls below are gated on `target_os = "linux"`, the only
-//! platform with a userspace loader, so the eBPF target never pulls `aya`.
+//! `aya::Pod` impls below are gated on the `aya` feature on Linux, enabled
+//! only by the userspace loader, so the eBPF target and plain plugin builds
+//! never pull `aya`.
 
 #![no_std]
 
@@ -116,24 +117,29 @@ pub struct CacheValue {
 }
 
 impl CacheValue {
-    /// Pack a response into the map value, truncating to [`MAX_RESPONSE_SIZE`],
-    /// stamping the negative flag when requested and recording the RRL category
-    /// the kernel charges a hit against.
+    /// Pack a response into the map value, stamping the negative flag when
+    /// requested and recording the RRL category the kernel charges a hit
+    /// against. Returns `None` when the reply does not fit
+    /// [`MAX_RESPONSE_SIZE`]: a truncated reply would corrupt the kernel's
+    /// OPT rewrite and must never be stored.
     fn from_response(
         resp_data: &[u8],
         expires_at: u64,
         negative: bool,
         category: u8,
         has_opt: bool,
-    ) -> Self {
-        let len = resp_data.len().min(MAX_RESPONSE_SIZE);
+    ) -> Option<Self> {
+        if resp_data.len() > MAX_RESPONSE_SIZE {
+            return None;
+        }
+        let len = resp_data.len();
         // Copy the payload first and zero only the tail: 512 bytes written in
         // total, instead of a full zero fill plus a second pass over the payload.
         let mut data = MaybeUninit::<[u8; MAX_RESPONSE_SIZE]>::uninit();
         let ptr = data.as_mut_ptr().cast::<u8>();
         // Safety: `len <= MAX_RESPONSE_SIZE`, so the copy and the tail zeroing
         // together initialise every byte of `data` exactly once.
-        unsafe {
+        Some(unsafe {
             core::ptr::copy_nonoverlapping(resp_data.as_ptr(), ptr, len);
             core::ptr::write_bytes(ptr.add(len), 0, MAX_RESPONSE_SIZE - len);
             Self {
@@ -145,14 +151,24 @@ impl CacheValue {
                 refresh_until_secs: 0,
                 expires_at,
             }
-        }
+        })
     }
 
-    pub fn new_positive(resp_data: &[u8], expires_at: u64, category: u8, has_opt: bool) -> Self {
+    pub fn new_positive(
+        resp_data: &[u8],
+        expires_at: u64,
+        category: u8,
+        has_opt: bool,
+    ) -> Option<Self> {
         Self::from_response(resp_data, expires_at, false, category, has_opt)
     }
 
-    pub fn new_negative(resp_data: &[u8], expires_at: u64, category: u8, has_opt: bool) -> Self {
+    pub fn new_negative(
+        resp_data: &[u8],
+        expires_at: u64,
+        category: u8,
+        has_opt: bool,
+    ) -> Option<Self> {
         Self::from_response(resp_data, expires_at, true, category, has_opt)
     }
 }
@@ -265,9 +281,9 @@ pub struct XdpRuntimeConfig {
 /// the configured aggregate rate even when the rate is below the CPU count.
 pub const RRL_TOKEN_SCALE: u64 = 1000;
 
-/// Per-CPU cap of the kernel RRL bucket table. This is a constant because a
-/// BPF map's capacity is fixed at load time; `rrl.max_table_size` keeps
-/// bounding the userspace table only.
+/// Default per-CPU cap declared in the eBPF ELF. The loader overrides it at
+/// load time with `ceil(rrl.max_table_size / CPUs)` so the kernel table tracks
+/// the configured size.
 pub const RRL_BUCKET_MAX_ENTRIES: u32 = 16_384;
 
 /// Size of one kernel RRL prefix row. Userspace treats the row as opaque
@@ -424,36 +440,36 @@ pub struct XdpStats {
     pub expired: u64,
     /// Packets dropped after a rewrite failed (a resize or a kernel refusal).
     pub drop: u64,
-    /// 内核 ACL 构造了 `REFUSED` 回包的查询数。
+    /// Queries for which the kernel ACL built a `REFUSED` reply.
     pub acl_refused: u64,
-    /// 内核 ACL 直接丢弃的查询数。
+    /// Queries the kernel ACL dropped without replying.
     pub acl_dropped: u64,
-    /// 内核 RRL 丢弃的缓存命中数。
+    /// Cache hits the kernel RRL dropped.
     pub rrl_dropped: u64,
-    /// 内核 RRL 以 `TC=1` 回放的缓存命中数。
+    /// Cache hits the kernel RRL replayed with `TC=1`.
     pub rrl_truncated: u64,
-    /// `log_only` 下记录但正常回放的内核 RRL 超限数。
+    /// Kernel RRL over-limit verdicts recorded under `log_only` and replayed.
     pub rrl_logged: u64,
 }
 
 // Safety: each layout is `#[repr(C)]` with no padding — the size and alignment
 // assertions below pin that down at compile time — so every initialized byte
 // sequence of the right size is a valid value, as `aya::Pod` requires.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for CacheKey {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for CacheValue {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for XdpRuntimeConfig {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for RrlRuntimeConfig {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for RrlKey {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for RrlBucket {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for XdpStats {}
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "aya"))]
 unsafe impl aya::Pod for AclRuntimeConfig {}
 
 const _: () = {

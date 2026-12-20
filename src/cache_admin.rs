@@ -336,11 +336,8 @@ impl CacheAdmin for Caches {
         {
             return Err(CacheAdminError::Invalid(format!("unknown view `{view}`")));
         }
-        if view.is_some() && strategy != FlushStrategy::Refresh {
-            return Err(CacheAdminError::Invalid(
-                "`view` requires `strategy = \"refresh\"`".into(),
-            ));
-        }
+        doggy_dns_control::cache_control::validate_flush_view(strategy, view, false)
+            .map_err(CacheAdminError::Invalid)?;
         self.ensure_layers()?;
         // An omitted view means the reserved `default`, not "whatever view the
         // synthetic loopback source falls into": the refresh always names one,

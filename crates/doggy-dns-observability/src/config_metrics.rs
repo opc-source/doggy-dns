@@ -7,19 +7,39 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
-struct MetricState {
-    generation: u64,
-    remote_available: Option<bool>,
-    lkg_active: bool,
-    lkg_age_secs: Option<f64>,
+/// Live configuration gauge values read at scrape time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConfigState {
+    pub generation: u64,
+    pub remote_available: Option<bool>,
+    pub lkg_active: bool,
+    pub lkg_age_secs: Option<f64>,
 }
+
+pub type ConfigStateSource = Arc<dyn Fn() -> ConfigState + Send + Sync>;
 
 pub struct ConfigMetrics {
     reload: Counter<u64>,
     duration: Histogram<f64>,
     persist_failures: Counter<u64>,
-    state: Arc<Mutex<MetricState>>,
+    state: Arc<Mutex<ConfigState>>,
+    source: Arc<Mutex<Option<ConfigStateSource>>>,
+}
+
+fn current_state(
+    state: &Arc<Mutex<ConfigState>>,
+    source: &Arc<Mutex<Option<ConfigStateSource>>>,
+) -> ConfigState {
+    let reader = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match reader {
+        Some(reader) => reader(),
+        None => *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
 }
 
 impl ConfigMetrics {
@@ -43,57 +63,51 @@ impl ConfigMetrics {
             .with_unit("1")
             .build();
 
-        let state = Arc::new(Mutex::new(MetricState::default()));
+        let state = Arc::new(Mutex::new(ConfigState::default()));
+        let source = Arc::new(Mutex::new(None));
         let generation_state = Arc::clone(&state);
+        let generation_source = Arc::clone(&source);
         meter
             .u64_observable_gauge("dns.config.generation")
             .with_description("Current accepted configuration generation")
             .with_unit("1")
             .with_callback(move |observer| {
-                let value = generation_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .generation;
+                let value = current_state(&generation_state, &generation_source).generation;
                 observer.observe(value, &[]);
             })
             .build();
         let remote_state = Arc::clone(&state);
+        let remote_source = Arc::clone(&source);
         meter
             .u64_observable_gauge("dns.config.remote.available")
             .with_description("Whether the last remote configuration read succeeded")
             .with_unit("1")
             .with_callback(move |observer| {
-                let value = remote_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remote_available;
+                let value = current_state(&remote_state, &remote_source).remote_available;
                 if let Some(available) = value {
                     observer.observe(u64::from(available), &[]);
                 }
             })
             .build();
         let lkg_state = Arc::clone(&state);
+        let lkg_source = Arc::clone(&source);
         meter
             .u64_observable_gauge("dns.config.lkg.active")
             .with_description("Whether the running configuration came from LKG")
             .with_unit("1")
             .with_callback(move |observer| {
-                let active = lkg_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .lkg_active;
+                let active = current_state(&lkg_state, &lkg_source).lkg_active;
                 observer.observe(u64::from(active), &[]);
             })
             .build();
         let age_state = Arc::clone(&state);
+        let age_source = Arc::clone(&source);
         meter
             .f64_observable_gauge("dns.config.lkg.age")
             .with_description("Age of the active last-known-good configuration in seconds")
             .with_unit("s")
             .with_callback(move |observer| {
-                let age = age_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                let age = current_state(&age_state, &age_source)
                     .lkg_age_secs
                     .unwrap_or(0.0);
                 observer.observe(age, &[]);
@@ -105,7 +119,17 @@ impl ConfigMetrics {
             duration,
             persist_failures,
             state,
+            source,
         }
+    }
+
+    /// Install a live reader for the gauge callbacks. Without one the last
+    /// pushed [`Self::update_state`] snapshot is served.
+    pub fn set_state_source(&self, source: ConfigStateSource) {
+        *self
+            .source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     }
 
     pub fn record_reload(&self, result: &'static str, duration_ms: f64) {
@@ -127,14 +151,15 @@ impl ConfigMetrics {
         lkg_active: bool,
         lkg_age_secs: Option<f64>,
     ) {
-        let mut state = self
+        *self
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.generation = generation;
-        state.remote_available = remote_available;
-        state.lkg_active = lkg_active;
-        state.lkg_age_secs = lkg_age_secs;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ConfigState {
+            generation,
+            remote_available,
+            lkg_active,
+            lkg_age_secs,
+        };
     }
 }
 
@@ -195,5 +220,44 @@ mod tests {
             panic!("persist failures must be a counter");
         };
         assert_eq!(sum.data_points().next().expect("point").value(), 2);
+    }
+
+    #[test]
+    fn live_source_overrides_the_cached_gauge_state() {
+        let (exporter, provider) = metric_provider();
+        let meter = provider.meter("test");
+        let metrics = ConfigMetrics::new(&meter);
+        metrics.update_state(1, Some(false), false, None);
+        metrics.set_state_source(Arc::new(|| ConfigState {
+            generation: 9,
+            remote_available: Some(true),
+            lkg_active: true,
+            lkg_age_secs: Some(12.5),
+        }));
+        provider.force_flush().expect("flush metrics");
+
+        let exported = exported_metrics(&exporter);
+        let metrics: Vec<_> = exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .collect();
+        let metric = |name: &str| {
+            metrics
+                .iter()
+                .find(|metric| metric.name() == name)
+                .unwrap_or_else(|| panic!("{name} must be exported"))
+        };
+        let AggregatedMetrics::U64(MetricData::Gauge(gauge)) =
+            metric("dns.config.generation").data()
+        else {
+            panic!("generation must be a gauge");
+        };
+        assert_eq!(gauge.data_points().next().expect("point").value(), 9);
+        let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = metric("dns.config.lkg.age").data()
+        else {
+            panic!("lkg age must be a f64 gauge");
+        };
+        assert_eq!(gauge.data_points().next().expect("point").value(), 12.5);
     }
 }

@@ -47,6 +47,20 @@ jobs:
           cargo test --features recursor --test recursive_binary_test
       - name: Check recursor and jemalloc feature combination
         run: cargo check --workspace --features recursor,jemalloc
+      - name: Check without default features
+        run: cargo check --workspace --no-default-features
+
+  python-tests:
+    name: Script Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
   recursive-hermetic:
     name: Recursive Hermetic E2E

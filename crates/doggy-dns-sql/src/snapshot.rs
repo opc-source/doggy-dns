@@ -4,7 +4,10 @@
 //! read by the plugin-level refresh task when the zone is built or its serial
 //! moves. `flush_cache` cannot purge immutable zone data, so it is a no-op here.
 
-use crate::query::{SqlSourceConfig, ZoneStore, answer, ensure_any_limits, nearest_cut, route_cut};
+use crate::query::{
+    RecordSet, SqlSourceConfig, ZoneStore, answer, ensure_any_limits, nearest_cut, negative_soa,
+    route_cut,
+};
 use crate::zone::ZoneRow;
 use crate::{LoadMode, SnapshotZoneStats};
 use anyhow::Result;
@@ -14,7 +17,7 @@ use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail, SqlExplain};
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::{LowerName, Name, Record, RecordType};
+use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +35,9 @@ pub struct ZoneSnapshot {
     /// `default` is always present (possibly empty) and answers whatever a
     /// selected view does not hold (spec §7.1).
     views: HashMap<u32, ViewData>,
+    /// The zone's SOA at its uncapped negative TTL: NXDOMAIN and NODATA reuse
+    /// this allocation instead of rebuilding the record on every query.
+    negative_soa: Arc<Record>,
     records: usize,
     bytes: usize,
 }
@@ -47,6 +53,12 @@ pub(crate) struct ViewData {
 
 pub(crate) struct SnapshotRrset {
     pub(crate) record_type: RecordType,
+    pub(crate) records: Arc<[Record]>,
+}
+
+/// Build-time rows before they are frozen into [`SnapshotRrset`]s.
+pub(crate) struct SnapshotRrsetBuilder {
+    pub(crate) record_type: RecordType,
     pub(crate) records: Vec<Record>,
 }
 
@@ -57,6 +69,7 @@ struct MergedSnapshotStore<'a> {
     origin: &'a LowerName,
     view: Option<&'a ViewData>,
     default: &'a ViewData,
+    negative_soa: &'a Arc<Record>,
 }
 
 impl ViewData {
@@ -87,7 +100,7 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         lookup: &LowerName,
         owner: &LowerName,
         record_type: RecordType,
-    ) -> Result<Option<Vec<Record>>> {
+    ) -> Result<Option<RecordSet>> {
         let Some(set) = self
             .view
             .and_then(|v| v.rrset(lookup, record_type))
@@ -95,8 +108,26 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         else {
             return Ok(None);
         };
-        let rewritten = (lookup != owner).then(|| Name::from(owner.clone()));
-        Ok(Some(copied_records(set, rewritten.as_ref()).collect()))
+        if lookup == owner {
+            return Ok(Some(RecordSet::Shared(Arc::clone(&set.records))));
+        }
+        // Wildcard synthesis rewrites every owner, so this path still copies.
+        let owner = Name::from(owner.clone());
+        Ok(Some(RecordSet::Owned(
+            set.records
+                .iter()
+                .map(|record| Record::from_rdata(owner.clone(), record.ttl, record.data.clone()))
+                .collect(),
+        )))
+    }
+
+    fn negative_soa(&self, config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
+        let base_ttl = zone.minimum.min(zone.soa_ttl);
+        if config.negative_ttl_cap.is_some_and(|cap| cap < base_ttl) {
+            negative_soa(config, zone)
+        } else {
+            Arc::clone(self.negative_soa)
+        }
     }
 
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {
@@ -189,9 +220,16 @@ impl ZoneSnapshot {
         bytes: usize,
     ) -> Self {
         views.entry(DEFAULT_VIEW_ID).or_default();
+        let negative_ttl = zone.minimum.min(zone.soa_ttl);
+        let negative_soa = Arc::new(Record::from_rdata(
+            zone.origin.clone(),
+            negative_ttl,
+            RData::SOA(zone.soa.clone()),
+        ));
         Self {
             zone,
             views,
+            negative_soa,
             records,
             bytes,
         }
@@ -219,6 +257,7 @@ impl ZoneSnapshot {
             origin: &self.zone.origin_lower,
             view: view_data,
             default,
+            negative_soa: &self.negative_soa,
         };
         // The lazy handler routes names at or below a cut before it reaches the
         // answer algorithm; a snapshot owns the same cut sets in memory, so it
@@ -270,6 +309,15 @@ impl SnapshotZoneHandler {
         }
     }
 
+    /// Snapshot generation, bumped by every [`Self::replace`]. A pending build
+    /// captures it so a view reload's replacement cannot be overwritten.
+    pub fn generation(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
     /// Publish a rebuilt snapshot. The caller has already compared serials.
     pub fn replace(&self, snapshot: ZoneSnapshot) {
         // This runs on the refresh task, so a poisoned lock must not panic it.
@@ -281,6 +329,24 @@ impl SnapshotZoneHandler {
         state.snapshot = Arc::new(snapshot);
         state.built_at = Instant::now();
         self.builds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publish a rebuilt snapshot only if no view reload replaced it since
+    /// `expected`. The generation check and swap share one write lock, so a
+    /// concurrent reload cannot slip between them.
+    pub fn replace_if_generation(&self, expected: u64, snapshot: ZoneSnapshot) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation != expected {
+            return false;
+        }
+        state.generation += 1;
+        state.snapshot = Arc::new(snapshot);
+        state.built_at = Instant::now();
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// A rebuild that failed but left the previous snapshot answering.
@@ -406,3 +472,6 @@ impl CachePurge for SnapshotZoneHandler {
 
     fn clear_name(&self, _name: &Name, _record_types: &[RecordType]) {}
 }
+
+#[cfg(test)]
+mod tests;

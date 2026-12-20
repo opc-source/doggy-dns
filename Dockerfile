@@ -110,7 +110,11 @@ COPY . /src
 # for this exact artifact and only invokes cargo itself when it is missing or
 # stale, so doing it here keeps the nightly toolchain, bpf-linker and the
 # `-Z build-std` flags in one place.
-RUN set -eux; \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/src/xdp/target \
+    set -eux; \
     if [ -n "${RUSTUP_MIRROR}" ]; then \
         export RUSTUP_DIST_SERVER="${RUSTUP_MIRROR}" RUSTUP_UPDATE_ROOT="${RUSTUP_MIRROR}/rustup"; \
     fi; \
@@ -136,7 +140,7 @@ RUN set -eux; \
         rm -f /tmp/bpf-linker.tar.zst; \
         bpf-linker --version; \
         cd /src/xdp; \
-        cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none; \
+        cargo build --locked -Z build-std=core,alloc --release --target bpfel-unknown-none; \
         cd /src; \
     fi; \
     # An arm64 jemalloc build must assume the largest page size a host may use:
@@ -145,10 +149,11 @@ RUN set -eux; \
     arch="${TARGETARCH:-$(uname -m)}"; \
     case "${arch}" in arm64|aarch64) export JEMALLOC_SYS_WITH_LG_PAGE=16 ;; esac; \
     if [ -n "${FEATURES}" ]; then \
-        cargo build --release --features "${FEATURES}" ${CARGO_EXTRA_ARGS}; \
+        cargo build --locked --release --features "${FEATURES}" ${CARGO_EXTRA_ARGS}; \
     else \
-        cargo build --release ${CARGO_EXTRA_ARGS}; \
-    fi
+        cargo build --locked --release ${CARGO_EXTRA_ARGS}; \
+    fi; \
+    cp /src/target/release/doggy-dns /usr/local/bin/doggy-dns
 
 # ----------------------------------------------------------------------------
 # runtime: Debian slim + the CA bundle the forward/Nacos paths need.
@@ -177,7 +182,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/doggy-dns /usr/local/bin/doggy-dns
+COPY --from=builder /usr/local/bin/doggy-dns /usr/local/bin/doggy-dns
 
 # The binary's default config path is `config/doggy-dns.toml` relative to the
 # working directory, and its first argument may name another file. This baked

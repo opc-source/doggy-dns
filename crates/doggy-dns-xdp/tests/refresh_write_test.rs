@@ -88,6 +88,67 @@ mod linux_tests {
         addr
     }
 
+    /// Concurrent writers on different worker descriptors must never leave a
+    /// torn value: readers only ever observe one complete tagged payload.
+    #[test]
+    #[ignore] // Requires root, Linux, bpffs.
+    fn concurrent_inserts_never_tear_a_live_value() {
+        let f = setup("concurrent-write");
+        let key = make_cache_key(
+            &Name::from_str("race.example.com.").expect("name"),
+            1,
+            1,
+            0,
+            0,
+        );
+        let mut writer_a = f.cache.try_clone().expect("clone writer A");
+        let mut writer_b = f.cache.try_clone().expect("clone writer B");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_done = Arc::clone(&done);
+        let mut reader = f.cache.try_clone().expect("clone reader");
+
+        let reader_thread = std::thread::spawn(move || {
+            while !reader_done.load(std::sync::atomic::Ordering::Relaxed) {
+                let Some(value) = reader.get(&key).expect("read entry") else {
+                    continue;
+                };
+                let fill = value.expires_at as u8;
+                assert!(
+                    value.resp_data[..value.resp_len as usize]
+                        .iter()
+                        .all(|&byte| byte == fill),
+                    "observed a torn value (fill {fill:#x}, len {})",
+                    value.resp_len
+                );
+            }
+        });
+
+        let writer_a_thread = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                let bytes = [0xAAu8; 64];
+                let value =
+                    doggy_dns_xdp::types::CacheValue::new_positive(&bytes, 0xAAAA, 0, false)
+                        .expect("fits cache");
+                writer_a.insert(&key, &value).expect("insert A");
+            }
+        });
+        let writer_b_thread = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                let bytes = [0xBBu8; 64];
+                let value =
+                    doggy_dns_xdp::types::CacheValue::new_positive(&bytes, 0xBBBB, 0, false)
+                        .expect("fits cache");
+                writer_b.insert(&key, &value).expect("insert B");
+            }
+        });
+
+        writer_a_thread.join().expect("writer A");
+        writer_b_thread.join().expect("writer B");
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader_thread.join().expect("reader");
+        let _ = std::fs::remove_file(&f.pin);
+    }
+
     /// The refresh strategy's core promise: an in-process resolution through
     /// the full handler pipeline overwrites a live XDP entry. Userspace never
     /// reads the map on the request path, so the stale entry below must be
@@ -111,7 +172,8 @@ mod linux_tests {
             300,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         f.cache.insert(&key, &stale).expect("insert stale entry");
 
         let upstream = spawn_mock().await;

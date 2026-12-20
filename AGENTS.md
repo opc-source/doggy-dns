@@ -18,7 +18,8 @@ docs together. Keep implementation details in the linked guides.
   still serve cache hits.
 - EDNS versions above 0 get `BADVERS`. Echo supported OPT with version 0,
   advertised size and DO. Non-QUERY opcodes get `NOTIMP` with opcode echoed.
-  Refuse non-IN and AXFR/IXFR after middleware but before any authority.
+  TSIG-signed queries get `REFUSED` before middleware. Refuse non-IN and
+  AXFR/IXFR after middleware but before any authority.
 - Except ACL refusals, early replies (including short-circuit, `FORMERR` and
   empty-chain `REFUSED`) set RA only if the chain contains a
   `native`, `forward` or `recursive` resolver.
@@ -57,7 +58,8 @@ docs together. Keep implementation details in the linked guides.
   Require QR=0, QDCOUNT=1, IN QUERY, ANCOUNT=NSCOUNT=0, no transfers, and either
   ARCOUNT=0 or one clean OPT (v0, DO=0, no options). Check raw QNAME and OPT.
   Bypass TSIG, extra additionals, compression pointers, reserved labels,
-  embedded zeroes and malformed trailers.
+  embedded zeroes and malformed trailers. Cache a reply only when it is
+  complete (not truncated) and at most 512 bytes.
   IPv6 needs bare UDP. A failed cache tail call passes the packet. Failure
   after rewriting for IPv6 checksum completion drops the frame.
 - Preserve cached AA/RA, SOA, record TTLs and order. Replay the live ID,
@@ -296,13 +298,15 @@ docs together. Keep implementation details in the linked guides.
 - `reload_config(dry_run, expected_generation?)` reads only the current source,
   accepts no path/URL/TOML, and returns field-plan/cache/restart details. A dry
   run validates without constructing connections, changing kernel maps or
-  persisting LKG. A stale expected generation is rejected before acting.
+  persisting LKG. A stale expected generation is rejected before acting, and a
+  generation change before publication reports `superseded`. Reload phases are
+  time-bounded and never block the management loop indefinitely.
   `get_reload_status` and `/readyz` under `signals.reload` report source,
   loadedFrom, generation, lastResult, remote success/applied timestamps,
   inProgress, persisted, kernelPending, overrides and lastError. Generation
   starts at 1 and increments on effective baseline publication and runtime
-  override changes only; unchanged, failed, rejected and dry-run attempts keep
-  it. `get_config` includes the effective `overrides` list.
+  override changes only; unchanged, failed, rejected, superseded and dry-run
+  attempts keep it. `get_config` includes the effective `overrides` list.
 - Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `dns.config.*`,
   `sql.*`, `tokio.runtime.*`) are contracts: see [observability.md](docs/observability.md).
 

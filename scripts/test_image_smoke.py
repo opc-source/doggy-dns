@@ -158,11 +158,16 @@ class EnsurePortsFreeTests(unittest.TestCase):
         # the next run binds that port fine — and treating it as one made a
         # back-to-back re-run fail before anything started.
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Linux only allows a new listener to reuse a TIME_WAIT port when the
+        # previous socket also had SO_REUSEADDR set; a container listener has it,
+        # so the fixture must too for ensure_ports_free's bind to match it.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((image_smoke.HOST, 0))
         listener.listen(1)
         port = listener.getsockname()[1]
         client = socket.create_connection((image_smoke.HOST, port), timeout=2.0)
         server_side, _ = listener.accept()
+        server_side.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # The server closes first, so it is the one that keeps the connection in
         # TIME_WAIT afterwards.
         server_side.close()

@@ -33,7 +33,8 @@ pub fn payload_ends_with_clean_opt(bytes: &[u8]) -> bool {
 /// A negative entry lives `negative_ttl`. A positive one lives the smaller of
 /// `min_answer_ttl` and `positive_ttl`, falling back to `negative_ttl` when
 /// the response exposes no answer TTL. Only the entry deadline is capped; the
-/// recorded RR TTLs are replayed unchanged.
+/// recorded RR TTLs are replayed unchanged. `None` means the reply is larger
+/// than the cache slot and must not be stored.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_cache_entry(
     qname: &Name,
@@ -48,7 +49,7 @@ pub fn compute_cache_entry(
     positive_ttl: u64,
     negative_ttl: u64,
     now_ns: u64,
-) -> (CacheKey, CacheValue) {
+) -> Option<(CacheKey, CacheValue)> {
     let ttl = if negative {
         negative_ttl
     } else {
@@ -61,12 +62,12 @@ pub fn compute_cache_entry(
 
     let has_opt = shape & doggy_dns_xdp_abi::CACHE_SHAPE_EDNS != 0;
     let value = if negative {
-        CacheValue::new_negative(resp_bytes, expires_at, category, has_opt)
+        CacheValue::new_negative(resp_bytes, expires_at, category, has_opt)?
     } else {
-        CacheValue::new_positive(resp_bytes, expires_at, category, has_opt)
+        CacheValue::new_positive(resp_bytes, expires_at, category, has_opt)?
     };
 
-    (make_cache_key(qname, qtype, qclass, shape, view_id), value)
+    Some((make_cache_key(qname, qtype, qclass, shape, view_id), value))
 }
 
 // ---------------------------------------------------------------------------

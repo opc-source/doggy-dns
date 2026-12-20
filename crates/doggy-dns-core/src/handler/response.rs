@@ -233,14 +233,14 @@ impl DoggyDnsHandler {
         match response_handle.send_response(response).await {
             Ok(info) => {
                 if negative {
-                    log_negative(ctx, self.views.name(ctx.view), sections.response_code);
+                    log_negative(ctx, ctx.view_name, sections.response_code);
                 } else {
                     tracing::info!(
                         request_id = ctx.request_id,
                         query = %ctx.query,
                         qtype = ?ctx.qtype,
                         authority = ctx.authority_name(),
-                        view = self.views.name(ctx.view),
+                        view = ctx.view_name,
                         answers = answer_count,
                         duration_ms = ctx.start.elapsed().as_millis() as u64,
                         response_code = ?sections.response_code,
@@ -401,7 +401,7 @@ impl DoggyDnsHandler {
             return (local_info(request, ResponseCode::ServFail, class), outcome);
         };
         if negative_cacheable {
-            log_negative(ctx, self.views.name(ctx.view), response_code);
+            log_negative(ctx, ctx.view_name, response_code);
         }
         let resp_bytes = if probe_early {
             early_bytes

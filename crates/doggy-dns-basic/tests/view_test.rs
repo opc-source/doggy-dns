@@ -1,6 +1,9 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_basic::view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig};
+use doggy_dns_basic::view::{
+    DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig, ViewPolicy,
+};
+use std::sync::Arc;
 
 fn view(name: &str, nets: &[&str]) -> ViewConfig {
     ViewConfig {
@@ -166,5 +169,48 @@ fn view_policy_keeps_removed_view_names_for_in_flight_lookups() {
     assert_eq!(
         current.data_view_name(current.id("town").expect("town id")),
         "town"
+    );
+}
+
+#[test]
+fn view_data_generation_tracks_declaration_changes_only() {
+    let policy = ViewPolicy::new(Arc::new(
+        ViewCatalog::compile(&[view("city", &["10.0.0.0/8"])]).unwrap(),
+    ));
+    assert_eq!(policy.data_generation(), 0);
+    assert_eq!(policy.load_versioned().1, 0);
+
+    policy
+        .replace(ViewCatalog::compile(&[view("city", &["10.1.0.0/16"])]).unwrap())
+        .unwrap();
+    assert_eq!(
+        policy.data_generation(),
+        0,
+        "a match_clients-only change keeps existing snapshot rows valid"
+    );
+
+    policy
+        .replace(
+            ViewCatalog::compile(&[
+                view("city", &["10.1.0.0/16"]),
+                view("other", &["192.0.2.0/24"]),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(policy.data_generation() > 0);
+
+    let before = policy.data_generation();
+    policy.replace_validated(Arc::new(
+        ViewCatalog::compile(&[
+            view("city", &["10.2.0.0/16"]),
+            view("other", &["192.0.2.0/24"]),
+        ])
+        .unwrap(),
+    ));
+    assert_eq!(
+        policy.data_generation(),
+        before,
+        "validated reload with unchanged declarations does not invalidate snapshots"
     );
 }

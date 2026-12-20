@@ -204,9 +204,28 @@ pub(crate) struct BoundedCache {
     map: LruCache<CacheKey, CachedEntry>,
     revision: u64,
     owners: HashMap<Owner, OwnerState>,
+    /// Resident entries and bytes per era epoch, maintained on every mutation
+    /// so periodic stats never walk the LRU under its lock.
+    epoch_stats: HashMap<u64, (usize, usize)>,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+}
+
+fn epoch_add(stats: &mut HashMap<u64, (usize, usize)>, epoch: u64, bytes: usize) {
+    let entry = stats.entry(epoch).or_default();
+    entry.0 += 1;
+    entry.1 += bytes;
+}
+
+fn epoch_sub(stats: &mut HashMap<u64, (usize, usize)>, epoch: u64, bytes: usize) {
+    if let Some(entry) = stats.get_mut(&epoch) {
+        entry.0 -= 1;
+        entry.1 -= bytes;
+        if entry.0 == 0 {
+            stats.remove(&epoch);
+        }
+    }
 }
 
 impl BoundedCache {
@@ -215,6 +234,7 @@ impl BoundedCache {
             map: LruCache::unbounded(),
             revision: 0,
             owners: HashMap::new(),
+            epoch_stats: HashMap::new(),
             bytes: 0,
             max_entries,
             max_bytes,
@@ -294,6 +314,7 @@ impl BoundedCache {
                 .serial
                 .expect("resident entry has a serial");
             self.bytes -= entry.bytes;
+            epoch_sub(&mut self.epoch_stats, key.owner.epoch, entry.bytes);
             Self::forget(&mut self.owners, &key);
             let target = CacheKey {
                 owner: Owner {
@@ -346,6 +367,7 @@ impl BoundedCache {
                     };
                     if let Some(old) = self.map.pop(&old) {
                         self.bytes -= old.bytes;
+                        epoch_sub(&mut self.epoch_stats, key.owner.epoch, old.bytes);
                     }
                 }
             }
@@ -354,6 +376,7 @@ impl BoundedCache {
         let Some(mut entry) = entry.filter(|e| e.bytes <= self.max_bytes) else {
             if let Some(old) = self.map.pop(&key) {
                 self.bytes -= old.bytes;
+                epoch_sub(&mut self.epoch_stats, key.owner.epoch, old.bytes);
             }
             Self::forget(&mut self.owners, &key);
             return Commit::Accepted;
@@ -362,14 +385,19 @@ impl BoundedCache {
         state.slots.insert(key.slot, self.revision);
         entry.revision = self.revision;
         self.bytes += entry.bytes;
-        if let Some((_, old)) = self.map.push(key, entry) {
+        let epoch = key.owner.epoch;
+        let entry_bytes = entry.bytes;
+        if let Some((old_key, old)) = self.map.push(key, entry) {
             self.bytes -= old.bytes;
+            epoch_sub(&mut self.epoch_stats, old_key.owner.epoch, old.bytes);
         }
+        epoch_add(&mut self.epoch_stats, epoch, entry_bytes);
         while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
             let Some((key, old)) = self.map.pop_lru() else {
                 break;
             };
             self.bytes -= old.bytes;
+            epoch_sub(&mut self.epoch_stats, key.owner.epoch, old.bytes);
             Self::forget(&mut self.owners, &key);
         }
         Commit::Accepted
@@ -392,11 +420,13 @@ impl BoundedCache {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&CacheKey, &CachedValue) -> bool) {
+        let stats = &mut self.epoch_stats;
         self.map.retain(|key, entry| {
             if keep(key, &entry.value) {
                 return true;
             }
             self.bytes -= entry.bytes;
+            epoch_sub(stats, key.owner.epoch, entry.bytes);
             Self::forget(&mut self.owners, key);
             false
         });
@@ -410,6 +440,7 @@ impl BoundedCache {
             state.readers != 0
         });
         self.bytes = 0;
+        self.epoch_stats.clear();
     }
 
     /// Drop every cached entry for a view that is no longer declared.
@@ -429,12 +460,7 @@ impl BoundedCache {
     }
 
     pub(crate) fn stats_for_epoch(&self, epoch: u64) -> (usize, usize) {
-        self.map
-            .iter()
-            .filter(|(key, _)| key.owner.epoch == epoch)
-            .fold((0, 0), |(entries, bytes), (_, entry)| {
-                (entries + 1, bytes + entry.bytes)
-            })
+        self.epoch_stats.get(&epoch).copied().unwrap_or((0, 0))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -460,23 +486,32 @@ fn key_matches(owner: &Owner, slot: Slot, name: &LowerName, types: &[RecordType]
 }
 
 fn section_bytes(records: &[Record]) -> usize {
-    records.iter().map(record_bytes).sum()
+    let mut scratch = Vec::new();
+    records
+        .iter()
+        .map(|record| record_bytes_with(&mut scratch, record))
+        .sum()
 }
 
 fn record_bytes(record: &Record) -> usize {
+    let mut scratch = Vec::new();
+    record_bytes_with(&mut scratch, record)
+}
+
+fn record_bytes_with(scratch: &mut Vec<u8>, record: &Record) -> usize {
     // `Record::name` is a public field in hickory 0.26 and `Name::len` is its
     // encoded byte length, so the owner-name cost is counted without a lookup
     // table the record does not hold. RDATA is measured by encoding it: a
     // fixed estimate would let a 64 KiB TXT walk past `max_cache_bytes`.
-    std::mem::size_of::<Record>() + record.name.len() + rdata_bytes(&record.data) + 16
+    std::mem::size_of::<Record>() + record.name.len() + rdata_bytes(scratch, &record.data) + 16
 }
 
-fn rdata_bytes(data: &RData) -> usize {
-    let mut bytes = Vec::new();
-    let mut encoder = BinEncoder::new(&mut bytes);
+fn rdata_bytes(scratch: &mut Vec<u8>, data: &RData) -> usize {
+    scratch.clear();
+    let mut encoder = BinEncoder::new(scratch);
     encoder.set_name_encoding(NameEncoding::Uncompressed);
     match data.emit(&mut encoder) {
-        Ok(()) => bytes.len(),
+        Ok(()) => scratch.len(),
         // An unencodable RDATA cannot have come from the source; charge a
         // conservative floor rather than undercount it.
         Err(_) => 512,

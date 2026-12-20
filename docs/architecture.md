@@ -10,6 +10,7 @@ the `doggy-dns-` prefix. The binary also uses `xdp` on Linux with feature `xdp`.
 ```text
 doggy-dns → core, plugin, nacos, sql, observability, control
 core, nacos, sql, observability → basic, plugin
+plugin → xdp-abi
 control → basic
 xdp → basic, plugin, xdp-abi
 testutil (dev only) → plugin

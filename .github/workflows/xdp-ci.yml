@@ -24,6 +24,8 @@ on:
       - 'scripts/perf_upstream.c'
       - 'scripts/sql_e2e_load.py'
       - 'scripts/xdp_stress_report.py'
+      - 'scripts/xdp_program_sizes.py'
+      - 'scripts/test_xdp_program_sizes.py'
       - '.github/actions/**'
       - '.github/workflows/xdp-ci.yml'
   pull_request:
@@ -41,6 +43,8 @@ on:
       - 'scripts/perf_upstream.c'
       - 'scripts/sql_e2e_load.py'
       - 'scripts/xdp_stress_report.py'
+      - 'scripts/xdp_program_sizes.py'
+      - 'scripts/test_xdp_program_sizes.py'
       - '.github/actions/**'
       - '.github/workflows/xdp-ci.yml'
 
@@ -102,6 +106,8 @@ jobs:
         uses: ./.github/actions/setup-bpf
       - name: Build eBPF program
         run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
+      - name: Check eBPF program sizes
+        run: python3 scripts/xdp_program_sizes.py xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf
       # Benchmarks run as root (sudo env "PATH=$PATH"; plain `sudo -E` is
       # silently ignored by the runner's sudo version).
       #

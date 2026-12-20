@@ -414,18 +414,19 @@ diagram leaves out:
 - **RRL charges cache hits and plain ACL refusals in the kernel** — the entry carries the category
   stamped at write time. One per-CPU row per masked prefix holds five category
   buckets and the next available transmission times for the aggregate response
-  and payload limits. Each row costs 184 bytes (2.875 MiB per CPU for 16,384
-  entries before map overhead). `exempt_clients` is matched against the client's
+  and payload limits. Each row costs 184 bytes. The map is created with
+  `ceil(rrl.max_table_size / CPUs)` rows per CPU (1..=16,384), so its
+  worst-case row count tracks the configured table instead of a fixed constant.
+  `exempt_clients` is matched against the client's
   own address before the prefix mask, like the userspace `cidr.contains`, so an
   exemption narrower than the prefix length still applies. Over the limit it is
   dropped or rewritten to an empty `TC=1` reply; `log_only` only counts. Kernel
   and userspace tables are separate (their budgets add), the kernel rate is a
-  per-CPU approximation, and the bucket map has a fixed non-evicting cap
-  independent of `rrl.max_table_size`; a new prefix that cannot allocate a row
-  falls back to userspace instead of evicting an over-limit bucket. A filled
-  table keeps new prefixes on the userspace path until rows are dropped: a
-  policy re-enable or `window_secs` change clears the table (other policy
-  changes keep rows), as does a restart. The
+  per-CPU approximation, and the bucket map has a fixed non-evicting cap; a new
+  prefix that cannot allocate a row falls back to userspace instead of evicting
+  an over-limit bucket. A filled table keeps new prefixes on the userspace path
+  until rows are dropped: a policy re-enable or `window_secs` change clears the
+  table (other policy changes keep rows), as does a restart. The
   category is frozen until the entry expires or `flush_cache` clears it. Policy
   rules: [configuration.md](configuration.md#response-rate-limiting-rrl).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would

@@ -255,8 +255,8 @@ mod tests {
         .expect("request parses")
     }
 
-    /// A TSIG-signed query carries a key-specific reply, so it must stay on the
-    /// userspace path even though the rest of the query looks plain.
+    /// A TSIG-signed query must stay on the userspace path, where it is refused,
+    /// even though the rest of the query looks plain.
     #[test]
     fn tsig_queries_are_not_serialized_for_the_cache() {
         let mut message = query_message(1234);

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The implicit baseline view, used when no rule matches.
 pub const DEFAULT_VIEW_NAME: &str = "default";
@@ -217,7 +218,13 @@ impl ViewCatalog {
 /// Shared swappable view policy. Every query path reads one whole catalog
 /// snapshot, and a reload publishes the new catalog atomically.
 #[derive(Clone, Debug)]
-pub struct ViewPolicy(Arc<ArcSwap<ViewCatalog>>);
+pub struct ViewPolicy {
+    catalog: Arc<ArcSwap<ViewCatalog>>,
+    /// Bumped only when a replacement changes the set of declared views, so a
+    /// long SQL snapshot build can detect that its view rows became stale while
+    /// a `match_clients`-only reload leaves compatible snapshots in place.
+    data_generation: Arc<AtomicU64>,
+}
 
 impl From<Arc<ViewCatalog>> for ViewPolicy {
     fn from(catalog: Arc<ViewCatalog>) -> Self {
@@ -227,7 +234,10 @@ impl From<Arc<ViewCatalog>> for ViewPolicy {
 
 impl ViewPolicy {
     pub fn new(catalog: Arc<ViewCatalog>) -> Self {
-        Self(Arc::new(ArcSwap::from(catalog)))
+        Self {
+            catalog: Arc::new(ArcSwap::from(catalog)),
+            data_generation: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub fn empty() -> Self {
@@ -235,20 +245,41 @@ impl ViewPolicy {
     }
 
     pub fn load(&self) -> Arc<ViewCatalog> {
-        self.0.load_full()
+        self.catalog.load_full()
+    }
+
+    /// A view catalog paired with the data generation it belongs to. A writer
+    /// stores the catalog before bumping the generation, so a reader that sees
+    /// the newer generation also sees the newer catalog.
+    pub fn load_versioned(&self) -> (Arc<ViewCatalog>, u64) {
+        let generation = self.data_generation();
+        (self.load(), generation)
+    }
+
+    pub fn data_generation(&self) -> u64 {
+        self.data_generation.load(Ordering::Acquire)
+    }
+
+    fn publish(&self, catalog: Arc<ViewCatalog>, previous: &ViewCatalog) {
+        let declarations_changed = !previous.same_declarations(&catalog);
+        self.catalog.store(catalog);
+        if declarations_changed {
+            self.data_generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn replace(&self, mut catalog: ViewCatalog) -> Result<()> {
         let previous = self.load();
         catalog.extend_history(&previous)?;
-        self.0.store(Arc::new(catalog));
+        self.publish(Arc::new(catalog), &previous);
         Ok(())
     }
 
     /// Store a catalog whose history was already merged and validated during
     /// prepare. This cannot fail and completes the reload commit.
     pub fn replace_validated(&self, catalog: Arc<ViewCatalog>) {
-        self.0.store(catalog);
+        let previous = self.load();
+        self.publish(catalog, &previous);
     }
 
     pub fn is_empty(&self) -> bool {

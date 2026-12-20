@@ -42,7 +42,7 @@ impl SqlSnapshotStore {
 
 /// Collect once immediately, then every `period` until the stop switch fires.
 /// Returns `None` for the task when there is nothing to poll.
-pub(crate) fn start(
+pub(crate) async fn start(
     authorities: Vec<(String, Arc<SqlAuthority>)>,
     metrics: Option<Arc<SqlMetrics>>,
     per_zone: bool,
@@ -54,7 +54,14 @@ pub(crate) fn start(
     let store = Arc::new(SqlSnapshotStore {
         snapshots: RwLock::new(BTreeMap::new()),
     });
-    collect(&store, &authorities, metrics.as_deref(), per_zone);
+    let authorities = Arc::new(authorities);
+    collect_offloaded(
+        Arc::clone(&store),
+        Arc::clone(&authorities),
+        metrics.clone(),
+        per_zone,
+    )
+    .await;
     if authorities.is_empty() {
         return (store, None);
     }
@@ -67,13 +74,34 @@ pub(crate) fn start(
                 _ = stop_rx.changed() => break,
                 _ = tokio::time::sleep(period) => {}
             }
-            collect(&task_store, &authorities, metrics.as_deref(), per_zone);
+            collect_offloaded(
+                Arc::clone(&task_store),
+                Arc::clone(&authorities),
+                metrics.clone(),
+                per_zone,
+            )
+            .await;
         }
         // One last sample so the tail between the previous tick and shutdown is
         // not lost before the exporter flushes.
-        collect(&task_store, &authorities, metrics.as_deref(), per_zone);
+        collect_offloaded(task_store, authorities, metrics, per_zone).await;
     });
     (store, Some((stop, handle)))
+}
+
+async fn collect_offloaded(
+    store: Arc<SqlSnapshotStore>,
+    authorities: Arc<Vec<(String, Arc<SqlAuthority>)>>,
+    metrics: Option<Arc<SqlMetrics>>,
+    per_zone: bool,
+) {
+    let result = tokio::task::spawn_blocking(move || {
+        collect(&store, &authorities, metrics.as_deref(), per_zone);
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(error = %error, "SQL metrics collection task failed");
+    }
 }
 
 /// Snapshot every plugin, store it, and record metrics. The plugin total is

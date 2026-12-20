@@ -24,6 +24,42 @@ pub struct SqlSourceConfig {
     pub any: AnyPolicy,
 }
 
+/// One RRset returned by a store. A snapshot hands out a shared slice without
+/// copying; a lazy read owns the freshly decoded records.
+pub(crate) enum RecordSet {
+    Shared(Arc<[Record]>),
+    Owned(Vec<Record>),
+}
+
+impl RecordSet {
+    pub(crate) fn as_slice(&self) -> &[Record] {
+        match self {
+            Self::Shared(records) => records,
+            Self::Owned(records) => records,
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Record> {
+        match self {
+            Self::Shared(records) => records.iter().cloned().collect(),
+            Self::Owned(records) => records,
+        }
+    }
+
+    pub(crate) fn into_arc(self) -> Arc<[Record]> {
+        match self {
+            Self::Shared(records) => records,
+            Self::Owned(records) => records.into(),
+        }
+    }
+}
+
+impl From<RecordSet> for Arc<[Record]> {
+    fn from(records: RecordSet) -> Self {
+        records.into_arc()
+    }
+}
+
 /// The data one answer is derived from. Lazy lookups implement this over the
 /// read transaction; a snapshot implements it over its in-memory maps, so both
 /// modes run the exact same answer algorithm.
@@ -71,9 +107,14 @@ pub(crate) trait ZoneStore: Send {
         lookup: &LowerName,
         owner: &LowerName,
         record_type: RecordType,
-    ) -> Result<Option<Vec<Record>>>;
+    ) -> Result<Option<RecordSet>>;
     /// Full ANY in numeric type and ordinal order, capped as records load.
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>>;
+    /// The negative-answer SOA. Snapshots precompute it per zone; the default
+    /// builds it from the zone row for every answer.
+    fn negative_soa(&self, config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
+        negative_soa(config, zone)
+    }
     /// Address records for each additional target, in target order (A before
     /// AAAA), returning at most `limit` records in total. The default performs
     /// two `rrset` reads per target; a remote store can batch them into one
@@ -92,10 +133,11 @@ pub(crate) trait ZoneStore: Send {
                 if remaining == 0 {
                     break;
                 }
-                if let Some(mut set) = self.rrset(target, target, record_type).await? {
-                    set.truncate(remaining);
-                    total += set.len();
-                    records.extend(set);
+                if let Some(set) = self.rrset(target, target, record_type).await? {
+                    let records_slice = set.as_slice();
+                    let take = records_slice.len().min(remaining);
+                    total += take;
+                    records.extend_from_slice(&records_slice[..take]);
                 }
             }
             out.push(records);
@@ -145,7 +187,10 @@ pub(crate) async fn route_cut<S: ZoneStore>(
     record_type: RecordType,
 ) -> Result<AuthorityResponse> {
     if cut == name && record_type == RecordType::DS {
-        return Ok(negative(config, zone, ResponseCode::NoError));
+        return Ok(negative(
+            store.negative_soa(config, zone),
+            ResponseCode::NoError,
+        ));
     }
     referral(store, zone, cut).await
 }
@@ -233,23 +278,41 @@ pub(crate) async fn answer<S: ZoneStore>(
         if record_type != RecordType::CNAME
             && let Some(chain) = store.rrset(name, name, RecordType::CNAME).await?
         {
-            let target = cname_target_of(&chain)?;
-            return chase_chain(config, store, zone, name, chain, target, record_type).await;
+            let target = cname_target_of(chain.as_slice())?;
+            return chase_chain(
+                config,
+                store,
+                zone,
+                name,
+                chain.into_vec(),
+                target,
+                record_type,
+            )
+            .await;
         }
-        return Ok(negative(config, zone, ResponseCode::NoError));
+        return Ok(negative(
+            store.negative_soa(config, zone),
+            ResponseCode::NoError,
+        ));
     }
     let Some(WildcardMatch {
         answers,
         cname_target,
     }) = wildcard_synthesis(config, store, zone, name, record_type).await?
     else {
-        return Ok(negative(config, zone, ResponseCode::NXDomain));
+        return Ok(negative(
+            store.negative_soa(config, zone),
+            ResponseCode::NXDomain,
+        ));
     };
     match cname_target {
         Some(target) => chase_chain(config, store, zone, name, answers, target, record_type).await,
         // A wildcard without the queried type is NODATA, not NXDOMAIN: the name
         // was syntactically answered, so it is not "not found".
-        _ if answers.is_empty() => Ok(negative(config, zone, ResponseCode::NoError)),
+        _ if answers.is_empty() => Ok(negative(
+            store.negative_soa(config, zone),
+            ResponseCode::NoError,
+        )),
         _ => positive_answer(store, zone, answers).await,
     }
 }
@@ -293,7 +356,7 @@ async fn wildcard_synthesis<S: ZoneStore>(
             // is synthesized at the qname instead of the HINFO, and not chased
             // (the full-`ANY` answer never chases either).
             let answers = match store.rrset(&wildcard, qname, RecordType::CNAME).await? {
-                Some(cname) => cname,
+                Some(cname) => cname.into_vec(),
                 None => vec![minimal_any_record(qname)],
             };
             return Ok(Some(WildcardMatch {
@@ -312,9 +375,9 @@ async fn wildcard_synthesis<S: ZoneStore>(
     if qtype != RecordType::CNAME
         && let Some(answers) = store.rrset(&wildcard, qname, RecordType::CNAME).await?
     {
-        let target = cname_target_of(&answers)?;
+        let target = cname_target_of(answers.as_slice())?;
         return Ok(Some(WildcardMatch {
-            answers,
+            answers: answers.into_vec(),
             cname_target: Some(target),
         }));
     }
@@ -322,7 +385,7 @@ async fn wildcard_synthesis<S: ZoneStore>(
         // `rrset` stamps the owner, so the records already carry the qname; the
         // `*` label itself never reaches the wire.
         return Ok(Some(WildcardMatch {
-            answers,
+            answers: answers.into_vec(),
             cname_target: None,
         }));
     }
@@ -375,14 +438,14 @@ async fn chase_chain<S: ZoneStore>(
         }
         if at_apex || store.names_has(&current).await? {
             if let Some(records) = store.rrset(&current, &current, qtype).await? {
-                answers.extend(records);
+                answers.extend(records.into_vec());
                 return positive_answer(store, zone, answers).await;
             }
             let Some(chain) = store.rrset(&current, &current, RecordType::CNAME).await? else {
                 break ResponseCode::NoError;
             };
-            current = cname_target_of(&chain)?;
-            answers.extend(chain);
+            current = cname_target_of(chain.as_slice())?;
+            answers.extend(chain.into_vec());
         } else {
             let Some(synthesized) =
                 wildcard_synthesis(config, store, zone, &current, qtype).await?
@@ -407,7 +470,7 @@ async fn chase_chain<S: ZoneStore>(
     Ok(AuthorityResponse::ChainedNegative {
         response_code,
         answers: answers.into(),
-        soa: negative_soa(config, zone),
+        soa: store.negative_soa(config, zone),
     })
 }
 
@@ -426,7 +489,10 @@ async fn any_answer<S: ZoneStore>(
         if name == &zone.origin_lower {
             answers.insert(0, apex_soa(zone));
         } else if answers.is_empty() {
-            return Ok(negative(config, zone, ResponseCode::NoError));
+            return Ok(negative(
+                store.negative_soa(config, zone),
+                ResponseCode::NoError,
+            ));
         }
         return positive_answer(store, zone, answers).await;
     }
@@ -494,11 +560,12 @@ fn wildcard_name(encloser: &LowerName) -> Result<LowerName> {
 async fn positive_answer<S: ZoneStore>(
     store: &mut S,
     zone: &ZoneRow,
-    answers: Vec<Record>,
+    answers: impl Into<Arc<[Record]>>,
 ) -> Result<AuthorityResponse> {
+    let answers: Arc<[Record]> = answers.into();
     let additionals = additionals_for(store, zone, &answers).await?;
     Ok(AuthorityResponse::Answer {
-        answers: answers.into(),
+        answers,
         additionals: additionals.into(),
     })
 }
@@ -514,7 +581,7 @@ async fn referral<S: ZoneStore>(
     let Some(authorities) = store.rrset(cut, cut, RecordType::NS).await? else {
         anyhow::bail!("cut {cut} has no NS rrset");
     };
-    let additionals = additionals_for(store, zone, &authorities).await?;
+    let additionals = additionals_for(store, zone, authorities.as_slice()).await?;
     Ok(AuthorityResponse::Referral {
         authorities: authorities.into(),
         additionals: additionals.into(),
@@ -595,18 +662,11 @@ fn targets_of(data: &RData) -> Option<&Name> {
 }
 
 /// Build a negative answer with the zone's SOA clamped to the negative TTL.
-fn negative(
-    config: &SqlSourceConfig,
-    zone: &ZoneRow,
-    response_code: ResponseCode,
-) -> AuthorityResponse {
-    AuthorityResponse::Negative {
-        response_code,
-        soa: negative_soa(config, zone),
-    }
+fn negative(soa: Arc<Record>, response_code: ResponseCode) -> AuthorityResponse {
+    AuthorityResponse::Negative { response_code, soa }
 }
 
-fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
+pub(crate) fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
     let mut negative_ttl = zone.minimum.min(zone.soa_ttl);
     if let Some(cap) = config.negative_ttl_cap {
         negative_ttl = negative_ttl.min(cap);
@@ -619,91 +679,4 @@ fn negative_soa(config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::disallowed_methods)]
-
-    use super::*;
-    use crate::LoadMode;
-    use crate::limits::MAX_ADDITIONAL_RECORDS;
-    use hickory_proto::rr::rdata::{A, MX, SOA};
-    use std::net::Ipv4Addr;
-    use std::str::FromStr;
-
-    struct ManyA;
-
-    impl ZoneStore for ManyA {
-        async fn is_cut(&mut self, _name: &LowerName) -> Result<bool> {
-            Ok(false)
-        }
-        async fn names_has(&mut self, _name: &LowerName) -> Result<bool> {
-            Ok(false)
-        }
-        async fn rrset(
-            &mut self,
-            _lookup: &LowerName,
-            owner: &LowerName,
-            record_type: RecordType,
-        ) -> Result<Option<Vec<Record>>> {
-            if record_type != RecordType::A {
-                return Ok(None);
-            }
-            let records = (0u32..1024)
-                .map(|index| {
-                    let ip = Ipv4Addr::from(0x0a00_0000 + index);
-                    Record::from_rdata(Name::from(owner.clone()), 60, RData::A(A(ip)))
-                })
-                .collect();
-            Ok(Some(records))
-        }
-        async fn all_rrsets(
-            &mut self,
-            _lookup: &LowerName,
-            _owner: &LowerName,
-        ) -> Result<Vec<Record>> {
-            Ok(Vec::new())
-        }
-        async fn has_dnssec(&mut self) -> Result<bool> {
-            Ok(false)
-        }
-    }
-
-    fn zone_row() -> ZoneRow {
-        let origin = Name::from_str("example.com.").unwrap();
-        let origin_lower = LowerName::from(origin.clone());
-        let soa = SOA::new(origin.clone(), origin.clone(), 1, 60, 60, 60, 60);
-        ZoneRow {
-            id: 1,
-            origin,
-            origin_lower,
-            soa,
-            soa_ttl: 60,
-            serial: 1,
-            minimum: 60,
-            authoritative: true,
-            load_mode: LoadMode::Lazy,
-        }
-    }
-
-    #[tokio::test]
-    async fn additional_records_are_capped_in_total() {
-        let answers: Vec<Record> = (0..8)
-            .map(|index| {
-                Record::from_rdata(
-                    Name::from_str("www.example.com.").unwrap(),
-                    60,
-                    RData::MX(MX::new(
-                        10,
-                        Name::from_str(&format!("mx{index}.example.com.")).unwrap(),
-                    )),
-                )
-            })
-            .collect();
-        let mut store = ManyA;
-        let zone = zone_row();
-        let additionals = additionals_for(&mut store, &zone, &answers)
-            .await
-            .expect("additional records");
-        assert_eq!(additionals.len(), MAX_ADDITIONAL_RECORDS);
-        assert_eq!(MAX_ADDITIONAL_RECORDS, 4096);
-    }
-}
+mod tests;

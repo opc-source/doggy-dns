@@ -72,7 +72,12 @@ impl Store {
         self.root.join(&self.id)
     }
 
+    #[cfg(test)]
     pub(super) async fn read(&self) -> Result<String> {
+        Ok(self.read_with_applied_at().await?.0)
+    }
+
+    pub(super) async fn read_with_applied_at(&self) -> Result<(String, u64)> {
         let path = self.directory().join(LKG_FILE_NAME);
         let link = tokio::fs::symlink_metadata(&path).await?;
         ensure!(link.is_file(), "unsafe LKG file");
@@ -89,7 +94,7 @@ impl Store {
             .parse()
             .map_err(|_| malformed())?;
         let source_id = parse_field(lines.next(), "source_id")?;
-        let _applied_at: u64 = parse_field(lines.next(), "applied_at")?
+        let applied_at: u64 = parse_field(lines.next(), "applied_at")?
             .parse()
             .map_err(|_| malformed())?;
         let content_hash = parse_field(lines.next(), "content_hash")?;
@@ -102,7 +107,7 @@ impl Store {
             content_hash == format!("{:x}", Sha256::digest(content.as_bytes())),
             "corrupt LKG content"
         );
-        Ok(content.to_owned())
+        Ok((content.to_owned(), applied_at))
     }
 
     async fn write(&self, pending: &Pending) -> Result<()> {
@@ -273,6 +278,24 @@ mod tests {
         fs::write(&target, &saved)?;
         symlink(target, &file)?;
         assert!(store.read().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_preserves_the_stored_applied_timestamp() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let store = Store::new(&tmp.path().join("cache"), "source".into());
+        let applied_at = 1_700_000_000;
+        store
+            .write(&Pending {
+                revision: 1,
+                at: UNIX_EPOCH + Duration::from_secs(applied_at),
+                content: "runtime".into(),
+            })
+            .await?;
+        let (content, stored) = store.read_with_applied_at().await?;
+        assert_eq!(content, "runtime");
+        assert_eq!(stored, applied_at);
         Ok(())
     }
 

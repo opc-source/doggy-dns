@@ -53,6 +53,23 @@ pub enum CacheAdminError {
     Internal(String),
 }
 
+/// Shared `flush_cache` argument rule for `view`, enforced both by the MCP
+/// handler before dispatch and by [`CacheAdmin::flush_names`] for direct
+/// callers. `all` says whether the request clears every cache.
+pub fn validate_flush_view(
+    strategy: FlushStrategy,
+    view: Option<&str>,
+    all: bool,
+) -> Result<(), String> {
+    if view.is_some() && all {
+        return Err("`view` cannot be combined with `all`".into());
+    }
+    if view.is_some() && strategy != FlushStrategy::Refresh {
+        return Err("`view` requires `strategy = refresh`".into());
+    }
+    Ok(())
+}
+
 /// What the MCP `flush_cache` tool calls into: one implementation per process,
 /// joining the XDP map, the authority caches and the in-process resolver.
 #[async_trait]

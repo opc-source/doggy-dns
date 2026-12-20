@@ -128,16 +128,19 @@ impl AclAdmin for CoreAcl {
     }
 
     fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
-        // A policy that does not compile is the caller's mistake, not a server
-        // failure, so it maps to `invalid_params` on the MCP side.
+        // Same lock order as a reload commit: mutation writer, then policy
+        // writer. A policy that does not compile is the caller's mistake, not
+        // a server failure, so it maps to `invalid_params` on the MCP side.
+        let guard = self.reload.lock_mutation();
         self.acl.set(policy).map_err(AclAdminError::Invalid)?;
-        self.reload.set_override("acl", true);
+        self.reload.set_override_locked(&guard, "acl", true);
         Ok(self.current())
     }
 
     fn reset(&self) -> Result<AclState, AclAdminError> {
+        let guard = self.reload.lock_mutation();
         self.acl.reset();
-        self.reload.set_override("acl", false);
+        self.reload.set_override_locked(&guard, "acl", false);
         Ok(self.current())
     }
 }
@@ -159,14 +162,16 @@ impl RrlAdmin for CoreRrl {
     }
 
     fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
+        let guard = self.reload.lock_mutation();
         self.rrl.set(policy).map_err(RrlAdminError::Invalid)?;
-        self.reload.set_override("rrl", true);
+        self.reload.set_override_locked(&guard, "rrl", true);
         Ok(self.current())
     }
 
     fn reset(&self) -> Result<RrlState, RrlAdminError> {
+        let guard = self.reload.lock_mutation();
         self.rrl.reset();
-        self.reload.set_override("rrl", false);
+        self.reload.set_override_locked(&guard, "rrl", false);
         Ok(self.current())
     }
 }
@@ -304,14 +309,16 @@ impl LogLevelAdmin for ObservabilityLogs {
     }
 
     fn set(&self, directives: &str) -> Result<LogLevelState, String> {
+        let guard = self.reload.lock_mutation();
         let state = self.handle.set(directives).map(to_control)?;
-        self.reload.set_override("log_level", true);
+        self.reload.set_override_locked(&guard, "log_level", true);
         Ok(state)
     }
 
     fn reset(&self) -> Result<LogLevelState, String> {
+        let guard = self.reload.lock_mutation();
         let state = self.handle.reset().map(to_control)?;
-        self.reload.set_override("log_level", false);
+        self.reload.set_override_locked(&guard, "log_level", false);
         Ok(state)
     }
 }

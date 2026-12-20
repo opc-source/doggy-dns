@@ -55,40 +55,27 @@ where
     Vec<u8>: Type<DB>,
     str: Type<DB>,
 {
-    /// Whether `name` is a delegation cut in the selected view or in `default`:
-    /// a default cut applies to every view, and a view can only ever add its
-    /// own. Only a chain target reaches the source below a cut — the lazy
-    /// handler routes the query name itself — so the source stops the chain
-    /// there.
-    async fn load_is_cut(&mut self, name: &LowerName) -> Result<bool> {
-        let key = name.to_ascii();
-        let sql = render_sql::<DB>(&[
-            "SELECT 1 FROM names WHERE zone_id = ",
-            " AND view IN (",
-            ", 'default') AND name = ",
-            " AND is_cut = 1 LIMIT 1",
-        ]);
-        let found = sqlx::query::<DB>(&sql)
-            .bind(self.zone_id)
-            .bind(self.view)
-            .bind(key.as_str())
-            .fetch_optional(&mut *self.conn)
-            .await?;
-        Ok(found.is_some())
-    }
-
     /// Whether the `names` table holds `name` in the selected view or in
-    /// `default` (an existing node, which may or may not carry an RRset of the
-    /// queried type). The union is what makes a default-only name resolvable
-    /// for a view client.
-    async fn load_names_has(&mut self, name: &LowerName) -> Result<bool> {
+    /// `default`, optionally requiring it to be a delegation cut. The union is
+    /// what makes a default-only name resolvable for a view client. A default
+    /// cut applies to every view, and a view only ever adds its own.
+    async fn load_name_present(&mut self, name: &LowerName, cuts_only: bool) -> Result<bool> {
         let key = name.to_ascii();
-        let sql = render_sql::<DB>(&[
-            "SELECT 1 FROM names WHERE zone_id = ",
-            " AND view IN (",
-            ", 'default') AND name = ",
-            " LIMIT 1",
-        ]);
+        let sql = if cuts_only {
+            render_sql::<DB>(&[
+                "SELECT 1 FROM names WHERE zone_id = ",
+                " AND view IN (",
+                ", 'default') AND name = ",
+                " AND is_cut = 1 LIMIT 1",
+            ])
+        } else {
+            render_sql::<DB>(&[
+                "SELECT 1 FROM names WHERE zone_id = ",
+                " AND view IN (",
+                ", 'default') AND name = ",
+                " LIMIT 1",
+            ])
+        };
         let found = sqlx::query::<DB>(&sql)
             .bind(self.zone_id)
             .bind(self.view)
@@ -196,33 +183,48 @@ where
         }
         query = query.bind(i64::try_from(limit)?);
         let mut rows = query.fetch(&mut *self.conn);
-        let mut grouped: HashMap<String, Vec<Record>> = HashMap::with_capacity(targets.len());
-        let mut counts: HashMap<(String, u16), usize> = HashMap::new();
+        let mut grouped: HashMap<String, (Vec<Record>, HashMap<u16, usize>)> =
+            HashMap::with_capacity(targets.len());
+        let mut parsed_owner: Option<(String, Name)> = None;
         while let Some(row) = rows.try_next().await? {
             let stored: String = row.try_get("name")?;
             let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
                 .map_err(|_| invalid_zone(self.origin, "rrset type"))?;
-            let count = counts.entry((stored.clone(), code)).or_default();
+            let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
+                .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
+            let blob: Vec<u8> = row.try_get("rdata")?;
+            let data = rdata::decode(RecordType::from(code), &blob)?;
+            if parsed_owner
+                .as_ref()
+                .is_none_or(|(name, _)| name != &stored)
+            {
+                let owner = Name::from_ascii(&stored)
+                    .map_err(|_| invalid_zone(self.origin, "rrset name"))?;
+                parsed_owner = Some((stored.clone(), owner));
+            }
+            let owner = parsed_owner
+                .as_ref()
+                .expect("parsed owner set above")
+                .1
+                .clone();
+            let (records, counts) = grouped.entry(stored.clone()).or_default();
+            let count = counts.entry(code).or_default();
             *count += 1;
             anyhow::ensure!(
                 *count <= MAX_RECORDS_PER_RRSET,
                 "rrset at {stored} holds more than {MAX_RECORDS_PER_RRSET} records"
             );
-            let owner =
-                Name::from_ascii(&stored).map_err(|_| invalid_zone(self.origin, "rrset name"))?;
-            let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
-                .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
-            let blob: Vec<u8> = row.try_get("rdata")?;
-            let data = rdata::decode(RecordType::from(code), &blob)?;
-            grouped
-                .entry(stored)
-                .or_default()
-                .push(Record::from_rdata(owner, ttl, data));
+            records.push(Record::from_rdata(owner, ttl, data));
         }
         drop(rows);
         Ok(names
             .into_iter()
-            .map(|name| grouped.remove(&name).unwrap_or_default())
+            .map(|name| {
+                grouped
+                    .remove(&name)
+                    .map(|(records, _)| records)
+                    .unwrap_or_default()
+            })
             .collect())
     }
 
@@ -280,6 +282,7 @@ where
         }
         let mut rows = query.bind(i64::try_from(cap + 1)?).fetch(&mut *self.conn);
         let mut records = Vec::new();
+        let owner_name = Name::from(owner.clone());
         let mut previous = None;
         let apex = ty.is_none() && lookup == self.origin;
         let mut sets = 0;
@@ -308,7 +311,7 @@ where
                 .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
             let blob: Vec<u8> = row.try_get("rdata")?;
             let data = rdata::decode(RecordType::from(code), &blob)?;
-            records.push(Record::from_rdata(Name::from(owner.clone()), ttl, data));
+            records.push(Record::from_rdata(owner_name.clone(), ttl, data));
         }
         Ok(records)
     }
@@ -330,11 +333,11 @@ where
     str: Type<DB>,
 {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool> {
-        self.load_is_cut(name).await
+        self.load_name_present(name, true).await
     }
 
     async fn names_has(&mut self, name: &LowerName) -> Result<bool> {
-        self.load_names_has(name).await
+        self.load_name_present(name, false).await
     }
 
     async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {
@@ -379,9 +382,9 @@ where
         lookup: &LowerName,
         owner: &LowerName,
         record_type: RecordType,
-    ) -> Result<Option<Vec<Record>>> {
+    ) -> Result<Option<crate::query::RecordSet>> {
         let records = self.load_records(lookup, owner, Some(record_type)).await?;
-        Ok((!records.is_empty()).then_some(records))
+        Ok((!records.is_empty()).then_some(crate::query::RecordSet::Owned(records)))
     }
 
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {

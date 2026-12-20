@@ -166,12 +166,14 @@ Reads the startup configuration source and applies it, or with
 connections, changing kernel maps, writing the Nacos last-known-good file or
 changing the running generation. Arguments: `dry_run` (default `false`) and
 `expected_generation`; a stale expected generation returns `invalid_params`
-before acting. It does not accept a path, URL or TOML body.
+before acting, and one superseded while the candidate is prepared returns
+`result: "superseded"`. It does not accept a path, URL or TOML body.
 
-**Output:** `result` (`planned`, `applied`, `unchanged`, `rejected`, `failed`
-or `restart_required`), `dryRun`, `generation`, `changes[]` (`plugin`, `kind`,
-`action`, `fields`, `cache`), `restartRequired[]`, and an optional `message`.
-Dry-run validation failures do not update `lastResult`.
+**Output:** `result` (`planned`, `applied`, `unchanged`, `rejected`, `failed`,
+`restart_required` or `superseded`), `dryRun`, `generation`, `changes[]`
+(`plugin`, `kind`, `action`, `fields`, `cache`), `restartRequired[]`, and an
+optional `message`. A generation change between request start and publication
+returns `superseded`. Dry-run validation failures do not update `lastResult`.
 
 ### `get_reload_status`
 
@@ -577,10 +579,12 @@ defaults (including `enabled = false`), so send the whole policy you mean.
   leaves the current policy untouched.
 - `"reset": true` — restore the policy loaded at startup.
 - With `[xdp]` enabled, the same call also rewrites the kernel RRL config and
-  exempt LPM tries. The kernel bucket map has a fixed capacity, so
-  `max_table_size` bounds the userspace table only. A failed kernel write is
-  logged. Until a later success the kernel sends queries to userspace, unless
-  the first bypass write failed and left the previous policy active.
+  exempt LPM tries. The kernel bucket map capacity is fixed at load time from
+  `ceil(max_table_size / CPUs)` (capped at 16,384 per CPU), so changing
+  `max_table_size` at runtime affects the userspace table until the next
+  restart. A failed kernel write is logged. Until a later success the kernel
+  sends queries to userspace, unless the first bypass write failed and left the
+  previous policy active.
 
 **Output:** the effective policy and userspace counters (`candidates`, `exempt`, `overLimit`,
 `dropped`, `truncated`, `logged`). Kernel-side limits are exported as

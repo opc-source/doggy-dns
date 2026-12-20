@@ -170,6 +170,7 @@ cargo tarpaulin --config tarpaulin.toml
 | [docs/resolvers.md](docs/resolvers.md) | Resolver kinds (`native`/`forward`/`recursive`): choosing one, shared semantics, topologies |
 | [docs/observability.md](docs/observability.md) | OTLP signals, backend presets, metrics/traces/profiles, troubleshooting |
 | [docs/xdp.md](docs/xdp.md) | XDP kernel fast path: build, enable, how it works, limits |
+| [docs/benchmarks/README.md](docs/benchmarks/README.md) | Index of dated benchmark reports (historical snapshots) |
 | [docs/benchmarks/allocator-ab.md](docs/benchmarks/allocator-ab.md) | Local system-vs-jemalloc A/B: method, numbers, caveats |
 | [docs/deployment.md](docs/deployment.md) | Container images, ghcr publishing, image smoke test, Docker/podman & Kubernetes deployment |
 | [examples/deploy/README.md](examples/deploy/README.md) | Ready-to-edit manifests for two topologies: `daemonset/` (node-local proxy, userspace + XDP) and `authoritative/` (centralized deployment over a shared SQL database) |

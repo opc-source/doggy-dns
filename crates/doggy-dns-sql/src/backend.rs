@@ -16,27 +16,13 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// The schemes and the "a remote scheme needs `//`" rule are also enforced
-    /// by `validate_config` in `doggy-dns-basic`; change both together.
     pub fn from_url(url: &str) -> Result<Self> {
-        if url.starts_with("sqlite:") {
-            return Ok(Self::Sqlite);
+        match doggy_dns_basic::classify_sql_url(url) {
+            Ok(doggy_dns_basic::SqlBackendKind::Sqlite) => Ok(Self::Sqlite),
+            Ok(doggy_dns_basic::SqlBackendKind::Postgres) => Ok(Self::Postgres),
+            Ok(doggy_dns_basic::SqlBackendKind::MySql) => Ok(Self::MySql),
+            Err(reason) => anyhow::bail!("database_url {reason}"),
         }
-        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            return Ok(Self::Postgres);
-        }
-        if url.starts_with("mysql://") {
-            return Ok(Self::MySql);
-        }
-        anyhow::ensure!(
-            !url.contains("://")
-                && !url.starts_with("postgres:")
-                && !url.starts_with("postgresql:")
-                && !url.starts_with("mysql:"),
-            "database_url must be a sqlite: URL, a file path, a postgres:// URL \
-             or a mysql:// URL"
-        );
-        Ok(Self::Sqlite)
     }
 
     pub fn as_str(self) -> &'static str {

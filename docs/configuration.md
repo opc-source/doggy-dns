@@ -159,7 +159,7 @@ ipv4_prefix_len = 24
 ipv6_prefix_len = 56
 log_only = false          # count over-limit responses without suppressing them
 exempt_clients = []       # CIDRs never limited
-max_table_size = 200000   # hard cap on userspace prefixes
+max_table_size = 200000   # cap on prefix rows; XDP sizes its map at load
 
 # Optional: XDP kernel fast path (Linux, requires `--features xdp` build).
 # Usage, semantics and limits: docs/xdp.md
@@ -322,7 +322,13 @@ in the background.
 
 The authenticated MCP `reload_config` tool triggers the same source read with
 `dry_run = true` to inspect the field plan and `expected_generation` to reject a
-stale commit. `get_reload_status` and `/readyz` under `signals.reload` report
+stale commit. The expected generation is checked before acting and again before
+publication; a change during preparation, such as an override write, reports
+`superseded` without publishing. Local reads, candidate preparation, MCP waits
+and kernel policy writes are time-bounded, and one reload attempt has an
+overall budget across remote retry rounds, so one slow backend cannot stall the
+single reload loop indefinitely. `get_reload_status` and `/readyz` under
+`signals.reload` report
 source, loaded-from, generation, last result, remote success/applied time,
 in-progress, persisted, kernel-pending, effective overrides and the last
 redacted error. Generation starts at 1 and increases only on an effective
@@ -436,11 +442,12 @@ and rates under `log_only` before enforcing, and restrict recursion with ACLs.
 With `[xdp]` enabled, kernel cache hits are charged too, from the policy above.
 The entry stores its category at write time (including while RRL is disabled, so
 a later `set_rrl` covers existing entries). The kernel keeps one row per
-masked prefix and CPU, with separate category and aggregate budgets. The BPF
-map has a fixed capacity, so `max_table_size` bounds the userspace table only.
-The two tables are separate (budgets add) and the per-CPU split makes the kernel
-rate an approximation. The category is frozen until the entry expires or
-`flush_cache` clears it.
+masked prefix and CPU, with separate category and aggregate budgets. Its BPF
+map has a fixed capacity of `ceil(max_table_size / CPUs)` rows per CPU, set at
+load time; a new prefix that finds the table full falls back to userspace
+instead of evicting a row. The two tables are separate (budgets add) and the
+per-CPU split makes the kernel rate an approximation. The category is frozen
+until the entry expires or `flush_cache` clears it.
 
 `[rrl]` is replaceable at runtime through the MCP `set_rrl` tool (`reset`
 restores the startup policy). In userspace, changing a rate from zero to

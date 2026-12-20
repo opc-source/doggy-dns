@@ -84,7 +84,19 @@ impl XdpManager {
         // of the two stories is true.
         let reused_pinned_map = Path::new(&pin_path).exists();
         if let Some(parent) = Path::new(&pin_path).parent() {
-            fs::create_dir_all(parent).ok();
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create the XDP pin directory {}",
+                    parent.display()
+                )
+            })?;
+            for stale in crate::pin::stale_pin_paths(parent, &config.pin_path, Path::new(&pin_path))
+            {
+                tracing::warn!(
+                    path = %stale.display(),
+                    "an older pinned XDP map remains from a previous layout; remove it when no process uses it"
+                );
+            }
         }
 
         // The capacity to declare for DNS_CACHE. The eBPF program only declares
@@ -109,8 +121,13 @@ impl XdpManager {
             config.cache_size
         };
 
+        let rrl_bucket_entries = crate::rrl_bucket_entries(
+            rrl.max_table_size,
+            usize::try_from(crate::rrl::cpu_count()).unwrap_or(1),
+        );
         let mut ebpf = EbpfLoader::new()
             .map_max_entries("DNS_CACHE", declared_cache_size)
+            .map_max_entries("RRL_BUCKETS", rrl_bucket_entries)
             // The loader stores an owned `Cow<Path>`; `&str` and `String` are not
             // convertible, so this passes a `PathBuf` and leaves `pin_path`
             // available for the provenance log below.

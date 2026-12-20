@@ -2,8 +2,9 @@ use super::coordinator::ReloadError;
 use super::plan::{Plan, enabled, plan};
 use crate::plugins::{Resource, Resources};
 use anyhow::Result;
-use doggy_dns_core::config::DoggyDnsConfig;
 use doggy_dns_core::config::net::parse_upstream;
+use doggy_dns_core::config::{DoggyDnsConfig, ViewCatalog, ViewPolicy};
+use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,6 +125,14 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         let next = config("", &nacos(zones, extra));
         let result = plan_with(&old, &next, &resource);
         assert_eq!(result.is_ok(), allowed, "nacos {zones} {extra}");
+        let reasons = super::report::restart_reasons(&old, &next);
+        assert_eq!(
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("plugins.registry.")),
+            !allowed,
+            "reload plan and report must agree for nacos {zones} {extra}: {reasons:?}"
+        );
         if allowed {
             assert!(
                 reuses(&result.expect("allowed"), "registry"),
@@ -267,6 +276,7 @@ fn reload_status_sanitizes_error_messages_at_storage() {
         doggy_dns_core::config::Source::Local,
         doggy_dns_control::reload_control::LoadedFrom::File,
         None,
+        None,
     );
     state.record_error(
         "failed",
@@ -279,10 +289,35 @@ fn reload_status_sanitizes_error_messages_at_storage() {
 }
 
 #[test]
+fn commit_rechecks_expected_generation_after_prepare() {
+    let state = crate::reload_admin::ReloadState::new(
+        doggy_dns_core::config::Source::Local,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    );
+    let generation = state.generation();
+    state.set_override("acl", true);
+    let current = state.generation();
+    assert_eq!(current, generation + 1);
+    assert_eq!(
+        state.begin_commit(Some(generation)).err(),
+        Some(current),
+        "an override committed during preparation must supersede the reload"
+    );
+    drop(
+        state
+            .begin_commit(Some(current))
+            .expect("current generation"),
+    );
+}
+
+#[test]
 fn unchanged_overrides_keep_the_generation() {
     let state = crate::reload_admin::ReloadState::new(
         doggy_dns_core::config::Source::Local,
         doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
         None,
     );
     let generation = state.generation();
@@ -292,4 +327,86 @@ fn unchanged_overrides_keep_the_generation() {
     assert_eq!(state.set_override("acl", false), generation + 2);
     assert_eq!(state.set_override("acl", false), generation + 2);
     assert_eq!(state.snapshot().overrides, Vec::<String>::new());
+}
+
+struct FailingKernel {
+    begins: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::kernel::KernelPort for FailingKernel {
+    fn begin_reload(&self) -> Result<(), String> {
+        self.begins
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err("simulated bypass failure".to_string())
+    }
+
+    fn finish_reload(&self, _update: crate::kernel::KernelUpdate) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn kernel_bypass_failure_rejects_the_whole_reload() {
+    let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+    let path = dir.path().join("doggy-dns.toml");
+    let base = "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+                [[plugins]]\nname='upstream'\nkind='forward'\n\
+                upstream=['127.0.0.1:9']\n";
+    std::fs::write(&path, base).expect("write config");
+    let loaded = doggy_dns_core::config::load_config(&path).expect("load config");
+    let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
+    let handle = tokio::runtime::Handle::current();
+    let build = crate::plugins::build_authority_chain(
+        &loaded.config,
+        crate::plugins::Resources::new(),
+        &views,
+        &handle,
+    )
+    .await
+    .expect("build chain");
+    let kernel = Arc::new(FailingKernel {
+        begins: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let factory = crate::reload::Factory {
+        middleware: Vec::new(),
+        acl: doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl"),
+        rrl: doggy_dns_core::security::Rrl::disabled(),
+        views,
+        kernel: Some(kernel.clone()),
+        xdp_enabled: false,
+        purge: None,
+        rotation: AnswerRotation::new(false),
+    };
+    let status = crate::reload_admin::ReloadState::new(
+        loaded.config.delivery.source,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    );
+    let mut coordinator =
+        crate::reload::Coordinator::new(factory, loaded, build, view_catalog, Arc::clone(&status));
+
+    std::fs::write(&path, format!("{base}[rrl]\nenabled=true\n")).expect("write candidate");
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("bypass failure must reject the reload");
+    assert_eq!(error.kind(), "failed");
+    assert!(
+        error.message().contains("kernel bypass failed"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(
+        kernel.begins.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the bypass was attempted once"
+    );
+    assert!(!coordinator.config().rrl.enabled);
+    assert_eq!(
+        status.generation(),
+        1,
+        "a rejected reload keeps the generation"
+    );
 }

@@ -141,7 +141,7 @@ set -o pipefail
 ```
 
 If offline resolution fails, prepare the image cache for both Cargo
-workspaces. The archive includes the untracked `xdp/Cargo.lock` when present. Check for build warnings about a
+workspaces. The archive includes `xdp/Cargo.lock`. Check for build warnings about a
 placeholder or stale ELF and verify that all four suites ran nonzero tests.
 This covers the VM kernel and loopback, not physical NIC drivers.
 
@@ -157,13 +157,13 @@ at startup.
 | Job | What it does |
 |-----|-------------|
 | **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
-| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests and the `recursor,jemalloc` check |
+| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check and the `--no-default-features` check |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos)** | three parallel criterion-bench jobs, base-vs-PR on the same runner |
-| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`), plus `test_ci_dnsperf.py`, `test_xdp_pins.py` and `test_xdp_stress_report.py` |
-| **Perf bundle** | bundles the benchmark reports produced by the perf workflows |
-| **Scripts (sql)** | Python suites for the SQL tooling scripts; path-filtered to those files |
+| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`) |
+| **Perf bundle** | builds and packages the release binaries and `perf-upstream` that `scripts/perf_ab.py` consumes |
+| **Script Unit Tests** | `python3 -m unittest discover -s scripts -p 'test_*.py'` across every harness script |
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
 | **XDP CI** | fmt, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
@@ -172,8 +172,10 @@ at startup.
 | **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io |
 
 Every job that compiles Rust caches the dependency build
-(`Swatinem/rust-cache@v2`); the format-only checks do not need it, and the Image
-job cannot use it because it compiles inside a container.
+(`Swatinem/rust-cache@v2`); the format-only checks do not need it. The Image
+job mounts BuildKit caches for the Cargo registry and both target directories
+and shares them through the GitHub Actions cache, so dependency builds survive
+source changes.
 
 The Image job is the only workflow that produces artifacts rather than
 verdicts; it publishes automatically on a push to `main`. A dispatch from `main`

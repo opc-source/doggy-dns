@@ -97,7 +97,8 @@ mod linux_tests {
             now_ktime_ns() + 30_000_000_000,
             0,
             false,
-        );
+        )
+        .expect("fits cache");
         cache.insert(&key, &value).expect("insert entry");
     }
 

@@ -8,7 +8,7 @@ use doggy_dns_control::reload_control::{
     LoadedFrom, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
 };
 use doggy_dns_core::config::Source;
-use doggy_dns_observability::ConfigMetrics;
+use doggy_dns_observability::{ConfigMetrics, ConfigState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
@@ -17,6 +17,9 @@ type DeliveryProbe = Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync
 
 pub(crate) struct ReloadState {
     inner: Mutex<ReloadStatus>,
+    /// Serializes a commit's generation check and publication against runtime
+    /// override changes, so `expected_generation` cannot go stale mid-commit.
+    mutation: Mutex<()>,
     kernel: Option<Arc<dyn KernelPort>>,
     persisted_probe: Mutex<Option<DeliveryProbe>>,
     metrics: Mutex<Option<Arc<ConfigMetrics>>>,
@@ -30,6 +33,7 @@ impl ReloadState {
         source: Source,
         loaded_from: LoadedFrom,
         kernel: Option<Arc<dyn KernelPort>>,
+        lkg_since: Option<u64>,
     ) -> Arc<Self> {
         let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
         Arc::new(Self {
@@ -42,16 +46,16 @@ impl ReloadState {
                 persisted: matches!(source, Source::Local),
                 ..ReloadStatus::default()
             }),
+            mutation: Mutex::new(()),
             kernel,
             persisted_probe: Mutex::new(None),
             metrics: Mutex::new(None),
             started: Mutex::new(None),
             last_persist_failures: AtomicU64::new(0),
-            lkg_since: Mutex::new(
-                matches!(loaded_from, LoadedFrom::Lkg)
-                    .then_some(now)
-                    .flatten(),
-            ),
+            lkg_since: Mutex::new(match loaded_from {
+                LoadedFrom::Lkg => Some(lkg_since.unwrap_or_else(|| now.unwrap_or(0))),
+                LoadedFrom::File | LoadedFrom::Nacos => None,
+            }),
         })
     }
 
@@ -62,17 +66,67 @@ impl ReloadState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe);
     }
 
-    pub(crate) fn attach_metrics(&self, metrics: Arc<ConfigMetrics>) {
+    pub(crate) fn attach_metrics(self: &Arc<Self>, metrics: Arc<ConfigMetrics>) {
         *self
             .metrics
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metrics.clone());
+        let weak = Arc::downgrade(self);
+        metrics.set_state_source(Arc::new(move || {
+            weak.upgrade()
+                .map(|state| state.live_state())
+                .unwrap_or_default()
+        }));
         let status = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         self.sync_metrics(None, &status);
+    }
+
+    fn live_state(&self) -> ConfigState {
+        let status = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let delivery = self.delivery();
+        self.metric_values(&status, delivery)
+    }
+
+    fn metric_values(
+        &self,
+        status: &ReloadStatus,
+        delivery: Option<(bool, bool, bool, bool, u64)>,
+    ) -> ConfigState {
+        let remote_available = delivery.map(|delivery| delivery.1);
+        let lkg_active = delivery
+            .map(|delivery| delivery.2)
+            .unwrap_or(matches!(status.loaded_from, LoadedFrom::Lkg));
+        let lkg_age_secs = if lkg_active {
+            let mut since = self
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let start = *since.get_or_insert_with(|| {
+                u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0)
+            });
+            let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0);
+            Some(now.saturating_sub(start) as f64)
+        } else {
+            *self
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            None
+        };
+        ConfigState {
+            generation: status.generation,
+            remote_available,
+            lkg_active,
+            lkg_age_secs,
+        }
     }
 
     fn delivery(&self) -> Option<(bool, bool, bool, bool, u64)> {
@@ -113,29 +167,27 @@ impl ReloadState {
                 metrics.record_persist_failures(failures - previous);
             }
         }
-        let remote_available = delivery.map(|delivery| delivery.1);
-        let lkg_active = delivery
-            .map(|delivery| delivery.2)
-            .unwrap_or(matches!(status.loaded_from, LoadedFrom::Lkg));
-        let lkg_age = if lkg_active {
-            let mut since = self
-                .lkg_since
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let start = *since.get_or_insert_with(|| {
-                u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0)
-            });
-            let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0);
-            Some(now.saturating_sub(start) as f64)
-        } else {
-            *self
-                .lkg_since
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            None
-        };
-        metrics.update_state(status.generation, remote_available, lkg_active, lkg_age);
+        let values = self.metric_values(status, delivery);
+        metrics.update_state(
+            values.generation,
+            values.remote_available,
+            values.lkg_active,
+            values.lkg_age_secs,
+        );
         delivery
+    }
+
+    /// Record a dry-run outcome in `dns.config.reload` without touching the
+    /// last-result status or generation.
+    pub(crate) fn record_dry_run(&self, result: &'static str, elapsed_ms: f64) {
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(metrics) = metrics {
+            metrics.record_reload(result, elapsed_ms);
+        }
     }
 
     pub(crate) fn snapshot(&self) -> ReloadStatus {
@@ -172,6 +224,28 @@ impl ReloadState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         status.in_progress = true;
         status.last_error = None;
+    }
+
+    pub(crate) fn lock_mutation(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Serialize publication against override writes and recheck the caller's
+    /// expected generation. Returns the current generation on conflict.
+    pub(crate) fn begin_commit(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Result<CommitGuard<'_>, u64> {
+        let guard = self.lock_mutation();
+        if let Some(expected) = expected_generation {
+            let current = self.generation();
+            if current != expected {
+                return Err(current);
+            }
+        }
+        Ok(CommitGuard { _guard: guard })
     }
 
     pub(crate) fn record_applied(&self) -> u64 {
@@ -221,6 +295,7 @@ impl ReloadState {
             "unchanged" => "unchanged",
             "restart_required" => "restart_required",
             "failed" => "failed",
+            "superseded" => "superseded",
             _ => "rejected",
         };
         self.sync_metrics(Some(metric_result), &snapshot);
@@ -241,7 +316,20 @@ impl ReloadState {
             .loaded_from = loaded_from;
     }
 
+    #[cfg(test)]
     pub(crate) fn set_override(&self, field: &str, active: bool) -> u64 {
+        let guard = self.lock_mutation();
+        self.set_override_locked(&guard, field, active)
+    }
+
+    /// Apply an override while holding the mutation writer the policy change
+    /// itself was made under, so generation and policy cannot drift apart.
+    pub(crate) fn set_override_locked(
+        &self,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+        field: &str,
+        active: bool,
+    ) -> u64 {
         let mut status = self
             .inner
             .lock()
@@ -261,6 +349,10 @@ impl ReloadState {
         self.sync_metrics(None, &snapshot);
         generation
     }
+}
+
+pub(crate) struct CommitGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
 }
 
 pub(crate) struct ReloadRequest {
@@ -296,8 +388,9 @@ impl ReloadAdmin for ReloadAdminHandle {
             })
             .await
             .map_err(|_| ReloadAdminError::Internal("reload loop is not running".to_string()))?;
-        response
+        tokio::time::timeout(crate::reload::MCP_RELOAD_TIMEOUT, response)
             .await
+            .map_err(|_| ReloadAdminError::Internal("reload request timed out".to_string()))?
             .map_err(|_| ReloadAdminError::Internal("reload request was cancelled".to_string()))?
     }
 

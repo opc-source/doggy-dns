@@ -16,6 +16,15 @@ pub mod types;
 #[cfg(target_os = "linux")]
 mod views;
 
+/// Per-CPU capacity for the kernel RRL bucket table: the configured userspace
+/// table size divided across the CPUs, capped at the ELF's default cap so a
+/// huge or disabled-policy configuration never inflates map memory.
+pub fn rrl_bucket_entries(max_table_size: usize, cpus: usize) -> u32 {
+    let cpus = cpus.max(1);
+    let cap = doggy_dns_xdp_abi::RRL_BUCKET_MAX_ENTRIES as usize;
+    max_table_size.div_ceil(cpus).clamp(1, cap) as u32
+}
+
 #[cfg(target_os = "linux")]
 pub use acl::XdpAcl;
 #[cfg(target_os = "linux")]
@@ -29,3 +38,17 @@ pub use views::XdpViews;
 
 // Component benchmarks in this crate are re-measured against main
 // on every PR by the xdp-component-bench job in .github/workflows/xdp-ci.yml.
+
+#[cfg(test)]
+mod tests {
+    use super::rrl_bucket_entries;
+
+    #[test]
+    fn rrl_bucket_entries_splits_the_configured_table_across_cpus() {
+        assert_eq!(rrl_bucket_entries(200_000, 8), 16_384);
+        assert_eq!(rrl_bucket_entries(200_000, 64), 3_125);
+        assert_eq!(rrl_bucket_entries(200_000, 0), 16_384);
+        assert_eq!(rrl_bucket_entries(1, 64), 1);
+        assert_eq!(rrl_bucket_entries(usize::MAX, 1), 16_384);
+    }
+}

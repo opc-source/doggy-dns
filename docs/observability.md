@@ -240,12 +240,12 @@ instruments without version, path, digest, error or service labels:
 
 | Metric | Kind | Meaning |
 |---|---|---|
-| `dns.config.reload` | counter | Reload outcomes, with `dns.config.result` limited to `applied`, `unchanged`, `rejected`, `failed`, `restart_required`, `superseded` |
-| `dns.config.reload.duration` | histogram (ms) | Time spent reading and applying a reload candidate |
+| `dns.config.reload` | counter | Reload and dry-run outcomes, with `dns.config.result` limited to `applied`, `unchanged`, `planned`, `rejected`, `failed`, `restart_required`, `superseded` |
+| `dns.config.reload.duration` | histogram (ms) | Time spent reading and applying a reload candidate, including dry-run attempts |
 | `dns.config.generation` | gauge | Current accepted generation, including runtime override changes |
 | `dns.config.remote.available` | gauge | Whether the last Nacos remote read succeeded (Nacos source only) |
 | `dns.config.lkg.active` | gauge | Whether the running configuration came from LKG |
-| `dns.config.lkg.age` | gauge (s) | Age of the active LKG configuration |
+| `dns.config.lkg.age` | gauge (s) | Seconds since the active LKG configuration's persisted `applied_at`, sampled live at scrape time |
 | `dns.config.lkg.persist_failures` | counter | Failed LKG writes |
 
 | Metric | Type | Unit | Attributes |

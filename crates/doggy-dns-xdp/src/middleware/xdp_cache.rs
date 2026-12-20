@@ -148,7 +148,7 @@ impl Middleware for XdpCacheMiddleware {
         let now_ns = now_ktime_ns();
 
         let (key, value) = if let Some(resp_bytes) = payload {
-            let (key, value) = compute_cache_entry(
+            let Some((key, value)) = compute_cache_entry(
                 qname,
                 qtype,
                 qclass,
@@ -161,7 +161,14 @@ impl Middleware for XdpCacheMiddleware {
                 self.positive_ttl,
                 self.negative_ttl,
                 now_ns,
-            );
+            ) else {
+                tracing::debug!(
+                    qname = %qname,
+                    bytes = resp_bytes.len(),
+                    "response exceeds XDP cache capacity; entry not written"
+                );
+                return;
+            };
             (key, Some(value))
         } else {
             (

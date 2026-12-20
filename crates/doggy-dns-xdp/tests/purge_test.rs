@@ -57,7 +57,8 @@ mod linux_tests {
             30,
             30,
             now_ktime_ns(),
-        );
+        )
+        .expect("cache entry");
         cache.insert(&key, &value).expect("insert entry");
     }
 

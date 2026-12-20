@@ -133,6 +133,7 @@ mod linux_bench {
     fn entry(tag: &str) -> (CacheKey, CacheValue) {
         let name = Name::from_ascii(format!("{tag}.bench.example.")).expect("valid bench name");
         compute_cache_entry(&name, 1, 1, 0, 0, false, 0, &[], Some(60), 60, 30, 0)
+            .expect("cache entry")
     }
 
     /// Distinct entries for one shape, dished out run by run: each thread of
