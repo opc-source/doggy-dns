@@ -12,6 +12,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    out
+}
+
 pub(super) fn source_id(config: &NacosConfig) -> String {
     let mut hash = Sha256::new();
     for part in [
@@ -24,7 +33,7 @@ pub(super) fn source_id(config: &NacosConfig) -> String {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    format!("{:x}", hash.finalize())
+    hex_lower(hash.finalize().as_slice())
 }
 
 const RECORD_MARKER: &str = "---";
@@ -104,7 +113,7 @@ impl Store {
         ensure!(version == 1, "unsupported LKG version");
         ensure!(source_id == self.id, "LKG source mismatch");
         ensure!(
-            content_hash == format!("{:x}", Sha256::digest(content.as_bytes())),
+            content_hash == hex_lower(Sha256::digest(content.as_bytes()).as_slice()),
             "corrupt LKG content"
         );
         Ok((content.to_owned(), applied_at))
@@ -118,7 +127,7 @@ impl Store {
             .create(&dir)
             .await?;
         let applied_at = pending.at.duration_since(UNIX_EPOCH)?.as_secs();
-        let content_hash = format!("{:x}", Sha256::digest(pending.content.as_bytes()));
+        let content_hash = hex_lower(Sha256::digest(pending.content.as_bytes()).as_slice());
         let header = format!(
             "format_version=1\nsource_id={}\napplied_at={applied_at}\ncontent_hash={content_hash}\n{RECORD_MARKER}\n",
             self.id

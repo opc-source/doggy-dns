@@ -63,7 +63,7 @@ pub(crate) async fn manifest<DB>(
 ) -> Result<Vec<ManifestEntry>>
 where
     DB: SqlBackend,
-    for<'q> DB::Arguments<'q>: IntoArguments<'q, DB>,
+    DB::Arguments: IntoArguments<DB>,
     for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'a> &'a str: Encode<'a, DB>,
     for<'a> &'a str: ColumnIndex<DB::Row>,
@@ -91,7 +91,7 @@ where
             segments.extend(configured.iter().skip(1).map(|_| ", "));
             segments.push(") ORDER BY name");
             let sql = render_sql::<DB>(&segments);
-            let mut query = sqlx::query::<DB>(&sql);
+            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()));
             for name in configured {
                 query = query.bind(name.as_str());
             }
@@ -282,12 +282,9 @@ impl SqlBackend for sqlx::Postgres {
             .ssl_mode(PgSslMode::Disable)
             .options([
                 ("default_transaction_read_only", "on".to_string()),
-                // sqlx does not escape this value and PostgreSQL splits the
-                // startup `options` string on whitespace, so the space must be
-                // written as a backslash escape.
                 (
                     "default_transaction_isolation",
-                    "repeatable\\ read".to_string(),
+                    "repeatable read".to_string(),
                 ),
             ]))
     }

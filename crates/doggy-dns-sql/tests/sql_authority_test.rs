@@ -2693,7 +2693,7 @@ async fn later_lookup_cannot_serve_a_known_rollback() {
     // Simulate reading a lagging replica before the metadata poll.
     let mut tx = conn.begin().await.expect("begin rollback");
     for table in ["records", "rrsets", "names"] {
-        sqlx::query(&format!("DELETE FROM {table}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
             .execute(&mut *tx)
             .await
             .expect("empty fixture");

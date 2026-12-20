@@ -26,22 +26,21 @@ jobs:
     name: cargo audit (root)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Both advisories are transitive through sqlx 0.8.6, which pins the
-          # affected versions: libsqlite3-sys only matters for untrusted paired
-          # database/WAL files (we open trusted read-only databases), and the
-          # rsa Marvin timing issue is not reachable from the MySQL auth path in
-          # this build. Re-evaluate when sqlx lifts these pins.
+          # Transitive through sqlx: libsqlite3-sys only matters for untrusted
+          # paired database/WAL files (we open trusted read-only databases), and
+          # the rsa Marvin timing issue is not reachable from the MySQL public-key
+          # auth path used here. Re-evaluate when sqlx lifts these pins.
           ignore: RUSTSEC-2026-0459,RUSTSEC-2023-0071
 
   audit-xdp:
     name: cargo audit (xdp)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

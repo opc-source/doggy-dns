@@ -24,11 +24,11 @@ impl Writer {
     /// Run one literal statement on the writer's backend.
     pub async fn execute(&mut self, sql: &str) -> Result<u64, sqlx::Error> {
         match self {
-            Writer::Postgres(conn) => sqlx::query(sql)
+            Writer::Postgres(conn) => sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&mut *conn)
                 .await
                 .map(|result| result.rows_affected()),
-            Writer::MySql(conn) => sqlx::query(sql)
+            Writer::MySql(conn) => sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&mut *conn)
                 .await
                 .map(|result| result.rows_affected()),

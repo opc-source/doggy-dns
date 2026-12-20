@@ -76,7 +76,7 @@ pub async fn create_database(path: &Path) -> SqliteConnection {
         .await
         .expect("open temp db");
     for statement in schema_statements(include_str!("../../schema.sql")) {
-        sqlx::query(&statement)
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(&mut conn)
             .await
             .expect("schema");

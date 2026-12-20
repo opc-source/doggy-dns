@@ -349,7 +349,7 @@ async fn the_schema_rejects_a_non_canonical_view() {
 }
 
 async fn plan(conn: &mut SqliteConnection, sql: &str) -> String {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .fetch_all(&mut *conn)
         .await
         .expect("explain query plan")
