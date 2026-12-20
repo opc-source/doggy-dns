@@ -296,7 +296,6 @@ fn refuse(
         end,
         doggy_dns_xdp_abi::RRL_CATEGORY_ERROR,
         old_dns_len as u16,
-        None,
     ) {
         Verdict::Fallback => return Ok((xdp_action::XDP_PASS, None)),
         Verdict::Drop | Verdict::Truncate => {
