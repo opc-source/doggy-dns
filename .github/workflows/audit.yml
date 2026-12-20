@@ -30,6 +30,12 @@ jobs:
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # Both advisories are transitive through sqlx 0.8.6, which pins the
+          # affected versions: libsqlite3-sys only matters for untrusted paired
+          # database/WAL files (we open trusted read-only databases), and the
+          # rsa Marvin timing issue is not reachable from the MySQL auth path in
+          # this build. Re-evaluate when sqlx lifts these pins.
+          ignore: RUSTSEC-2026-0459,RUSTSEC-2023-0071
 
   audit-xdp:
     name: cargo audit (xdp)
