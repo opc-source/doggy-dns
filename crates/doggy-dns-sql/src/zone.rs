@@ -6,7 +6,7 @@ use crate::backend::{SqlBackend, render_sql};
 use crate::error::{SignedZoneError, invalid_zone};
 use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::rdata;
-use crate::snapshot::{SnapshotRrset, ViewData, ZoneSnapshot};
+use crate::snapshot::{SnapshotRrset, SnapshotRrsetBuilder, ViewData, ZoneSnapshot};
 use anyhow::Result;
 use doggy_dns_basic::view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog};
 use futures_util::TryStreamExt;
@@ -283,6 +283,8 @@ where
         let mut per_view = self
             .load_snapshot_names(zone.id, &origin, views, &mut warned, &mut bytes)
             .await?;
+        let mut rrset_builders =
+            HashMap::<u32, HashMap<LowerName, Vec<SnapshotRrsetBuilder>>>::new();
 
         let mut skipped_soa = HashSet::new();
         let mut record_count = 0usize;
@@ -320,10 +322,9 @@ where
             bytes = bytes.saturating_add(stored.len() + blob.len() + 64);
             let data = rdata::decode(record_type, &blob)
                 .map_err(|_| invalid_zone(&origin, "record rdata"))?;
-            let sets = per_view
+            let sets = rrset_builders
                 .entry(view_id)
                 .or_default()
-                .rrsets
                 .entry(name.clone())
                 .or_insert_with(|| Vec::with_capacity(1));
             let record = Record::from_rdata(Name::from(name), ttl, data);
@@ -342,7 +343,7 @@ where
                     }
                     sets.insert(
                         i,
-                        SnapshotRrset {
+                        SnapshotRrsetBuilder {
                             record_type,
                             records: vec![record],
                         },
@@ -350,6 +351,20 @@ where
                 }
             }
             record_count += 1;
+        }
+        for (view_id, sets_by_name) in rrset_builders {
+            let view = per_view.entry(view_id).or_default();
+            for (name, sets) in sets_by_name {
+                view.rrsets.insert(
+                    name,
+                    sets.into_iter()
+                        .map(|builder| SnapshotRrset {
+                            record_type: builder.record_type,
+                            records: builder.records.into(),
+                        })
+                        .collect(),
+                );
+            }
         }
         Ok(ZoneSnapshot::assemble(zone, per_view, record_count, bytes))
     }

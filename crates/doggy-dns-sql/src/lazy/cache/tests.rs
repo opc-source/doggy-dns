@@ -48,6 +48,11 @@ fn check_index(cache: &BoundedCache) {
     assert_eq!(cache.len(), slots);
     assert_eq!(cache.bytes(), bytes);
     assert!(slots <= cache.max_entries && bytes <= cache.max_bytes);
+    let mut per_epoch = HashMap::new();
+    for (key, entry) in cache.map.iter() {
+        epoch_add(&mut per_epoch, key.owner.epoch, entry.bytes);
+    }
+    assert_eq!(cache.epoch_stats, per_epoch);
 }
 
 #[test]
@@ -209,4 +214,24 @@ fn retirement_merges_referrals_by_cut_and_view_without_renewing_them() {
     cache.clear_name(&LowerName::new(&cut), &[RecordType::NS]);
     check_index(&cache);
     assert_eq!(cache.len(), 0);
+}
+
+#[test]
+fn epoch_stats_follow_view_removal_and_clear() {
+    let mut cache = BoundedCache::new(4, usize::MAX);
+    let bytes = entry().bytes;
+    cache.commit(key(A), 1, None, Some(entry()));
+    let mut other_view = key(AAAA);
+    other_view.owner.view = 2;
+    cache.commit(other_view, 1, None, Some(entry()));
+    assert_eq!(cache.stats_for_epoch(3), (2, bytes * 2));
+    check_index(&cache);
+
+    cache.remove_view(1);
+    assert_eq!(cache.stats_for_epoch(3), (1, bytes));
+    check_index(&cache);
+
+    cache.clear();
+    assert_eq!(cache.stats_for_epoch(3), (0, 0));
+    check_index(&cache);
 }

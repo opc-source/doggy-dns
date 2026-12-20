@@ -231,6 +231,23 @@ where
         self.snapshot_on_with(conn, origin, &views).await
     }
 
+    /// Load one snapshot together with the view data generation its rows were
+    /// filtered under, so a build can detect a declaration-changing reload
+    /// before it installs stale view data.
+    pub(crate) async fn snapshot_on_versioned(
+        &self,
+        conn: &mut DB::Connection,
+        origin: &LowerName,
+    ) -> Result<(Option<ZoneSnapshot>, u64)> {
+        let (views, generation) = self.views.load_versioned();
+        let snapshot = self.snapshot_on_with(conn, origin, &views).await?;
+        Ok((snapshot, generation))
+    }
+
+    pub(crate) fn views_generation(&self) -> u64 {
+        self.views.data_generation()
+    }
+
     async fn snapshot_on_with(
         &self,
         conn: &mut DB::Connection,

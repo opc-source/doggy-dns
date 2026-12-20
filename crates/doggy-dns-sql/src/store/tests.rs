@@ -97,7 +97,13 @@ async fn an_emptied_view_rrset_falls_back_to_default_under_any() {
             .expect("typed lookup");
         let all = store.all_rrsets(&name, &name).await.expect("ANY");
         assert_eq!(typed.is_some(), expected.is_some());
-        assert_eq!(typed.unwrap_or_default(), all);
+        assert_eq!(
+            typed
+                .as_ref()
+                .map(crate::query::RecordSet::as_slice)
+                .unwrap_or(&[]),
+            all.as_slice()
+        );
         match expected {
             Some(ip) => {
                 assert_eq!(all.len(), 1);

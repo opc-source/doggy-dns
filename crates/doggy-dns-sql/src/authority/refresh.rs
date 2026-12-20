@@ -17,6 +17,9 @@ use tracing::{info, warn};
 struct PendingBuild {
     origin: LowerName,
     previous: Option<Arc<ZoneHandler>>,
+    /// The snapshot handler generation this build started against; a view
+    /// reload that replaced the handler while the build ran makes it stale.
+    previous_generation: Option<u64>,
     /// The metadata serial this build targets, for the retry backoff.
     serial: u32,
 }
@@ -94,20 +97,25 @@ where
         metadata_timeout: Option<Duration>,
         build_timeout: Option<Duration>,
     ) -> Result<(), RefreshFailure> {
-        let _reload_guard = self.reload_barrier.lock().await;
-        let metadata = self.apply_metadata_round(conn);
-        let round = match metadata_timeout {
-            Some(limit) => match tokio::time::timeout(limit, metadata).await {
-                Ok(round) => round,
-                Err(_) => {
-                    self.mark_source_down();
-                    return Err(RefreshFailure {
-                        error: anyhow::anyhow!("metadata refresh timed out"),
-                        connection_lost: true,
-                    });
-                }
-            },
-            None => metadata.await,
+        // Only the metadata round and its lazy resharing need the barrier; a
+        // snapshot build can outlast a reload's wait, and the handler
+        // generation check discards a build a view reload already superseded.
+        let round = {
+            let _reload_guard = self.reload_barrier.lock().await;
+            let metadata = self.apply_metadata_round(conn);
+            match metadata_timeout {
+                Some(limit) => match tokio::time::timeout(limit, metadata).await {
+                    Ok(round) => round,
+                    Err(_) => {
+                        self.mark_source_down();
+                        return Err(RefreshFailure {
+                            error: anyhow::anyhow!("metadata refresh timed out"),
+                            connection_lost: true,
+                        });
+                    }
+                },
+                None => metadata.await,
+            }
         };
         // A failed begin/commit left the connection unusable; the poll redials.
         let round = round.map_err(|error| RefreshFailure {
@@ -188,6 +196,9 @@ where
             }
         }
         if reclaim_shares {
+            // A lazy handler rebuilt here must not race a reload that already
+            // collected the previous handler for its view metadata update.
+            let _reload_guard = self.reload_barrier.lock().await;
             self.reshard_lazy(Vec::new());
         }
         // A committed metadata round proves the source answered, even when a
@@ -218,9 +229,14 @@ where
         serial: u32,
     ) {
         if self.build_retries.build_allowed(origin, serial) {
+            let previous_generation = previous
+                .as_deref()
+                .and_then(ZoneHandler::as_snapshot)
+                .map(super::SnapshotZoneHandler::generation);
             round.pending.push(PendingBuild {
                 origin: origin.clone(),
                 previous,
+                previous_generation,
                 serial,
             });
         }
@@ -522,7 +538,7 @@ where
         };
         // Commit only a successful read: an error is the build's verdict, and a
         // commit failure must not mask it.
-        let built = match self.source.snapshot_on(&mut tx, origin).await {
+        let built = match self.source.snapshot_on_versioned(&mut tx, origin).await {
             Ok(snapshot) => match tx.commit().await {
                 Ok(()) => Ok(snapshot),
                 Err(error) => {
@@ -536,7 +552,7 @@ where
             Err(error) => Err(error),
         };
         match built {
-            Ok(Some(snapshot)) => {
+            Ok((Some(snapshot), view_generation)) => {
                 let (serial, records, bytes) =
                     (snapshot.serial(), snapshot.records(), snapshot.bytes());
                 // The row can move while the build runs; install only if it
@@ -571,12 +587,32 @@ where
                     );
                     return BuildOutcome::Settled;
                 }
+                // Installing a snapshot is serialized with a view reload, and
+                // a declaration change since the build started makes its rows
+                // stale (including lazy-to-snapshot and startup builds).
+                let _reload_guard = self.reload_barrier.lock().await;
+                if self.source.views_generation() != view_generation {
+                    warn!(
+                        zone = %origin,
+                        "discarding a snapshot build superseded by a view reload"
+                    );
+                    return BuildOutcome::Settled;
+                }
                 if let Some(handler) = pending
                     .previous
                     .as_deref()
                     .and_then(ZoneHandler::as_snapshot)
                 {
-                    handler.replace(snapshot);
+                    let expected = pending
+                        .previous_generation
+                        .expect("snapshot predecessor records its generation");
+                    if !handler.replace_if_generation(expected, snapshot) {
+                        warn!(
+                            zone = %origin,
+                            "discarding a snapshot build superseded by a view reload"
+                        );
+                        return BuildOutcome::Settled;
+                    }
                     info!(
                         zone = %origin,
                         serial,
@@ -608,7 +644,7 @@ where
                 }
                 BuildOutcome::Settled
             }
-            Ok(None) => {
+            Ok((None, _)) => {
                 warn!(zone = %origin, "configured zone disappeared from the database");
                 self.block_zone(origin);
                 BuildOutcome::Settled

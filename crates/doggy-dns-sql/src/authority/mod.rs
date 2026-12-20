@@ -359,22 +359,22 @@ where
             .iter()
             .map(|(origin, handler)| (origin.clone(), Arc::clone(handler)))
             .collect();
-        let mut lazy = Vec::new();
-        let mut lazy_handlers = Vec::new();
-        let mut snapshots = Vec::new();
-        for (origin, handler) in handlers {
+        enum PreparedOne {
+            Lazy(Arc<LazyZoneHandler>, Option<ZoneMetadata>),
+            Snapshot(Arc<SnapshotZoneHandler>, Option<ZoneSnapshot>),
+        }
+        // Prepare zones concurrently so a view change's wall-clock cost is
+        // bounded by one zone's build timeout, not the sum over every zone.
+        let prepared = handlers.into_iter().map(|(origin, handler)| async move {
             match handler.as_ref() {
                 ZoneHandler::Lazy(handler) => {
-                    lazy_handlers.push(Arc::clone(handler));
                     let metadata = tokio::time::timeout(
                         METADATA_READ_TIMEOUT,
                         self.source.metadata_for_views(&origin, views),
                     )
                     .await
                     .map_err(|_| anyhow::anyhow!("metadata read for a view change timed out"))??;
-                    if let Some(metadata) = metadata {
-                        lazy.push((Arc::clone(handler), metadata));
-                    }
+                    Ok::<_, anyhow::Error>(PreparedOne::Lazy(Arc::clone(handler), metadata))
                 }
                 ZoneHandler::Snapshot(handler) => {
                     let snapshot = tokio::time::timeout(
@@ -383,10 +383,25 @@ where
                     )
                     .await
                     .map_err(|_| anyhow::anyhow!("snapshot build for a view change timed out"))??;
-                    if let Some(snapshot) = snapshot {
-                        snapshots.push((Arc::clone(handler), snapshot));
+                    Ok::<_, anyhow::Error>(PreparedOne::Snapshot(Arc::clone(handler), snapshot))
+                }
+            }
+        });
+        let mut lazy = Vec::new();
+        let mut lazy_handlers = Vec::new();
+        let mut snapshots = Vec::new();
+        for result in futures_util::future::join_all(prepared).await {
+            match result? {
+                PreparedOne::Lazy(handler, metadata) => {
+                    lazy_handlers.push(Arc::clone(&handler));
+                    if let Some(metadata) = metadata {
+                        lazy.push((handler, metadata));
                     }
                 }
+                PreparedOne::Snapshot(handler, Some(snapshot)) => {
+                    snapshots.push((handler, snapshot));
+                }
+                PreparedOne::Snapshot(_, None) => {}
             }
         }
         let removed_views = self.views.load().removed_view_ids(views);
