@@ -40,4 +40,7 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           files: cobertura.xml
-          fail_ci_if_error: true
+          # This repository has no CODECOV_TOKEN secret; tokenless uploads are
+          # rejected on a protected branch ("Token required because branch is
+          # protected"), so an upload failure must not fail the coverage build.
+          fail_ci_if_error: false
