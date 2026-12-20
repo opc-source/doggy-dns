@@ -117,7 +117,7 @@ jobs:
             allocator: jemalloc
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v3
 
       # Derive what the smoke will assert from the variant, and fail if the
