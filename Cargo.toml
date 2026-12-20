@@ -52,7 +52,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
 serde_json = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"
 arc-swap = { workspace = true }
 doggy-dns-core = { path = "crates/doggy-dns-core" }
 doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
