@@ -27,16 +27,29 @@ struct PendingBuild {
 /// What one build left to do. `Settled` installed the snapshot, removed the
 /// handler, or had nothing to do; `Permanent` hit zone data this source cannot
 /// represent, so the old handler stays and the serial's backoff applies;
-/// `Failed` could not finish for this zone, or for the connection the remaining
-/// builds would use.
+/// `Retry` could not install because of a publish race and needs the next poll
+/// without a failure backoff; `Failed` could not finish for this zone, or for
+/// the connection the remaining builds would use.
 enum BuildOutcome {
     Settled,
     Permanent,
+    Retry(anyhow::Error),
     Failed {
         error: anyhow::Error,
         /// The connection cannot serve the remaining builds; the caller redials.
         connection_lost: bool,
     },
+}
+
+fn superseded_view_build_outcome(origin: &LowerName, replaced: bool) -> BuildOutcome {
+    if replaced {
+        warn!(zone = %origin, "discarding a snapshot build superseded by a view reload");
+        return BuildOutcome::Settled;
+    }
+    warn!(zone = %origin, "deferring a snapshot build superseded by a view reload");
+    BuildOutcome::Retry(anyhow::anyhow!(
+        "snapshot build for {origin} was superseded by a view reload"
+    ))
 }
 
 /// Why a round did not complete. A zone-local failure leaves the connection
@@ -158,6 +171,9 @@ where
                     // without a serial bump; the backoff keeps an unrelated write
                     // from re-reading the zone on every round.
                     self.build_retries.record_build_retry(&origin, serial);
+                }
+                BuildOutcome::Retry(error) => {
+                    failure.get_or_insert(error);
                 }
                 BuildOutcome::Failed {
                     error,
@@ -592,11 +608,14 @@ where
                 // stale (including lazy-to-snapshot and startup builds).
                 let _reload_guard = self.reload_barrier.lock().await;
                 if self.source.views_generation() != view_generation {
-                    warn!(
-                        zone = %origin,
-                        "discarding a snapshot build superseded by a view reload"
-                    );
-                    return BuildOutcome::Settled;
+                    let replaced = pending.previous_generation.is_some_and(|expected| {
+                        pending
+                            .previous
+                            .as_deref()
+                            .and_then(ZoneHandler::as_snapshot)
+                            .is_some_and(|handler| handler.generation() != expected)
+                    });
+                    return superseded_view_build_outcome(origin, replaced);
                 }
                 if let Some(handler) = pending
                     .previous

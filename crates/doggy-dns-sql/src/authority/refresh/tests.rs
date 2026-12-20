@@ -1,8 +1,21 @@
-use super::is_connection_error;
+use super::{BuildOutcome, is_connection_error, superseded_view_build_outcome};
 use crate::error::InvalidZoneError;
 use hickory_proto::rr::{LowerName, Name};
 use std::io;
 use std::str::FromStr;
+
+#[test]
+fn view_reload_superseded_build_retries_unless_a_replacement_was_installed() {
+    let origin = LowerName::from(Name::from_str("example.test.").expect("valid origin"));
+    assert!(matches!(
+        superseded_view_build_outcome(&origin, false),
+        BuildOutcome::Retry(_)
+    ));
+    assert!(matches!(
+        superseded_view_build_outcome(&origin, true),
+        BuildOutcome::Settled
+    ));
+}
 
 #[test]
 fn classifies_connection_level_sqlx_errors() {
