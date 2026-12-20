@@ -16,7 +16,8 @@ use doggy_dns_testutil::{
     dns_request_with_opcode, external_authority, external_negative_soa, test_soa,
 };
 use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS};
+use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
+use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS, TSIG};
 use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::resolver::lookup::Lookup;
@@ -280,6 +281,54 @@ async fn handler_authority_error_returns_servfail() {
     assert!(
         message.metadata.authoritative,
         "an authoritative handler's error must still set AA"
+    );
+}
+
+#[tokio::test]
+async fn tsig_signed_queries_are_refused_before_middleware() {
+    let chain = AuthorityChain::new(vec![]);
+    let middleware = Arc::new(CountingMiddleware::pass_through());
+    let handler = DoggyDnsHandler::new(
+        vec![middleware.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
+
+    let base = make_dns_request("www.example.com.", RecordType::A);
+    let mut message = Message::from_vec(base.as_slice()).expect("parse base request");
+    let tsig = TSIG::new(
+        TsigAlgorithm::HmacSha256,
+        0,
+        300,
+        vec![0u8; 32],
+        1234,
+        None,
+        Vec::new(),
+    );
+    message.add_additional(Record::from_rdata(
+        Name::from_str("key.example.").expect("valid name"),
+        0,
+        RData::TSIG(tsig),
+    ));
+    let request = Request::from_bytes(
+        message.to_vec().expect("encode TSIG request"),
+        base.src(),
+        base.protocol(),
+    )
+    .expect("TSIG request parses");
+
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+    let message = mock.message().expect("response not captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::Refused);
+    assert!(message.answers.is_empty());
+    assert_eq!(
+        middleware.after_request_calls(),
+        0,
+        "TSIG refusal happens before middleware"
     );
 }
 

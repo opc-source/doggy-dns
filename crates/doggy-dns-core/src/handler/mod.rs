@@ -54,10 +54,10 @@ struct QueryContext<'a> {
     /// `explain_query(resolve = true)`), which must not be charged by RRL: it
     /// is the server's own resolution, not client traffic.
     client_traffic: bool,
-    /// The view the client selected (`0` for `default`). It is logged with the
-    /// outcome and stamped onto the outcome once in `dispatch`, so the XDP
-    /// cache writer keys the entry per view.
-    view: u32,
+    /// The view name resolved once at dispatch and reused by the resolve span
+    /// and logs. The numeric id is stamped onto the outcome in `dispatch` for
+    /// the XDP cache writer.
+    view_name: &'a str,
     start: Instant,
 }
 
@@ -198,13 +198,22 @@ impl DoggyDnsHandler {
 
 /// The refusal for a request the handler cannot serve before middleware and
 /// the authority chain: BADVERS for an EDNS version above 0 (checked first,
-/// like hickory's Catalog), NOTIMP for a non-QUERY opcode.
+/// like hickory's Catalog), NOTIMP for a non-QUERY opcode, and REFUSED for a
+/// TSIG-signed query because no key is configured to verify it.
 fn early_refusal(request: &Request) -> Option<(ResponseCode, &'static str)> {
     if request.edns.as_ref().is_some_and(|edns| edns.version() > 0) {
         return Some((ResponseCode::BADVERS, "unsupported EDNS version"));
     }
     if request.metadata.op_code != OpCode::Query {
         return Some((ResponseCode::NotImp, "unsupported opcode"));
+    }
+    if request.signature.is_some()
+        || request
+            .additionals
+            .iter()
+            .any(|record| record.record_type() == RecordType::TSIG)
+    {
+        return Some((ResponseCode::Refused, "TSIG is not supported"));
     }
     None
 }
@@ -287,7 +296,8 @@ impl DoggyDnsHandler {
             let view = internal
                 .and_then(|call| call.view_override)
                 .unwrap_or_else(|| self.views.select(request.src().ip()));
-            span_for_body.record("dns.view", tracing::field::display(self.views.name(view)));
+            let view_name = self.views.name(view);
+            span_for_body.record("dns.view", tracing::field::display(view_name));
 
             // The client policy is the outermost gate: a denied request is
             // answered (or dropped) before anything else looks at it, so an
@@ -417,7 +427,7 @@ impl DoggyDnsHandler {
                 "dns.resolve",
                 "dns.question.name" = %query_name,
                 "dns.question.type" = tracing::field::display(query_type),
-                "dns.view" = tracing::field::display(self.views.name(view)),
+                "dns.view" = tracing::field::display(view_name),
                 "dns.authority" = tracing::field::Empty,
                 "dns.answers.count" = tracing::field::Empty,
             );
@@ -445,7 +455,7 @@ impl DoggyDnsHandler {
                 authority: resolve_result.handler_name.as_ref(),
                 authoritative: resolve_result.authoritative,
                 client_traffic: enforce_acl,
-                view,
+                view_name,
                 start,
             };
 

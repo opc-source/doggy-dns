@@ -213,6 +213,46 @@ async fn live_configuration_subscription() {
     )
     .await;
     assert_eq!(plugins["plugins"][0]["name"], "second");
+    let status = call_tool(
+        port,
+        session.as_deref(),
+        "get_reload_status",
+        serde_json::json!({}),
+    )
+    .await;
+    let before = status["lastRemoteSuccess"]
+        .as_u64()
+        .expect("startup remote reload recorded");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let status = call_tool(
+                port,
+                session.as_deref(),
+                "get_reload_status",
+                serde_json::json!({}),
+            )
+            .await;
+            if status["lastRemoteSuccess"]
+                .as_u64()
+                .is_some_and(|at| at > before)
+            {
+                assert_eq!(status["lastResult"], "unchanged");
+                assert_eq!(status["loadedFrom"], "nacos");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("SIGHUP re-reads the Nacos source");
     let second = format!("{second}# comment only\n");
     publish(&service, &id, &second).await;
     wait_cached(dir.path(), &second).await;

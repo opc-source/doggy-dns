@@ -22,12 +22,12 @@
 //! `denied`/`dropped` are cumulative: neither `set` nor `reset` clears them,
 //! because they count what the server has done, not what the policy holds.
 
-use arc_swap::ArcSwap;
+use super::policy::{PolicyCell, PolicyWriter};
 use doggy_dns_basic::acl::{AclConfig, AclDecision, CompiledAcl};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Kernel-ACL sync sink. An implementation must leave the kernel filter down
 /// (or on its previous header when even the disable write fails) when it
@@ -43,18 +43,9 @@ struct Effective {
     compiled: CompiledAcl,
 }
 
-struct PolicyState {
-    baseline: Arc<Effective>,
-    override_policy: Option<Arc<Effective>>,
-}
-
 /// The runtime policy shared by every request path and the control plane.
 pub struct Acl {
-    enabled: AtomicBool,
-    effective: ArcSwap<Effective>,
-    /// Serializes writers and holds the configured baseline plus any runtime
-    /// override; the effective policy is whichever wins.
-    writer: Mutex<PolicyState>,
+    policy: PolicyCell<Effective>,
     kernel: OnceLock<Arc<dyn AclKernelSink>>,
     denied: AtomicU64,
     dropped: AtomicU64,
@@ -63,7 +54,7 @@ pub struct Acl {
 /// Exclusive writer view used by a coordinated reload commit.
 pub struct AclWriter<'a> {
     acl: &'a Acl,
-    state: MutexGuard<'a, PolicyState>,
+    policy: PolicyWriter<'a, Effective>,
 }
 
 /// Snapshot of the policy in force plus the counters, built by [`Acl::status`]
@@ -108,12 +99,7 @@ impl Acl {
         let effective = Arc::new(Effective { config, compiled });
         let enabled = effective.config.enabled;
         Ok(Arc::new(Self {
-            enabled: AtomicBool::new(enabled),
-            effective: ArcSwap::from(Arc::clone(&effective)),
-            writer: Mutex::new(PolicyState {
-                baseline: effective,
-                override_policy: None,
-            }),
+            policy: PolicyCell::new(effective, enabled),
             kernel: OnceLock::new(),
             denied: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -138,16 +124,14 @@ impl Acl {
     /// Decide one client without recording a denial. Diagnostics only: the
     /// query path must keep using `check` so ACL counters stay truthful.
     pub fn peek(&self, ip: IpAddr) -> AclDecision {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.policy.enabled() {
             return AclDecision::Allow;
         }
-        self.effective.load().compiled.decide(ip)
+        self.policy.load().compiled.decide(ip)
     }
 
     fn publish_user(&self, effective: &Arc<Effective>) {
-        self.effective.store(Arc::clone(effective));
-        self.enabled
-            .store(effective.config.enabled, Ordering::Release);
+        self.policy.publish(effective, effective.config.enabled);
     }
 
     fn sync_kernel(&self, compiled: &CompiledAcl) {
@@ -167,7 +151,7 @@ impl Acl {
     pub fn writer(&self) -> AclWriter<'_> {
         AclWriter {
             acl: self,
-            state: self.writer.lock().expect("acl writer lock is not poisoned"),
+            policy: self.policy.writer(),
         }
     }
 
@@ -192,6 +176,7 @@ impl Acl {
         let compiled = config.compile()?;
         let mut writer = self.writer();
         if writer
+            .policy
             .state
             .override_policy
             .as_ref()
@@ -200,7 +185,7 @@ impl Acl {
             return Ok(());
         }
         let effective = Arc::new(Effective { config, compiled });
-        writer.state.override_policy = Some(Arc::clone(&effective));
+        writer.policy.set_override(Some(Arc::clone(&effective)));
         self.publish_user(&effective);
         self.sync_kernel(&effective.compiled);
         drop(writer);
@@ -211,11 +196,11 @@ impl Acl {
     /// Restores the latest configured baseline.
     pub fn reset(&self) {
         let mut writer = self.writer();
-        if writer.state.override_policy.is_none() {
+        if writer.policy.state.override_policy.is_none() {
             return;
         }
-        let effective = Arc::clone(&writer.state.baseline);
-        writer.state.override_policy = None;
+        let effective = Arc::clone(&writer.policy.state.baseline);
+        writer.policy.set_override(None);
         self.publish_user(&effective);
         self.sync_kernel(&effective.compiled);
         drop(writer);
@@ -228,7 +213,7 @@ impl Acl {
 
     /// The policy in force and the cumulative counters.
     pub fn status(&self) -> AclStatus {
-        let effective = self.effective.load();
+        let effective = self.policy.load();
         AclStatus {
             config: effective.config.clone(),
             denied: self.denied.load(Ordering::Relaxed),
@@ -254,18 +239,12 @@ impl AclWriter<'_> {
         compiled: CompiledAcl,
     ) -> CompiledAcl {
         let effective = Arc::new(Effective { config, compiled });
-        self.state.baseline = Arc::clone(&effective);
-        let active = self.state.override_policy.clone().unwrap_or(effective);
+        let active = self.policy.install_baseline(effective);
         self.acl.publish_user(&active);
         active.compiled.clone()
     }
 
     pub fn active_compiled(&self) -> CompiledAcl {
-        self.state
-            .override_policy
-            .as_ref()
-            .unwrap_or(&self.state.baseline)
-            .compiled
-            .clone()
+        self.policy.active().compiled.clone()
     }
 }

@@ -1,5 +1,5 @@
 use super::lkg;
-use crate::reload::ReloadError;
+use crate::reload::{Deadline, ReloadError};
 use anyhow::{Context, Result, anyhow};
 use doggy_dns_control::live::{ConfigSignal, LiveState};
 use doggy_dns_control::reload_control::LoadedFrom;
@@ -31,6 +31,7 @@ pub(crate) struct Remote {
     subscribed: bool,
     accepted: Arc<str>,
     retry: u64,
+    lkg_applied_at: Option<u64>,
 }
 
 fn retry_delay(seconds: u64) -> Duration {
@@ -66,7 +67,11 @@ async fn compose(bootstrap: Arc<Bootstrap>, raw: Arc<str>) -> Result<Option<Load
         return Ok(None);
     }
     // Validation failures are recoverable. Propagate task failures separately.
-    Ok(tokio::task::spawn_blocking(move || bootstrap.compose(&raw).ok()).await?)
+    let validated = tokio::task::spawn_blocking(move || bootstrap.compose(&raw).ok());
+    tokio::time::timeout(READ_DEADLINE, validated)
+        .await
+        .map_err(|_| anyhow!("Nacos runtime configuration validation timed out"))?
+        .map_err(Into::into)
 }
 
 pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup> {
@@ -77,21 +82,30 @@ pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup>
         .context("failed to start Nacos ConfigService")?;
     let response = read_config(&client).await;
     let available = response.is_ok();
-    let (accepted, loaded, lkg, rejected) = match response {
-        Ok(raw) => match compose(bootstrap.clone(), raw.clone()).await? {
-            Some(loaded) => (raw, loaded, false, false),
-            None => {
-                let (raw, loaded) = restore_lkg(&store, &bootstrap)
+    let (accepted, loaded, lkg, rejected, lkg_applied_at) = match response {
+        Ok(raw) => match compose(bootstrap.clone(), raw.clone()).await {
+            Ok(Some(loaded)) => (raw, loaded, false, false, None),
+            Ok(None) => {
+                let (raw, loaded, applied_at) = restore_lkg(&store, &bootstrap)
                     .await
                     .context("invalid Nacos runtime configuration and no valid LKG")?;
-                (raw, loaded, true, true)
+                (raw, loaded, true, true, Some(applied_at))
+            }
+            Err(error) => {
+                let (raw, loaded, applied_at) =
+                    restore_lkg(&store, &bootstrap).await.map_err(|_| {
+                        error.context(
+                            "Nacos runtime configuration validation failed and no valid LKG",
+                        )
+                    })?;
+                (raw, loaded, true, false, Some(applied_at))
             }
         },
         Err(error) => {
-            let (raw, loaded) = restore_lkg(&store, &bootstrap)
+            let (raw, loaded, applied_at) = restore_lkg(&store, &bootstrap)
                 .await
                 .map_err(|_| error.context("Nacos unavailable and no valid LKG"))?;
-            (raw, loaded, true, false)
+            (raw, loaded, true, false, Some(applied_at))
         }
     };
     let status = watch::channel(Status {
@@ -115,6 +129,7 @@ pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup>
             subscribed: false,
             accepted,
             retry: 0,
+            lkg_applied_at,
         }),
     })
 }
@@ -122,12 +137,13 @@ pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup>
 async fn restore_lkg(
     store: &lkg::Store,
     bootstrap: &Arc<Bootstrap>,
-) -> Result<(Arc<str>, LoadedConfig)> {
-    let raw: Arc<str> = store.read().await?.into();
+) -> Result<(Arc<str>, LoadedConfig, u64)> {
+    let (content, applied_at) = store.read_with_applied_at().await?;
+    let raw: Arc<str> = content.into();
     let loaded = compose(bootstrap.clone(), raw.clone())
         .await?
         .context("LKG failed validation")?;
-    Ok((raw, loaded))
+    Ok((raw, loaded, applied_at))
 }
 
 impl Remote {
@@ -137,6 +153,14 @@ impl Remote {
         } else {
             LoadedFrom::Nacos
         }
+    }
+
+    pub(crate) fn lkg_since(&self) -> Option<u64> {
+        self.status
+            .borrow()
+            .lkg
+            .then_some(self.lkg_applied_at)
+            .flatten()
     }
 
     pub(crate) fn persisted_probe(
@@ -242,6 +266,7 @@ impl Remote {
     pub async fn reload(
         &mut self,
         notified: Option<Arc<str>>,
+        expected_generation: Option<u64>,
         coordinator: &mut crate::reload::Coordinator,
         dns: &tokio::runtime::Handle,
     ) -> Result<bool, ReloadError> {
@@ -268,9 +293,11 @@ impl Remote {
                 return Err(ReloadError::failed(error));
             }
         }
+        let deadline = Deadline::new();
         let mut notified = notified;
         let mut updated = false;
         loop {
+            deadline.check("remote prepare")?;
             let observed = match notified.take() {
                 Some(content) if content != self.accepted => content,
                 _ => self.read().await?,
@@ -280,18 +307,22 @@ impl Remote {
             }
             let prepared = async {
                 let loaded = compose(self.bootstrap.clone(), observed.clone())
-                    .await?
-                    .context("invalid Nacos runtime configuration")?;
-                coordinator.prepare(loaded, dns).await
+                    .await
+                    .map_err(ReloadError::classify)?
+                    .context("invalid Nacos runtime configuration")
+                    .map_err(ReloadError::classify)?;
+                coordinator.prepare(loaded, dns, deadline).await
             }
             .await
-            .inspect_err(|_| self.status.send_modify(|s| s.rejected = true))
-            .map_err(ReloadError::classify)?;
+            .inspect_err(|_| self.status.send_modify(|s| s.rejected = true))?;
 
             if self.read().await? != observed {
                 continue;
             }
-            coordinator.commit(prepared).await?;
+            deadline.check("remote commit")?;
+            coordinator
+                .commit(prepared, expected_generation, deadline)
+                .await?;
             self.accepted = observed;
             self.persist();
             updated = true;

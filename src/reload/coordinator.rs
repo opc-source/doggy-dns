@@ -15,10 +15,12 @@ use doggy_dns_core::security::{Acl, Rrl};
 use doggy_dns_plugin::Middleware;
 use doggy_dns_sql::PreparedViews;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use std::future::Future;
 use std::sync::Arc;
 
 use super::plan::{Plan, plan};
 use super::report::{describe_changes, is_restart_required, outcome, restart_reasons};
+use super::{CONFIG_READ_TIMEOUT, Deadline, KERNEL_SYNC_TIMEOUT, PREPARE_TIMEOUT};
 
 struct Snapshot {
     handler: Arc<DoggyDnsHandler>,
@@ -110,6 +112,7 @@ pub(crate) enum ReloadError {
     Failed(anyhow::Error),
     Rejected(anyhow::Error),
     RestartRequired(anyhow::Error),
+    Superseded(u64),
 }
 
 impl ReloadError {
@@ -134,6 +137,7 @@ impl ReloadError {
             Self::Failed(_) => "failed",
             Self::Rejected(_) => "rejected",
             Self::RestartRequired(_) => "restart_required",
+            Self::Superseded(_) => "superseded",
         }
     }
 
@@ -141,6 +145,9 @@ impl ReloadError {
         let message = match self {
             Self::Failed(error) | Self::Rejected(error) | Self::RestartRequired(error) => {
                 error.to_string()
+            }
+            Self::Superseded(generation) => {
+                format!("configuration changed during reload (current generation {generation})")
             }
         };
         sanitize_error_message(&message)
@@ -153,6 +160,7 @@ impl ReloadError {
             Self::Rejected(_) | Self::RestartRequired(_) => {
                 tracing::warn!(error = %message, "configuration reload rejected")
             }
+            Self::Superseded(_) => tracing::info!(%message, "configuration reload superseded"),
         }
     }
 }
@@ -170,6 +178,61 @@ struct Change {
     views: Arc<ViewCatalog>,
     sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews)>,
     _sql_reload_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Reconcile the kernel to the current active policies after a timed-out
+/// kernel task finally finishes. Owning the policy writers keeps an override
+/// or newer reload from interleaving with this final publication.
+fn spawn_kernel_reconcile<F>(
+    wait: F,
+    kernel: Option<Arc<dyn crate::kernel::KernelPort>>,
+    acl: Arc<Acl>,
+    rrl: Arc<Rrl>,
+    views: ViewPolicy,
+    reason: &'static str,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Some(kernel) = kernel else {
+        return;
+    };
+    tokio::spawn(async move {
+        wait.await;
+        let result = tokio::task::spawn_blocking(move || {
+            let acl_writer = acl.writer();
+            let rrl_writer = rrl.writer();
+            let update = crate::kernel::KernelUpdate {
+                acl: acl_writer.active_compiled(),
+                rrl: rrl_writer.active_compiled(),
+                acl_changed: true,
+                rrl_changed: true,
+                views: Some(views.load()),
+            };
+            let result = kernel.finish_reload(update);
+            drop(rrl_writer);
+            drop(acl_writer);
+            result
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                tracing::info!(
+                    reason,
+                    "kernel policy reconciled after a timed-out reload task"
+                )
+            }
+            Ok(Err(error)) => tracing::warn!(
+                reason,
+                %error,
+                "kernel policy reconciliation failed; publication stays pending"
+            ),
+            Err(error) => tracing::warn!(
+                reason,
+                %error,
+                "kernel policy reconciliation task failed"
+            ),
+        }
+    });
 }
 
 impl Coordinator {
@@ -202,26 +265,50 @@ impl Coordinator {
         &self.config
     }
 
-    pub(crate) async fn reload(&mut self, dns: &tokio::runtime::Handle) -> Result<(), ReloadError> {
+    pub(crate) async fn reload(
+        &mut self,
+        dns: &tokio::runtime::Handle,
+        expected_generation: Option<u64>,
+    ) -> Result<(), ReloadError> {
+        let deadline = Deadline::new();
         let path = self.path.clone();
+        let read_timeout = deadline.remaining("read")?.min(CONFIG_READ_TIMEOUT);
         // Parser errors can contain TOML excerpts or expanded credentials.
-        let loaded = tokio::task::spawn_blocking(move || load_config(path))
-            .await
-            .map_err(ReloadError::rejected)?
-            .map_err(|_| {
-                ReloadError::rejected(anyhow::anyhow!(
-                    "could not read or validate the configuration file"
-                ))
-            })?;
-        let candidate = self
-            .prepare(loaded, dns)
-            .await
-            .map_err(ReloadError::classify)?;
-        self.commit(candidate).await?;
+        let loaded = tokio::time::timeout(
+            read_timeout,
+            tokio::task::spawn_blocking(move || load_config(path)),
+        )
+        .await
+        .map_err(|_| ReloadError::failed(anyhow::anyhow!("configuration read timed out")))?
+        .map_err(ReloadError::rejected)?
+        .map_err(|_| {
+            ReloadError::rejected(anyhow::anyhow!(
+                "could not read or validate the configuration file"
+            ))
+        })?;
+        let candidate = self.prepare(loaded, dns, deadline).await?;
+        self.commit(candidate, expected_generation, deadline)
+            .await?;
         Ok(())
     }
 
     pub(crate) async fn prepare(
+        &self,
+        loaded: LoadedConfig,
+        dns: &tokio::runtime::Handle,
+        deadline: Deadline,
+    ) -> Result<Prepared, ReloadError> {
+        let budget = deadline.remaining("prepare")?.min(PREPARE_TIMEOUT);
+        match tokio::time::timeout(budget, self.prepare_inner(loaded, dns)).await {
+            Ok(Ok(prepared)) => Ok(prepared),
+            Ok(Err(error)) => Err(ReloadError::classify(error)),
+            Err(_) => Err(ReloadError::failed(anyhow::anyhow!(
+                "configuration preparation timed out"
+            ))),
+        }
+    }
+
+    async fn prepare_inner(
         &self,
         loaded: LoadedConfig,
         dns: &tokio::runtime::Handle,
@@ -283,7 +370,17 @@ impl Coordinator {
         })
     }
 
-    pub(crate) async fn commit(&mut self, candidate: Prepared) -> Result<(), ReloadError> {
+    pub(crate) async fn commit(
+        &mut self,
+        candidate: Prepared,
+        expected_generation: Option<u64>,
+        deadline: Deadline,
+    ) -> Result<(), ReloadError> {
+        deadline.check("commit")?;
+        let _commit_guard = self
+            .status
+            .begin_commit(expected_generation)
+            .map_err(ReloadError::Superseded)?;
         let Some(change) = candidate.change else {
             self.last_changes.clear();
             self.runtime.0.store(Arc::new(candidate.snapshot));
@@ -340,16 +437,33 @@ impl Coordinator {
         let mut acl_writer = self.factory.acl.writer();
         let mut rrl_writer = self.factory.rrl.writer();
         if let Some(kernel) = kernel.clone() {
-            match tokio::task::spawn_blocking(move || kernel.begin_reload()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+            let task_kernel = Arc::clone(&kernel);
+            let mut begin = tokio::task::spawn_blocking(move || task_kernel.begin_reload());
+            match tokio::time::timeout(KERNEL_SYNC_TIMEOUT, &mut begin).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => {
                     return Err(ReloadError::failed(anyhow::anyhow!(
                         "kernel bypass failed: {error}"
                     )));
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     return Err(ReloadError::failed(anyhow::anyhow!(
                         "kernel bypass task failed: {error}"
+                    )));
+                }
+                Err(_) => {
+                    spawn_kernel_reconcile(
+                        async move {
+                            let _ = begin.await;
+                        },
+                        Some(kernel),
+                        Arc::clone(&self.factory.acl),
+                        Arc::clone(&self.factory.rrl),
+                        self.factory.views.clone(),
+                        "kernel bypass",
+                    );
+                    return Err(ReloadError::failed(anyhow::anyhow!(
+                        "kernel bypass timed out"
                     )));
                 }
             }
@@ -371,6 +485,7 @@ impl Coordinator {
         if views_changed {
             self.factory.views.replace_validated(Arc::clone(&views));
         }
+        drop(_sql_reload_guards);
         self.runtime.0.store(Arc::new(candidate.snapshot));
         // Only the single management writer adjusts shared scheduling.
         // No candidate changes the running poller before publication.
@@ -385,16 +500,33 @@ impl Coordinator {
             views: views_changed.then(|| Arc::clone(&views)),
         };
         if let Some(kernel) = kernel {
-            match tokio::task::spawn_blocking(move || kernel.finish_reload(update)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(
+            let task_kernel = Arc::clone(&kernel);
+            let mut finish = tokio::task::spawn_blocking(move || task_kernel.finish_reload(update));
+            match tokio::time::timeout(KERNEL_SYNC_TIMEOUT, &mut finish).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => tracing::warn!(
                     %error,
                     "kernel policy publication pending; affected traffic stays on the userspace bypass"
                 ),
-                Err(error) => tracing::warn!(
+                Ok(Err(error)) => tracing::warn!(
                     %error,
                     "kernel policy publication task failed; pending state may not be reported"
                 ),
+                Err(_) => {
+                    spawn_kernel_reconcile(
+                        async move {
+                            let _ = finish.await;
+                        },
+                        Some(kernel),
+                        Arc::clone(&self.factory.acl),
+                        Arc::clone(&self.factory.rrl),
+                        self.factory.views.clone(),
+                        "kernel policy publication",
+                    );
+                    tracing::warn!(
+                        "kernel policy publication timed out; reconciling when the kernel task completes"
+                    );
+                }
             }
         }
         drop(rrl_writer);
@@ -410,17 +542,27 @@ impl Coordinator {
 
     pub(crate) async fn dry_run_local(&self) -> ReloadOutcome {
         let path = self.path.clone();
-        match tokio::task::spawn_blocking(move || load_config(path)).await {
-            Ok(Ok(loaded)) => self.dry_run(loaded),
-            Ok(Err(_)) => outcome(
+        match tokio::time::timeout(
+            CONFIG_READ_TIMEOUT,
+            tokio::task::spawn_blocking(move || load_config(path)),
+        )
+        .await
+        {
+            Ok(Ok(Ok(loaded))) => self.dry_run(loaded),
+            Ok(Ok(Err(_))) => outcome(
                 "failed",
                 self.status.generation(),
                 Some("could not read or validate the configuration file".to_string()),
             ),
-            Err(_) => outcome(
+            Ok(Err(_)) => outcome(
                 "failed",
                 self.status.generation(),
                 Some("configuration read task failed".to_string()),
+            ),
+            Err(_) => outcome(
+                "failed",
+                self.status.generation(),
+                Some("configuration read timed out".to_string()),
             ),
         }
     }

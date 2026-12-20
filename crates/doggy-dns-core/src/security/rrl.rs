@@ -11,7 +11,7 @@
 //! The two budgets add up rather than share, which is documented in
 //! `docs/configuration.md`.
 
-use arc_swap::ArcSwap;
+use super::policy::{PolicyCell, PolicyWriter};
 use dashmap::DashMap;
 use doggy_dns_basic::acl::{mask_ip, normalize_ip};
 use doggy_dns_basic::rrl::{CompiledRrl, RrlConfig};
@@ -19,8 +19,8 @@ use doggy_dns_plugin::{RrlAction, RrlCategory, RrlLimited};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tokio::time::Instant;
 
 /// Kernel policy sync. Userspace applies the new policy even on sync failure.
@@ -91,18 +91,9 @@ thread_local! {
     };
 }
 
-struct RrlPolicyState {
-    baseline: Arc<CompiledRrl>,
-    override_policy: Option<Arc<CompiledRrl>>,
-}
-
 /// The process-wide RRL state shared by every request path.
 pub struct Rrl {
-    enabled: AtomicBool,
-    effective: ArcSwap<CompiledRrl>,
-    /// Serializes writers and keeps the configured baseline beside any
-    /// runtime override.
-    writer: Mutex<RrlPolicyState>,
+    policy: PolicyCell<CompiledRrl>,
     kernel: OnceLock<Arc<dyn RrlKernelSink>>,
     // Keep budgets together so even a one-row table cannot evict its own total.
     buckets: DashMap<IpAddr, Prefix>,
@@ -120,7 +111,7 @@ pub struct Rrl {
 /// Exclusive writer view used by a coordinated reload commit.
 pub struct RrlWriter<'a> {
     rrl: &'a Rrl,
-    state: MutexGuard<'a, RrlPolicyState>,
+    policy: PolicyWriter<'a, CompiledRrl>,
 }
 
 fn log_policy(event: &'static str, config: &RrlConfig, reset: bool) {
@@ -160,12 +151,7 @@ impl Rrl {
             tracing::debug!("rrl policy loaded at startup: disabled");
         }
         Ok(Arc::new(Self {
-            enabled: AtomicBool::new(config.enabled),
-            effective: ArcSwap::from(Arc::clone(&compiled)),
-            writer: Mutex::new(RrlPolicyState {
-                baseline: compiled,
-                override_policy: None,
-            }),
+            policy: PolicyCell::new(compiled, config.enabled),
             kernel: OnceLock::new(),
             buckets: DashMap::new(),
             admission: Mutex::new(VecDeque::new()),
@@ -187,10 +173,10 @@ impl Rrl {
     /// Whether an enabled policy has a configured byte budget, so the caller
     /// should know the response size before charging.
     pub(crate) fn bytes_budget_active(&self) -> bool {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.policy.enabled() {
             return false;
         }
-        let compiled = self.effective.load();
+        let compiled = self.policy.load();
         let config = compiled.config();
         config.enabled && config.bytes_per_second > 0
     }
@@ -212,7 +198,7 @@ impl Rrl {
         category: RrlCategory,
         size: impl FnOnce() -> u16,
     ) -> Option<RrlLimited> {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.policy.enabled() {
             return None;
         }
         self.charge_enabled(ip, category, size)
@@ -224,7 +210,7 @@ impl Rrl {
         category: RrlCategory,
         size: impl FnOnce() -> u16,
     ) -> Option<RrlLimited> {
-        let compiled = self.effective.load();
+        let compiled = self.policy.load();
         let config = compiled.config();
         // The fast-path flag is stored with release ordering after the policy,
         // so a reader can see the old flag over a disabled replacement;
@@ -264,10 +250,7 @@ impl Rrl {
             if let Some(row) = self.buckets.get_mut(&key) {
                 row
             } else {
-                self.trim(
-                    &mut queue,
-                    self.effective.load().config().max_table_size - 1,
-                );
+                self.trim(&mut queue, self.policy.load().config().max_table_size - 1);
                 queue.push_back(key);
                 self.buckets.entry(key).or_default()
             }
@@ -344,7 +327,7 @@ impl Rrl {
     pub fn writer(&self) -> RrlWriter<'_> {
         RrlWriter {
             rrl: self,
-            state: self.writer.lock().expect("rrl writer lock is not poisoned"),
+            policy: self.policy.writer(),
         }
     }
 
@@ -354,6 +337,7 @@ impl Rrl {
         let compiled = Arc::new(config.compile()?);
         let mut writer = self.writer();
         if writer
+            .policy
             .state
             .override_policy
             .as_ref()
@@ -361,7 +345,7 @@ impl Rrl {
         {
             return Ok(());
         }
-        writer.state.override_policy = Some(Arc::clone(&compiled));
+        writer.policy.set_override(Some(Arc::clone(&compiled)));
         self.install_locked(Arc::clone(&compiled), true);
         drop(writer);
         log_policy("rrl policy replaced at runtime", compiled.config(), false);
@@ -371,11 +355,11 @@ impl Rrl {
     /// Restore the latest configured baseline.
     pub fn reset(&self) {
         let mut writer = self.writer();
-        if writer.state.override_policy.is_none() {
+        if writer.policy.state.override_policy.is_none() {
             return;
         }
-        let compiled = Arc::clone(&writer.state.baseline);
-        writer.state.override_policy = None;
+        let compiled = Arc::clone(&writer.policy.state.baseline);
+        writer.policy.set_override(None);
         self.install_locked(Arc::clone(&compiled), true);
         drop(writer);
         log_policy(
@@ -395,7 +379,7 @@ impl Rrl {
 
     /// The policy in force and the cumulative counters.
     pub fn status(&self) -> RrlStatus {
-        let compiled = self.effective.load();
+        let compiled = self.policy.load();
         RrlStatus {
             config: compiled.config().clone(),
             candidates: self
@@ -415,7 +399,7 @@ impl Rrl {
         let enabled = compiled.config().enabled;
         {
             let mut queue = self.admission.lock().expect("RRL admission lock");
-            let old = self.effective.load();
+            let old = self.policy.load();
             let starts = |a, b| a == 0 && b != 0;
             let total = starts(
                 old.config().all_per_second,
@@ -450,12 +434,12 @@ impl Rrl {
                     }
                 }
             }
-            self.effective.store(Arc::clone(&compiled));
+            self.policy.store_effective(&compiled);
             self.trim(&mut queue, compiled.config().max_table_size);
         }
         // Release pairs with the acquire load in `limit`, matching the ACL
         // install order: the policy is visible before the flag that arms it.
-        self.enabled.store(enabled, Ordering::Release);
+        self.policy.set_enabled(enabled);
         // In the same writer lock so an older policy cannot be the last one
         // written to the kernel maps.
         if sync_kernel
@@ -499,9 +483,8 @@ impl RrlWriter<'_> {
     /// validated it before opening the kernel bypass cannot fail afterwards.
     pub fn replace_baseline_compiled(&mut self, compiled: CompiledRrl) -> CompiledRrl {
         let compiled = Arc::new(compiled);
-        self.state.baseline = Arc::clone(&compiled);
-        let active = self.state.override_policy.clone().unwrap_or(compiled);
-        let current = self.rrl.effective.load_full();
+        let active = self.policy.install_baseline(compiled);
+        let current = self.rrl.policy.load_full();
         if !Arc::ptr_eq(&current, &active) {
             self.rrl.install_locked(Arc::clone(&active), false);
         }
@@ -509,11 +492,6 @@ impl RrlWriter<'_> {
     }
 
     pub fn active_compiled(&self) -> CompiledRrl {
-        self.state
-            .override_policy
-            .as_ref()
-            .unwrap_or(&self.state.baseline)
-            .as_ref()
-            .clone()
+        self.policy.active().as_ref().clone()
     }
 }

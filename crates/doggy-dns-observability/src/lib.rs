@@ -19,7 +19,7 @@ use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_plugin::Middleware;
 use std::sync::Arc;
 
-pub use config_metrics::ConfigMetrics;
+pub use config_metrics::{ConfigMetrics, ConfigState, ConfigStateSource};
 pub use exposure::detect_hostname;
 pub use log_control::{LogLevelHandle, LogLevels};
 pub use metrics::{DnsMetrics, XdpMetrics};

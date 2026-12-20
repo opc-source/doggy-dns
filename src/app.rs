@@ -98,6 +98,7 @@ pub(crate) async fn async_main(
         .as_ref()
         .map(|source| source.loaded_from())
         .unwrap_or(LoadedFrom::File);
+    let reload_lkg_since = remote.as_ref().and_then(|source| source.lkg_since());
     let config = &loaded.config;
     // Profiles need a Tokio runtime for their HTTP exporter.
     telemetry.spawn_profiles();
@@ -154,7 +155,8 @@ pub(crate) async fn async_main(
             telemetry.sql_metrics(),
             config.observability.metrics.per_zone_sql,
             Duration::from_secs(config.observability.metrics.interval_secs.max(1)),
-        );
+        )
+        .await;
         (Some(store), task)
     } else {
         (None, None)
@@ -184,10 +186,12 @@ pub(crate) async fn async_main(
     }
 
     let kernel = xdp.take_kernel_port();
-    let reload_state = ReloadState::new(reload_source, reload_loaded_from, kernel.clone());
-    if let Some(metrics) = telemetry.config_metrics() {
-        reload_state.attach_metrics(metrics);
-    }
+    let reload_state = ReloadState::new(
+        reload_source,
+        reload_loaded_from,
+        kernel.clone(),
+        reload_lkg_since,
+    );
     let factory = reload::Factory {
         middleware: middlewares,
         acl: acl.clone(),
@@ -254,6 +258,9 @@ pub(crate) async fn async_main(
         if let Some(probe) = source.persisted_probe() {
             reload_state.set_persisted_probe(probe);
         }
+    }
+    if let Some(metrics) = telemetry.config_metrics() {
+        reload_state.attach_metrics(metrics);
     }
     {
         let reload_state = Arc::clone(&reload_state);

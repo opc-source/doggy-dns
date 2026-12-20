@@ -29,6 +29,10 @@ impl Remote {
         LoadedFrom::Nacos
     }
 
+    pub(crate) fn lkg_since(&self) -> Option<u64> {
+        None
+    }
+
     pub(crate) fn persisted_probe(
         &self,
     ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>> {
@@ -46,6 +50,7 @@ impl Remote {
     pub(crate) async fn reload(
         &mut self,
         _notified: Option<Arc<str>>,
+        _expected_generation: Option<u64>,
         _coordinator: &mut crate::reload::Coordinator,
         _dns: &tokio::runtime::Handle,
     ) -> Result<bool, crate::reload::ReloadError> {

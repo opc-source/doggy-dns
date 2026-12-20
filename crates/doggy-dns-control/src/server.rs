@@ -395,16 +395,27 @@ impl DoggyMcpServer {
                     None,
                 ));
             }
-            (Some(directives), false) => self
-                .state
-                .log_control
-                .set(&directives)
-                .map_err(|message| ErrorData::invalid_params(message, None))?,
-            (None, true) => self
-                .state
-                .log_control
-                .reset()
-                .map_err(|message| ErrorData::internal_error(message, None))?,
+            (Some(directives), false) => {
+                let control = Arc::clone(&self.state.log_control);
+                // The override takes the reload mutation writer; a commit can
+                // hold it while awaiting a kernel task, so never block the
+                // management runtime here.
+                tokio::task::spawn_blocking(move || control.set(&directives))
+                    .await
+                    .map_err(|error| {
+                        ErrorData::internal_error(format!("log level task failed: {error}"), None)
+                    })?
+                    .map_err(|message| ErrorData::invalid_params(message, None))?
+            }
+            (None, true) => {
+                let control = Arc::clone(&self.state.log_control);
+                tokio::task::spawn_blocking(move || control.reset())
+                    .await
+                    .map_err(|error| {
+                        ErrorData::internal_error(format!("log level task failed: {error}"), None)
+                    })?
+                    .map_err(|message| ErrorData::internal_error(message, None))?
+            }
         };
 
         if state.stdout.is_none() && state.otlp.is_none() {
@@ -513,18 +524,8 @@ impl DoggyMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         // `view` only means something to a refresh of explicit names: with
         // `all` there is nothing to resolve, and `clear` touches no view.
-        if args.view.is_some() && args.all {
-            return Err(ErrorData::invalid_params(
-                "`view` cannot be combined with `all`",
-                None,
-            ));
-        }
-        if args.view.is_some() && args.strategy != FlushStrategy::Refresh {
-            return Err(ErrorData::invalid_params(
-                "`view` requires `strategy = refresh`",
-                None,
-            ));
-        }
+        crate::cache_control::validate_flush_view(args.strategy, args.view.as_deref(), args.all)
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
         let outcome = match (args.names, args.all) {
             (Some(_), true) => {
                 return Err(ErrorData::invalid_params(

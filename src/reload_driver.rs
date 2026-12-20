@@ -25,7 +25,7 @@ pub(crate) async fn run_reloads(
 ) -> Result<()> {
     if let Some(source) = remote.as_deref_mut() {
         state.record_started();
-        let result = source.reload(None, coordinator, dns_handle).await;
+        let result = source.reload(None, None, coordinator, dns_handle).await;
         finish_remote_reload(&state, result, source);
     }
     loop {
@@ -36,7 +36,7 @@ pub(crate) async fn run_reloads(
                     if signal.is_none() {
                         anyhow::bail!("SIGHUP listener stopped");
                     }
-                    ReloadEvent::Local
+                    hup_event(true)
                 }
                 notified = source.wait() => ReloadEvent::Remote(notified),
                 request = requests.recv() => match request {
@@ -50,7 +50,7 @@ pub(crate) async fn run_reloads(
                     if signal.is_none() {
                         anyhow::bail!("SIGHUP listener stopped");
                     }
-                    ReloadEvent::Local
+                    hup_event(false)
                 }
                 request = requests.recv() => match request {
                     Some(request) => ReloadEvent::Request(request),
@@ -61,13 +61,13 @@ pub(crate) async fn run_reloads(
         match event {
             ReloadEvent::Local => {
                 state.record_started();
-                let result = coordinator.reload(dns_handle).await;
+                let result = coordinator.reload(dns_handle, None).await;
                 finish_local_reload(&state, result);
             }
             ReloadEvent::Remote(notified) => {
                 let source = remote.as_deref_mut().expect("remote checked");
                 state.record_started();
-                let result = source.reload(notified, coordinator, dns_handle).await;
+                let result = source.reload(notified, None, coordinator, dns_handle).await;
                 finish_remote_reload(&state, result, source);
             }
             ReloadEvent::Request(request) => {
@@ -81,6 +81,26 @@ pub(crate) async fn run_reloads(
                 .await;
             }
         }
+    }
+}
+
+/// SIGHUP re-reads the startup source: the remote ConfigService document for
+/// a Nacos bootstrap, or the local file otherwise.
+fn hup_event(remote: bool) -> ReloadEvent {
+    if remote {
+        ReloadEvent::Remote(None)
+    } else {
+        ReloadEvent::Local
+    }
+}
+
+fn dry_run_result(result: &str) -> &'static str {
+    match result {
+        "planned" => "planned",
+        "unchanged" => "unchanged",
+        "rejected" => "rejected",
+        "restart_required" => "restart_required",
+        _ => "failed",
     }
 }
 
@@ -128,6 +148,7 @@ async fn handle_reload_request(
         return;
     }
     if request.dry_run {
+        let started = tokio::time::Instant::now();
         let outcome = if let Some(source) = remote {
             match source.dry_run_candidate().await {
                 Ok(loaded) => coordinator.dry_run(loaded),
@@ -143,15 +164,24 @@ async fn handle_reload_request(
         } else {
             coordinator.dry_run_local().await
         };
+        state.record_dry_run(
+            dry_run_result(&outcome.result),
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
         let _ = request.reply.send(Ok(outcome));
         return;
     }
     state.record_started();
     let _ = coordinator.take_last_changes();
     let result: Result<bool, reload::ReloadError> = if let Some(source) = remote.as_deref_mut() {
-        source.reload(None, coordinator, dns_handle).await
+        source
+            .reload(None, request.expected_generation, coordinator, dns_handle)
+            .await
     } else {
-        coordinator.reload(dns_handle).await.map(|()| true)
+        coordinator
+            .reload(dns_handle, request.expected_generation)
+            .await
+            .map(|()| true)
     };
     match result {
         Ok(updated) => {
@@ -186,5 +216,16 @@ async fn handle_reload_request(
                 message: Some(error.message()),
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sighup_targets_the_startup_configuration_source() {
+        assert!(matches!(hup_event(false), ReloadEvent::Local));
+        assert!(matches!(hup_event(true), ReloadEvent::Remote(None)));
     }
 }

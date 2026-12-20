@@ -142,8 +142,18 @@ impl ProfileExporter {
                     continue;
                 }
 
-                let request = build_export_request(self.resource.clone(), collected);
-                let body = request.encode_to_vec();
+                let resource = self.resource.clone();
+                let body = match tokio::task::spawn_blocking(move || {
+                    build_export_request(resource, collected).encode_to_vec()
+                })
+                .await
+                {
+                    Ok(body) => body,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "CPU profile encoding task failed");
+                        continue;
+                    }
+                };
                 let body_len = body.len();
 
                 match self
