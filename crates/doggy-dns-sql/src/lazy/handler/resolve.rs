@@ -78,7 +78,7 @@ impl LazyZoneHandler {
             .cache
             .lock()
             .expect("cache lock poisoned")
-            .question(&key);
+            .question_mut(&mut key);
         if let Some((slot, entry)) = hit {
             key.slot = slot;
             return self
@@ -104,7 +104,7 @@ impl LazyZoneHandler {
     /// Read an entry without judging its freshness; `handle_entry` and the DS
     /// branch decide what an expired entry means. Entries left over from an
     /// older zone epoch are invisible.
-    fn peek(&self, key: &CacheKey) -> Option<CachedEntry> {
+    fn peek(&self, key: &CacheKey) -> Option<std::sync::Arc<CachedEntry>> {
         self.inner
             .cache
             .lock()
@@ -180,7 +180,7 @@ impl LazyZoneHandler {
     async fn handle_entry(
         &self,
         key: &CacheKey,
-        entry: CachedEntry,
+        entry: std::sync::Arc<CachedEntry>,
         record_type: RecordType,
         route: Route,
         deadline: Instant,

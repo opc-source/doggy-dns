@@ -87,7 +87,7 @@ hosts; a non-image arm64 build needs the same variable when the build host's
 page size is smaller than the runtime host's. Runtime tuning uses jemalloc's
 prefixed `_RJEM_MALLOC_CONF` (plain `MALLOC_CONF` is silently ignored), and the
 startup event reports `allocator=system|jemalloc` at info level. macOS support
-is locally verified, not built in CI. Its local A/B is in
+is built and tested on `macos-latest` in CI; its local A/B is in
 [docs/benchmarks/allocator-ab.md](benchmarks/allocator-ab.md).
 
 The XDP stage installs a pinned `bpf-linker` and the nightly toolchain inside the
@@ -134,11 +134,12 @@ fits.
 
 ## Publishing
 
-`.github/workflows/image.yml` publishes automatically on every push to `main`.
-Only a run on `refs/heads/main` publishes: a manual `workflow_dispatch` from
-another ref builds and smokes only. A dispatch from main publishes when
-`dry_run` is false; it defaults to true, which skips the registry login, the
-per-arch pushes and the publish job.
+`.github/workflows/image.yml` publishes automatically on every push to `main` and
+every `v*` tag. Only a run on `refs/heads/main` or a `v*` tag publishes: a
+manual `workflow_dispatch` from another ref builds and smokes only. A dispatch
+publishes when `dry_run` is false; it defaults to true, which skips the registry
+login, the per-arch pushes and the publish job. A tag must match the workspace
+`version` in `Cargo.toml` and also creates a GitHub Release.
 
 For each push it builds eight images — four variants, each on amd64 and on
 arm64 — smoke-tests each one, pushes them under a temporary
@@ -155,6 +156,17 @@ ghcr.io/<org>/doggy-dns:sha-<7>-jemalloc
 ghcr.io/<org>/doggy-dns:sha-<7>-xdp
 ghcr.io/<org>/doggy-dns:sha-<7>-xdp-jemalloc
 ```
+
+A `v*` tag publishes the immutable release set instead of `:main`:
+
+```
+ghcr.io/<org>/doggy-dns:v<version>                 ← userspace
+ghcr.io/<org>/doggy-dns:v<version>-jemalloc
+ghcr.io/<org>/doggy-dns:v<version>-xdp
+ghcr.io/<org>/doggy-dns:v<version>-xdp-jemalloc
+```
+
+The same tag run also refreshes `:sha-<7>` and its three suffixes for that commit.
 
 The `tmp-*` tags are not cleaned up afterwards — removing a tag needs the
 registry's package API, and the manifest list addresses the images by digest, so

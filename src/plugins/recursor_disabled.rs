@@ -1,7 +1,7 @@
 use super::Resource;
 use anyhow::Result;
+use doggy_dns_basic::RecursivePluginConfig;
 use doggy_dns_control::live::LiveState;
-use doggy_dns_core::config::RecursivePluginConfig;
 
 pub(crate) struct RecursivePlugin;
 

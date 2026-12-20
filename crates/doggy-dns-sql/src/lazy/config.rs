@@ -1,6 +1,6 @@
 //! Lazy-zone tuning.
 
-use doggy_dns_basic::AnyPolicy;
+use doggy_dns_basic::{AnyPolicy, SqlTuning};
 use std::time::Duration;
 
 /// Tuning knobs for one lazy zone, mapped from `[[plugins]]`.
@@ -21,22 +21,21 @@ pub struct LazyZoneConfig {
     pub any: AnyPolicy,
 }
 
-impl Default for LazyZoneConfig {
-    fn default() -> Self {
+impl LazyZoneConfig {
+    /// Resolve one zone's knobs from the plugin-level effective tuning.
+    pub fn from_tuning(tuning: &SqlTuning, any: AnyPolicy) -> Self {
         Self {
-            cache_size: 65_536,
-            max_cache_bytes: 256 * 1024 * 1024,
-            max_inflight_lookups: 256,
-            query_timeout: Duration::from_secs(3),
-            max_stale: Duration::from_secs(3_600),
-            min_cache_ttl: Duration::ZERO,
-            negative_ttl_cap: None,
-            any: AnyPolicy::Minimal,
+            cache_size: tuning.cache_size as usize,
+            max_cache_bytes: tuning.max_cache_bytes as usize,
+            max_inflight_lookups: tuning.max_inflight_lookups,
+            query_timeout: Duration::from_secs(tuning.query_timeout_secs),
+            max_stale: Duration::from_secs(tuning.max_stale_secs),
+            min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
+            negative_ttl_cap: tuning.negative_cache_ttl_secs,
+            any,
         }
     }
-}
 
-impl LazyZoneConfig {
     /// Divide the plugin-level totals across zones (at least one unit each).
     pub fn split(&self, zones: usize) -> Self {
         let zones = zones.max(1);
@@ -46,5 +45,36 @@ impl LazyZoneConfig {
             max_inflight_lookups: (self.max_inflight_lookups / zones).max(1),
             ..self.clone()
         }
+    }
+}
+
+impl Default for LazyZoneConfig {
+    fn default() -> Self {
+        Self::from_tuning(&SqlTuning::default(), AnyPolicy::Minimal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_follows_sql_tuning_defaults() {
+        let tuning = SqlTuning::default();
+        let config = LazyZoneConfig::default();
+        assert_eq!(config.cache_size, tuning.cache_size as usize);
+        assert_eq!(config.max_cache_bytes, tuning.max_cache_bytes as usize);
+        assert_eq!(config.max_inflight_lookups, tuning.max_inflight_lookups);
+        assert_eq!(
+            config.query_timeout,
+            Duration::from_secs(tuning.query_timeout_secs)
+        );
+        assert_eq!(config.max_stale, Duration::from_secs(tuning.max_stale_secs));
+        assert_eq!(
+            config.min_cache_ttl,
+            Duration::from_secs(tuning.min_cache_ttl_secs)
+        );
+        assert_eq!(config.negative_ttl_cap, tuning.negative_cache_ttl_secs);
+        assert_eq!(config.any, AnyPolicy::Minimal);
     }
 }

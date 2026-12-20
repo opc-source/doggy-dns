@@ -64,6 +64,46 @@ fn bench_rrl(c: &mut Criterion) {
         }
     }
     group.finish();
+
+    // Aggregate budgets, log-only accounting and slip truncation take
+    // different branches from the plain rate limiter.
+    let mut group = c.benchmark_group("rrl_sized");
+    for (name, config) in [
+        (
+            "all_over",
+            RrlConfig {
+                enabled: true,
+                all_per_second: 1,
+                positive_per_second: 100_000,
+                ..RrlConfig::default()
+            },
+        ),
+        (
+            "log_only",
+            RrlConfig {
+                enabled: true,
+                positive_per_second: 1,
+                log_only: true,
+                ..RrlConfig::default()
+            },
+        ),
+        (
+            "slip_one",
+            RrlConfig {
+                enabled: true,
+                positive_per_second: 1,
+                slip: 1,
+                ..RrlConfig::default()
+            },
+        ),
+    ] {
+        let rrl = Rrl::new(config).expect("benchmark policy");
+        let ip = Ipv4Addr::new(10, 0, 0, 1).into();
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(rrl.limit(ip, RrlCategory::Positive)));
+        });
+    }
+    group.finish();
 }
 
 criterion_group!(benches, bench_rrl);

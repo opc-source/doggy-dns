@@ -9,7 +9,11 @@ use async_trait::async_trait;
 use common::dns_request;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use dashmap::DashMap;
+use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
+use doggy_dns_basic::rrl::RrlConfig;
+use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
+use doggy_dns_core::security::{Acl, Rrl};
 use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
@@ -20,7 +24,9 @@ use hickory_server::net::NetError;
 use hickory_server::net::runtime::TokioTime;
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
-use hickory_server::zone_handler::{AuthLookup, LookupControlFlow, MessageResponse, ZoneType};
+use hickory_server::zone_handler::{
+    AuthLookup, LookupControlFlow, LookupRecords, MessageResponse, ZoneType,
+};
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -249,6 +255,114 @@ fn bench_handler_pipeline_resolved_clone(c: &mut Criterion) {
     );
 }
 
+/// Many-rule ACL allow path: the client matches the final rule after the
+/// prefix index probes its configured prefix lengths.
+fn bench_handler_pipeline_acl_many_rules(c: &mut Criterion) {
+    let allow: Vec<String> = (0..2048)
+        .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+        .chain(std::iter::once("127.0.0.1/32".to_string()))
+        .collect();
+    let acl = Acl::new(AclConfig {
+        enabled: true,
+        default: AclDefault::Deny,
+        allow,
+        deny: Vec::new(),
+        action: AclAction::Refuse,
+    })
+    .expect("benchmark ACL");
+    let chain = Arc::new(AuthorityChain::new(vec![]));
+    let handler = DoggyDnsHandler::with_acl(vec![], chain, false, acl, AnswerRotation::new(false));
+    bench_pipeline(
+        c,
+        "handler_pipeline_acl_many_rules",
+        handler,
+        make_request("www.example.com."),
+    );
+}
+
+/// Many-rule view catalog selection across varied prefix lengths.
+fn bench_handler_pipeline_views_many_rules(c: &mut Criterion) {
+    let mut clients: Vec<String> = (0..2048u32)
+        .map(|i| {
+            let prefix = 8 + (i % 25) as u8;
+            let raw = 0x0A00_0000u32.wrapping_add(i.wrapping_mul(0x0001_0307));
+            let mask = if prefix == 32 {
+                u32::MAX
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            format!("{}/{}", Ipv4Addr::from(raw & mask), prefix)
+        })
+        .collect();
+    clients.push("127.0.0.1/32".to_string());
+    let catalog = ViewCatalog::compile(&[ViewConfig {
+        name: "bench".to_string(),
+        match_clients: clients,
+    }])
+    .expect("benchmark views");
+    let chain = Arc::new(AuthorityChain::new(vec![]));
+    let handler = DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false))
+        .with_views(Arc::new(catalog));
+    bench_pipeline(
+        c,
+        "handler_pipeline_views_many_rules",
+        handler,
+        make_request("www.example.com."),
+    );
+}
+
+/// RRL enforcing path with a byte budget, so each reply is charged with its
+/// encoded size instead of the rate branch alone.
+fn bench_handler_pipeline_rrl_bytes_budget(c: &mut Criterion) {
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        bytes_per_second: 100_000,
+        positive_per_second: 100_000,
+        ..RrlConfig::default()
+    })
+    .expect("benchmark RRL");
+    let chain = Arc::new(AuthorityChain::new(vec![]));
+    let handler =
+        DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false)).with_rrl(rrl);
+    bench_pipeline(
+        c,
+        "handler_pipeline_rrl_bytes_budget",
+        handler,
+        make_request("www.example.com."),
+    );
+}
+
+/// `AuthLookup::Records`: borrowed references instead of materializing record
+/// clones into the response sections.
+fn bench_handler_pipeline_lookup_records(c: &mut Criterion) {
+    let origin = Name::from_str("records.example.com.").unwrap();
+    let answers: Vec<Record> = (1..=4)
+        .map(|i| Record::from_rdata(origin.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, i)))))
+        .collect();
+    let glue = vec![Record::from_rdata(
+        Name::from_str("ns.records.example.com.").unwrap(),
+        60,
+        RData::A(A(Ipv4Addr::new(10, 0, 0, 99))),
+    )];
+    let handler = MockZoneHandler::new(ZoneType::External, ".", move |_, _, _, _| {
+        LookupControlFlow::Continue(Ok(AuthLookup::Records {
+            answers: LookupRecords::Section(answers.clone()),
+            additionals: Some(LookupRecords::Section(glue.clone())),
+        }))
+    });
+    let chain = Arc::new(AuthorityChain::new(vec![(
+        "records".to_string(),
+        external_authority(handler),
+    )]));
+    let handler = DoggyDnsHandler::new(vec![], chain, false, AnswerRotation::new(false));
+    bench_pipeline(
+        c,
+        "handler_pipeline_lookup_records",
+        handler,
+        make_request("www.records.example.com."),
+    );
+}
+
 criterion_group!(
     benches,
     bench_handler_pipeline_nacos_hit,
@@ -260,5 +374,9 @@ criterion_group!(
     bench_handler_pipeline_nacos_nxdomain_xdp,
     bench_handler_pipeline_nacos_servfail,
     bench_handler_pipeline_resolved_clone,
+    bench_handler_pipeline_acl_many_rules,
+    bench_handler_pipeline_views_many_rules,
+    bench_handler_pipeline_rrl_bytes_budget,
+    bench_handler_pipeline_lookup_records,
 );
 criterion_main!(benches);

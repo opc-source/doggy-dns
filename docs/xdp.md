@@ -429,7 +429,8 @@ diagram leaves out:
   until rows are dropped: a policy re-enable or `window_secs` change clears the
   table (other policy changes keep rows), as does a restart. The
   category is frozen until the entry expires or `flush_cache` clears it. Policy
-  rules: [configuration.md](configuration.md#response-rate-limiting-rrl).
+  rules: [configuration.md](configuration.md#response-rate-limiting-rrl) and the
+  [RRL contract](../AGENTS.md#response-rate-limiting).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
   serve another name's answer. The key also carries the question's wire length,
   so a collision additionally needs two names of the same encoded length; that

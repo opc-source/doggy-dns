@@ -7,7 +7,7 @@
 
 use crate::reload::Runtime;
 use anyhow::{Context, Result};
-use doggy_dns_core::config::ServerConfig;
+use doggy_dns_basic::ServerConfig;
 use doggy_dns_core::server::build_server;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot, watch};

@@ -1,5 +1,6 @@
 //! Access-control policy: TOML form, parsed CIDRs and the immutable matcher.
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // The JsonSchema derive generates internal unwrap calls that the workspace
@@ -155,41 +156,88 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
 /// IPv6 address. `prefix` must not exceed 32 for IPv4 or 128 for IPv6.
 pub fn mask_ip(ip: IpAddr, prefix: u8) -> IpAddr {
     match normalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
-        }
-        IpAddr::V6(v6) => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix)
-            };
-            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
-        }
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(mask_v4(u32::from(v4), prefix))),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(mask_v6(u128::from(v6), prefix))),
     }
 }
 
-fn prefix_eq_v4(network: Ipv4Addr, ip: Ipv4Addr, prefix: u8) -> bool {
+fn mask_v4(bits: u32, prefix: u8) -> u32 {
     let mask = if prefix == 0 {
         0
     } else {
         u32::MAX << (32 - prefix)
     };
-    u32::from(network) & mask == u32::from(ip) & mask
+    bits & mask
 }
 
-fn prefix_eq_v6(network: Ipv6Addr, ip: Ipv6Addr, prefix: u8) -> bool {
+fn mask_v6(bits: u128, prefix: u8) -> u128 {
     let mask = if prefix == 0 {
         0
     } else {
         u128::MAX << (128 - prefix)
     };
-    u128::from(network) & mask == u128::from(ip) & mask
+    bits & mask
+}
+
+fn prefix_eq_v4(network: Ipv4Addr, ip: Ipv4Addr, prefix: u8) -> bool {
+    mask_v4(u32::from(network), prefix) == mask_v4(u32::from(ip), prefix)
+}
+
+fn prefix_eq_v6(network: Ipv6Addr, ip: Ipv6Addr, prefix: u8) -> bool {
+    mask_v6(u128::from(network), prefix) == mask_v6(u128::from(ip), prefix)
+}
+
+/// CIDR membership and longest-prefix lookup indexed by prefix length, so a
+/// query costs one hash probe per configured prefix length instead of a scan
+/// over the whole rule table.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CidrIndex<T> {
+    v4: Vec<(u8, HashMap<u32, T>)>,
+    v6: Vec<(u8, HashMap<u128, T>)>,
+}
+
+impl<T: Copy> CidrIndex<T> {
+    pub(crate) fn from_rules(rules: impl IntoIterator<Item = (Cidr, T)>) -> Self {
+        let mut v4: BTreeMap<u8, HashMap<u32, T>> = BTreeMap::new();
+        let mut v6: BTreeMap<u8, HashMap<u128, T>> = BTreeMap::new();
+        for (cidr, value) in rules {
+            let prefix = cidr.prefix();
+            match cidr.network() {
+                IpAddr::V4(network) => {
+                    v4.entry(prefix)
+                        .or_default()
+                        .insert(u32::from(network), value);
+                }
+                IpAddr::V6(network) => {
+                    v6.entry(prefix)
+                        .or_default()
+                        .insert(u128::from(network), value);
+                }
+            }
+        }
+        Self {
+            v4: v4.into_iter().rev().collect(),
+            v6: v6.into_iter().rev().collect(),
+        }
+    }
+
+    /// Match an already-normalized address; the most specific prefix wins.
+    pub(crate) fn lookup_normalized(&self, ip: IpAddr) -> Option<T> {
+        match ip {
+            IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                self.v4
+                    .iter()
+                    .find_map(|(prefix, table)| table.get(&mask_v4(bits, *prefix)).copied())
+            }
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                self.v6
+                    .iter()
+                    .find_map(|(prefix, table)| table.get(&mask_v6(bits, *prefix)).copied())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +246,8 @@ pub struct CompiledAcl {
     default: AclDefault,
     allow: Vec<Cidr>,
     deny: Vec<Cidr>,
+    allow_index: CidrIndex<()>,
+    deny_index: CidrIndex<()>,
     action: AclAction,
 }
 
@@ -213,11 +263,15 @@ impl AclConfig {
             .iter()
             .map(|value| Cidr::parse(value))
             .collect::<Result<Vec<_>, _>>()?;
+        let allow_index = CidrIndex::from_rules(allow.iter().map(|cidr| (*cidr, ())));
+        let deny_index = CidrIndex::from_rules(deny.iter().map(|cidr| (*cidr, ())));
         Ok(CompiledAcl {
             enabled: self.enabled,
             default: self.default,
             allow,
             deny,
+            allow_index,
+            deny_index,
             action: self.action,
         })
     }
@@ -251,10 +305,10 @@ impl CompiledAcl {
         // One normalization for the whole table: every rule below compares
         // against the same address, so doing it per rule only repeats work.
         let ip = normalize_ip(ip);
-        if self.deny.iter().any(|cidr| cidr.matches(ip)) {
+        if self.deny_index.lookup_normalized(ip).is_some() {
             return self.deny_decision();
         }
-        if self.allow.iter().any(|cidr| cidr.matches(ip)) {
+        if self.allow_index.lookup_normalized(ip).is_some() {
             return AclDecision::Allow;
         }
         match self.default {

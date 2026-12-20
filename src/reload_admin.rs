@@ -4,10 +4,10 @@
 use crate::kernel::KernelPort;
 use anyhow::Result;
 use async_trait::async_trait;
+use doggy_dns_basic::Source;
 use doggy_dns_control::reload_control::{
     LoadedFrom, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
 };
-use doggy_dns_core::config::Source;
 use doggy_dns_observability::{ConfigMetrics, ConfigState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,7 @@ impl ReloadState {
         kernel: Option<Arc<dyn KernelPort>>,
         lkg_since: Option<u64>,
     ) -> Arc<Self> {
-        let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
+        let now = u64::try_from(doggy_dns_basic::time::unix_now_secs()).ok();
         Arc::new(Self {
             inner: Mutex::new(ReloadStatus {
                 source,
@@ -110,9 +110,9 @@ impl ReloadState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let start = *since.get_or_insert_with(|| {
-                u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0)
+                u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0)
             });
-            let now = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).unwrap_or(0);
+            let now = u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0);
             Some(now.saturating_sub(start) as f64)
         } else {
             *self
@@ -274,7 +274,7 @@ impl ReloadState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         status.in_progress = false;
         status.last_result = Some("applied".to_string());
-        status.last_applied = u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
+        status.last_applied = u64::try_from(doggy_dns_basic::time::unix_now_secs()).ok();
         status.last_error = None;
         status.generation += 1;
         let generation = status.generation;
@@ -324,8 +324,7 @@ impl ReloadState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .last_remote_success =
-            u64::try_from(doggy_dns_core::config::time::unix_now_secs()).ok();
+            .last_remote_success = u64::try_from(doggy_dns_basic::time::unix_now_secs()).ok();
     }
 
     pub(crate) fn set_loaded_from(&self, loaded_from: LoadedFrom) {

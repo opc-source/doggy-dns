@@ -41,7 +41,10 @@ docs together. Keep implementation details in the linked guides.
 - Userspace evicts the oldest admitted prefix at capacity. Newly enabled
   budgets start full and active balances survive rate changes. XDP charges
   hits and plain ACL refusals separately per CPU. An effective aggregate rate
-  change resets that budget. A window change or re-enable resets both.
+  change resets that budget. A window change or re-enable resets both. The
+  kernel rounds a configured byte rate up per CPU, and a per-CPU response
+  budget keeps a minimum burst of one reply with fractional refill. Configure
+  a byte window that fits at least one expected answer per active CPU.
 - Reload updates the configured ACL/RRL baseline while any runtime override
   stays effective; reset restores the latest baseline, not the startup one.
   MCP writes and reload commits serialize through the policy writer, and
@@ -331,7 +334,7 @@ targeted tests, fixtures, coverage, feature builds and platform requirements.
   middleware in `doggy-dns-core`, traits and resolvers in `doggy-dns-plugin`.
 - [Plugin adapters](docs/architecture.md#plugin-axes). Wrap resolver
   `ZoneHandler` implementations in `ZoneAuthority` and gate by suffix with
-  `ZoneScopedAuthority`. Multi-zone SQL and Nacos implement `AuthorityHandler`
+  `ZoneAuthority::in_zones`. Multi-zone SQL and Nacos implement `AuthorityHandler`
   directly in their own crates.
 - [Runtimes](docs/architecture.md#server-protocols). Keep management on the
   main thread. CPU affinity applies only to DNS workers. Recursive plugins

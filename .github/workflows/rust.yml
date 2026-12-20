@@ -28,6 +28,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
+      # xdp/ is a separate workspace pinned to nightly by its rust-toolchain.toml,
+      # so the root `cargo fmt --all` never sees it.
+      - name: Install nightly rustfmt for xdp
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - name: cargo fmt (xdp)
+        run: cd xdp && cargo +nightly fmt --all -- --check
 
   build:
     name: Build & Test
@@ -49,6 +55,19 @@ jobs:
         run: cargo check --workspace --features recursor,jemalloc
       - name: Check without default features
         run: cargo check --workspace --no-default-features
+
+  macos:
+    name: Build & Test (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --workspace
+      - name: Run tests
+        run: cargo test --workspace
 
   python-tests:
     name: Script Unit Tests

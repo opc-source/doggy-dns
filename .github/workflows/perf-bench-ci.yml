@@ -1,11 +1,10 @@
 name: Perf bench
 
-# The four component benchmarks run as parallel jobs in one workflow.
-# chain_bench needs doggy-dns-plugin and doggy-dns-nacos; nacos_bench needs the
-# same pair, handler_bench and rrl_bench need doggy-dns-core, and handler_bench
-# additionally needs the test utilities and the shared xdp ABI crate. Their
-# dependency sets overlap enough that separate path-filtered workflows saved
-# little, so every run does all four.
+# The five component benchmarks run as parallel matrix jobs in one workflow.
+# chain_bench and nacos_bench need doggy-dns-plugin; handler_bench and rrl_bench
+# need doggy-dns-core; lazy_bench needs doggy-dns-sql. Their dependency sets
+# overlap enough that separate path-filtered workflows saved little, so every
+# run does all five.
 
 concurrency:
   group: perf-bench-${{ github.ref }}
@@ -25,31 +24,29 @@ permissions:
   pull-requests: write
 
 jobs:
-  core:
-    name: Perf bench (core)
+  bench:
+    name: Perf bench (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: doggy-dns-core
+            bench: handler_bench
+            label: handler_bench (doggy-dns-core)
+          - package: doggy-dns-plugin
+            bench: chain_bench
+            label: chain_bench (doggy-dns-plugin)
+          - package: doggy-dns-nacos
+            bench: nacos_bench
+            label: nacos_bench (doggy-dns-nacos)
+          - package: doggy-dns-core
+            bench: rrl_bench
+            label: rrl_bench (doggy-dns-core)
+          - package: doggy-dns-sql
+            bench: lazy_bench
+            label: lazy_bench (doggy-dns-sql)
     uses: ./.github/workflows/perf-bench.yml
     with:
-      package: doggy-dns-core
-      bench: handler_bench
-      label: handler_bench (doggy-dns-core)
-  chain:
-    name: Perf bench (chain)
-    uses: ./.github/workflows/perf-bench.yml
-    with:
-      package: doggy-dns-plugin
-      bench: chain_bench
-      label: chain_bench (doggy-dns-plugin)
-  nacos:
-    name: Perf bench (nacos)
-    uses: ./.github/workflows/perf-bench.yml
-    with:
-      package: doggy-dns-nacos
-      bench: nacos_bench
-      label: nacos_bench (doggy-dns-nacos)
-  rrl:
-    name: Perf bench (rrl)
-    uses: ./.github/workflows/perf-bench.yml
-    with:
-      package: doggy-dns-core
-      bench: rrl_bench
-      label: rrl_bench (doggy-dns-core)
+      package: ${{ matrix.package }}
+      bench: ${{ matrix.bench }}
+      label: ${{ matrix.label }}

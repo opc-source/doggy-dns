@@ -8,17 +8,14 @@ on:
   push:
     branches:
       - main
-      - release-*
-    tags:
-      - v*
   pull_request:
     branches:
       - main
-      - release-*
 
 jobs:
   coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -43,4 +40,7 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           files: cobertura.xml
+          # This repository has no CODECOV_TOKEN secret; tokenless uploads are
+          # rejected on a protected branch ("Token required because branch is
+          # protected"), so an upload failure must not fail the coverage build.
           fail_ci_if_error: false

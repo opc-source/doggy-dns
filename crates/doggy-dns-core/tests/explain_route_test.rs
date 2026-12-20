@@ -1,8 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use async_trait::async_trait;
+use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
 use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
-use doggy_dns_core::config::acl::{AclAction, AclConfig, AclDefault};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler, ExplainRouteDetail};
 use doggy_dns_core::security::Acl;
 use doggy_dns_plugin::authority::AuthorityHandler;

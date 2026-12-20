@@ -60,19 +60,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  xdp-fmt:
-    name: XDP Format Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt
-      # xdp/ is a separate workspace pinned to nightly by its rust-toolchain.toml,
-      # so the root `cargo fmt --all` never sees it.
-      - name: cargo fmt (xdp)
-        run: cd xdp && cargo fmt --all -- --check
-
   xdp-integration-test:
     name: XDP Integration Tests
     runs-on: ubuntu-latest
@@ -209,10 +196,10 @@ jobs:
 
   xdp-stress-test:
     name: XDP Stress Test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -309,12 +296,3 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-      # A push to main has no issue/PR to comment on, and fork PRs get a
-      # read-only token, so only same-repo PRs can be commented on.
-      - name: Post PR comment
-        if: |
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./.github/actions/pr-comment
-        with:
-          body-file: /tmp/stress-report.md

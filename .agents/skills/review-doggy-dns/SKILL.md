@@ -37,7 +37,7 @@ description: 按 doggy-dns 工程口味评审 diff/PR、重构与性能优化：
 ## 精简与抽象
 
 - 先删死代码、无用配置、单实现抽象、兼容 shim、过时注释。
-- 复用 `AuthorityResponse` 的 AA/RA、`ZoneAuthority`/`ZoneScopedAuthority`；不要在 handler 手写。
+- 复用 `AuthorityResponse` 的 AA/RA、`ZoneAuthority`/`ZoneAuthority::in_zones`；不要在 handler 手写。
 - 合并分支前确认契约是否区分 owner/overlay、negative Break/Skip、referral 形状。
 - 守住 crate 边界：`basic` 放配置模型/加载/校验/派生配置；`plugin` 是 leaf；`core` 是 server/handler；root 只做 wiring。
 - 只在重复语义或边界违规时抽象；一个实现不造 trait/generic；热路径优先静态分发。

@@ -10,7 +10,7 @@ mod lkg;
 
 use anyhow::Result;
 pub(crate) use backend::Remote;
-use doggy_dns_core::config::{LoadedConfig, StartupFile};
+use doggy_dns_basic::{LoadedConfig, StartupFile};
 use std::sync::Arc;
 
 pub(crate) struct Startup {

@@ -1,5 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 // These tests require:
 // - Linux with kernel >= 5.10
 // - sudo / root privileges
@@ -4513,13 +4515,28 @@ mod linux_tests {
             cases.push((format!("corpus-{index}"), wire));
         }
 
+        // The shared mutation generator, exercised three ways (kernel/model/
+        // userspace) over the same stored plain and EDNS keys.
+        let mut common_rng = crate::common::Rng(0x0DDB_1A5E_5BAD_5EED);
+        for index in 0..64u16 {
+            let base = if index % 2 == 0 {
+                plain_query.clone()
+            } else {
+                query_bytes_with_edns(name, 0x2000 + index)
+            };
+            cases.push((
+                format!("shared-fuzz-{index}"),
+                crate::common::mutate(&mut common_rng, &base),
+            ));
+        }
+
         let socket = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
         let mut expected_hits = 0u64;
         let mut expected_misses = 0u64;
         for (label, wire) in &cases {
-            use doggy_dns_xdp_abi::admission::{cache_key, classify};
+            use doggy_dns_xdp_abi::admission::cache_key;
 
-            let admission = classify(wire);
+            let admission = crate::common::check(label, wire, 0);
             let expected_hit = admission.is_some_and(|admission| {
                 let key = cache_key(&admission, 0);
                 let fits_stored_reply = key == plain_key

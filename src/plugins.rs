@@ -1,8 +1,8 @@
 //! Authority chain wiring: builds the plugins `[[plugins]]` describes.
 
 use anyhow::{Context, Result};
-use doggy_dns_core::config::net::parse_upstream;
-use doggy_dns_core::config::{DoggyDnsConfig, PluginConfig, ViewPolicy, normalize_zone_name};
+use doggy_dns_basic::net::parse_upstream;
+use doggy_dns_basic::{DoggyDnsConfig, PluginConfig, ViewPolicy, normalize_zone_name};
 use doggy_dns_plugin::CachePurge;
 use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
@@ -165,16 +165,7 @@ pub(crate) async fn build_authority_chain(
                         );
                         let backend = source.backend();
                         let origins = parse_zone_list(i, &settings.zones)?;
-                        let config = LazyZoneConfig {
-                            cache_size: tuning.cache_size as usize,
-                            max_cache_bytes: tuning.max_cache_bytes as usize,
-                            max_inflight_lookups: tuning.max_inflight_lookups,
-                            query_timeout: Duration::from_secs(tuning.query_timeout_secs),
-                            max_stale: Duration::from_secs(tuning.max_stale_secs),
-                            min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
-                            negative_ttl_cap: tuning.negative_cache_ttl_secs,
-                            any,
-                        };
+                        let config = LazyZoneConfig::from_tuning(&tuning, any);
                         let source_health = Arc::new(SourceHealth::default());
                         let authority = Arc::new(
                             SqlAuthority::build_with_policy(

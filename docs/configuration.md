@@ -310,35 +310,22 @@ Fix the file before restarting. There is no automatic file watcher.
 | `views` | Recompile source rules. A `match_clients`-only change keeps view IDs and SQL data; declared view changes prepare affected SQL metadata/snapshots before publication and rebuild the kernel view tries |
 
 Renaming an active plugin counts as removal and addition. Active SQL, Nacos
-and recursive backends must keep their names and kinds. Other changes to
-these backends, listeners, logging format, observability, control and XDP
-settings require restart. Existing runtime overrides survive reload.
+and recursive backends must keep their names and kinds. Other changes to these
+backends, listeners, logging format, observability, control and XDP settings
+require restart. Runtime overrides survive reload and `reset` restores the
+latest configured baseline.
 
-With XDP enabled, an ACL, RRL or view change installs a kernel bypass before
-the new userspace snapshot is published. A failed initial bypass write rejects
-the whole reload and keeps the previous policy. A map rebuild failure after
-publication leaves traffic on the userspace path and retries the latest policy
-in the background.
+Publication is coordinated with kernel policy writes: an ACL, RRL or view
+change installs the XDP bypass before userspace publication and retries a
+failed map rebuild in the background. The normative field-update, override,
+bypass and time-bound rules are in the
+[behavior contract](../AGENTS.md#control-and-observability).
 
-The authenticated MCP `reload_config` tool triggers the same source read with
-`dry_run = true` to inspect the field plan and `expected_generation` to reject a
-stale commit. The expected generation is checked before acting and again before
-publication; a change during preparation, such as an override write, reports
-`superseded` without publishing. Local reads, candidate preparation, MCP waits
-and kernel policy writes are time-bounded, and one reload attempt has an
-overall budget across remote retry rounds, so one slow backend cannot stall the
-single reload loop indefinitely. `get_reload_status` and `/readyz` under
-`signals.reload` report
-source, loaded-from, generation, last result, remote success/applied time,
-in-progress, persisted, kernel-pending, effective overrides and the last
-redacted error. Generation starts at 1 and increases only on an effective
-publication or runtime override change.
-
-A query in progress may finish with the old chain. XDP entries, including
-late writes from those queries, keep their normal TTL and stale behavior.
-Repeated refresh failures may retain stale answers indefinitely. To remove
-old entries promptly, let earlier queries finish and use
-[`flush_cache`](../crates/doggy-dns-control/README.md#flush_cache).
+The authenticated MCP `reload_config` tool supports `dry_run` and
+`expected_generation`; `get_reload_status` and `/readyz` `signals.reload`
+report source, generation, last result, persistence, kernel-pending state,
+overrides and the last redacted error. See the
+[control README](../crates/doggy-dns-control/README.md#reload_config).
 
 ## CPU affinity
 
@@ -396,74 +383,16 @@ bypasses the ACL and exposes its answers to the MCP caller.
 ## Response Rate Limiting (RRL)
 
 Enable `[rrl]` to limit outgoing client UDP responses by masked source prefix.
-Authoritative, overlay and resolver answers share the same positive, NODATA,
-NXDOMAIN and referral buckets. A CNAME chain uses the target verdict. Protocol
-errors, refusals (including ACL), unhandled queries and SERVFAIL share
-`errors_per_second` (default 5). Excess errors drop without a TCP retry hint.
+The full reference above lists every field and default. Every field, prefix and
+exempt CIDR is validated at startup even when `enabled = false`, and unknown
+keys fail parsing.
 
-Two additional limits default to zero (off). `all_per_second` covers every
-category including those with an unlimited category rate. `bytes_per_second`
-accepts a u32 DNS payload rate, excluding IP and UDP headers. Userspace measures
-the candidate only when this budget is enabled. It counts the wire fields
-directly for empty responses and simple address answers, and uses the DNS
-encoder when compression affects the length. Both paths reserve
-the full candidate size even for a slip. A suppressed reply spends no aggregate
-budget. Exhausting either aggregate budget drops the response even with slip.
-A configured byte window must fit at least one expected answer per active CPU
-on the kernel path. Rates apply independently in kernel and userspace.
-
-Each bucket holds `rate * window_secs` responses and refills at `rate` per
-second. `0` per second means unlimited for that category, and a configured rate
-above 1,000,000 responses per second fails validation. For non-error category limits, `slip = 0`
-drops every response; `slip = N` sends a truncated (`TC=1`) response with the
-original RCODE and AA/RA flags, empty sections and the request's echoed OPT
-for every Nth over-limit response, and drops the rest. A legitimate client
-can retry over TCP. The slip counter restarts
-when a response is served. `log_only = true` records every over-limit verdict
-(and exports `dns.rrl.limited`) without suppressing anything, so rates can be
-tuned against real traffic first. Both limiters simulate enforcement when
-charging aggregate budgets. A simulated drop spends neither responses nor
-bytes, and a simulated slip reserves one response and its full original size.
-
-`exempt_clients` is a CIDR list (same syntax and IPv4-mapped rule as `[acl]`);
-a client inside one is never charged. `max_table_size` caps the number of
-prefix rows. At the cap the oldest admitted prefix is evicted, so a
-flood of new spoofed prefixes cannot grow memory without bound. Configured
-rates, prefixes, `window_secs`, `max_table_size` and every exempt CIDR are
-validated at startup even when `enabled = false`, and unknown keys are a parse
-error.
-
-TCP, DoT, DoH, ACL silent drops and internal refreshes spend no UDP budget.
-Hickory can send a header-only FORMERR for undecodable messages before the
-project handler runs. Those replies are outside this limiter. A dropped or
-slipped answer never enters the cache. For shared resolvers, tune the prefix
-and rates under `log_only` before enforcing, and restrict recursion with ACLs.
-
-With `[xdp]` enabled, kernel cache hits are charged too, from the policy above.
-The entry stores its category at write time (including while RRL is disabled, so
-a later `set_rrl` covers existing entries). The kernel keeps one row per
-masked prefix and CPU, with separate category and aggregate budgets. Its BPF
-map has a fixed capacity of `ceil(max_table_size / CPUs)` rows per CPU, set at
-load time; a new prefix that finds the table full falls back to userspace
-instead of evicting a row. The two tables are separate (budgets add) and the
-per-CPU split makes the kernel rate an approximation. The category is frozen
-until the entry expires or `flush_cache` clears it.
-
-`[rrl]` is replaceable at runtime through the MCP `set_rrl` tool (`reset`
-restores the startup policy). In userspace, changing a rate from zero to
-nonzero starts that budget full. Other active budgets keep their balances.
-In XDP, a change to an effective per-CPU aggregate rate resets only that
-budget. A window change or re-enabling RRL resets both aggregate budgets.
-Reapplying an identical policy preserves both deadlines.
-The change is process state, not the file; it
-swaps the userspace limiter and the kernel config/exempt tries in one call. A
-failed sync leaves the kernel forwarding untouched queries to the userspace
-limiter and retries the latest policy in the background. If the initial bypass
-write fails the previous kernel policy remains active until a retry succeeds.
-Cache hits and kernel ACL refusals
-otherwise use kernel budgets, including both aggregate limits. Rates in bytes
-are rounded up to whole bytes per CPU. Response budgets permit a minimum
-burst of one reply per CPU and refill at the fractional per-CPU rate.
+Bucket, aggregate-budget, slip, `log_only`, eviction, reload and XDP kernel
+accounting rules are the
+[RRL contract](../AGENTS.md#response-rate-limiting) and the
+[XDP notes](xdp.md#how-it-works). `set_rrl` replaces the runtime policy;
+`reset` restores the latest configured baseline, and reload keeps an active
+override effective.
 
 ## SQL zones
 
@@ -572,17 +501,12 @@ and 4096 rules in total. See [view IDs, selection and merging](views.md).
 Set `authoritative = false` on Nacos or `zones.authoritative = 0` on a SQL
 zone. SQL uses the plugin flag only until it loads the zone's metadata.
 
-| Result | Authoritative (default) | Overlay |
-|--------|-------------------------|-----------------------------------|
-| Positive answer | `AA=1`, `RA=0`, `Break` | `AA=0`, `RA=1`, `Break` |
-| Referral (SQL delegation) | `AA=0`, `RA=0`, `Break` | `AA=0`, `RA=0`, `Break` |
-| `NXDOMAIN` / `NODATA` / empty | `AA=1`, `RA=0`, `Break` | `Skip` — the next plugin answers |
-| Backend failure | `Break(SERVFAIL)` | `Continue(SERVFAIL)` — a later resolver may answer; if none does, `SERVFAIL` |
-
-Place a resolver after an overlay. Otherwise an all-skip query ends in
-`REFUSED`. SQL can cache a negative as a fall-through marker. Nacos keeps
-no response cache. For `authoritative = false` on a resolver, see
-[resolver semantics](resolvers.md#shared-semantics).
+An overlay answers positives and referrals but lets negatives and empty results
+fall through to the next plugin (`AA=0`, `RA=1` for overlay positives). Place a
+resolver after an overlay; with none, an all-skip query ends in `REFUSED`.
+Resolver negatives with `authoritative = false` follow
+[resolver semantics](resolvers.md#shared-semantics). The normative AA/RA table
+is the [chain and response model](../AGENTS.md#chain-and-response-model).
 
 ## Nacos subscription
 

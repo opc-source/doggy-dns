@@ -382,62 +382,29 @@ impl DoggyMcpServer {
         &self,
         Parameters(args): Parameters<LogLevelArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let state = match (args.directives, args.reset) {
-            (Some(_), true) => {
-                return Err(ErrorData::invalid_params(
-                    "pass either `directives` or `reset`, not both",
-                    None,
-                ));
+        let update = either_or_reset(args.directives, args.reset, "directives", "filters")?;
+        ensure_log_outputs(&self.state.log_control.current())?;
+        let control = Arc::clone(&self.state.log_control);
+        // The override takes the reload mutation writer; a commit can
+        // hold it while awaiting a kernel task, so never block the
+        // management runtime here.
+        let state = match update {
+            Update::Set(directives) => {
+                run_log_task(
+                    move || control.set(&directives),
+                    |message| ErrorData::invalid_params(message, None),
+                )
+                .await?
             }
-            (None, false) => {
-                return Err(ErrorData::invalid_params(
-                    "pass `directives` or `reset`; read the current filters with `get_runtime_status`",
-                    None,
-                ));
-            }
-            (Some(directives), false) => {
-                let current = self.state.log_control.current();
-                if current.stdout.is_none() && current.otlp.is_none() {
-                    return Err(ErrorData::internal_error(
-                        "no log output is enabled; check the observability.logs settings",
-                        None,
-                    ));
-                }
-                let control = Arc::clone(&self.state.log_control);
-                // The override takes the reload mutation writer; a commit can
-                // hold it while awaiting a kernel task, so never block the
-                // management runtime here.
-                tokio::task::spawn_blocking(move || control.set(&directives))
-                    .await
-                    .map_err(|error| {
-                        ErrorData::internal_error(format!("log level task failed: {error}"), None)
-                    })?
-                    .map_err(|message| ErrorData::invalid_params(message, None))?
-            }
-            (None, true) => {
-                let current = self.state.log_control.current();
-                if current.stdout.is_none() && current.otlp.is_none() {
-                    return Err(ErrorData::internal_error(
-                        "no log output is enabled; check the observability.logs settings",
-                        None,
-                    ));
-                }
-                let control = Arc::clone(&self.state.log_control);
-                tokio::task::spawn_blocking(move || control.reset())
-                    .await
-                    .map_err(|error| {
-                        ErrorData::internal_error(format!("log level task failed: {error}"), None)
-                    })?
-                    .map_err(|message| ErrorData::internal_error(message, None))?
+            Update::Reset => {
+                run_log_task(
+                    move || control.reset(),
+                    |message| ErrorData::internal_error(message, None),
+                )
+                .await?
             }
         };
-
-        if state.stdout.is_none() && state.otlp.is_none() {
-            return Err(ErrorData::internal_error(
-                "no log output is enabled; check the observability.logs settings",
-                None,
-            ));
-        }
+        ensure_log_outputs(&state)?;
         json_text(&state)
     }
 
@@ -456,27 +423,11 @@ impl DoggyMcpServer {
         &self,
         Parameters(args): Parameters<SetAclArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let state = match (args.policy, args.reset) {
-            (Some(_), true) => {
-                return Err(ErrorData::invalid_params(
-                    "pass either `policy` or `reset`, not both",
-                    None,
-                ));
-            }
-            (None, false) => {
-                return Err(ErrorData::invalid_params(
-                    "pass `policy` or `reset`; read the current policy with `get_runtime_status`",
-                    None,
-                ));
-            }
-            (Some(policy), false) => {
-                let control = Arc::clone(&self.state.acl_control);
-                run_policy_task("ACL", move || control.set(policy)).await?
-            }
-            (None, true) => {
-                let control = Arc::clone(&self.state.acl_control);
-                run_policy_task("ACL", move || control.reset()).await?
-            }
+        let update = either_or_reset(args.policy, args.reset, "policy", "policy")?;
+        let control = Arc::clone(&self.state.acl_control);
+        let state = match update {
+            Update::Set(policy) => run_policy_task("ACL", move || control.set(policy)).await?,
+            Update::Reset => run_policy_task("ACL", move || control.reset()).await?,
         };
         json_text(&state)
     }
@@ -496,27 +447,11 @@ impl DoggyMcpServer {
         &self,
         Parameters(args): Parameters<SetRrlArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let state = match (args.policy, args.reset) {
-            (Some(_), true) => {
-                return Err(ErrorData::invalid_params(
-                    "pass either `policy` or `reset`, not both",
-                    None,
-                ));
-            }
-            (None, false) => {
-                return Err(ErrorData::invalid_params(
-                    "pass `policy` or `reset`; read the current policy with `get_runtime_status`",
-                    None,
-                ));
-            }
-            (Some(policy), false) => {
-                let control = Arc::clone(&self.state.rrl_control);
-                run_policy_task("RRL", move || control.set(policy)).await?
-            }
-            (None, true) => {
-                let control = Arc::clone(&self.state.rrl_control);
-                run_policy_task("RRL", move || control.reset()).await?
-            }
+        let update = either_or_reset(args.policy, args.reset, "policy", "policy")?;
+        let control = Arc::clone(&self.state.rrl_control);
+        let state = match update {
+            Update::Set(policy) => run_policy_task("RRL", move || control.set(policy)).await?,
+            Update::Reset => run_policy_task("RRL", move || control.reset()).await?,
         };
         json_text(&state)
     }
@@ -648,6 +583,60 @@ fn admin_error(error: crate::admin::AdminError) -> ErrorData {
         crate::admin::AdminError::Invalid(message) => ErrorData::invalid_params(message, None),
         crate::admin::AdminError::Internal(message) => ErrorData::internal_error(message, None),
     }
+}
+
+enum Update<T> {
+    Set(T),
+    Reset,
+}
+
+/// Accept exactly one of a value and `reset`, rejecting ambiguous or empty calls.
+fn either_or_reset<T>(
+    value: Option<T>,
+    reset: bool,
+    value_name: &str,
+    current: &str,
+) -> Result<Update<T>, ErrorData> {
+    match (value, reset) {
+        (Some(_), true) => Err(ErrorData::invalid_params(
+            format!("pass either `{value_name}` or `reset`, not both"),
+            None,
+        )),
+        (None, false) => Err(ErrorData::invalid_params(
+            format!(
+                "pass `{value_name}` or `reset`; read the current {current} with `get_runtime_status`"
+            ),
+            None,
+        )),
+        (Some(value), false) => Ok(Update::Set(value)),
+        (None, true) => Ok(Update::Reset),
+    }
+}
+
+fn ensure_log_outputs(state: &crate::log_control::LogLevelState) -> Result<(), ErrorData> {
+    if state.stdout.is_none() && state.otlp.is_none() {
+        Err(ErrorData::internal_error(
+            "no log output is enabled; check the observability.logs settings",
+            None,
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+async fn run_log_task<F>(
+    task: F,
+    map_error: fn(String) -> ErrorData,
+) -> Result<crate::log_control::LogLevelState, ErrorData>
+where
+    F: FnOnce() -> Result<crate::log_control::LogLevelState, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| {
+            ErrorData::internal_error(format!("log level task failed: {error}"), None)
+        })?
+        .map_err(map_error)
 }
 
 /// Policy replacement touches kernel maps and can block, so run it off the

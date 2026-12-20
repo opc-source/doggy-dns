@@ -4,8 +4,8 @@
 //! the surface of the Linux module so `main.rs` needs no cfg branches beyond
 //! the module choice itself.
 
-use doggy_dns_core::config::DoggyDnsConfig;
-use doggy_dns_core::config::ViewCatalog;
+use doggy_dns_basic::DoggyDnsConfig;
+use doggy_dns_basic::ViewCatalog;
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
 use std::sync::Arc;

@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_core::config::ServerConfig;
+use doggy_dns_basic::ServerConfig;
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::server::build_server;
 use doggy_dns_plugin::authority_chain::AuthorityChain;

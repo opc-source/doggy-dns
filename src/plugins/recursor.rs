@@ -1,7 +1,7 @@
 use super::Resource;
 use anyhow::{Context, Result};
+use doggy_dns_basic::RecursivePluginConfig;
 use doggy_dns_control::live::LiveState;
-use doggy_dns_core::config::RecursivePluginConfig;
 use doggy_dns_plugin::builtin::recursive::{
     RecursionExecutor, RecursionPool, RecursiveAuthority, RecursiveConfig,
 };

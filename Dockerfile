@@ -167,8 +167,12 @@ ARG APT_MIRROR=
 # own), and what the package page shows. Override it if you publish a fork
 # elsewhere.
 ARG SOURCE_URL=https://github.com/opc-source/doggy-dns
+ARG VERSION=dev
+ARG REVISION=unknown
 
 LABEL org.opencontainers.image.source="${SOURCE_URL}"
+LABEL org.opencontainers.image.version="${VERSION}"
+LABEL org.opencontainers.image.revision="${REVISION}"
 
 RUN if [ -n "${APT_MIRROR}" ]; then \
         for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \

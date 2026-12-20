@@ -1,10 +1,10 @@
 use super::lkg;
 use crate::reload::{Deadline, ReloadError};
 use anyhow::{Context, Result, anyhow};
+use doggy_dns_basic::remote::MAX_RUNTIME_BYTES;
+use doggy_dns_basic::{Bootstrap, LoadedConfig, Source};
 use doggy_dns_control::live::{ConfigSignal, LiveState};
 use doggy_dns_control::reload_control::LoadedFrom;
-use doggy_dns_core::config::remote::MAX_RUNTIME_BYTES;
-use doggy_dns_core::config::{Bootstrap, LoadedConfig, Source};
 use doggy_dns_nacos::config_watcher::NacosConfigWatcher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

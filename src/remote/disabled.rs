@@ -1,9 +1,9 @@
 use super::Startup;
 use anyhow::Result;
+use doggy_dns_basic::Bootstrap;
+use doggy_dns_basic::LoadedConfig;
 use doggy_dns_control::live::LiveState;
 use doggy_dns_control::reload_control::LoadedFrom;
-use doggy_dns_core::config::Bootstrap;
-use doggy_dns_core::config::LoadedConfig;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
