@@ -65,6 +65,7 @@ pub fn compute_cache_entry_with_key(
     Some((key, value))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_cache_entry(
     qname: &Name,
     qtype: u16,
