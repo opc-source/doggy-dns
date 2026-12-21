@@ -20,7 +20,10 @@ use doggy_dns_core::security::Rrl;
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlAction, RrlCategory};
+use doggy_dns_plugin::{
+    Middleware, MiddlewareAction, RequestOutcome, RrlAction, RrlCategory, XdpAdmission,
+    XdpCacheShape,
+};
 use doggy_dns_testutil::CapturingHandler;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, opt::EdnsOption};
@@ -307,6 +310,31 @@ async fn view_x_edns_matrix_pins_selection_and_xdp_payload_shape() {
             }
 
             let outcome = capture.take();
+
+            match (edns_case.cacheable(), outcome.xdp_admission) {
+                (true, Some(XdpAdmission::Admitted(admission))) => {
+                    let expected_shape = match edns_case {
+                        EdnsCase::Plain => XdpCacheShape::Plain,
+                        EdnsCase::CleanOpt => XdpCacheShape::Edns,
+                        _ => unreachable!("only plain and clean OPT are cacheable"),
+                    };
+                    assert_eq!(
+                        admission.shape,
+                        expected_shape,
+                        "{source_label}/{}: recorded admission shape",
+                        edns_case.label()
+                    );
+                }
+                (true, other) => panic!(
+                    "{source_label}/{}: cacheable request must record Admitted, got {other:?}",
+                    edns_case.label()
+                ),
+                (false, Some(XdpAdmission::Rejected)) => {}
+                (false, other) => panic!(
+                    "{source_label}/{}: uncacheable request must record Rejected, got {other:?}",
+                    edns_case.label()
+                ),
+            }
 
             assert_eq!(sent.response_code, ResponseCode::NoError);
             assert_eq!(

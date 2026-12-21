@@ -1,4 +1,4 @@
-use crate::xdp::XdpCacheAdmission;
+use crate::xdp::{XdpAdmission, XdpCacheAdmission};
 use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
 use std::sync::Arc;
@@ -117,13 +117,27 @@ pub struct RequestOutcome {
     /// or RRL-truncated response does carry the selected view, though neither is
     /// ever cached: they have no response payload.
     pub xdp_view_id: u32,
-    /// Cache admission and key fields classified once when the XDP payload
-    /// was prepared, so the cache middleware does not re-parse the raw wire or
-    /// hash the QNAME again.
-    pub xdp_admission: Option<XdpCacheAdmission>,
+    /// Cache admission decision and key fields classified once when the XDP
+    /// payload was prepared. `None` means the handler did not classify the
+    /// request; `Some(XdpAdmission::Rejected)` records a refused
+    /// classification so the cache middleware never hashes the wire twice.
+    pub xdp_admission: Option<XdpAdmission>,
 }
 
 impl RequestOutcome {
+    /// The cache admission, using the handler's recorded decision when
+    /// present and classifying only an outcome that recorded none.
+    pub fn resolve_xdp_admission(
+        &self,
+        classify: impl FnOnce() -> Option<XdpCacheAdmission>,
+    ) -> Option<XdpCacheAdmission> {
+        match self.xdp_admission {
+            Some(XdpAdmission::Admitted(admission)) => Some(admission),
+            Some(XdpAdmission::Rejected) => None,
+            None => classify(),
+        }
+    }
+
     /// Error outcome: no authority, no answers, no XDP data.
     pub fn error(response_code: ResponseCode) -> Self {
         Self {

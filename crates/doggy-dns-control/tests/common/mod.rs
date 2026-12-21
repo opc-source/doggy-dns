@@ -9,7 +9,7 @@
 
 use chrono::Utc;
 use doggy_dns_control::cache_control::{
-    AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, RefreshedName,
+    AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, FlushStrategy, RefreshedName,
 };
 use doggy_dns_control::explain_control::{
     AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,
@@ -17,7 +17,6 @@ use doggy_dns_control::explain_control::{
     XdpOutcome,
 };
 use doggy_dns_control::live::LiveState;
-use doggy_dns_control::server::FlushStrategy;
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{
     AclAdmin, AclAdminError, AclPolicy, AclState, LogLevelAdmin, LogLevelState, PluginSnapshot,

@@ -16,7 +16,9 @@ pub use plugin::{
     Middleware, MiddlewareAction, RequestOutcome, RrlAction, RrlCategory, RrlLimited,
 };
 pub use response::AuthorityResponse;
-pub use xdp::{XdpCacheAdmission, XdpCacheShape, xdp_cache_admission, xdp_cache_shape};
+pub use xdp::{
+    XdpAdmission, XdpCacheAdmission, XdpCacheShape, xdp_cache_admission, xdp_cache_shape,
+};
 pub use zone_scope::ZoneSet;
 
 pub const APP_NAME: &str = "doggy-dns";
