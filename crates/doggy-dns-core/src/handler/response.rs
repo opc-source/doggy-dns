@@ -8,7 +8,7 @@ use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
 use doggy_dns_basic::CompiledRrl;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
-use doggy_dns_plugin::{XdpCacheShape, xdp_cache_admission};
+use doggy_dns_plugin::{XdpAdmission, XdpCacheShape, xdp_cache_admission};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
 use hickory_proto::rr::{RData, Record};
 use hickory_server::net::xfer::Protocol;
@@ -157,10 +157,12 @@ impl DoggyDnsHandler {
                 sections.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             );
-        let xdp_admission = xdp_cacheable
-            .then(|| xdp_cache_admission(request))
-            .flatten();
-        let xdp_shape = xdp_admission.map(|admission| admission.shape);
+        let xdp_admission = xdp_cacheable.then(|| {
+            xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
+        });
+        let xdp_shape = xdp_admission
+            .and_then(XdpAdmission::admitted)
+            .map(|admission| admission.shape);
         // One snapshot covers the size probe and the charge; a concurrent
         // `set_rrl` applies to later replies rather than midway through this one.
         let rrl_policy = self.rrl.policy_snapshot();
@@ -353,10 +355,12 @@ impl DoggyDnsHandler {
         };
         let category = rrl_category(&sections);
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
-        let xdp_admission = xdp_cacheable
-            .then(|| xdp_cache_admission(request))
-            .flatten();
-        let xdp_shape = xdp_admission.map(|admission| admission.shape);
+        let xdp_admission = xdp_cacheable.then(|| {
+            xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
+        });
+        let xdp_shape = xdp_admission
+            .and_then(XdpAdmission::admitted)
+            .map(|admission| admission.shape);
         // One snapshot covers the size probe and the charge; a concurrent
         // `set_rrl` applies to later replies rather than midway through this one.
         let rrl_policy = self.rrl.policy_snapshot();

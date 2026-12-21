@@ -19,7 +19,7 @@ pub mod transport;
 pub use acl_control::{AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState};
 pub use cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES,
-    RefreshedName,
+    FlushStrategy, RefreshedName,
 };
 pub use explain_control::{
     AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,

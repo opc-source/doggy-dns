@@ -854,6 +854,7 @@ dependencies = [
  "doggy-dns-basic",
  "reqwest",
  "rmcp",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",

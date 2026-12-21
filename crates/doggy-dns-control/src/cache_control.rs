@@ -3,7 +3,28 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
-use crate::server::FlushStrategy;
+/// How `flush_cache` treats the selected entries: drop them or re-resolve them.
+/// Refresh resolves each pair through the server. SQL retains the old entry
+/// until a successful lookup replaces it in the selected view.
+// The `JsonSchema` derive's generated impl calls `unwrap`, which this workspace bans.
+#[allow(clippy::disallowed_methods)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FlushStrategy {
+    #[default]
+    Clear,
+    Refresh,
+}
 
 /// Record types a flush touches when the caller names none.
 pub const DEFAULT_FLUSH_RECORD_TYPES: [&str; 2] = ["A", "AAAA"];

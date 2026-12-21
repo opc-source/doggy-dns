@@ -37,6 +37,27 @@ pub struct XdpCacheAdmission {
     pub qclass: u16,
 }
 
+/// The handler's recorded XDP cache-admission decision for one request.
+///
+/// `None` on [`RequestOutcome`](crate::RequestOutcome) means the handler did
+/// not classify the request; `Rejected` records that it did and refused, so
+/// the cache middleware never walks and hashes the wire a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XdpAdmission {
+    Admitted(XdpCacheAdmission),
+    Rejected,
+}
+
+impl XdpAdmission {
+    /// The admitted key fields, or `None` when the request was rejected.
+    pub fn admitted(self) -> Option<XdpCacheAdmission> {
+        match self {
+            Self::Admitted(admission) => Some(admission),
+            Self::Rejected => None,
+        }
+    }
+}
+
 /// Classify a request for the XDP cache, or return `None` when its reply must
 /// not be shared through a question-keyed entry. The wire checks are the ABI's
 /// kernel admission model, so userspace and eBPF never drift.

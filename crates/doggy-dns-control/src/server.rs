@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::ConfigSnapshot;
 use crate::PluginSnapshot;
 use crate::cache_control::{
-    CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES, RefreshedName,
+    CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES, FlushStrategy, RefreshedName,
 };
 use crate::explain_control::{ExplainAdminError, ExplainRequest};
 use crate::live::LiveState;
@@ -110,6 +110,8 @@ mod args {
 
     use rmcp::schemars;
 
+    use crate::cache_control::FlushStrategy;
+
     /// Arguments of `set_log_level`; exactly one of `directives` and `reset` is required.
     #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
     pub struct LogLevelArgs {
@@ -143,26 +145,6 @@ mod args {
         /// `default` (the reserved view) is accepted; an unknown name is
         /// rejected.
         pub view: Option<String>,
-    }
-
-    /// Refresh resolves each pair through the server. SQL retains the old
-    /// entry until a successful lookup replaces it in the selected view.
-    #[derive(
-        Debug,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        Default,
-        serde::Serialize,
-        serde::Deserialize,
-        schemars::JsonSchema,
-    )]
-    #[serde(rename_all = "snake_case")]
-    pub enum FlushStrategy {
-        #[default]
-        Clear,
-        Refresh,
     }
 
     /// Arguments of `set_acl`; exactly one of `policy` and `reset` is required.
@@ -218,8 +200,7 @@ mod args {
 }
 
 pub use args::{
-    ExplainQueryArgs, FlushCacheArgs, FlushStrategy, LogLevelArgs, ReloadConfigArgs, SetAclArgs,
-    SetRrlArgs,
+    ExplainQueryArgs, FlushCacheArgs, LogLevelArgs, ReloadConfigArgs, SetAclArgs, SetRrlArgs,
 };
 
 impl DoggyMcpServer {

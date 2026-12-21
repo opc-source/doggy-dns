@@ -32,6 +32,22 @@ pub struct LazyZoneHandler {
     inner: Arc<Inner>,
 }
 
+/// How a newly read serial compares with the metadata currently in force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerialOrder {
+    Newer,
+    Same,
+    Older,
+    Incomparable,
+}
+
+/// What a same-serial metadata update does to the stored delegation cuts.
+#[derive(Clone, Copy)]
+enum SameSerial {
+    Keep,
+    ReplaceCuts,
+}
+
 /// Delegation and the version used to validate it must come from one read.
 #[derive(Clone, Copy)]
 struct Route {
@@ -281,28 +297,9 @@ impl LazyZoneHandler {
     /// update replaces the cut/name view data without retiring cache entries;
     /// a forward serial follows the normal epoch rules.
     pub fn apply_view_metadata(&self, metadata: ZoneMetadata) {
-        let mut state = self.inner.state.write().expect("state lock poisoned");
-        let old = state.metadata.serial();
-        match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
-            Some(CmpOrdering::Greater) => {
-                let (old, new, old_epoch) = Self::advance_epoch(&mut state, metadata);
-                // A reader of the new route must see the matching retired keys:
-                // take the cache lock before releasing the state guard.
-                let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
-                drop(state);
-                cache.retire(old_epoch);
-                warn!(old, new, "zone epoch advanced after view change");
-            }
-            Some(CmpOrdering::Equal) => {
-                // A same-serial view preparation refreshes cuts only; the zone
-                // mode and SOA still require a serial increment like any other
-                // metadata round.
-                state.metadata.cuts = metadata.cuts;
-                state.loaded_at = Instant::now();
-            }
-            Some(CmpOrdering::Less) | None => {
-                state.loaded_at = Instant::now();
-            }
+        let (order, old, new) = self.apply_metadata_inner(metadata, SameSerial::ReplaceCuts);
+        if order == SerialOrder::Newer {
+            warn!(old, new, "zone epoch advanced after view change");
         }
     }
 
@@ -314,9 +311,36 @@ impl LazyZoneHandler {
     /// `authoritative` takes effect on the next lookup (and the epoch bump
     /// drops the entries cached under the old mode).
     pub fn apply_metadata(&self, metadata: ZoneMetadata) -> Option<(u32, u32)> {
+        let (order, old, new) = self.apply_metadata_inner(metadata, SameSerial::Keep);
+        match order {
+            SerialOrder::Newer => Some((old, new)),
+            SerialOrder::Same => None,
+            SerialOrder::Older => {
+                warn!(old, new, "zone serial went backwards; keeping metadata");
+                None
+            }
+            SerialOrder::Incomparable => {
+                warn!(
+                    old,
+                    new, "zone serial differs by 2^31; RFC 1982 undefined; keeping metadata"
+                );
+                None
+            }
+        }
+    }
+
+    /// Shared metadata application: compare serials under the state guard and
+    /// advance the epoch and retire the old generation on a forward move. The
+    /// age gauge tracks every successful read, even one whose serial is refused.
+    fn apply_metadata_inner(
+        &self,
+        metadata: ZoneMetadata,
+        same_serial: SameSerial,
+    ) -> (SerialOrder, u32, u32) {
         let mut state = self.inner.state.write().expect("state lock poisoned");
         let old = state.metadata.serial();
-        match SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(old)) {
+        let new = metadata.serial();
+        let order = match SerialNumber::new(new).partial_cmp(&SerialNumber::new(old)) {
             Some(CmpOrdering::Greater) => {
                 let (old, new, old_epoch) = Self::advance_epoch(&mut state, metadata);
                 // A reader of the new route must see the matching retired keys:
@@ -324,34 +348,23 @@ impl LazyZoneHandler {
                 let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
                 drop(state);
                 cache.retire(old_epoch);
-                Some((old, new))
+                return (SerialOrder::Newer, old, new);
             }
             Some(CmpOrdering::Equal) => {
-                // An unchanged serial still proves the database answered.
-                state.loaded_at = Instant::now();
-                None
+                if matches!(same_serial, SameSerial::ReplaceCuts) {
+                    // A same-serial view preparation refreshes cuts only; the
+                    // zone mode and SOA still require a serial increment.
+                    state.metadata.cuts = metadata.cuts;
+                }
+                SerialOrder::Same
             }
-            Some(CmpOrdering::Less) => {
-                warn!(
-                    old,
-                    new = metadata.serial(),
-                    "zone serial went backwards; keeping metadata"
-                );
-                // The read succeeded even though its serial was refused; the
-                // age gauge tracks the read, not the accepted update.
-                state.loaded_at = Instant::now();
-                None
-            }
-            None => {
-                warn!(
-                    old,
-                    new = metadata.serial(),
-                    "zone serial differs by 2^31; RFC 1982 undefined; keeping metadata"
-                );
-                state.loaded_at = Instant::now();
-                None
-            }
-        }
+            Some(CmpOrdering::Less) => SerialOrder::Older,
+            None => SerialOrder::Incomparable,
+        };
+        // An unchanged serial still proves the database answered; a refused
+        // one still proves the read succeeded, so the age gauge tracks the read.
+        state.loaded_at = Instant::now();
+        (order, old, new)
     }
 
     /// The closest cut at or above `name`: the selected view's own cut, or

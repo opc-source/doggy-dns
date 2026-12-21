@@ -18,3 +18,35 @@ fn outcome_carries_response_bytes() {
     assert_eq!(outcome.min_answer_ttl, Some(300));
     assert!(!outcome.negative);
 }
+
+#[test]
+fn recorded_xdp_admission_is_not_reclassified() {
+    use doggy_dns_plugin::{XdpAdmission, XdpCacheAdmission, XdpCacheShape};
+
+    let admission = XdpCacheAdmission {
+        shape: XdpCacheShape::Plain,
+        name_hash: 7,
+        question_len: 11,
+        qtype: 1,
+        qclass: 1,
+    };
+    let mut outcome = RequestOutcome::success("test".into(), 1, None, None);
+
+    outcome.xdp_admission = Some(XdpAdmission::Admitted(admission));
+    assert_eq!(
+        outcome.resolve_xdp_admission(|| panic!("admitted request must not be reclassified")),
+        Some(admission)
+    );
+
+    outcome.xdp_admission = Some(XdpAdmission::Rejected);
+    assert_eq!(
+        outcome.resolve_xdp_admission(|| panic!("rejected request must not be reclassified")),
+        None
+    );
+
+    outcome.xdp_admission = None;
+    assert_eq!(
+        outcome.resolve_xdp_admission(|| Some(admission)),
+        Some(admission)
+    );
+}

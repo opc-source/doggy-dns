@@ -66,9 +66,9 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
         return None;
     }
 
-    // Structural label walk per RFC 1035: reject compression pointers and
-    // reserved label types, accept labels that contain a zero byte, and stop
-    // at the root label — the same shape as the kernel parser.
+    // Structural label walk per RFC 1035: reject compression pointers,
+    // reserved label types and labels that contain a zero byte, and stop at
+    // the root label — the same shape as the kernel parser.
     let name_start = ADMISSION_DNS_HDR_LEN;
     let mut name_len = 0usize;
     loop {

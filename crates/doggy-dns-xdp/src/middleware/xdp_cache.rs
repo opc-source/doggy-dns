@@ -129,10 +129,7 @@ impl Middleware for XdpCacheMiddleware {
         // reparsing or hashing the raw wire again. A caller that builds
         // RequestOutcome directly leaves it unset, so fall back to classifying
         // the request here.
-        let Some(admission) = outcome
-            .xdp_admission
-            .or_else(|| xdp_cache_admission(request))
-        else {
+        let Some(admission) = outcome.resolve_xdp_admission(|| xdp_cache_admission(request)) else {
             return;
         };
         let shape = match admission.shape {
