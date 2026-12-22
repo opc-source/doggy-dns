@@ -11,6 +11,6 @@ workspace = true
 
 [dependencies]
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
+async-trait = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
-async-trait = { workspace = true }

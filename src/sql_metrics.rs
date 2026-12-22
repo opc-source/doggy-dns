@@ -1,7 +1,9 @@
 //! One SQL snapshot per interval, shared by `/readyz` and the OTLP recorder.
 
 use doggy_dns_observability::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneMode, SqlZoneSample};
-use doggy_dns_sql::{SqlAuthority, SqlSnapshot, ZoneStats};
+use doggy_dns_sql::{
+    LazyZoneStats, SnapshotZoneStats, SqlAuthority, SqlSnapshot, SqlZoneSnapshot, ZoneStats,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -136,66 +138,116 @@ pub(crate) struct ProjectedZone {
 }
 
 pub(crate) fn project_zones(snapshot: &SqlSnapshot) -> Vec<ProjectedZone> {
-    snapshot
-        .zones
-        .iter()
-        .map(|zone| {
-            let metadata_age_secs = zone.metadata_age.as_secs();
-            let metadata_age_secs_f64 = zone.metadata_age.as_secs_f64();
-            match &zone.stats {
-                ZoneStats::Lazy(stats) => ProjectedZone {
-                    origin: zone.origin.to_string(),
-                    serial: stats.serial,
-                    authoritative: stats.authoritative,
-                    mode: SqlZoneMode::Lazy,
-                    epoch: stats.epoch,
-                    metadata_age_secs,
-                    counters: SqlCounters {
-                        lazy_hits: stats.hits,
-                        lazy_misses: stats.misses,
-                        lazy_stale_hits: stats.stale_hits,
-                        lazy_outage_stale_hits: stats.outage_stale_hits,
-                        lazy_retired_hits: stats.retired_hits,
-                        lazy_refreshes: stats.refreshes,
-                        lazy_failures: stats.failures,
-                        lazy_rejected_stale: stats.rejected_stale,
-                        lazy_rejected_inflight: stats.rejected_inflight,
-                        ..SqlCounters::default()
-                    },
-                    gauges: SqlGauges {
-                        lazy_entries: stats.entries as u64,
-                        lazy_bytes: stats.bytes as u64,
-                        lazy_retired_entries: stats.retired_entries as u64,
-                        lazy_retired_bytes: stats.retired_bytes as u64,
-                        lazy_in_flight: stats.in_flight as u64,
-                        metadata_age_secs: Some(metadata_age_secs_f64),
-                        ..SqlGauges::default()
-                    },
+    snapshot.zones.iter().map(project_zone).collect()
+}
+
+/// Destructures and lists every field of both sides so adding a counter, gauge
+/// or SQL stat fails compilation until it is mapped here.
+fn project_zone(zone: &SqlZoneSnapshot) -> ProjectedZone {
+    let metadata_age_secs = zone.metadata_age.as_secs();
+    let metadata_age_secs_f64 = zone.metadata_age.as_secs_f64();
+    match &zone.stats {
+        ZoneStats::Lazy(stats) => {
+            let LazyZoneStats {
+                serial,
+                authoritative,
+                epoch,
+                entries,
+                bytes,
+                retired_entries,
+                retired_bytes,
+                hits,
+                misses,
+                stale_hits,
+                outage_stale_hits,
+                retired_hits,
+                refreshes,
+                failures,
+                rejected_stale,
+                rejected_inflight,
+                in_flight,
+            } = *stats;
+            ProjectedZone {
+                origin: zone.origin.to_string(),
+                serial,
+                authoritative,
+                mode: SqlZoneMode::Lazy,
+                epoch,
+                metadata_age_secs,
+                counters: SqlCounters {
+                    lazy_hits: hits,
+                    lazy_misses: misses,
+                    lazy_stale_hits: stale_hits,
+                    lazy_outage_stale_hits: outage_stale_hits,
+                    lazy_retired_hits: retired_hits,
+                    lazy_refreshes: refreshes,
+                    lazy_failures: failures,
+                    lazy_rejected_stale: rejected_stale,
+                    lazy_rejected_inflight: rejected_inflight,
+                    snapshot_builds: 0,
+                    snapshot_build_failures: 0,
+                    snapshot_lookups: 0,
+                    snapshot_lookup_failures: 0,
                 },
-                ZoneStats::Snapshot(stats) => ProjectedZone {
-                    origin: zone.origin.to_string(),
-                    serial: stats.serial,
-                    authoritative: stats.authoritative,
-                    mode: SqlZoneMode::Snapshot,
-                    epoch: stats.epoch,
-                    metadata_age_secs,
-                    counters: SqlCounters {
-                        snapshot_builds: stats.builds,
-                        snapshot_build_failures: stats.build_failures,
-                        snapshot_lookups: stats.lookups,
-                        snapshot_lookup_failures: stats.lookup_failures,
-                        ..SqlCounters::default()
-                    },
-                    gauges: SqlGauges {
-                        snapshot_records: stats.records as u64,
-                        snapshot_bytes: stats.bytes as u64,
-                        metadata_age_secs: Some(metadata_age_secs_f64),
-                        ..SqlGauges::default()
-                    },
+                gauges: SqlGauges {
+                    metadata_age_secs: Some(metadata_age_secs_f64),
+                    lazy_entries: entries as u64,
+                    lazy_bytes: bytes as u64,
+                    lazy_retired_entries: retired_entries as u64,
+                    lazy_retired_bytes: retired_bytes as u64,
+                    lazy_in_flight: in_flight as u64,
+                    snapshot_records: 0,
+                    snapshot_bytes: 0,
                 },
             }
-        })
-        .collect()
+        }
+        ZoneStats::Snapshot(stats) => {
+            let SnapshotZoneStats {
+                serial,
+                authoritative,
+                epoch,
+                records,
+                bytes,
+                builds,
+                build_failures,
+                lookups,
+                lookup_failures,
+            } = *stats;
+            ProjectedZone {
+                origin: zone.origin.to_string(),
+                serial,
+                authoritative,
+                mode: SqlZoneMode::Snapshot,
+                epoch,
+                metadata_age_secs,
+                counters: SqlCounters {
+                    lazy_hits: 0,
+                    lazy_misses: 0,
+                    lazy_stale_hits: 0,
+                    lazy_outage_stale_hits: 0,
+                    lazy_retired_hits: 0,
+                    lazy_refreshes: 0,
+                    lazy_failures: 0,
+                    lazy_rejected_stale: 0,
+                    lazy_rejected_inflight: 0,
+                    snapshot_builds: builds,
+                    snapshot_build_failures: build_failures,
+                    snapshot_lookups: lookups,
+                    snapshot_lookup_failures: lookup_failures,
+                },
+                gauges: SqlGauges {
+                    metadata_age_secs: Some(metadata_age_secs_f64),
+                    lazy_entries: 0,
+                    lazy_bytes: 0,
+                    lazy_retired_entries: 0,
+                    lazy_retired_bytes: 0,
+                    lazy_in_flight: 0,
+                    snapshot_records: records as u64,
+                    snapshot_bytes: bytes as u64,
+                },
+            }
+        }
+    }
 }
 
 fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_zone: bool) {

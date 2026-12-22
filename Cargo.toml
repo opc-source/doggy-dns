@@ -2,14 +2,14 @@
 resolver = "2"
 members = [
     "crates/doggy-dns-basic",
+    "crates/doggy-dns-control",
     "crates/doggy-dns-core",
-    "crates/doggy-dns-plugin",
-    "crates/doggy-dns-sql",
     "crates/doggy-dns-nacos",
     "crates/doggy-dns-observability",
-    "crates/doggy-dns-xdp",
-    "crates/doggy-dns-control",
+    "crates/doggy-dns-plugin",
+    "crates/doggy-dns-sql",
     "crates/doggy-dns-testutil",
+    "crates/doggy-dns-xdp",
 ]
 
 [workspace.package]
@@ -51,26 +51,26 @@ recursor = ["doggy-dns-plugin/recursor"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
-serde_json = { workspace = true }
-sha2 = "0.11"
-arc-swap = { workspace = true }
-doggy-dns-core = { path = "crates/doggy-dns-core" }
 doggy-dns-basic = { path = "crates/doggy-dns-basic" }
-doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
-doggy-dns-nacos = { path = "crates/doggy-dns-nacos", optional = true }
-doggy-dns-sql = { path = "crates/doggy-dns-sql" }
-doggy-dns-observability = { path = "crates/doggy-dns-observability", default-features = false }
 doggy-dns-control = { path = "crates/doggy-dns-control" }
-hickory-server = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
+doggy-dns-core = { path = "crates/doggy-dns-core" }
+doggy-dns-nacos = { path = "crates/doggy-dns-nacos", optional = true }
+doggy-dns-observability = { path = "crates/doggy-dns-observability", default-features = false }
+doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
+doggy-dns-sql = { path = "crates/doggy-dns-sql" }
 anyhow = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 core_affinity = { workspace = true }
+hickory-server = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 doggy-dns-nacos = { path = "crates/doggy-dns-nacos" }
+doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
@@ -94,45 +94,45 @@ doggy-dns-xdp = { path = "crates/doggy-dns-xdp", optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
 [workspace.dependencies]
-hickory-server = { version = "0.26", features = ["tls-aws-lc-rs", "https-aws-lc-rs", "resolver"] }
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+dashmap = "6"
 hickory-proto = "0.26"
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
-nacos-sdk = "0.9.1"
-tokio = { version = "1", features = ["full"] }
-serde = { version = "1", features = ["derive"] }
-schemars = "1"
-toml = "1.2"
-dashmap = "6"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-anyhow = "1"
-async-trait = "0.1"
-arc-swap = "1"
+hickory-server = { version = "0.26", features = ["tls-aws-lc-rs", "https-aws-lc-rs", "resolver"] }
 lru = "0.18"
-sqlx = { version = "0.9", default-features = false }
+nacos-sdk = "0.9.1"
 regex = "1.13"
 rustls = "0.23"
 rustls-pemfile = "2"
-criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9", default-features = false }
+tokio = { version = "1", features = ["full"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Platform / process control
-libc = "0.2"
 core_affinity = "0.8"
+libc = "0.2"
 
 # Opt-in allocator, non-musl/non-MSVC targets (feature `jemalloc`)
 tikv-jemallocator = "0.8"
 
 # Observability (OTLP -> OpenObserve / OTel Collector / Vector)
+base64 = "0.23"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
+opentelemetry-appender-tracing = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "logs", "internal-logs"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "profiles", "trace", "logs", "metrics"] }
-opentelemetry-appender-tracing = "0.33"
-tracing-opentelemetry = "0.34"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
 pprof = "0.15"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 prost = "0.14"
-base64 = "0.23"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tracing-opentelemetry = "0.34"
 
 # XDP / eBPF
 aya = "0.16"
@@ -140,12 +140,12 @@ aya-log = "0.4"
 log = "0.4"
 
 # MCP server
-rmcp = { version = "3.16", features = ["server", "transport-streamable-http-server"] }
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+rmcp = { version = "3.16", features = ["server", "transport-streamable-http-server"] }
 serde_json = "1"
 thiserror = "2"
+tokio-util = { version = "0.7", features = ["rt"] }
 
 # Release and bench both inherit this. `panic = "abort"` stays out: the test
 # suite and the criterion benches need unwinding to isolate a failing case.

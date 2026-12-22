@@ -10,11 +10,13 @@ workspace = true
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
-hickory-server = { workspace = true }
-hickory-proto = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-tracing = { workspace = true }
+# Streams a snapshot's rows while the build assembles the zone, instead of
+# collecting the whole SQL row set first.
+futures-util = "0.3"
+hickory-proto = { workspace = true }
+hickory-server = { workspace = true }
 lru = { workspace = true }
 # Runtime query API only: no macros, so the crate needs no compile-time
 # database connection or macro expansion. No TLS feature: a PostgreSQL or MySQL
@@ -30,9 +32,7 @@ sqlx = { workspace = true, features = [
 # workspace tokio enables `full`; this crate deliberately asks only for what it
 # uses so a downstream consumer of the SQL source does not inherit net/fs/proc.
 tokio = { version = "1", features = ["rt", "sync", "time"] }
-# Streams a snapshot's rows while the build assembles the zone, instead of
-# collecting the whole SQL row set first.
-futures-util = "0.3"
+tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

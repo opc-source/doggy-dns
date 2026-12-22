@@ -1,0 +1,21 @@
+# XDP cache
+
+- Apply the [same wire checks](../xdp.md#how-it-works) in both paths.
+  Require QR=0, QDCOUNT=1, IN QUERY, ANCOUNT=NSCOUNT=0, no transfers, and either
+  ARCOUNT=0 or one clean OPT (v0, DO=0, no options). Check raw QNAME and OPT.
+  Bypass TSIG, extra additionals, compression pointers, reserved labels,
+  embedded zeroes and malformed trailers. Cache a reply only when it is
+  complete (not truncated) and at most 512 bytes.
+  IPv6 needs bare UDP. A failed cache tail call passes the packet. Failure
+  after rewriting for IPv6 checksum completion drops the frame.
+- Preserve cached AA/RA, SOA, record TTLs and order. Replay the live ID,
+  question, RD, CD and advertised OPT size. Isolate hits and refresh leases
+  by [view](../views.md#xdp-fast-path).
+- Cap positives and referrals at `positive_ttl` when a TTL is available.
+  Otherwise use `negative_ttl`, also used for NXDOMAIN and NODATA. Both
+  negative cases count as `negative_hit` on replay.
+- `off` passes every expired query. In `stale` mode one leader per
+  `refresh_lease_secs` lease refreshes in userspace (racing leaders bounded
+  by CPU count). Only leaders count as `expired`. Other replays count as
+  `hit` or `negative_hit` plus `stale_hit`. Repeated failures can keep
+  stale data in service indefinitely.

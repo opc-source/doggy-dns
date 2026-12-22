@@ -1,0 +1,33 @@
+# Nacos zone owner
+
+- Every Nacos plugin, including a disabled entry, requires explicit nonblank
+  `server_addr`, `namespace` and `group`. The client and MCP use the configured values.
+- Match the longest zone suffix. Everything above it is the service name.
+  Group and namespace are client settings. Use the SDK naming cache as the
+  source of truth; a derived parsed-instance memo is allowed only while bound
+  to the exact SDK snapshot and the subscription ledger, and must be dropped
+  with an unsubscribed or failed attempt. Serve A/AAAA, with apex SOA/NS from
+  config. Prefer healthy enabled instances; when none is healthy and enabled,
+  fall back to every parseable instance in the snapshot.
+- Unknown service or confirmed empty instance list gives `NXDOMAIN`. A known
+  service lacking the type or family gives `NODATA`. Overlay negatives `Skip`.
+  A cache miss alone proves neither. Failed or timed-out lookups give `SERVFAIL`.
+- Subscribe in the background after the first answer. Deduplicate pending and
+  subscribed names. Record success only after registration succeeds.
+- Cap the subscription ledger at `max_subscriptions` (default 65536) names.
+  Cache probes may trigger an SDK subscription only after reserving a ledger
+  slot; once full, skip cache reads and subscriptions for new names and confirm
+  them with the server per query. A probe stays unconfirmed until a cache hit
+  or server answer backs it; only confirmed names use the client-cache path.
+- Sweep the ledger every 60 s and unsubscribe names idle for 15 min (no query
+  touches them; touch timestamps update at most once per sweep interval and
+  that interval is added as grace), retiring each name while unsubscribe is in
+  flight; a later query confirms and subscribes it again. Skip the sweep until
+  the ledger holds more than a quarter of `max_subscriptions`, and while Nacos
+  is failing (the failure streak is at or past the backoff threshold, until a
+  success resets it).
+- During startup outages use the disk-loaded cache. During backoff, serve
+  unsubscribed names from cache or fail fast with `SERVFAIL`. Allow 3 s per
+  instance lookup and 50 ms per cache-only read. Three consecutive failures
+  trigger 30 s of backoff. See [lookup paths](../architecture.md#nacos-integration)
+  and [subscription rules](../configuration.md#nacos-subscription).

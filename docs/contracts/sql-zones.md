@@ -1,0 +1,63 @@
+# SQL zones
+
+- One SQL plugin is one chain entry. Route by longest served suffix. The
+  database `zones` table decides membership, ownership and lazy/snapshot mode.
+  Plugin `zones` only filters rows. Re-enumerate each metadata round. Add new
+  rows and retain deleted origins as `SERVFAIL` tombstones until restored.
+- Startup enumeration has 30 s. Until metadata loads, configured origins give
+  `SERVFAIL` (provisional for overlay). First successful enumeration replaces
+  that provisional set and warns once per missing filter origin. Enumeration
+  failure marks the whole source down.
+- PostgreSQL and MySQL use read-only REPEATABLE READ transactions on
+  pooled and dedicated refresh connections. Read the SOA serial and zone
+  data from one snapshot even if the server defaults to READ COMMITTED.
+- Bump serial on every change. PostgreSQL/MySQL depend on serial movement.
+  Snapshot rebuilds require forward progress. Reject rollback and exact 2^31
+  differences, retaining old metadata. Lazy-to-snapshot builds must not trail
+  or be incomparable with the served serial. Retry an accepted snapshot
+  switch at the same serial after an interrupted metadata round.
+  Validate lazy delegations against the routing serial across metadata polls.
+  A non-referral for a routed cut fails closed without publishing or purging
+  cache entries.
+- Owner negatives `Break` and overlay negatives `Skip`. Retired generations
+  serve only positives and referrals. With a healthy source, entries beyond
+  `max_stale_secs` require an immediate fresh lookup. Check the limit again
+  before falling back after a failed lookup. Count `sql.lazy.rejected_stale`
+  only when the age limit prevents fallback and the lookup fails.
+  [Confirmed outages](../sql-zones.md#availability-during-a-source-outage)
+  suspend that bound, including outages confirmed during a failed lookup.
+- Full purge or metadata serial advance isolates pending lazy lookups.
+  Within one epoch, view and name, the newest observed SOA serial wins
+  regardless of completion order or LRU eviction during a read. Even the
+  leader must reject a read behind or incomparable with the serial known
+  for that name when the lookup began. A newer serial invalidates all older
+  types for that name. At equal serials, types
+  coexist and NXDOMAIN is exclusive. A conflicting refresh must match the
+  observed revision. A newly discovered delegation replaces the original
+  question until metadata routes by the cut. Retire referrals by their
+  actual cut in the same view without resetting their age. Followers of a
+  superseded lookup use a fresh current answer or retry once within the
+  original deadline. A failed retry cannot use retired data.
+  After a failed lookup, recheck the current generation first. Only cold
+  misses may fall back to retired data.
+- Batch lazy additions and switches to lazy at metadata commit. Reclaim
+  shares together after snapshot builds. Each redistribution resets lazy
+  caches, epochs and counters and divides cache and in-flight budgets.
+  Tombstones take no share. Deletion alone does not redistribute budgets.
+- Names must be canonical (lowercase, dot-terminated). DNSSEC rows fail closed.
+  A metadata round checks DNSSEC for every zone it refreshes and drops a signed
+  zone's handler even when its serial did not move; a snapshot build refuses
+  signed rows, and old snapshot data is not retroactively signed.
+  CNAME chains synthesize the apex SOA when queried for SOA; an absent in-zone
+  target returns NXDOMAIN and an existing target without the type returns NODATA,
+  both carrying the CNAME chain and zone SOA.
+  `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
+  RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
+  per name, 1024 records per RRset, 4096 records across a CNAME chain, 4096
+  records for a full `ANY`, 4096 additional-section records and 32 additional
+  targets. Count the synthesized apex SOA as one RRset and one record in a full
+  `ANY` after merging views.
+- Include `view` in [names and RRset keys](../views.md#sql-storage).
+  SQL commits leave XDP entries intact, including unbounded stale replay
+  while refresh fails. See [lookup and refresh](../architecture.md#sql-zones),
+  [writer rules](../sql-zones.md) and [fields](../configuration.md#sql-zones).

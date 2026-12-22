@@ -394,7 +394,7 @@ diagram leaves out:
 - **Only a clean OPT is cacheable** — a plain query or one clean OPT shares the
   cache; anything else is passed to userspace before the lookup. The exact wire
   checks and key shape are in [How it works](#how-it-works) and the
-  [XDP cache contract](../AGENTS.md#xdp-cache).
+  [XDP cache contract](contracts/xdp-cache.md#xdp-cache).
 - **Stale mode can serve past `expires_at` indefinitely** — with
   `refresh_mode = "stale"` the entry keeps answering until a refresh succeeds.
   If userspace is down or the upstream keeps failing, that can last far beyond
@@ -427,7 +427,7 @@ diagram leaves out:
   table (other policy changes keep rows), as does a restart. The
   category is frozen until the entry expires or `flush_cache` clears it. Policy
   rules: [configuration.md](configuration.md#response-rate-limiting-rrl) and the
-  [RRL contract](../AGENTS.md#response-rate-limiting).
+  [RRL contract](contracts/admission.md#response-rate-limiting).
 - **Keyed by 64-bit FNV-1a hash, not the name itself** — a collision would
   serve another name's answer. The key also carries the question's wire length,
   so a collision additionally needs two names of the same encoded length; that

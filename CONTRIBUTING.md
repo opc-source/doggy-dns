@@ -1,13 +1,15 @@
 # Contributing
 
-Read [AGENTS.md](AGENTS.md) first: its Behavior Contract is the source of truth
-for request handling, response flags, caching, rate limiting and control-plane
-semantics. [docs/development.md](docs/development.md) is the authority for
-commands, CI and test layout.
+Read [AGENTS.md](AGENTS.md) first: it indexes the Behavior Contract in
+[docs/contracts](docs/contracts), the source of truth for request handling,
+response flags, caching, rate limiting and control-plane semantics.
+[docs/development.md](docs/development.md) is the authority for commands, CI and
+test layout.
 
 ## Changing behavior
 
-1. Update the contract bullet in `AGENTS.md` and the linked `docs/*.md` when a
+1. Update the contract bullet in the owning `docs/contracts/*.md` file (and
+   `AGENTS.md` for a cross-cutting rule) plus the linked `docs/*.md` when a
    guarantee changes.
 2. Add or update a pinning test for the same guarantee in the owning crate.
 3. Run the gate from `docs/development.md`:

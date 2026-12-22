@@ -69,7 +69,7 @@ spec:
               port: control
             periodSeconds: 2
             failureThreshold: 30
-          # `/readyz` is a report and always answers 200 (AGENTS.md), so these
+          # `/readyz` is a report and always answers 200 (docs/contracts/control.md), so these
           # probes gate the process, not the zone data: a replica whose source
           # is down stays Ready and answers SERVFAIL. Alarm on query results,
           # not on `kubectl get pods`.

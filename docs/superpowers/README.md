@@ -1,8 +1,9 @@
 # Design records
 
 Historical specs and implementation plans kept as design evidence.
-Current behavior contracts live in [AGENTS.md](../../AGENTS.md) and mechanism
-docs in [docs/](../../docs/architecture.md); when they disagree, those win.
+Current behavior contracts live under [docs/contracts/](../contracts/)
+(indexed by [AGENTS.md](../../AGENTS.md)) and mechanism docs in
+[docs/](../../docs/architecture.md); when they disagree, those win.
 
 | Document |
 |---|

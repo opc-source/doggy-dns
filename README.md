@@ -176,7 +176,8 @@ cargo tarpaulin --config tarpaulin.toml
 | [docs/deployment.md](docs/deployment.md) | Container images, ghcr publishing, image smoke test, Docker/podman & Kubernetes deployment |
 | [examples/deploy/README.md](examples/deploy/README.md) | Ready-to-edit manifests for two topologies: `daemonset/` (node-local proxy, userspace + XDP) and `authoritative/` (centralized deployment over a shared SQL database) |
 | [docs/development.md](docs/development.md) | Build/test/bench commands, coding rules, CI, test & benchmark structure, dependencies |
-| [AGENTS.md](AGENTS.md) | Behavior contract and guidance for AI coding agents |
+| [AGENTS.md](AGENTS.md) | Behavior contract index and guidance for AI coding agents |
+| [docs/contracts/](docs/contracts/) | Per-subsystem behavior contracts |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Change workflow, gates and repository conventions |
 
 ## Roadmap

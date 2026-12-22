@@ -10,21 +10,21 @@ workspace = true
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
-hickory-server = { workspace = true }
-hickory-proto = { workspace = true }
-nacos-sdk = { workspace = true }
-tokio = { workspace = true }
-dashmap = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+dashmap = { workspace = true }
+hickory-proto = { workspace = true }
+hickory-server = { workspace = true }
+nacos-sdk = { workspace = true }
 regex = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-tokio = { workspace = true }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
+tokio = { workspace = true }
 
 [[bench]]
 name = "nacos_bench"

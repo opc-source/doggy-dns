@@ -14,23 +14,23 @@ workspace = true
 recursor = ["dep:arc-swap", "hickory-resolver/recursor"]
 
 [dependencies]
-hickory-server = { workspace = true }
+doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
+anyhow = { workspace = true }
+arc-swap = { workspace = true, optional = true }
+async-trait = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-resolver = { workspace = true }
-anyhow = { workspace = true }
-async-trait = { workspace = true }
-tracing = { workspace = true }
+hickory-server = { workspace = true }
 tokio = { workspace = true }
-doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
-arc-swap = { workspace = true, optional = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-tracing-subscriber = { workspace = true }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
+criterion = { workspace = true }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
-criterion = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[bench]]
 name = "chain_bench"

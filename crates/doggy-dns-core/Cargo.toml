@@ -10,32 +10,29 @@ workspace = true
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
-hickory-server = { workspace = true }
-hickory-proto = { workspace = true }
-tokio = { workspace = true }
+doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 arc-swap = { workspace = true }
-tracing = { workspace = true }
+async-trait = { workspace = true }
+dashmap = { workspace = true }
+hickory-proto = { workspace = true }
+hickory-server = { workspace = true }
+libc = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-libc = { workspace = true }
-dashmap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-tracing-subscriber = { workspace = true }
-# Pins the probe cap to the XDP cache layout. A dev-dependency on purpose:
-# production code must not pull the abi crate's `aya` dependency into a
-# default build.
-doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
+async-trait = { workspace = true }
+criterion = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-async-trait = { workspace = true }
 toml = { workspace = true }
-criterion = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[bench]]
 name = "handler_bench"
