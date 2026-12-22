@@ -3,6 +3,7 @@
 //! caches, and a `recursive` plugin's response cache), and the in-process
 //! refresh that overwrites XDP entries.
 
+use crate::admin_parse::{parse_name, parse_record_type};
 use async_trait::async_trait;
 use doggy_dns_basic::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME};
 use doggy_dns_control::cache_control::{
@@ -12,7 +13,6 @@ use doggy_dns_core::handler::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_plugin::CachePurge;
 use hickory_server::proto::rr::{Name, RecordType};
 use std::collections::HashSet;
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -72,18 +72,9 @@ fn parse_inputs(
     let mut parsed_names = Vec::with_capacity(names.len());
     let mut seen_names = HashSet::with_capacity(names.len());
     for raw in names {
-        // `Name::from_str("")` parses as the root, which would silently turn an
-        // empty string into a purge of `.`.
-        if raw.is_empty() {
-            return Err(CacheAdminError::Invalid(
-                "name must not be empty".to_string(),
-            ));
-        }
         // The map key is a hash of the lowercased wire form and hickory
         // lowercases there, so the case a caller writes does not matter.
-        let mut name = Name::from_str(raw)
-            .map_err(|error| CacheAdminError::Invalid(format!("invalid name `{raw}`: {error}")))?;
-        name.set_fqdn(true);
+        let name = parse_name(raw).map_err(CacheAdminError::Invalid)?;
         if seen_names.insert(name.clone()) {
             parsed_names.push(name);
         }
@@ -91,9 +82,7 @@ fn parse_inputs(
     let mut parsed_types = Vec::with_capacity(record_types.len());
     let mut seen_types = HashSet::with_capacity(record_types.len());
     for raw in record_types {
-        let rtype = RecordType::from_str(raw).map_err(|error| {
-            CacheAdminError::Invalid(format!("invalid record type `{raw}`: {error}"))
-        })?;
+        let rtype = parse_record_type(raw).map_err(CacheAdminError::Invalid)?;
         if seen_types.insert(rtype) {
             parsed_types.push(rtype);
         }

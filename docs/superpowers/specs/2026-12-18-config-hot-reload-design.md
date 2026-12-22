@@ -111,7 +111,7 @@ flowchart LR
 
 应用层持有一个 `ArcSwap<RuntimeSnapshot>`。快照关联版本、运行配置基线、有效策略、查询 handler、插件资源句柄、缓存管理入口和健康探针。只在控制面保留原文和脱敏信息。查询路径只借用查询所需部分。
 
-- 在 [Runtime](../../../src/reload.rs) 的请求入口取得一次拥有所有权的快照，在选择 view 之前完成。TCP 连接上的每条消息分别取版本。沿用 core 的分发顺序、响应标志、RRL 和 middleware 契约。前后钩子使用同一组 middleware。
+- 在 [Runtime](../../../src/reload/coordinator.rs) 的请求入口取得一次拥有所有权的快照，在选择 view 之前完成。TCP 连接上的每条消息分别取版本。沿用 core 的分发顺序、响应标志、RRL 和 middleware 契约。前后钩子使用同一组 middleware。
 - `flush_cache` 每次调用固定一个快照，名称校验、view、清理句柄和至多 16 个并发 refresh 使用同一版本，返回执行版本。已开始的旧调用可完成，不能通过二次加载拿到新插件句柄。共享缓存仍受正常 purge 规则约束。
 - `get_config`、`/readyz`、SQL 采集和插件诊断从同一入口读。异步采集结果携带资源身份，旧任务不能覆盖同名新资源的状态。新资源首次采集前显示待采集。
 - 保留进程级轮转游标、限流计数、telemetry provider 和 XDP manager。重组 middleware 时保留 metrics 与 XDP writer 的顺序。插件链变化重新计算 RA 所需的 resolver 存在标记。

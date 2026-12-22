@@ -2439,7 +2439,7 @@ In `AGENTS.md`, under **Control and observability**, add a bullet:
   (other kinds report `cache_inspectable = false`). `resolve = true` uses the
   admin resolution path (bypasses ACL/RRL, may write caches/XDP) and returns a
   separate `resolution`. Output is nested snake_case; see
-  [control README](crates/doggy-dns-control/README.md#explain_query).
+  [control README](../../../crates/doggy-dns-control/README.md#explain_query).
 ```
 
 - [ ] **Step 3: Add short cross-references**

@@ -412,12 +412,19 @@ impl Coordinator {
         expected_generation: Option<u64>,
         deadline: Deadline,
     ) -> Result<(), ReloadError> {
-        deadline.check("commit")?;
-        let _commit_guard = self
-            .status
-            .begin_commit_async(expected_generation)
-            .await
-            .map_err(ReloadError::Superseded)?;
+        let wait = deadline.remaining("commit")?;
+        let _commit_guard =
+            match tokio::time::timeout(wait, self.status.begin_commit_async(expected_generation))
+                .await
+            {
+                Ok(Ok(guard)) => guard,
+                Ok(Err(generation)) => return Err(ReloadError::Superseded(generation)),
+                Err(_) => {
+                    return Err(ReloadError::failed(anyhow::anyhow!(
+                        "reload deadline exceeded during commit"
+                    )));
+                }
+            };
         let Some(change) = candidate.change else {
             self.last_changes.clear();
             self.runtime.0.store(Arc::new(candidate.snapshot));

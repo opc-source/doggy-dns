@@ -3,7 +3,7 @@
 use crate::error::SignedZoneError;
 use crate::limits::{
     MAX_ADDITIONAL_RECORDS, MAX_ADDITIONAL_TARGETS, MAX_ANY_RECORDS, MAX_CNAME_LINKS,
-    MAX_RRSETS_PER_NAME,
+    MAX_CNAME_RECORDS, MAX_RRSETS_PER_NAME,
 };
 use crate::zone::ZoneRow;
 use anyhow::{Context, Result};
@@ -415,6 +415,9 @@ async fn chase_chain<S: ZoneStore>(
     mut current: LowerName,
     qtype: RecordType,
 ) -> Result<AuthorityResponse> {
+    if answers.len() > MAX_CNAME_RECORDS {
+        anyhow::bail!("CNAME chain from {start} exceeds {MAX_CNAME_RECORDS} records");
+    }
     let mut seen = HashSet::with_capacity(MAX_CNAME_LINKS + 1);
     seen.insert(start.clone());
     let mut links = 1;
@@ -430,19 +433,19 @@ async fn chase_chain<S: ZoneStore>(
         }
         let at_apex = current == zone.origin_lower;
         if at_apex && qtype == RecordType::SOA {
-            answers.push(apex_soa(zone));
+            append_chain_answers(&mut answers, vec![apex_soa(zone)])?;
             return positive_answer(store, zone, answers).await;
         }
         if at_apex || store.names_has(&current).await? {
             if let Some(records) = store.rrset(&current, &current, qtype).await? {
-                answers.extend(records.into_vec());
+                append_chain_answers(&mut answers, records.into_vec())?;
                 return positive_answer(store, zone, answers).await;
             }
             let Some(chain) = store.rrset(&current, &current, RecordType::CNAME).await? else {
                 break ResponseCode::NoError;
             };
             current = cname_target_of(chain.as_slice())?;
-            answers.extend(chain.into_vec());
+            append_chain_answers(&mut answers, chain.into_vec())?;
         } else {
             let Some(synthesized) =
                 wildcard_synthesis(config, store, zone, &current, qtype).await?
@@ -452,7 +455,7 @@ async fn chase_chain<S: ZoneStore>(
             if synthesized.answers.is_empty() {
                 break ResponseCode::NoError;
             }
-            answers.extend(synthesized.answers);
+            append_chain_answers(&mut answers, synthesized.answers)?;
             let Some(next) = synthesized.cname_target else {
                 return positive_answer(store, zone, answers).await;
             };
@@ -469,6 +472,14 @@ async fn chase_chain<S: ZoneStore>(
         answers: answers.into(),
         soa: store.negative_soa(config, zone),
     })
+}
+
+fn append_chain_answers(answers: &mut Vec<Record>, records: Vec<Record>) -> Result<()> {
+    if answers.len().saturating_add(records.len()) > MAX_CNAME_RECORDS {
+        anyhow::bail!("CNAME chain exceeds {MAX_CNAME_RECORDS} records");
+    }
+    answers.extend(records);
+    Ok(())
 }
 
 /// The `ANY` answer at a name that exists: the full expansion, or the RFC 8482

@@ -42,9 +42,14 @@ impl AnswerRotation {
         }
     }
 
-    /// Advances the cursor and returns the start of the rotating tail and the offset into it, so
-    /// its first entry walks the instance list. Tails of one record and empty answers are left
-    /// alone; one instance is the common case.
+    /// Advances the cursor and returns the start of the rotating tail and the
+    /// offset into it, so its first entry walks the instance list. Tails of one
+    /// record and empty answers are left alone; one instance is the common case.
+    ///
+    /// The cursor always increments, even when the response is later suppressed
+    /// or fails to send: it is only a round-robin counter, so a skipped step is
+    /// harmless, and a strictly forward counter keeps concurrent responses on
+    /// distinct offsets without a lock.
     pub(crate) fn turn(&self, answers: Records<'_>) -> (usize, usize) {
         if !self.enabled {
             return (0, 0);
@@ -100,4 +105,31 @@ pub(super) fn rotated<'a>(
     let tail = records.iter().skip(tail_start);
     head.chain(tail.clone().skip(offset))
         .chain(tail.take(offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnswerRotation, Records};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData, Record};
+    use std::net::Ipv4Addr;
+    use std::str::FromStr;
+
+    fn records() -> Vec<Record> {
+        let name = Name::from_str("svc.example.").expect("name");
+        vec![
+            Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, 1)))),
+            Record::from_rdata(name, 60, RData::A(A(Ipv4Addr::new(10, 0, 0, 2)))),
+        ]
+    }
+
+    #[test]
+    fn turn_hands_out_distinct_offsets_from_a_monotonic_cursor() {
+        let rotation = AnswerRotation::new(true);
+        let records = records();
+        let answers = Records::borrowed(&records);
+        assert_eq!(rotation.turn(answers), (0, 0));
+        assert_eq!(rotation.turn(answers), (0, 1));
+        assert_eq!(rotation.turn(answers), (0, 0));
+    }
 }

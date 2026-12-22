@@ -357,11 +357,6 @@ impl SqlPluginConfig {
                 .or(defaults.negative_cache_ttl_secs),
         }
     }
-
-    /// Effective plugin-level cache entry total.
-    pub fn cache_size(&self) -> u32 {
-        self.cache_size.unwrap_or(PLUGIN_DEFAULT_CACHE_SIZE)
-    }
 }
 
 /// `database_url` may carry credentials in a URL or a path an operator would

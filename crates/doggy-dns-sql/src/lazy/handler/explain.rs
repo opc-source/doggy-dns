@@ -1,6 +1,5 @@
 //! Read-only explanation of a lazy zone lookup.
 
-use super::super::cache::Slot;
 use super::LazyZoneHandler;
 use crate::explain::classify_response;
 use doggy_dns_plugin::explain::{AuthorityExplain, CacheExplain, ExplainDetail, SqlExplain};
@@ -27,18 +26,13 @@ impl LazyZoneHandler {
         // zone must be explained, never reported as Skip.
         let (route, key, synthesized) = loop {
             let (route, cut) = self.route(name, view);
+            if let Some(key) = Self::ds_cut_key(route, name, record_type, cut.as_ref()) {
+                let Some(response) = self.ds_cut_nodata(route) else {
+                    continue;
+                };
+                break (route, key, Some(response));
+            }
             match &cut {
-                Some(cut) if cut == name && record_type == RecordType::DS => {
-                    let state = self.inner.state.read().expect("state lock poisoned");
-                    if state.epoch != route.epoch {
-                        continue;
-                    }
-                    break (
-                        route,
-                        route.key(name, Slot::Typed(record_type)),
-                        Some(self.apex_nodata(&state.metadata)),
-                    );
-                }
                 Some(cut) => break (route, route.question(cut, RecordType::NS), None),
                 None => break (route, route.question(name, record_type), None),
             }

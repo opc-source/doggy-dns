@@ -3,7 +3,9 @@
 
 use super::rotation::rotated;
 use super::security::rrl_category;
-use super::xdp_payload::{serialize_for_xdp_with_shape, xdp_error_payload};
+use super::xdp_payload::{
+    probe_for_xdp_with_shape, serialize_for_xdp_with_shape, xdp_error_payload, xdp_error_probe,
+};
 use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
 use doggy_dns_basic::CompiledRrl;
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -16,9 +18,70 @@ use hickory_server::net::{DnsError, NetError};
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::{AuthLookup, LookupError, MessageResponseBuilder};
+use std::sync::Arc;
 use tokio::time::Instant;
 
+/// Everything both response paths decide before RRL: cache admission, the
+/// policy snapshot and whether the byte budget needs an early size probe.
+struct GatePlan {
+    category: RrlCategory,
+    xdp_admission: Option<XdpAdmission>,
+    xdp_shape: Option<XdpCacheShape>,
+    rrl_policy: Option<Arc<CompiledRrl>>,
+    cheap_size: Option<u16>,
+    probe_early: bool,
+}
+
 impl DoggyDnsHandler {
+    fn gate_plan(
+        &self,
+        request: &Request,
+        sections: &Sections<'_>,
+        xdp_cacheable: bool,
+    ) -> GatePlan {
+        let xdp_admission = xdp_cacheable.then(|| {
+            xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
+        });
+        let xdp_shape = xdp_admission
+            .and_then(XdpAdmission::admitted)
+            .map(|admission| admission.shape);
+        // One snapshot covers the size probe and the charge; a concurrent
+        // `set_rrl` applies to later replies rather than midway through this one.
+        let rrl_policy = self.rrl.policy_snapshot();
+        let (cheap_size, probe_early) =
+            self.reply_probe(request, sections, xdp_shape, rrl_policy.as_deref());
+        GatePlan {
+            category: rrl_category(sections),
+            xdp_admission,
+            xdp_shape,
+            rrl_policy,
+            cheap_size,
+            probe_early,
+        }
+    }
+
+    async fn gate<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: &mut R,
+        sections: &Sections<'_>,
+        ctx: &QueryContext<'_>,
+        plan: &GatePlan,
+        early_size: Option<u16>,
+    ) -> Result<Option<RrlLimited>, (ResponseInfo, RequestOutcome)> {
+        let size_hint = plan.cheap_size.or(early_size);
+        self.rrl_gate(
+            request,
+            response_handle,
+            sections,
+            ctx,
+            plan.category,
+            size_hint,
+            plan.rrl_policy.as_deref(),
+        )
+        .await
+    }
+
     /// Send one plugin-level response: positive, negative, referral, overlay or an
     /// external (native/forward) lookup.
     pub(super) async fn send_response<R: ResponseHandler>(
@@ -149,7 +212,6 @@ impl DoggyDnsHandler {
         // The category is computed once and kept on the outcome even when no
         // verdict is returned: the XDP cache stamps it so a later `set_rrl` can
         // charge kernel hits written before it was enabled.
-        let category = rrl_category(sections);
         let edns = response_edns(request);
         let metadata = response_metadata(request, sections.response_code, sections.class);
         let xdp_cacheable = self.xdp_enabled
@@ -157,77 +219,52 @@ impl DoggyDnsHandler {
                 sections.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             );
-        let xdp_admission = xdp_cacheable.then(|| {
-            xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
-        });
-        let xdp_shape = xdp_admission
-            .and_then(XdpAdmission::admitted)
-            .map(|admission| admission.shape);
-        // One snapshot covers the size probe and the charge; a concurrent
-        // `set_rrl` applies to later replies rather than midway through this one.
-        let rrl_policy = self.rrl.policy_snapshot();
-        // When a byte budget needs the response size and the encoder must
-        // decide it anyway, serialize the XDP probe once and feed its length
-        // to RRL instead of encoding a second time in `candidate_size`.
-        // hickory's ResponseHandler takes a MessageResponse and encodes it
-        // internally, so the cache probe and the final send remain two encodes.
-        let (cheap_size, probe_early) =
-            self.reply_probe(request, sections, xdp_shape, rrl_policy.as_deref());
-        let (mut tail_start, mut offset) = if probe_early {
+        let plan = self.gate_plan(request, sections, xdp_cacheable);
+        let (mut tail_start, mut offset) = if plan.probe_early {
             self.rotation.turn(sections.answers)
         } else {
             (0, 0)
         };
         let xdp_probe = |shape, tail_start, offset| {
             serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
-                response_builder(request, edns)
-                    .build(
-                        metadata,
-                        rotated(sections.answers, tail_start, offset),
-                        sections.authorities,
-                        sections.soa,
-                        sections.additionals,
-                    )
-                    .destructive_emit(probe)
-                    .is_ok()
+                emit_built_response(request, metadata, sections, tail_start, offset, probe, edns)
             })
         };
-        let early_bytes = if probe_early {
-            xdp_shape.and_then(|shape| xdp_probe(shape, tail_start, offset))
+        let early_probe = if plan.probe_early {
+            plan.xdp_shape.and_then(|shape| {
+                probe_for_xdp_with_shape(request, shape, edns.as_ref(), true, |probe, edns| {
+                    emit_built_response(
+                        request, metadata, sections, tail_start, offset, probe, edns,
+                    )
+                })
+            })
         } else {
             None
         };
-        let size_hint = reply_size_hint(cheap_size, early_bytes.as_deref());
+        let early_size = early_probe.as_ref().map(|probe| probe.size);
         let limited = match self
-            .rrl_gate(
-                request,
-                response_handle,
-                sections,
-                ctx,
-                category,
-                size_hint,
-                rrl_policy.as_deref(),
-            )
+            .gate(request, response_handle, sections, ctx, &plan, early_size)
             .await
         {
             Ok(limited) => limited,
             Err(response) => return response,
         };
 
-        if !probe_early {
+        if !plan.probe_early {
             (tail_start, offset) = self.rotation.turn(sections.answers);
         }
         let answer_count = sections.answers.len();
         // A negative is the only variant that carries an SOA.
         let negative = sections.soa.is_some();
 
-        let resp_bytes = if probe_early {
-            early_bytes
+        let resp_bytes = if plan.probe_early {
+            early_probe.and_then(|probe| probe.payload)
         } else {
-            xdp_shape.and_then(|shape| xdp_probe(shape, tail_start, offset))
+            plan.xdp_shape
+                .and_then(|shape| xdp_probe(shape, tail_start, offset))
         };
 
-        let min_ttl = if self.xdp_enabled && !negative {
+        let min_ttl = if plan.xdp_shape.is_some() && !negative {
             min_ttl_from_sections(sections)
         } else {
             None
@@ -268,7 +305,7 @@ impl DoggyDnsHandler {
                     outcome.answers = answer_count;
                     outcome.negative = true;
                     outcome.response_bytes = resp_bytes;
-                    outcome.xdp_admission = xdp_admission;
+                    outcome.xdp_admission = plan.xdp_admission;
                     outcome
                 } else {
                     let mut outcome = RequestOutcome::success(
@@ -277,14 +314,14 @@ impl DoggyDnsHandler {
                         resp_bytes,
                         min_ttl,
                     );
-                    outcome.xdp_admission = xdp_admission;
+                    outcome.xdp_admission = plan.xdp_admission;
                     outcome
                 };
                 // A `log_only` verdict is the only one that reaches here: an
                 // enforcing verdict returned above. Keep it for metrics so the
                 // operator can tune the rates before switching to enforcement.
                 outcome.rrl = limited;
-                outcome.xdp_rrl_category = Some(category);
+                outcome.xdp_rrl_category = Some(plan.category);
                 (info, outcome)
             }
             Err(e) => {
@@ -353,20 +390,11 @@ impl DoggyDnsHandler {
             additionals: Records::empty(),
             soa: soa.as_ref(),
         };
-        let category = rrl_category(&sections);
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
-        let xdp_admission = xdp_cacheable.then(|| {
-            xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
-        });
-        let xdp_shape = xdp_admission
-            .and_then(XdpAdmission::admitted)
-            .map(|admission| admission.shape);
-        // One snapshot covers the size probe and the charge; a concurrent
-        // `set_rrl` applies to later replies rather than midway through this one.
-        let rrl_policy = self.rrl.policy_snapshot();
+        let plan = self.gate_plan(request, &sections, xdp_cacheable);
         let edns = response_edns(request);
-        let error_payload = |shape| {
-            xdp_error_payload(
+        let error_probe = |shape| {
+            xdp_error_probe(
                 request,
                 shape,
                 edns.as_ref(),
@@ -375,24 +403,14 @@ impl DoggyDnsHandler {
                 soa.as_ref(),
             )
         };
-        let (cheap_size, probe_early) =
-            self.reply_probe(request, &sections, xdp_shape, rrl_policy.as_deref());
-        let early_bytes = if probe_early {
-            xdp_shape.and_then(error_payload)
+        let early_probe = if plan.probe_early {
+            plan.xdp_shape.and_then(error_probe)
         } else {
             None
         };
-        let size_hint = reply_size_hint(cheap_size, early_bytes.as_deref());
+        let early_size = early_probe.as_ref().map(|probe| probe.size);
         let limited = match self
-            .rrl_gate(
-                request,
-                response_handle,
-                &sections,
-                ctx,
-                category,
-                size_hint,
-                rrl_policy.as_deref(),
-            )
+            .gate(request, response_handle, &sections, ctx, &plan, early_size)
             .await
         {
             Ok(limited) => limited,
@@ -421,18 +439,27 @@ impl DoggyDnsHandler {
         if negative_cacheable {
             log_negative(ctx, ctx.view_name, response_code);
         }
-        let resp_bytes = if probe_early {
-            early_bytes
+        let resp_bytes = if plan.probe_early {
+            early_probe.and_then(|probe| probe.payload)
         } else {
-            xdp_shape.and_then(error_payload)
+            plan.xdp_shape.and_then(|shape| {
+                xdp_error_payload(
+                    request,
+                    shape,
+                    edns.as_ref(),
+                    response_code,
+                    class,
+                    soa.as_ref(),
+                )
+            })
         };
 
         let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
         outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
-        outcome.xdp_admission = xdp_admission;
+        outcome.xdp_admission = plan.xdp_admission;
         outcome.rrl = limited;
-        outcome.xdp_rrl_category = Some(category);
+        outcome.xdp_rrl_category = Some(plan.category);
         (info, outcome)
     }
 
@@ -615,8 +642,25 @@ fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
     })
 }
 
-fn reply_size_hint(cheap_size: Option<u16>, early_bytes: Option<&[u8]>) -> Option<u16> {
-    cheap_size.or_else(|| early_bytes.and_then(|bytes| u16::try_from(bytes.len()).ok()))
+fn emit_built_response(
+    request: &Request,
+    metadata: Metadata,
+    sections: &Sections<'_>,
+    tail_start: usize,
+    offset: usize,
+    probe: &mut hickory_proto::serialize::binary::BinEncoder<'_>,
+    edns: Option<&Edns>,
+) -> bool {
+    response_builder(request, edns)
+        .build(
+            metadata,
+            rotated(sections.answers, tail_start, offset),
+            sections.authorities,
+            sections.soa,
+            sections.additionals,
+        )
+        .destructive_emit(probe)
+        .is_ok()
 }
 
 /// Map an authority lookup error to the DNS response code it represents.

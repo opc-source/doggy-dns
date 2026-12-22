@@ -1,6 +1,6 @@
 //! Cache-first resolution: hits, stale fallback and referral routing.
 
-use super::super::cache::{CacheKey, CachedEntry, CachedValue, Slot};
+use super::super::cache::{CacheKey, CachedEntry, CachedValue};
 use super::super::flight::FetchError;
 use super::{LazyZoneHandler, Route, backoff};
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -29,37 +29,30 @@ impl LazyZoneHandler {
         if crate::refreshing() && self.inner.health.is_down() {
             return Err(ResponseCode::ServFail);
         }
-        if let Some(cut) = cut {
-            // The parent owns DS at the cut; with DNSSEC RRsets refused this
-            // phase, that answer is NODATA and needs no source.
-            if cut == *name && record_type == RecordType::DS {
-                let key = route.key(name, Slot::Typed(record_type));
-                let current = self.peek(&key);
-                if let Some(entry) = &current
-                    && Instant::now() < entry.expires_at
-                {
-                    self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(entry.value.to_response());
-                }
-                self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
-                let response = {
-                    let state = self.inner.state.read().expect("state lock poisoned");
-                    if state.epoch != route.epoch {
-                        return Err(ResponseCode::ServFail);
-                    }
-                    self.apex_nodata(&state.metadata)
-                };
-                // DS comes directly from metadata and has no waiting readers.
-                let _ = self.store_response(
-                    name,
-                    record_type,
-                    route,
-                    route.serial,
-                    &response,
-                    current.map(|entry| entry.revision),
-                );
-                return Ok(response);
+        // The parent owns DS at the cut; with DNSSEC RRsets refused this
+        // phase, that answer is NODATA and needs no source.
+        if let Some(key) = Self::ds_cut_key(route, name, record_type, cut.as_ref()) {
+            let current = self.peek_current(&key);
+            if let Some(entry) = &current
+                && Instant::now() < entry.expires_at
+            {
+                self.inner.stats.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry.value.to_response());
             }
+            self.inner.stats.misses.fetch_add(1, Ordering::Relaxed);
+            let response = self.ds_cut_nodata(route).ok_or(ResponseCode::ServFail)?;
+            // DS comes directly from metadata and has no waiting readers.
+            let _ = self.store_response(
+                name,
+                record_type,
+                route,
+                route.serial,
+                &response,
+                current.map(|entry| entry.revision),
+            );
+            return Ok(response);
+        }
+        if let Some(cut) = cut {
             let key = route.question(&cut, RecordType::NS);
             return self
                 .resolve_cached(key, RecordType::NS, route, deadline)
@@ -109,10 +102,10 @@ impl LazyZoneHandler {
         }
     }
 
-    /// Read an entry without judging its freshness; `handle_entry` and the DS
-    /// branch decide what an expired entry means. Entries left over from an
-    /// older zone epoch are invisible.
-    fn peek(&self, key: &CacheKey) -> Option<std::sync::Arc<CachedEntry>> {
+    /// Read an entry without judging its freshness, promoting its LRU position
+    /// like a hit; `handle_entry` and the DS branch decide what an expired
+    /// entry means. Entries left over from an older zone epoch are invisible.
+    fn peek_current(&self, key: &CacheKey) -> Option<std::sync::Arc<CachedEntry>> {
         self.inner
             .cache
             .lock()

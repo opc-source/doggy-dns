@@ -125,8 +125,8 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
                                                   acl_refused, acl_dropped,
                                                   rrl_dropped, rrl_truncated,
                                                   rrl_logged}
-                         XDP_PENDING PerCpuArray<u32>, the hit class the IPv6
-                                     cache stage hands to the checksum stage
+                         XDP_PENDING PerCpuArray<u32>, the outcome class the IPv6
+                                     cache and ACL stages hand to the checksum stage
                kernel reads ^   userspace writes (cache pinned at <pin_path>_vN)
                              |
       miss -> stack -> socket|       ^ hit -> XDP_TX straight to the client
@@ -373,9 +373,9 @@ diagram leaves out:
 
 - **UDP only** — XDP sees inbound UDP queries; TCP/DoT/DoH always go through
   userspace.
-- **IPv6 needs a bare UDP next header** — extension headers and fragments are
-  not parsed, so those packets go to userspace. Cache replay covers both
-  families; the key carries no address family, so one entry serves both.
+- **IPv6 needs a bare UDP next header** — extension headers and fragments go
+  to userspace. Cache replay covers both families; the key carries no address
+  family, so one entry serves both.
 - **A cached reply must fit the frame's tailroom** — `bpf_xdp_adjust_tail`
   cannot grow a packet beyond what the device/mode allows. When a cached reply
   does not fit, the query is passed to userspace and the entry is kept. On
@@ -391,15 +391,10 @@ diagram leaves out:
   `acl_refused`.
 - **One XDP program per interface** in default mode — a second attach fails
   with `EBUSY`.
-- **Only a clean OPT is cacheable** — a plain query or one OPT with version 0,
-  no options and DO=0 shares the cache; TSIG, extra additionals, EDNS options
-  (including ECS and COOKIE), DO=1 and version above 0, non-`IN` classes,
-  non-zero ANCOUNT/NSCOUNT, `AXFR`/`IXFR` queries, invalid/compressed QNAME
-  labels, trailing bytes after the question or OPT, and raw OPT trailers that
-  are not the clean 11-byte RR are passed to userspace before the lookup.
-  Entries are keyed by
-  name/type/class, the question's wire length, a plain/EDNS shape bit and the
-  selected view, so neither the two reply shapes nor two views share a slot.
+- **Only a clean OPT is cacheable** — a plain query or one clean OPT shares the
+  cache; anything else is passed to userspace before the lookup. The exact wire
+  checks and key shape are in [How it works](#how-it-works) and the
+  [XDP cache contract](../AGENTS.md#xdp-cache).
 - **Stale mode can serve past `expires_at` indefinitely** — with
   `refresh_mode = "stale"` the entry keeps answering until a refresh succeeds.
   If userspace is down or the upstream keeps failing, that can last far beyond

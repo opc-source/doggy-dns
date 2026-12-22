@@ -53,6 +53,8 @@ struct KernelTarget {
 struct KernelState {
     maps: KernelMaps,
     target: Option<KernelTarget>,
+    /// Reload generation of the running background retry task, if any.
+    retry_version: Option<u64>,
     /// Latest effective ACL policy, kept so a failed RRL-only rebuild can
     /// still finish the ACL switch on retry (and vice versa).
     acl: CompiledAcl,
@@ -102,33 +104,43 @@ fn publish_and_record(
     result
 }
 
-fn spawn_retry(shared: Arc<KernelShared>, version: u64) {
+/// Start a background retry unless one is already running for `version`.
+///
+/// The caller holds the `state` lock, and the task clears its own marker under
+/// that same lock before it stops, so a retry finishing as another failure
+/// arrives can never lose the new retry.
+fn spawn_retry(shared: &Arc<KernelShared>, state: &mut KernelState, version: u64) {
+    if state.retry_version == Some(version) {
+        return;
+    }
+    state.retry_version = Some(version);
+    let shared = Arc::clone(shared);
     tokio::spawn(async move {
         let mut delay = 1u64;
         loop {
             tokio::time::sleep(Duration::from_secs(delay)).await;
-            if shared.generation.load(Ordering::Acquire) != version
-                || !shared.pending.load(Ordering::Acquire)
-            {
-                return;
-            }
             let result = {
                 let mut state = match shared.state.lock() {
                     Ok(state) => state,
                     Err(_) => return,
                 };
-                if shared.generation.load(Ordering::Acquire) != version
-                    || !shared.pending.load(Ordering::Acquire)
+                if state.retry_version != Some(version)
+                    || shared.generation.load(Ordering::Acquire) != version
                 {
+                    if state.retry_version == Some(version) {
+                        state.retry_version = None;
+                    }
                     return;
                 }
                 let Some(target) = state.target.take() else {
                     shared.pending.store(false, Ordering::Release);
+                    state.retry_version = None;
                     return;
                 };
                 let result = publish_target(&mut state.maps, &target);
                 if result.is_ok() {
                     shared.pending.store(false, Ordering::Release);
+                    state.retry_version = None;
                 } else {
                     state.target = Some(target);
                 }
@@ -154,12 +166,11 @@ enum KernelPolicy {
 /// the latest effective policies in `target` and schedules a retry, the same
 /// way a reload publication does; a successful write clears the pending flag.
 fn apply_override(shared: &Arc<KernelShared>, policy: KernelPolicy) -> Result<(), String> {
-    let version = shared.generation.load(Ordering::Acquire);
     let mut state = shared
         .state
         .lock()
         .map_err(|_| "XDP policy handle poisoned".to_string())?;
-    let had_pending = state.target.is_some();
+    let version = shared.generation.load(Ordering::Acquire);
     let mut target = match state.target.take() {
         Some(target) => target,
         None => KernelTarget {
@@ -183,12 +194,8 @@ fn apply_override(shared: &Arc<KernelShared>, policy: KernelPolicy) -> Result<()
         }
     }
     let result = publish_and_record(shared, &mut state, target);
-    if result.is_ok() {
-        return Ok(());
-    }
-    drop(state);
-    if !had_pending {
-        spawn_retry(Arc::clone(shared), version);
+    if result.is_err() {
+        spawn_retry(shared, &mut state, version);
     }
     result
 }
@@ -231,13 +238,13 @@ impl KernelPort for KernelReload {
     }
 
     fn finish_reload(&self, update: KernelUpdate) -> Result<(), String> {
-        let version = self.0.generation.load(Ordering::Acquire);
         let result = {
             let mut state = self
                 .0
                 .state
                 .lock()
                 .map_err(|_| "XDP policy handle poisoned".to_string())?;
+            let version = self.0.generation.load(Ordering::Acquire);
             // A previous failed publication may still owe the kernel tables,
             // even when this candidate did not change them again.
             let pending = state.target.take();
@@ -254,10 +261,13 @@ impl KernelPort for KernelReload {
             };
             state.acl = target.acl.clone();
             state.rrl = target.rrl.clone();
-            publish_and_record(&self.0, &mut state, target)
+            let result = publish_and_record(&self.0, &mut state, target);
+            if result.is_err() {
+                spawn_retry(&self.0, &mut state, version);
+            }
+            result
         };
         if let Err(error) = &result {
-            spawn_retry(Arc::clone(&self.0), version);
             tracing::warn!(%error, "kernel policy publication pending; retrying");
         }
         result
@@ -405,6 +415,7 @@ pub fn init(
                             runtime: runtime_config,
                         },
                         target: None,
+                        retry_version: None,
                         acl: compiled_acl,
                         rrl: compiled_rrl,
                     }),
