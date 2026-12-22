@@ -9,31 +9,31 @@ workspace = true
 
 [dependencies]
 doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi", features = ["aya"] }
-tracing = { workspace = true }
 anyhow = { workspace = true }
 hickory-proto = { workspace = true }
+tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
-hickory-server = { workspace = true }
-tokio = { workspace = true }
 aya = { workspace = true }
 aya-log = { workspace = true }
-log = { workspace = true }
+hickory-server = { workspace = true }
 libc = { workspace = true }
+log = { workspace = true }
+tokio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-tracing-subscriber = { workspace = true }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
 doggy-dns-basic = { path = "../doggy-dns-basic" }
+doggy-dns-core = { path = "../doggy-dns-core" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
+criterion = { workspace = true }
 hickory-server = { workspace = true }
 tokio = { workspace = true }
-doggy-dns-core = { path = "../doggy-dns-core" }
 
 [[bench]]
 name = "xdp_component_bench"

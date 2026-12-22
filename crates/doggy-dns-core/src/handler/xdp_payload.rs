@@ -3,26 +3,18 @@
 use super::ResponseClass;
 use super::response::{response_builder, response_metadata};
 use doggy_dns_plugin::XdpCacheShape;
+use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
 use hickory_proto::op::{Edns, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::server::Request;
 
-/// Maximum DNS response size (in bytes) that can be stored in the XDP cache.
-///
-/// Must match `MAX_RESPONSE_SIZE` in `doggy-dns-xdp-abi`, which sizes
-/// `CacheValue::resp_data`. Core does not depend on that crate outside its
-/// tests — the userspace loader's `aya` dependency must stay out of a default
-/// build — so `the_probe_cap_matches_the_cache_layout` is what keeps the two
-/// values from drifting.
-const XDP_CACHE_MAX_SIZE: usize = 512;
-
 /// Serialize a DNS response to wire format for the XDP cache using the shape
 /// and echoed OPT already classified by the caller.
 ///
 /// The probe is capped at the smaller of the client's advertised max size and
-/// [`XDP_CACHE_MAX_SIZE`]: an answer that would overflow the cache is truncated
+/// [`MAX_RESPONSE_SIZE`]: an answer that would overflow the cache is truncated
 /// (TC) inside the probe instead of being serialized up to the client's full
 /// EDNS buffer only to be thrown away. The payload is admitted only when it
 /// fits the cache and is not truncated; returns `None` in all other cases
@@ -45,7 +37,7 @@ fn log_skipped_xdp(request: &Request, bytes: usize, reason: &str) {
             protocol = ?info.protocol,
             client = %info.src,
             bytes,
-            limit = XDP_CACHE_MAX_SIZE,
+            limit = MAX_RESPONSE_SIZE,
             reason,
             "skipping XDP cache"
         );
@@ -53,7 +45,7 @@ fn log_skipped_xdp(request: &Request, bytes: usize, reason: &str) {
         tracing::debug!(
             request_id = request.metadata.id,
             bytes,
-            limit = XDP_CACHE_MAX_SIZE,
+            limit = MAX_RESPONSE_SIZE,
             reason,
             "skipping XDP cache"
         );
@@ -79,11 +71,11 @@ pub(super) fn probe_for_xdp_with_shape(
         XdpCacheShape::Plain => None,
         XdpCacheShape::Edns => edns,
     };
-    let mut bytes = Vec::with_capacity(XDP_CACHE_MAX_SIZE);
+    let mut bytes = Vec::with_capacity(MAX_RESPONSE_SIZE);
     let mut encoder = BinEncoder::new(&mut bytes);
     if !full_size {
         let max_size = max_message_size(request.protocol(), request.edns.as_ref());
-        encoder.set_max_size(max_size.min(XDP_CACHE_MAX_SIZE as u16));
+        encoder.set_max_size(max_size.min(MAX_RESPONSE_SIZE as u16));
     }
     if !emit_fn(&mut encoder, edns) {
         tracing::warn!(
@@ -95,7 +87,7 @@ pub(super) fn probe_for_xdp_with_shape(
 
     // TC, not the length, is the admission gate: a rolled-back record can
     // leave bytes in the buffer while the header still says truncated.
-    let skip_reason = if bytes.len() > XDP_CACHE_MAX_SIZE {
+    let skip_reason = if bytes.len() > MAX_RESPONSE_SIZE {
         Some("response exceeds XDP cache capacity")
     } else if bytes.get(2).is_some_and(|flags| flags & 0x02 != 0) {
         Some("response is truncated")
@@ -179,11 +171,10 @@ fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) 
 #[cfg(test)]
 mod tests {
     use super::super::response::response_edns;
-    use super::{
-        ResponseClass, XDP_CACHE_MAX_SIZE, serialize_for_xdp_with_shape, xdp_error_payload,
-    };
+    use super::{ResponseClass, serialize_for_xdp_with_shape, xdp_error_payload};
     use doggy_dns_plugin::xdp_cache_shape;
     use doggy_dns_testutil::dns_request;
+    use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
     use hickory_proto::rr::rdata::{A, TSIG, opt::EdnsOption};
@@ -206,17 +197,6 @@ mod tests {
         let shape = xdp_cache_shape(request)?;
         let edns = response_edns(request);
         serialize_for_xdp_with_shape(request, shape, edns.as_ref(), emit)
-    }
-
-    /// The probe cap is a local constant so a default build stays free of the
-    /// userspace loader's `aya` dependency; this is what keeps it equal to the
-    /// cache layout's own `MAX_RESPONSE_SIZE`.
-    #[test]
-    fn the_probe_cap_matches_the_cache_layout() {
-        assert_eq!(
-            super::XDP_CACHE_MAX_SIZE,
-            doggy_dns_xdp_abi::MAX_RESPONSE_SIZE
-        );
     }
 
     /// One clean OPT is cacheable, and the stored reply ends with its 11-byte
@@ -386,8 +366,8 @@ mod tests {
 
         assert!(result.is_none(), "a truncated probe must not be admitted");
         assert!(
-            emitted_len <= XDP_CACHE_MAX_SIZE,
-            "probe emitted {emitted_len} bytes past the {XDP_CACHE_MAX_SIZE}-byte cap"
+            emitted_len <= MAX_RESPONSE_SIZE,
+            "probe emitted {emitted_len} bytes past the {MAX_RESPONSE_SIZE}-byte cap"
         );
     }
 }

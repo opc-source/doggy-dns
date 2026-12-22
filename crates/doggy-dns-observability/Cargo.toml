@@ -25,21 +25,21 @@ otlp = [
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
+anyhow = { workspace = true }
+base64 = { workspace = true, optional = true }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-appender-tracing = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
-opentelemetry-appender-tracing = { workspace = true, optional = true }
-tracing-opentelemetry = { workspace = true, optional = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-anyhow = { workspace = true }
-tokio = { workspace = true }
-reqwest = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 pprof = { workspace = true, optional = true }

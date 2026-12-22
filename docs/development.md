@@ -1,8 +1,9 @@
 # Development Guide
 
-Part of [README](../README.md). The command subset for AI agents, the behavior
-contract and its links live in [AGENTS.md](../AGENTS.md); this file is the
-canonical command and CI reference.
+Part of [README](../README.md). The command subset for AI agents and the
+behavior contract index live in [AGENTS.md](../AGENTS.md), with the contract
+itself under [docs/contracts](contracts/); this file is the canonical command
+and CI reference.
 
 ## Build, test, bench, coverage
 

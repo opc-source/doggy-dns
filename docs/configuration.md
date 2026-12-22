@@ -319,7 +319,7 @@ Publication is coordinated with kernel policy writes: an ACL, RRL or view
 change installs the XDP bypass before userspace publication and retries a
 failed map rebuild in the background. The normative field-update, override,
 bypass and time-bound rules are in the
-[behavior contract](../AGENTS.md#control-and-observability).
+[behavior contract](contracts/control.md#control-and-observability).
 
 The authenticated MCP `reload_config` tool supports `dry_run` and
 `expected_generation`; `get_reload_status` and `/readyz` `signals.reload`
@@ -389,7 +389,7 @@ keys fail parsing.
 
 Bucket, aggregate-budget, slip, `log_only`, eviction, reload and XDP kernel
 accounting rules are the
-[RRL contract](../AGENTS.md#response-rate-limiting) and the
+[RRL contract](contracts/admission.md#response-rate-limiting) and the
 [XDP notes](xdp.md#how-it-works). `set_rrl` replaces the runtime policy;
 `reset` restores the latest configured baseline, and reload keeps an active
 override effective.
@@ -506,7 +506,7 @@ fall through to the next plugin (`AA=0`, `RA=1` for overlay positives). Place a
 resolver after an overlay; with none, an all-skip query ends in `REFUSED`.
 Resolver negatives with `authoritative = false` follow
 [resolver semantics](resolvers.md#shared-semantics). The normative AA/RA table
-is the [chain and response model](../AGENTS.md#chain-and-response-model).
+is the [chain and response model](contracts/chain-response.md#chain-and-response-model).
 
 ## Nacos subscription
 

@@ -62,12 +62,12 @@ does not replace the listener, ACL/RRL state, view catalog or XDP manager.
    kernel before userspace dispatch.
 2. **Admission.** Run `before_request` in order, parse the question and
    admit only `IN` queries other than `AXFR` and `IXFR`. See the
-   [early responses and flags](../AGENTS.md#admission-and-response-flags).
+   [early responses and flags](contracts/admission.md#admission-and-response-flags).
 3. **Resolution.** Visit `AuthorityHandler` entries in configuration order.
    `Skip` advances to the next entry. The first `Break` wins, otherwise the
    first `Continue` supplies the fallback. All skips yield `REFUSED`.
 4. **Response.** The handler derives AA/RA and wire sections from
-   [`AuthorityResponse`](../AGENTS.md#chain-and-response-model). On the
+   [`AuthorityResponse`](contracts/chain-response.md#chain-and-response-model). On the
    error path, `is_authoritative_for(name)` determines the class.
 5. **Delivery.** [RRL](configuration.md#response-rate-limiting-rrl) classifies
    client UDP replies before emission. [Answer rotation](configuration.md#answer-rotation)
