@@ -34,11 +34,24 @@ pub struct LazyZoneHandler {
 
 /// How a newly read serial compares with the metadata currently in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SerialOrder {
+pub(crate) enum SerialOrder {
     Newer,
     Same,
     Older,
     Incomparable,
+}
+
+impl SerialOrder {
+    /// RFC 1982 ordering of `new` against `old`; an exact 2^31 difference is
+    /// incomparable rather than newer or older.
+    pub(crate) fn compare(old: u32, new: u32) -> Self {
+        match SerialNumber::new(new).partial_cmp(&SerialNumber::new(old)) {
+            Some(CmpOrdering::Greater) => Self::Newer,
+            Some(CmpOrdering::Equal) => Self::Same,
+            Some(CmpOrdering::Less) => Self::Older,
+            None => Self::Incomparable,
+        }
+    }
 }
 
 /// What a same-serial metadata update does to the stored delegation cuts.
@@ -272,10 +285,9 @@ impl LazyZoneHandler {
         if views.is_empty() {
             return;
         }
+        let removed: std::collections::HashSet<u32> = views.iter().copied().collect();
         let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
-        for view in views {
-            cache.remove_view(*view);
-        }
+        cache.remove_views(&removed);
     }
 
     /// Publish a forward serial and bump the epoch. The caller still holds the
@@ -340,8 +352,9 @@ impl LazyZoneHandler {
         let mut state = self.inner.state.write().expect("state lock poisoned");
         let old = state.metadata.serial();
         let new = metadata.serial();
-        let order = match SerialNumber::new(new).partial_cmp(&SerialNumber::new(old)) {
-            Some(CmpOrdering::Greater) => {
+        let order = SerialOrder::compare(old, new);
+        match order {
+            SerialOrder::Newer => {
                 let (old, new, old_epoch) = Self::advance_epoch(&mut state, metadata);
                 // A reader of the new route must see the matching retired keys:
                 // take the cache lock before releasing the state guard.
@@ -350,17 +363,15 @@ impl LazyZoneHandler {
                 cache.retire(old_epoch);
                 return (SerialOrder::Newer, old, new);
             }
-            Some(CmpOrdering::Equal) => {
+            SerialOrder::Same => {
                 if matches!(same_serial, SameSerial::ReplaceCuts) {
                     // A same-serial view preparation refreshes cuts only; the
                     // zone mode and SOA still require a serial increment.
                     state.metadata.cuts = metadata.cuts;
                 }
-                SerialOrder::Same
             }
-            Some(CmpOrdering::Less) => SerialOrder::Older,
-            None => SerialOrder::Incomparable,
-        };
+            SerialOrder::Older | SerialOrder::Incomparable => {}
+        }
         // An unchanged serial still proves the database answered; a refused
         // one still proves the read succeeded, so the age gauge tracks the read.
         state.loaded_at = Instant::now();
@@ -390,6 +401,24 @@ impl LazyZoneHandler {
             },
             cut,
         )
+    }
+
+    /// The key the DS-at-cut question shares with the synthesized NODATA.
+    fn ds_cut_key(
+        route: Route,
+        name: &LowerName,
+        record_type: RecordType,
+        cut: Option<&LowerName>,
+    ) -> Option<CacheKey> {
+        let cut = cut?;
+        (cut == name && record_type == RecordType::DS)
+            .then(|| route.key(name, Slot::Typed(record_type)))
+    }
+
+    /// The synthesized DS-at-cut NODATA when the route's epoch is still current.
+    fn ds_cut_nodata(&self, route: Route) -> Option<AuthorityResponse> {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        (state.epoch == route.epoch).then(|| self.apex_nodata(&state.metadata))
     }
 
     /// The synthesized DS-at-cut NODATA. The carried SOA is clamped to the

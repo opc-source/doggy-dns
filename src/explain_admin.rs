@@ -1,5 +1,6 @@
 //! Binary adapter over the DNS handler for the `explain_query` MCP tool.
 
+use crate::admin_parse::{parse_name, parse_record_type};
 use async_trait::async_trait;
 use doggy_dns_control::explain_control::{
     AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,
@@ -11,7 +12,6 @@ use doggy_dns_core::handler::{
 };
 use hickory_server::proto::rr::{LowerName, Name, RecordType};
 use std::net::IpAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 
 pub(crate) fn build_explain_admin(handler: Arc<DoggyDnsHandler>) -> Arc<dyn ExplainAdmin> {
@@ -25,21 +25,9 @@ struct QueryExplainer {
 fn parse_request(
     request: &ExplainRequest,
 ) -> Result<(Name, RecordType, IpAddr), ExplainAdminError> {
-    if request.name.is_empty() {
-        return Err(ExplainAdminError::Invalid(
-            "name must not be empty".to_string(),
-        ));
-    }
-    let mut name = Name::from_str(&request.name).map_err(|error| {
-        ExplainAdminError::Invalid(format!("invalid name `{}`: {error}", request.name))
-    })?;
-    name.set_fqdn(true);
-    let record_type = RecordType::from_str(&request.record_type).map_err(|error| {
-        ExplainAdminError::Invalid(format!(
-            "invalid record type `{}`: {error}",
-            request.record_type
-        ))
-    })?;
+    let name = parse_name(&request.name).map_err(ExplainAdminError::Invalid)?;
+    let record_type =
+        parse_record_type(&request.record_type).map_err(ExplainAdminError::Invalid)?;
     if matches!(record_type, RecordType::AXFR | RecordType::IXFR) {
         return Err(ExplainAdminError::Invalid(format!(
             "record type `{}` is not supported by explain_query",
@@ -172,6 +160,7 @@ mod tests {
 
     use super::*;
     use doggy_dns_core::handler::{ExplainAcl, ExplainQuery, ExplainRoute};
+    use std::str::FromStr;
 
     fn request(name: &str, record_type: &str, client_ip: &str) -> ExplainRequest {
         ExplainRequest {

@@ -92,9 +92,9 @@ pub struct RequestOutcome {
     /// Raw DNS response wire format. `None` when XDP cache is disabled.
     pub response_bytes: Option<Vec<u8>>,
     /// Minimum TTL across the answer, authority and additional RRs. `None` when
-    /// XDP cache is disabled, the response is negative, or every section is
-    /// empty. Authority and additionals count because a referral has no answer
-    /// records but still expires.
+    /// XDP caching is disabled or rejected for this query, the response is
+    /// negative, or every section is empty. Authority and additionals count
+    /// because a referral has no answer records but still expires.
     pub min_answer_ttl: Option<u32>,
     /// True when the authority returned a negative verdict (NXDOMAIN or
     /// NODATA). A CNAME chain may still appear in the answer section,

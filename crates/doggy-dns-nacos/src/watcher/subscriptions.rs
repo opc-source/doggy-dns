@@ -28,6 +28,10 @@ pub const NACOS_SUBSCRIPTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// lock on every query for a hot service.
 const SUBSCRIPTION_TOUCH_INTERVAL_SECS: i64 = 60;
 
+/// Upper bound on idle unsubscribes running at once, so one sweep cannot
+/// serialise a whole ledger behind per-name timeouts.
+const SWEEP_UNSUBSCRIBE_CONCURRENCY: usize = 8;
+
 #[derive(Default)]
 struct ParsedCache {
     entries: DashMap<String, ParsedSnapshot>,
@@ -129,6 +133,18 @@ impl SubscriptionLedger {
     }
 }
 
+/// Clears a name's retiring mark when its unsubscribe task ends for any reason.
+pub(crate) struct RetiringGuard {
+    retiring: Arc<DashSet<String>>,
+    service: String,
+}
+
+impl Drop for RetiringGuard {
+    fn drop(&mut self) {
+        self.retiring.remove(&self.service);
+    }
+}
+
 /// Removes a name from the in-flight set when its task ends for any reason,
 /// including a panic or an aborted task, so a failed attempt can be retried.
 struct InFlightGuard {
@@ -150,6 +166,17 @@ impl Drop for InFlightGuard {
 impl SubscriptionLedger {
     pub(crate) fn contains(&self, service: &str) -> bool {
         self.subscribed.contains_key(service)
+    }
+
+    /// Reserve a subscription slot before a client-cache read may subscribe the
+    /// SDK, and report whether the read may proceed. A name already subscribing
+    /// stays readable; a full ledger refuses a new name.
+    pub(crate) fn arm_cache_probe(&self, service: &str, arm: impl FnOnce()) -> bool {
+        if self.contains(service) {
+            return true;
+        }
+        arm();
+        self.contains(service) || self.is_in_flight(service)
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -251,8 +278,13 @@ impl SubscriptionLedger {
         expired
     }
 
-    pub(crate) fn finish_retiring(&self, service: &str) {
-        self.retiring.remove(service);
+    /// Clear a name's retiring mark when the guard drops, so an aborted or
+    /// cancelled sweep cannot leave it permanently unsubscribable.
+    pub(crate) fn retiring_guard(&self, service: String) -> RetiringGuard {
+        RetiringGuard {
+            retiring: Arc::clone(&self.retiring),
+            service,
+        }
     }
 
     /// Start `call` on the current Tokio runtime and record `service` in the
@@ -374,32 +406,48 @@ impl NacosServiceWatcher {
         let idle_secs = i64::try_from(NACOS_SUBSCRIPTION_IDLE_TTL.as_secs()).unwrap_or(i64::MAX);
         let threshold = idle_secs.saturating_add(SUBSCRIPTION_TOUCH_INTERVAL_SECS);
         let expired = self.subscriptions.take_idle(now, threshold);
-        for service in expired {
-            let unsubscribe = self.naming_service.unsubscribe(
-                service.clone(),
-                Some(self.group.clone()),
-                Vec::new(),
-                Arc::clone(&self.listener),
-            );
-            match bounded_call(NACOS_LOOKUP_TIMEOUT, unsubscribe).await {
-                Ok(()) => {
-                    tracing::debug!(service = %service, "unsubscribed idle nacos service");
-                }
-                Err(CallFailure::Timeout) => {
-                    tracing::warn!(
-                        service = %service,
-                        "timed out unsubscribing idle nacos service"
+        let mut pending = expired.into_iter();
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            while tasks.len() < SWEEP_UNSUBSCRIBE_CONCURRENCY {
+                let Some(service) = pending.next() else {
+                    break;
+                };
+                let guard = self.subscriptions.retiring_guard(service.clone());
+                let naming_service = Arc::clone(&self.naming_service);
+                let group = self.group.clone();
+                let listener = Arc::clone(&self.listener);
+                tasks.spawn(async move {
+                    let _guard = guard;
+                    let unsubscribe = naming_service.unsubscribe(
+                        service.clone(),
+                        Some(group),
+                        Vec::new(),
+                        listener,
                     );
-                }
-                Err(CallFailure::Sdk(error)) => {
-                    tracing::warn!(
-                        service = %service,
-                        error = %error,
-                        "failed to unsubscribe idle nacos service"
-                    );
-                }
+                    match bounded_call(NACOS_LOOKUP_TIMEOUT, unsubscribe).await {
+                        Ok(()) => {
+                            tracing::debug!(service = %service, "unsubscribed idle nacos service");
+                        }
+                        Err(CallFailure::Timeout) => {
+                            tracing::warn!(
+                                service = %service,
+                                "timed out unsubscribing idle nacos service"
+                            );
+                        }
+                        Err(CallFailure::Sdk(error)) => {
+                            tracing::warn!(
+                                service = %service,
+                                error = %error,
+                                "failed to unsubscribe idle nacos service"
+                            );
+                        }
+                    }
+                });
             }
-            self.subscriptions.finish_retiring(&service);
+            if tasks.is_empty() || tasks.join_next().await.is_none() {
+                break;
+            }
         }
     }
 }
@@ -479,9 +527,34 @@ mod tests {
 
         // A retiring name cannot be re-armed until its unsubscribe finishes.
         assert!(!ledger.arm("old", || async { Ok::<(), &'static str>(()) }));
-        ledger.finish_retiring("old");
-        ledger.finish_retiring("edge");
+        drop(ledger.retiring_guard("old".to_string()));
+        drop(ledger.retiring_guard("edge".to_string()));
         assert!(!ledger.is_retiring("old"));
+    }
+
+    #[test]
+    fn retiring_guard_clears_retiring_on_drop() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        ledger.subscribed.insert(
+            "old".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
+        ledger.subscribed.insert(
+            "edge".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: false,
+            },
+        );
+        let expired = ledger.take_idle(100, 50);
+        assert!(expired.contains(&"old".to_string()));
+        let guard = ledger.retiring_guard("old".to_string());
+        drop(guard);
+        assert!(!ledger.is_retiring("old"));
+        assert!(ledger.is_retiring("edge"));
     }
 
     #[test]
@@ -536,6 +609,37 @@ mod tests {
                 .is_some_and(|pending| *pending)
         );
         assert!(ledger.subscribed.get("probe").is_none());
+    }
+
+    #[test]
+    fn cache_probe_stays_open_while_a_subscription_is_in_flight() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        ledger.in_flight.insert("order".to_string(), false);
+        let allowed = ledger.arm_cache_probe("order", || {
+            assert!(
+                !ledger.arm("order", || async { Ok::<(), &'static str>(()) }),
+                "an in-flight name must not spawn a duplicate attempt"
+            );
+        });
+        assert!(allowed);
+        assert!(ledger.is_in_flight("order"));
+    }
+
+    #[test]
+    fn cache_probe_refuses_a_new_name_when_the_ledger_is_full() {
+        let ledger = SubscriptionLedger::with_limit(1);
+        ledger.subscribed.insert(
+            "old".to_string(),
+            SubscriptionEntry {
+                last_used: 0,
+                confirmed: true,
+            },
+        );
+        let allowed = ledger.arm_cache_probe("new", || {
+            assert!(!ledger.arm("new", || async { Ok::<(), &'static str>(()) }));
+        });
+        assert!(!allowed);
+        assert!(!ledger.is_in_flight("new"));
     }
 
     #[tokio::test]

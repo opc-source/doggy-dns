@@ -5,6 +5,7 @@ use remote::Startup;
 use std::time::Duration;
 use tokio::signal;
 
+mod admin_parse;
 mod app;
 mod cache_admin;
 mod control_plane;

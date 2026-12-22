@@ -436,9 +436,8 @@ where
             return;
         };
         let mode = handler.mode();
-        let order =
-            SerialNumber::new(metadata.serial()).partial_cmp(&SerialNumber::new(handler.serial()));
-        let advanced = order == Some(CmpOrdering::Greater);
+        let order = crate::lazy::SerialOrder::compare(handler.serial(), metadata.serial());
+        let advanced = order == crate::lazy::SerialOrder::Newer;
         if mode == metadata.load_mode {
             // Only a snapshot behind its metadata has a build to wait for;
             // every other retry entry is stale and would keep
@@ -459,19 +458,19 @@ where
                         self.queue_build(round, origin, Some(handler), metadata.serial());
                     } else {
                         match order {
-                            Some(CmpOrdering::Less) => warn!(
+                            crate::lazy::SerialOrder::Older => warn!(
                                 zone = %origin,
                                 old = handler.serial(),
                                 new = metadata.serial(),
                                 "zone serial went backwards; keeping the snapshot"
                             ),
-                            None => warn!(
+                            crate::lazy::SerialOrder::Incomparable => warn!(
                                 zone = %origin,
                                 old = handler.serial(),
                                 new = metadata.serial(),
                                 "zone serial differs by 2^31; keeping the snapshot"
                             ),
-                            Some(CmpOrdering::Equal | CmpOrdering::Greater) => {}
+                            crate::lazy::SerialOrder::Same | crate::lazy::SerialOrder::Newer => {}
                         }
                     }
                 }
@@ -481,7 +480,7 @@ where
         if !advanced {
             // The accepted target survives cancellation of the metadata
             // transaction, even before the build has a retry entry.
-            if order == Some(CmpOrdering::Equal)
+            if order == crate::lazy::SerialOrder::Same
                 && handler
                     .as_lazy()
                     .is_some_and(|lazy| lazy.snapshot_pending())

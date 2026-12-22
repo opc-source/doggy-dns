@@ -6,7 +6,7 @@ use hickory_proto::rr::{LowerName, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, NameEncoding};
 use lru::LruCache;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -462,9 +462,9 @@ impl BoundedCache {
         self.epoch_stats.clear();
     }
 
-    /// Drop every cached entry for a view that is no longer declared.
-    pub(crate) fn remove_view(&mut self, view: u32) {
-        self.retain(|key, _| key.owner.view != view);
+    /// Drop every cached entry for views that are no longer declared.
+    pub(crate) fn remove_views(&mut self, views: &HashSet<u32>) {
+        self.retain(|key, _| !views.contains(&key.owner.view));
     }
 
     pub(crate) fn clear_name(&mut self, name: &LowerName, types: &[RecordType]) {

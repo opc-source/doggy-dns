@@ -7,3 +7,4 @@ mod handler;
 
 pub use config::LazyZoneConfig;
 pub use handler::LazyZoneHandler;
+pub(crate) use handler::SerialOrder;

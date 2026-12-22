@@ -423,7 +423,7 @@ and checks that timed lookups issue no upstream queries.
 | [nacos-sdk](https://crates.io/crates/nacos-sdk) | Nacos service discovery and config client |
 | [sqlx](https://crates.io/crates/sqlx) | Runtime-only SQL access (SQLite, PostgreSQL, MySQL) for the `sql` zone source (no macros, no compile-time database) |
 | [tokio](https://tokio.rs) | Async runtime |
-| [dashmap](https://crates.io/crates/dashmap) | Concurrent hash map for service instance cache |
+| [dashmap](https://crates.io/crates/dashmap) | Concurrent maps for the Nacos subscription ledger and RRL tables |
 | [rustls](https://crates.io/crates/rustls) | TLS implementation for DoT/DoH |
 | [tracing](https://crates.io/crates/tracing) | Structured logging |
 | [opentelemetry](https://crates.io/crates/opentelemetry) | OTLP logs, metrics, traces and profiling resource model |

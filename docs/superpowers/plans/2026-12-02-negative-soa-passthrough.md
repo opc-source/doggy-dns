@@ -411,7 +411,7 @@ git commit -m "feat(plugin): surface the carried negative SOA on non-authoritati
 - Test: `crates/doggy-dns-core/tests/handler_test.rs`
 
 **Interfaces:**
-- Consumes: Task 2 的 `ResolveResult.soa`；`send_lookup_error` 已有的 `soa` 形参（[handler/mod.rs:186](file:///Users/cherishcai/opensource/doggy-dns/crates/doggy-dns-core/src/handler/mod.rs#L186)）。
+- Consumes: Task 2 的 `ResolveResult.soa`；`send_lookup_error` 已有的 `soa` 形参（[handler/mod.rs](../../../crates/doggy-dns-core/src/handler/mod.rs)）。
 - Produces: 无（本任务零生产代码，钉住链路端到端行为）。
 
 - [ ] **Step 1: 写测试**

@@ -33,16 +33,58 @@ pub(super) fn serialize_for_xdp_with_shape(
     edns: Option<&Edns>,
     emit_fn: impl FnOnce(&mut BinEncoder<'_>, Option<&Edns>) -> bool,
 ) -> Option<Vec<u8>> {
+    probe_for_xdp_with_shape(request, shape, edns, false, emit_fn).and_then(|probe| probe.payload)
+}
+
+fn log_skipped_xdp(request: &Request, bytes: usize, reason: &str) {
+    if let Ok(info) = request.request_info() {
+        tracing::debug!(
+            request_id = request.metadata.id,
+            query = %info.query.name(),
+            qtype = %info.query.query_type(),
+            protocol = ?info.protocol,
+            client = %info.src,
+            bytes,
+            limit = XDP_CACHE_MAX_SIZE,
+            reason,
+            "skipping XDP cache"
+        );
+    } else {
+        tracing::debug!(
+            request_id = request.metadata.id,
+            bytes,
+            limit = XDP_CACHE_MAX_SIZE,
+            reason,
+            "skipping XDP cache"
+        );
+    }
+}
+
+/// One serialization of a response for the XDP cache. When RRL also needs the
+/// response size, `full_size` encodes to the full length and returns both the
+/// length and an admitted payload, so the byte budget needs no second encode.
+pub(super) struct XdpProbe {
+    pub(super) payload: Option<Vec<u8>>,
+    pub(super) size: u16,
+}
+
+pub(super) fn probe_for_xdp_with_shape(
+    request: &Request,
+    shape: XdpCacheShape,
+    edns: Option<&Edns>,
+    full_size: bool,
+    emit_fn: impl FnOnce(&mut BinEncoder<'_>, Option<&Edns>) -> bool,
+) -> Option<XdpProbe> {
     let edns = match shape {
         XdpCacheShape::Plain => None,
         XdpCacheShape::Edns => edns,
     };
-
-    let max_size = max_message_size(request.protocol(), request.edns.as_ref());
-
     let mut bytes = Vec::with_capacity(XDP_CACHE_MAX_SIZE);
     let mut encoder = BinEncoder::new(&mut bytes);
-    encoder.set_max_size(max_size.min(XDP_CACHE_MAX_SIZE as u16));
+    if !full_size {
+        let max_size = max_message_size(request.protocol(), request.edns.as_ref());
+        encoder.set_max_size(max_size.min(XDP_CACHE_MAX_SIZE as u16));
+    }
     if !emit_fn(&mut encoder, edns) {
         tracing::warn!(
             request_id = request.metadata.id,
@@ -51,44 +93,27 @@ pub(super) fn serialize_for_xdp_with_shape(
         return None;
     }
 
-    // The encoder cap above makes the size branch unreachable; it stays as the
-    // guard that keeps an oversized payload out of the cache if that cap ever
-    // moves. TC, not the length, is the admission gate: a rolled-back record
-    // can leave bytes in the buffer while the header still says truncated.
+    // TC, not the length, is the admission gate: a rolled-back record can
+    // leave bytes in the buffer while the header still says truncated.
     let skip_reason = if bytes.len() > XDP_CACHE_MAX_SIZE {
         Some("response exceeds XDP cache capacity")
     } else if bytes.get(2).is_some_and(|flags| flags & 0x02 != 0) {
-        // TC bit: a partial answer must never be served from cache.
         Some("response is truncated")
     } else {
         None
     };
+    let size = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
     if let Some(reason) = skip_reason {
-        if let Ok(info) = request.request_info() {
-            tracing::debug!(
-                request_id = request.metadata.id,
-                query = %info.query.name(),
-                qtype = %info.query.query_type(),
-                protocol = ?info.protocol,
-                client = %info.src,
-                bytes = bytes.len(),
-                limit = XDP_CACHE_MAX_SIZE,
-                reason,
-                "skipping XDP cache"
-            );
-        } else {
-            tracing::debug!(
-                request_id = request.metadata.id,
-                bytes = bytes.len(),
-                limit = XDP_CACHE_MAX_SIZE,
-                reason,
-                "skipping XDP cache"
-            );
-        }
-        return None;
+        log_skipped_xdp(request, bytes.len(), reason);
+        return Some(XdpProbe {
+            payload: None,
+            size,
+        });
     }
-
-    Some(bytes)
+    Some(XdpProbe {
+        payload: Some(bytes),
+        size,
+    })
 }
 
 /// The XDP cache payload for a negative response that carries no answer
@@ -103,17 +128,41 @@ pub(super) fn xdp_error_payload(
     soa: Option<&Record>,
 ) -> Option<Vec<u8>> {
     serialize_for_xdp_with_shape(request, shape, edns, |probe, edns| {
-        response_builder(request, edns)
-            .build(
-                response_metadata(request, response_code, class),
-                std::iter::empty::<&Record>(),
-                &[],
-                soa,
-                &[],
-            )
-            .destructive_emit(probe)
-            .is_ok()
+        emit_error_response(request, edns, response_code, class, soa, probe)
     })
+}
+
+pub(super) fn xdp_error_probe(
+    request: &Request,
+    shape: XdpCacheShape,
+    edns: Option<&Edns>,
+    response_code: ResponseCode,
+    class: ResponseClass,
+    soa: Option<&Record>,
+) -> Option<XdpProbe> {
+    probe_for_xdp_with_shape(request, shape, edns, true, |probe, edns| {
+        emit_error_response(request, edns, response_code, class, soa, probe)
+    })
+}
+
+fn emit_error_response(
+    request: &Request,
+    edns: Option<&Edns>,
+    response_code: ResponseCode,
+    class: ResponseClass,
+    soa: Option<&Record>,
+    probe: &mut BinEncoder<'_>,
+) -> bool {
+    response_builder(request, edns)
+        .build(
+            response_metadata(request, response_code, class),
+            std::iter::empty::<&Record>(),
+            &[],
+            soa,
+            &[],
+        )
+        .destructive_emit(probe)
+        .is_ok()
 }
 
 /// Compute the max message size for the BinEncoder, matching hickory-server's internal logic.

@@ -47,6 +47,7 @@ impl Deadline {
         Ok(self.0.saturating_duration_since(now))
     }
 
+    #[cfg(feature = "nacos")]
     pub(crate) fn check(&self, stage: &'static str) -> Result<(), ReloadError> {
         self.remaining(stage).map(|_| ())
     }

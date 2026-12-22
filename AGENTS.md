@@ -210,9 +210,10 @@ docs together. Keep implementation details in the linked guides.
   both carrying the CNAME chain and zone SOA.
   `ANY` answers one synthesized `HINFO` by default (`any = "full"` expands every
   RRset; a missing name stays `NXDOMAIN`). One lookup is capped at 128 RRsets
-  per name, 1024 records per RRset, 4096 records for a full `ANY`, 4096
-  additional-section records and 32 additional targets. Count the synthesized
-  apex SOA as one RRset and one record in a full `ANY` after merging views.
+  per name, 1024 records per RRset, 4096 records across a CNAME chain, 4096
+  records for a full `ANY`, 4096 additional-section records and 32 additional
+  targets. Count the synthesized apex SOA as one RRset and one record in a full
+  `ANY` after merging views.
 - Include `view` in [names and RRset keys](docs/views.md#sql-storage).
   SQL commits leave XDP entries intact, including unbounded stale replay
   while refresh fails. See [lookup and refresh](docs/architecture.md#sql-zones),

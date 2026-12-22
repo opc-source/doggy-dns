@@ -24,13 +24,13 @@ A Rust-based service discovery DNS server built on [hickory-dns](https://github.
                     |                                   |
                     v                                   v
              Middleware Chain                     Authority Chain
-             (before / after)                   (sequential lookup)
-                    |                                   |
-          +---------+---------+           +-------------+-------------+
-          |                   |           |             |             |
-          v                   v           v             v             v
-      Logging            Metrics        Nacos         Native       Forward        SQL
-    Middleware          Middleware    Authority     Authority      Authority     Authority
+             (before / after)              (Nacos, Native, Forward, SQL, Recursive)
+                    |
+          +---------+---------+
+          |                   |
+          v                   v
+      Logging             Metrics
+     Middleware          Middleware
 ```
 
 Queries pass the middleware chain, then the authority chain (the first `Break`

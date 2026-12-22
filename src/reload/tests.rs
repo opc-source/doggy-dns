@@ -169,6 +169,12 @@ async fn plan_routes_each_kind_to_reuse_replace_or_restart() {
         super::report::restart_reasons(&old_explicit, &next_omitted).is_empty(),
         "report must agree that default-equivalent max_subscriptions is reloadable"
     );
+    let plan = plan_with(&old_explicit, &next_omitted, &resource).expect("equivalent reload");
+    let changes = super::report::describe_changes(&old_explicit, &next_omitted, &plan);
+    assert!(
+        !changes.iter().any(|change| change.plugin == "registry"),
+        "report must not list a default-equivalent field as changed: {changes:?}"
+    );
 
     let recursive = |zones: &str, roots: &str, extra: &str| {
         format!(
@@ -523,6 +529,76 @@ async fn plugin_only_reload_does_not_wait_for_a_held_policy_writer() {
 
     release_tx.send(()).expect("release writer");
     holder.join().expect("holder thread");
+}
+
+#[tokio::test]
+async fn commit_wait_is_bounded_by_the_reload_deadline() {
+    let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+    let path = dir.path().join("doggy-dns.toml");
+    let base = "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+                [[plugins]]\nname='upstream'\nkind='forward'\n\
+                upstream=['127.0.0.1:9']\n";
+    std::fs::write(&path, base).expect("write config");
+    let loaded = doggy_dns_basic::load_config(&path).expect("load config");
+    let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
+    let handle = tokio::runtime::Handle::current();
+    let build = crate::plugins::build_authority_chain(
+        &loaded.config,
+        crate::plugins::Resources::new(),
+        &views,
+        &handle,
+    )
+    .await
+    .expect("build chain");
+    let factory = crate::reload::Factory {
+        middleware: Vec::new(),
+        acl: doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl"),
+        rrl: doggy_dns_core::security::Rrl::disabled(),
+        views,
+        kernel: None,
+        xdp_enabled: false,
+        purge: None,
+        rotation: AnswerRotation::new(false),
+        dns_handle: handle.clone(),
+    };
+    let status = Arc::new(crate::reload_admin::ReloadState::new(
+        loaded.config.delivery.source,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    ));
+    let mut coordinator =
+        crate::reload::Coordinator::new(factory, loaded, build, view_catalog, Arc::clone(&status));
+    std::fs::write(&path, format!("{base}[rrl]\nenabled=true\n")).expect("write candidate");
+    let candidate = coordinator
+        .prepare(
+            doggy_dns_basic::load_config(&path).expect("load candidate"),
+            &handle,
+            super::Deadline::with_budget(Duration::from_secs(5)),
+        )
+        .await
+        .expect("prepare candidate");
+    let _held = status
+        .begin_commit_async(None)
+        .await
+        .expect("hold mutation lock");
+    let started = tokio::time::Instant::now();
+    let error = coordinator
+        .commit(
+            candidate,
+            None,
+            super::Deadline::with_budget(Duration::from_millis(50)),
+        )
+        .await
+        .expect_err("commit must time out while the mutation lock is held");
+    assert_eq!(error.kind(), "failed");
+    assert!(
+        error.message().contains("during commit"),
+        "{}",
+        error.message()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]

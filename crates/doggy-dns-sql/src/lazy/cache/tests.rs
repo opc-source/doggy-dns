@@ -227,7 +227,7 @@ fn epoch_stats_follow_view_removal_and_clear() {
     assert_eq!(cache.stats_for_epoch(3), (2, bytes * 2));
     check_index(&cache);
 
-    cache.remove_view(1);
+    cache.remove_views(&std::collections::HashSet::from([1]));
     assert_eq!(cache.stats_for_epoch(3), (1, bytes));
     check_index(&cache);
 

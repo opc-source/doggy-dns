@@ -326,19 +326,11 @@ impl NacosServiceWatcher {
         if self.subscriptions.is_retiring(service) {
             return None;
         }
-        if !self.subscriptions.contains(service) {
-            let already_in_flight = self.subscriptions.is_in_flight(service);
-            // `get_all_instances(subscribe = true)` subscribes the SDK on a
-            // cache miss, which would bypass the ledger and grow the SDK's
-            // listeners and retry tasks without bound. Reserve the name in the
-            // ledger first and skip the cache when the ledger is full.
-            self.subscribe_name(service);
-            if already_in_flight {
-                return None;
-            }
-            if !self.subscriptions.contains(service) && !self.subscriptions.is_in_flight(service) {
-                return None;
-            }
+        if !self
+            .subscriptions
+            .arm_cache_probe(service, || self.subscribe_name(service))
+        {
+            return None;
         }
         let instances = match bounded_call(
             NACOS_CACHE_READ_TIMEOUT,
