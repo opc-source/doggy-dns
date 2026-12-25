@@ -1,7 +1,7 @@
 //! Wire payloads the XDP cache middleware stores in the kernel map.
 
-use super::ResponseClass;
-use super::response::{response_builder, response_metadata};
+use super::response::{emit_built_response, response_metadata};
+use super::{Records, ResponseClass, Sections};
 use doggy_dns_plugin::XdpCacheShape;
 use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
 use hickory_proto::op::{Edns, ResponseCode};
@@ -53,8 +53,9 @@ fn log_skipped_xdp(request: &Request, bytes: usize, reason: &str) {
 }
 
 /// One serialization of a response for the XDP cache. When RRL also needs the
-/// response size, `full_size` encodes to the full length and returns both the
-/// length and an admitted payload, so the byte budget needs no second encode.
+/// response size, `full_size` keeps the encoder at the client's wire limit
+/// instead of the cache cap, returning the emitted wire length and any
+/// cache-admissible payload together.
 pub(super) struct XdpProbe {
     pub(super) payload: Option<Vec<u8>>,
     pub(super) size: u16,
@@ -73,10 +74,12 @@ pub(super) fn probe_for_xdp_with_shape(
     };
     let mut bytes = Vec::with_capacity(MAX_RESPONSE_SIZE);
     let mut encoder = BinEncoder::new(&mut bytes);
-    if !full_size {
-        let max_size = max_message_size(request.protocol(), request.edns.as_ref());
-        encoder.set_max_size(max_size.min(MAX_RESPONSE_SIZE as u16));
-    }
+    let wire_max = max_message_size(request.protocol(), request.edns.as_ref());
+    encoder.set_max_size(if full_size {
+        wire_max
+    } else {
+        wire_max.min(MAX_RESPONSE_SIZE as u16)
+    });
     if !emit_fn(&mut encoder, edns) {
         tracing::warn!(
             request_id = request.metadata.id,
@@ -145,23 +148,24 @@ fn emit_error_response(
     soa: Option<&Record>,
     probe: &mut BinEncoder<'_>,
 ) -> bool {
-    response_builder(request, edns)
-        .build(
-            response_metadata(request, response_code, class),
-            std::iter::empty::<&Record>(),
-            &[],
-            soa,
-            &[],
-        )
-        .destructive_emit(probe)
-        .is_ok()
+    let metadata = response_metadata(request, response_code, class);
+    let sections = Sections {
+        class,
+        response_code,
+        answers: Records::empty(),
+        authorities: Records::empty(),
+        additionals: Records::empty(),
+        soa,
+    };
+    emit_built_response(request, metadata, &sections, 0, 0, probe, edns)
 }
 
 /// Compute the max message size for the BinEncoder, matching hickory-server's internal logic.
-fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) -> u16 {
+/// RFC 6891 treats EDNS payloads below 512 as 512.
+pub(super) fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) -> u16 {
     match protocol {
         Protocol::Udp => match edns {
-            Some(edns) => edns.max_payload(),
+            Some(edns) => edns.max_payload().max(512),
             None => 512,
         },
         _ => u16::MAX,
@@ -336,7 +340,46 @@ mod tests {
         assert!(serialize_for_test(&request, |_, _| true).is_none());
     }
 
-    /// The cap is only worth anything if serialization actually stops at it:
+    /// A full-size probe must still respect the client's wire limit: a
+    /// response too large for a plain UDP client is truncated exactly as the
+    /// sent reply is, instead of being encoded past the client's buffer.
+    #[test]
+    fn full_size_probe_matches_the_client_wire_limit() {
+        let request = dns_request(1234, "my-svc.example.", RecordType::A, None);
+        let name = Name::from_str("my-svc.example.").expect("valid name");
+        let records: Vec<Record> = (0..40)
+            .map(|i| Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, i)))))
+            .collect();
+        let metadata = super::response_metadata(
+            &request,
+            ResponseCode::NoError,
+            ResponseClass::Authoritative,
+        );
+        let probe = super::probe_for_xdp_with_shape(
+            &request,
+            xdp_cache_shape(&request).expect("plain query is cacheable"),
+            None,
+            true,
+            |encoder, _| {
+                MessageResponseBuilder::from_message_request(&request)
+                    .build(metadata, records.iter(), &[], &[], &[])
+                    .destructive_emit(encoder)
+                    .is_ok()
+            },
+        )
+        .expect("probe emits");
+        assert!(
+            probe.payload.is_none(),
+            "a truncated reply must not be cached"
+        );
+        assert!(
+            probe.size <= MAX_RESPONSE_SIZE as u16,
+            "full-size probe emitted {} bytes past the 512-byte wire limit",
+            probe.size
+        );
+    }
+
+    /// The cache cap is only worth anything if serialization actually stops at it:
     /// without `set_max_size` the whole 40-record answer fits the client's 512
     /// bytes, and this length check is what turns red.
     #[test]

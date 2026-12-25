@@ -370,6 +370,74 @@ fn commit_rechecks_expected_generation_after_prepare() {
 }
 
 #[test]
+fn replacing_an_active_policy_override_advances_the_generation() {
+    use doggy_dns_control::acl_control::AclPolicy;
+    use doggy_dns_control::rrl_control::RrlPolicy;
+
+    let state = crate::reload_admin::ReloadState::new(
+        doggy_dns_basic::Source::Local,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    );
+    let acl = crate::control_plane::acl_admin(
+        doggy_dns_core::security::Acl::new(AclPolicy::default()).expect("acl"),
+        Arc::clone(&state),
+    );
+    let mut policy = AclPolicy {
+        enabled: true,
+        deny: vec!["10.0.0.0/8".to_string()],
+        ..AclPolicy::default()
+    };
+    let initial = state.generation();
+    acl.set(policy.clone()).expect("first override");
+    let first = state.generation();
+    assert_eq!(first, initial + 1);
+    acl.set(policy.clone()).expect("same override");
+    assert_eq!(
+        state.generation(),
+        first,
+        "an unchanged value keeps the generation"
+    );
+    policy.default = doggy_dns_control::acl_control::AclDefault::Allow;
+    acl.set(policy).expect("changed override");
+    assert_eq!(
+        state.generation(),
+        first + 1,
+        "changing an active override must advance the generation"
+    );
+
+    let rrl = crate::control_plane::rrl_admin(
+        doggy_dns_core::security::Rrl::disabled(),
+        Arc::clone(&state),
+    );
+    let mut rrl_policy = RrlPolicy {
+        enabled: true,
+        positive_per_second: 10,
+        ..RrlPolicy::default()
+    };
+    let before = state.generation();
+    rrl.set(rrl_policy.clone()).expect("first rrl override");
+    let after_first = state.generation();
+    assert_eq!(after_first, before + 1);
+    rrl_policy.positive_per_second = 20;
+    rrl.set(rrl_policy).expect("changed rrl override");
+    assert_eq!(
+        state.generation(),
+        after_first + 1,
+        "changing an active RRL override must advance the generation"
+    );
+}
+
+#[test]
+fn only_rejected_candidates_mark_the_config_signal_rejected() {
+    assert!(ReloadError::Rejected(anyhow::anyhow!("bad config")).marks_rejected());
+    assert!(ReloadError::RestartRequired(anyhow::anyhow!("listener")).marks_rejected());
+    assert!(!ReloadError::Failed(anyhow::anyhow!("timeout")).marks_rejected());
+    assert!(!ReloadError::Superseded(7).marks_rejected());
+}
+
+#[test]
 fn unchanged_overrides_keep_the_generation() {
     let state = crate::reload_admin::ReloadState::new(
         doggy_dns_basic::Source::Local,
@@ -400,6 +468,24 @@ impl crate::kernel::KernelPort for FailingKernel {
     fn finish_reload(&self, _update: crate::kernel::KernelUpdate) -> Result<(), String> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn deadline_bounded_clamps_to_remaining_and_cap() {
+    let deadline = super::Deadline::with_budget(Duration::from_millis(50));
+    let bounded = deadline
+        .bounded("test", Duration::from_secs(5))
+        .expect("within budget");
+    assert!(bounded <= Duration::from_millis(50));
+    let expired = super::Deadline::with_budget(Duration::ZERO);
+    let error = expired
+        .bounded("test", Duration::from_secs(5))
+        .expect_err("expired deadline");
+    assert!(
+        error.message().contains("during test"),
+        "{}",
+        error.message()
+    );
 }
 
 #[tokio::test]

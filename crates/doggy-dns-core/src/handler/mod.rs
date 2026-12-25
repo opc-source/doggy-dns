@@ -148,13 +148,6 @@ impl<'a> Iterator for RecordsIter<'a> {
             Self::Refs(records) => records.next().copied(),
         }
     }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            Self::Borrowed(records) => records.size_hint(),
-            Self::Refs(records) => records.size_hint(),
-        }
-    }
 }
 
 impl DoubleEndedIterator for RecordsIter<'_> {
@@ -162,15 +155,6 @@ impl DoubleEndedIterator for RecordsIter<'_> {
         match self {
             Self::Borrowed(records) => records.next_back(),
             Self::Refs(records) => records.next_back().copied(),
-        }
-    }
-}
-
-impl ExactSizeIterator for RecordsIter<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Borrowed(records) => records.len(),
-            Self::Refs(records) => records.len(),
         }
     }
 }
@@ -184,6 +168,30 @@ struct Sections<'a> {
     authorities: Records<'a>,
     additionals: Records<'a>,
     soa: Option<&'a Record>,
+}
+
+impl Sections<'_> {
+    /// A referral marks the response class directly or is an empty-answer
+    /// upstream message carrying NS records without an SOA (the External
+    /// response shape).
+    pub(super) fn is_referral(&self) -> bool {
+        if matches!(self.class, ResponseClass::Referral) {
+            return true;
+        }
+        if !self.answers.is_empty() {
+            return false;
+        }
+        let mut ns = false;
+        let mut soa = false;
+        for record in self.authorities.iter() {
+            match record.record_type() {
+                RecordType::NS => ns = true,
+                RecordType::SOA => soa = true,
+                _ => {}
+            }
+        }
+        ns && !soa
+    }
 }
 
 pub struct DoggyDnsHandler {

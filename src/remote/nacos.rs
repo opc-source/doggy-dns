@@ -55,23 +55,37 @@ fn retry_delay(seconds: u64) -> Duration {
 
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 
-async fn read_config(client: &NacosConfigWatcher) -> Result<Arc<str>> {
-    let content = tokio::time::timeout(READ_DEADLINE, client.get_current_config())
+async fn read_config(client: &NacosConfigWatcher, timeout: Duration) -> Result<Arc<str>> {
+    let content = tokio::time::timeout(timeout, client.get_current_config())
         .await
         .map_err(|_| anyhow!("Nacos config read timed out"))??;
     Ok(content.into())
 }
 
-async fn compose(bootstrap: Arc<Bootstrap>, raw: Arc<str>) -> Result<Option<LoadedConfig>> {
+async fn compose(
+    bootstrap: Arc<Bootstrap>,
+    raw: Arc<str>,
+    timeout: Duration,
+) -> Result<Option<LoadedConfig>> {
     if raw.len() > MAX_RUNTIME_BYTES || raw.trim().is_empty() {
         return Ok(None);
     }
     // Validation failures are recoverable. Propagate task failures separately.
     let validated = tokio::task::spawn_blocking(move || bootstrap.compose(&raw).ok());
-    tokio::time::timeout(READ_DEADLINE, validated)
+    tokio::time::timeout(timeout, validated)
         .await
         .map_err(|_| anyhow!("Nacos runtime configuration validation timed out"))?
         .map_err(Into::into)
+}
+
+fn accept_composed(result: Result<Option<LoadedConfig>>) -> Result<LoadedConfig, ReloadError> {
+    let loaded = result
+        .map_err(|error| {
+            ReloadError::failed(error.context("Nacos runtime configuration validation failed"))
+        })?
+        .context("invalid Nacos runtime configuration")
+        .map_err(ReloadError::rejected)?;
+    Ok(loaded)
 }
 
 pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup> {
@@ -80,10 +94,10 @@ pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup>
     let client = NacosConfigWatcher::new(config)
         .await
         .context("failed to start Nacos ConfigService")?;
-    let response = read_config(&client).await;
+    let response = read_config(&client, READ_DEADLINE).await;
     let available = response.is_ok();
     let (accepted, loaded, lkg, rejected, lkg_applied_at) = match response {
-        Ok(raw) => match compose(bootstrap.clone(), raw.clone()).await {
+        Ok(raw) => match compose(bootstrap.clone(), raw.clone(), READ_DEADLINE).await {
             Ok(Some(loaded)) => (raw, loaded, false, false, None),
             Ok(None) => {
                 let (raw, loaded, applied_at) = restore_lkg(&store, &bootstrap)
@@ -140,7 +154,7 @@ async fn restore_lkg(
 ) -> Result<(Arc<str>, LoadedConfig, u64)> {
     let (content, applied_at) = store.read_with_applied_at().await?;
     let raw: Arc<str> = content.into();
-    let loaded = compose(bootstrap.clone(), raw.clone())
+    let loaded = compose(bootstrap.clone(), raw.clone(), READ_DEADLINE)
         .await?
         .context("LKG failed validation")?;
     Ok((raw, loaded, applied_at))
@@ -183,10 +197,10 @@ impl Remote {
     }
 
     pub(crate) async fn dry_run_candidate(&self) -> Result<LoadedConfig, ReloadError> {
-        let observed = read_config(&self.client)
+        let observed = read_config(&self.client, READ_DEADLINE)
             .await
             .map_err(|error| ReloadError::failed(error.context("Nacos read failed")))?;
-        compose(self.bootstrap.clone(), observed)
+        compose(self.bootstrap.clone(), observed, READ_DEADLINE)
             .await
             .map_err(ReloadError::failed)?
             .context("invalid Nacos runtime configuration")
@@ -245,8 +259,13 @@ impl Remote {
         }
     }
 
-    async fn read(&mut self) -> Result<Arc<str>, ReloadError> {
-        match read_config(&self.client).await {
+    async fn read(
+        &mut self,
+        deadline: Deadline,
+        stage: &'static str,
+    ) -> Result<Arc<str>, ReloadError> {
+        let timeout = deadline.bounded(stage, READ_DEADLINE)?;
+        match read_config(&self.client, timeout).await {
             Ok(text) => {
                 self.retry = 0;
                 self.status.send_modify(|s| s.available = true);
@@ -267,10 +286,12 @@ impl Remote {
         coordinator: &mut crate::reload::Coordinator,
         dns: &tokio::runtime::Handle,
     ) -> Result<bool, ReloadError> {
+        let deadline = Deadline::new();
         if !self.subscribed {
+            let budget = deadline.bounded("Nacos subscription", READ_DEADLINE)?;
             let updates = self.updates_tx.clone();
             let watched = tokio::time::timeout(
-                READ_DEADLINE,
+                budget,
                 self.client.start_watching(move |content| {
                     updates.send_replace(Some(Arc::from(content)));
                 }),
@@ -290,30 +311,32 @@ impl Remote {
                 return Err(ReloadError::failed(error));
             }
         }
-        let deadline = Deadline::new();
         let mut notified = notified;
         let mut updated = false;
         loop {
             deadline.check("remote prepare")?;
             let observed = match notified.take() {
                 Some(content) if content != self.accepted => content,
-                _ => self.read().await?,
+                _ => self.read(deadline, "remote read").await?,
             };
             if observed == self.accepted {
                 break;
             }
+            let validation_budget = deadline.bounded("remote validation", READ_DEADLINE)?;
             let prepared = async {
-                let loaded = compose(self.bootstrap.clone(), observed.clone())
-                    .await
-                    .map_err(ReloadError::classify)?
-                    .context("invalid Nacos runtime configuration")
-                    .map_err(ReloadError::classify)?;
+                let loaded = accept_composed(
+                    compose(self.bootstrap.clone(), observed.clone(), validation_budget).await,
+                )?;
                 coordinator.prepare(loaded, dns, deadline).await
             }
             .await
-            .inspect_err(|_| self.status.send_modify(|s| s.rejected = true))?;
+            .inspect_err(|error| {
+                if error.marks_rejected() {
+                    self.status.send_modify(|s| s.rejected = true);
+                }
+            })?;
 
-            if self.read().await? != observed {
+            if self.read(deadline, "remote recheck").await? != observed {
                 continue;
             }
             deadline.check("remote commit")?;
@@ -340,6 +363,18 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_validation_failures_keep_rejected_and_failed_distinct() {
+        let failed = accept_composed(Err(anyhow!("validation timed out")))
+            .err()
+            .expect("failed");
+        assert_eq!(failed.kind(), "failed");
+        assert!(!failed.marks_rejected());
+        let rejected = accept_composed(Ok(None)).err().expect("rejected");
+        assert_eq!(rejected.kind(), "rejected");
+        assert!(rejected.marks_rejected());
+    }
 
     #[test]
     fn retry_delay_keeps_the_exponential_window_and_adds_jitter() {

@@ -12,13 +12,17 @@
 - Unknown service or confirmed empty instance list gives `NXDOMAIN`. A known
   service lacking the type or family gives `NODATA`. Overlay negatives `Skip`.
   A cache miss alone proves neither. Failed or timed-out lookups give `SERVFAIL`.
-- Subscribe in the background after the first answer. Deduplicate pending and
-  subscribed names. Record success only after registration succeeds.
+- Subscribe in the background once a name is first answered or a cache probe
+  reserves its ledger slot; never block the query path on subscription.
+  Deduplicate pending and subscribed names. Record success only after
+  registration succeeds.
 - Cap the subscription ledger at `max_subscriptions` (default 65536) names.
-  Cache probes may trigger an SDK subscription only after reserving a ledger
-  slot; once full, skip cache reads and subscriptions for new names and confirm
-  them with the server per query. A probe stays unconfirmed until a cache hit
-  or server answer backs it; only confirmed names use the client-cache path.
+  A name whose SDK unsubscribe is still in flight keeps its slot until that
+  call finishes. Cache probes may trigger an SDK subscription only after
+  reserving a ledger slot; once full, skip cache reads and subscriptions for
+  new names and confirm them with the server per query. A probe stays
+  unconfirmed until a cache hit or server answer backs it; only confirmed names
+  use the client-cache path.
 - Sweep the ledger every 60 s and unsubscribe names idle for 15 min (no query
   touches them; touch timestamps update at most once per sweep interval and
   that interval is added as grace), retiring each name while unsubscribe is in

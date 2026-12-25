@@ -148,6 +148,12 @@ impl ReloadError {
         }
     }
 
+    /// Whether this failure means the candidate document itself was rejected.
+    #[cfg(any(feature = "nacos", test))]
+    pub(crate) fn marks_rejected(&self) -> bool {
+        matches!(self, Self::Rejected(_) | Self::RestartRequired(_))
+    }
+
     pub(crate) fn message(&self) -> String {
         let message = match self {
             Self::Failed(error) | Self::Rejected(error) | Self::RestartRequired(error) => {
@@ -484,9 +490,10 @@ impl Coordinator {
             None
         };
         if let Some(kernel) = kernel.clone() {
+            let begin_budget = deadline.bounded("kernel bypass", KERNEL_SYNC_TIMEOUT)?;
             let task_kernel = Arc::clone(&kernel);
             let mut begin = tokio::task::spawn_blocking(move || task_kernel.begin_reload());
-            match tokio::time::timeout(KERNEL_SYNC_TIMEOUT, &mut begin).await {
+            match tokio::time::timeout(begin_budget, &mut begin).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(error))) => {
                     return Err(ReloadError::failed(anyhow::anyhow!(
@@ -550,9 +557,13 @@ impl Coordinator {
                 rrl_changed,
                 views: views_changed.then(|| Arc::clone(&views)),
             };
+            let finish_budget = deadline
+                .remaining("kernel publication")
+                .unwrap_or(Duration::ZERO)
+                .min(KERNEL_SYNC_TIMEOUT);
             let task_kernel = Arc::clone(&kernel);
             let mut finish = tokio::task::spawn_blocking(move || task_kernel.finish_reload(update));
-            match tokio::time::timeout(KERNEL_SYNC_TIMEOUT, &mut finish).await {
+            match tokio::time::timeout(finish_budget, &mut finish).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(error))) => tracing::warn!(
                     %error,

@@ -33,7 +33,7 @@ pub(crate) fn apply_rrl(
     end: usize,
     entry: &CacheValue,
     dns_offset: usize,
-    old_dns_len: usize,
+    current_dns_len: usize,
     question_len: usize,
     query_flags: u16,
 ) -> Result<RrlStage, ()> {
@@ -50,7 +50,7 @@ pub(crate) fn apply_rrl(
             let Some(truncated_len) = prepare_truncated_reply(
                 ctx,
                 dns_offset,
-                old_dns_len,
+                current_dns_len,
                 question_len,
                 entry,
                 query_flags,

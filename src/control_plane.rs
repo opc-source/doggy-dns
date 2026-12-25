@@ -116,6 +116,20 @@ pub(crate) fn acl_admin(acl: Arc<Acl>, reload: Arc<ReloadState>) -> Arc<dyn AclA
     Arc::new(CoreAcl { acl, reload })
 }
 
+/// Serialize one runtime policy change with reload commits and record its
+/// generation impact from the effective-policy difference.
+fn with_override<T, E>(
+    reload: &ReloadState,
+    field: &'static str,
+    active: bool,
+    apply: impl FnOnce() -> Result<(T, bool), E>,
+) -> Result<T, E> {
+    let guard = reload.lock_mutation();
+    let (value, changed) = apply()?;
+    reload.set_override_locked(&guard, field, active, changed);
+    Ok(value)
+}
+
 /// The control plane's view of the query path's policy. Both hold the same
 /// `Arc<Acl>`, so a `set_acl` call takes effect on the next query.
 struct CoreAcl {
@@ -132,17 +146,21 @@ impl AclAdmin for CoreAcl {
         // Same lock order as a reload commit: mutation writer, then policy
         // writer. A policy that does not compile is the caller's mistake, not
         // a server failure, so it maps to `invalid_params` on the MCP side.
-        let guard = self.reload.lock_mutation();
-        self.acl.set(policy).map_err(AclAdminError::Invalid)?;
-        self.reload.set_override_locked(&guard, "acl", true);
-        Ok(self.current())
+        with_override(&self.reload, "acl", true, || {
+            let before = self.acl.status().config;
+            self.acl.set(policy).map_err(AclAdminError::Invalid)?;
+            let changed = self.acl.status().config != before;
+            Ok((self.current(), changed))
+        })
     }
 
     fn reset(&self) -> Result<AclState, AclAdminError> {
-        let guard = self.reload.lock_mutation();
-        self.acl.reset();
-        self.reload.set_override_locked(&guard, "acl", false);
-        Ok(self.current())
+        with_override(&self.reload, "acl", false, || {
+            let before = self.acl.status().config;
+            self.acl.reset();
+            let changed = self.acl.status().config != before;
+            Ok((self.current(), changed))
+        })
     }
 }
 
@@ -163,17 +181,21 @@ impl RrlAdmin for CoreRrl {
     }
 
     fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
-        let guard = self.reload.lock_mutation();
-        self.rrl.set(policy).map_err(RrlAdminError::Invalid)?;
-        self.reload.set_override_locked(&guard, "rrl", true);
-        Ok(self.current())
+        with_override(&self.reload, "rrl", true, || {
+            let before = self.rrl.status().config;
+            self.rrl.set(policy).map_err(RrlAdminError::Invalid)?;
+            let changed = self.rrl.status().config != before;
+            Ok((self.current(), changed))
+        })
     }
 
     fn reset(&self) -> Result<RrlState, RrlAdminError> {
-        let guard = self.reload.lock_mutation();
-        self.rrl.reset();
-        self.reload.set_override_locked(&guard, "rrl", false);
-        Ok(self.current())
+        with_override(&self.reload, "rrl", false, || {
+            let before = self.rrl.status().config;
+            self.rrl.reset();
+            let changed = self.rrl.status().config != before;
+            Ok((self.current(), changed))
+        })
     }
 }
 
@@ -315,10 +337,12 @@ impl LogLevelAdmin for ObservabilityLogs {
                 "no log output is enabled; check the observability.logs settings".to_string(),
             );
         }
-        let guard = self.reload.lock_mutation();
-        let state = self.handle.set(directives).map(to_control)?;
-        self.reload.set_override_locked(&guard, "log_level", true);
-        Ok(state)
+        with_override(&self.reload, "log_level", true, || {
+            let before = to_control(self.handle.current());
+            let state = self.handle.set(directives).map(to_control)?;
+            let changed = before.stdout != state.stdout || before.otlp != state.otlp;
+            Ok((state, changed))
+        })
     }
 
     fn reset(&self) -> Result<LogLevelState, String> {
@@ -328,10 +352,12 @@ impl LogLevelAdmin for ObservabilityLogs {
                 "no log output is enabled; check the observability.logs settings".to_string(),
             );
         }
-        let guard = self.reload.lock_mutation();
-        let state = self.handle.reset().map(to_control)?;
-        self.reload.set_override_locked(&guard, "log_level", false);
-        Ok(state)
+        with_override(&self.reload, "log_level", false, || {
+            let before = to_control(self.handle.current());
+            let state = self.handle.reset().map(to_control)?;
+            let changed = before.stdout != state.stdout || before.otlp != state.otlp;
+            Ok((state, changed))
+        })
     }
 }
 

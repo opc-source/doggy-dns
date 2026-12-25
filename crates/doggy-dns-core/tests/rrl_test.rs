@@ -1318,6 +1318,81 @@ async fn byte_budget_matches_emitted_wire_length() {
     }
 }
 
+async fn byte_budget_result(
+    domain: &str,
+    budget: u32,
+    records: impl Fn(&Name) -> Vec<Record> + Send + Sync + 'static,
+) -> bool {
+    let mock = MockZoneHandler::new(ZoneType::External, ".", move |name, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::answers(
+            LookupRecords::Section(records(&Name::from(name.clone()))),
+            None,
+        )))
+    });
+    let chain = Arc::new(AuthorityChain::new(vec![(
+        "external".to_string(),
+        external_authority(mock),
+    )]));
+    let request = request_from(domain, client([10, 0, 0, 1]), Protocol::Udp);
+    let rrl = Rrl::new(RrlConfig {
+        enabled: true,
+        bytes_per_second: budget,
+        window_secs: 1,
+        ..RrlConfig::default()
+    })
+    .expect("byte policy");
+    let sink = CapturingHandler::new();
+    handler(chain, rrl)
+        .handle_request::<_, TokioTime>(&request, sink.clone())
+        .await;
+    sink.message().is_some()
+}
+
+#[tokio::test]
+async fn byte_budget_does_not_overcharge_a_long_qname_answer() {
+    let long_name = format!(
+        "{}.{}.{}.{}.",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(60)
+    );
+    let request = request_from(&long_name, client([10, 0, 0, 1]), Protocol::Udp);
+    let wire = u32::try_from(12 + request.queries.as_bytes().len()).expect("wire size");
+    // The one-record estimate exceeds 512 bytes, but hickory truncates the
+    // wire reply to the client's UDP limit (and drops the answer); the cheap
+    // estimate must fall back to an encoder-sized probe instead of charging
+    // the untruncated length.
+    let answer = |name: &Name| {
+        vec![Record::from_rdata(
+            name.clone(),
+            60,
+            RData::AAAA(hickory_proto::rr::rdata::AAAA(Ipv6Addr::LOCALHOST)),
+        )]
+    };
+    assert!(
+        byte_budget_result(&long_name, wire, answer).await,
+        "a budget matching the truncated wire length must admit the reply"
+    );
+    assert!(
+        !byte_budget_result(&long_name, wire - 1, answer).await,
+        "a budget below the truncated wire length must reject the reply"
+    );
+}
+
+#[tokio::test]
+async fn byte_budget_uses_the_client_wire_limit() {
+    // A plain UDP client's wire limit is 512 bytes, so the omitted records
+    // must not be charged against the RRL byte budget.
+    let answer = |name: &Name| {
+        vec![Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, 1)))); 40]
+    };
+    assert!(
+        byte_budget_result(NAME, 512, answer).await,
+        "a budget matching the client's wire limit must admit the reply"
+    );
+}
+
 #[test]
 fn prefix_eviction_is_fifo_even_when_the_oldest_is_hot() {
     let rrl = Rrl::new(RrlConfig {

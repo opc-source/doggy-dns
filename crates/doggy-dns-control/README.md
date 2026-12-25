@@ -300,9 +300,9 @@ block instead: `records`, `bytes`, `builds`, `buildFailures`, `lookups`,
 `lookupFailures`; its build age is the common `metadataAgeSecs`. A zone never
 carries both blocks. The `details` object of a `sql` plugin in
 `list_plugins` lists its zones and limits and deliberately omits `database_url`.
-`xdp.attached` is only reported by builds with the fast path
-wired in; the flag is fixed after startup because dropping the manager detaches
-the program.
+`xdp.attached` is always reported; it is `false` outside a build with the
+fast path wired in or before the program attaches. The flag is fixed after
+startup because dropping the manager detaches the program.
 
 ### `explain_query`
 

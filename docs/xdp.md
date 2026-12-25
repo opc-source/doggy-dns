@@ -180,7 +180,10 @@ diagram leaves out:
 
 - **ACL maps.** `ACL_CONFIG` {enabled, default_deny, deny_action, bypass_cache}
   plus four LPM
-  tries (allow/deny × IPv4/IPv6). Deny is looked up before allow, matching the
+  tries (allow/deny × IPv4/IPv6). The bypass switch guarantees userspace
+  handling only for packets that begin after it is written; a packet already
+  past that read can still observe a table while it is being rebuilt. Deny is
+  looked up before allow, matching the
   userspace `deny` → `allow` → `default` order; `::ffff:a.b.c.d` sources use the
   IPv4 tries. A restart reseeds the unpinned maps from `[acl]`.
   Under the ACL writer lock, `set_acl`, reset and a reload baseline update

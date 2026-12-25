@@ -11,7 +11,7 @@ Two kinds of number live here, and they are not interchangeable:
   below came from, and it did not set `RUST_LOG=warn`, so it is a
   same-order-of-magnitude reference rather than a comparable baseline.) The
   pre-split `Performance` job's first run landed with PR #22, so the
-  end-to-end row below is that historical run, not a measurement taken by this
+  reference below is that historical run, not a measurement taken by this
   job. The workflow now reports two allocator arms (system and
   `--features jemalloc`); the 43,288 QPS reference below is the historical
   XDP-stress run, not either arm.
@@ -32,21 +32,15 @@ meaningful.
 
 ## End-to-end
 
-| Metric | Value |
-|--------|-------|
-| Queries per second | not measured by this job yet |
-| Queries lost | not measured by this job yet |
-| Average latency (s) | not measured by this job yet |
-
 Reference: **43,288 QPS** with four worker threads, from the XDP stress job's
 userspace-only run recorded in `docs/superpowers/specs/2026-10-29-userspace-perf-design.md`.
 That run left `RUST_LOG` at its default (`info`), so per-query request logs were
 on; the `Perf E2E` job suppresses them with `RUST_LOG=warn`. Treat the figure
 as an order-of-magnitude reference, not a baseline the new job's number should
 match to the digit.
-The first end-to-end run on this PR replaces the table above with its own
-number; if it is not the same order of magnitude, the job is measuring something
-other than the transport (check the `RUST_LOG=warn` suppression and the warm-up).
+Use the latest `Perf E2E` run for current numbers; if it is not the same order
+of magnitude as the reference above, check the `RUST_LOG=warn` suppression and
+the warm-up before comparing.
 
 ## Component benchmarks (median per iteration, measured locally)
 

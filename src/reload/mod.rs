@@ -47,6 +47,14 @@ impl Deadline {
         Ok(self.0.saturating_duration_since(now))
     }
 
+    pub(crate) fn bounded(
+        &self,
+        stage: &'static str,
+        cap: Duration,
+    ) -> Result<Duration, ReloadError> {
+        Ok(self.remaining(stage)?.min(cap))
+    }
+
     #[cfg(feature = "nacos")]
     pub(crate) fn check(&self, stage: &'static str) -> Result<(), ReloadError> {
         self.remaining(stage).map(|_| ())

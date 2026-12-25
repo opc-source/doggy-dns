@@ -25,7 +25,8 @@
     additional one.
   - `Overlay`: `AA=0`, `RA=1`; a non-authoritative zone owner's positive answer.
   - `External`: `AA=0`, `RA=1`; a native/forward/recursive lookup in hickory's
-    shape.
+    shape. An upstream response keeps its response code; truncation is decided
+    by doggy-dns for the client.
 - Failures stay on the `Err` channel, which has no class:
   `AuthorityHandler::is_authoritative_for(name)` decides AA/RA there.
 - Overlay: positives and referrals `Break`; `NXDOMAIN`/`NODATA`/empty `Skip`; a

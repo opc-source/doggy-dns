@@ -42,8 +42,10 @@
   MCP writes and reload commits serialize through the policy writer, and
   effective policies are re-read under that lock before kernel publication.
   During kernel sync and after failure, pass affected queries to userspace
-  until success. A failed map rebuild (override or reload) keeps the bypass
-  active and retries the latest effective policies in the background; an
+  until success. The switch applies to packets that begin after it is written;
+  a packet already past that read can still observe a table mid-rebuild. A
+  failed map rebuild (override or reload) keeps the bypass active and retries
+  the latest effective policies in the background; an
   override's initial bypass failure still leaves the previous kernel policy
   active until a retry succeeds. For a reload, an initial bypass failure
   rejects the whole candidate. Log failures.

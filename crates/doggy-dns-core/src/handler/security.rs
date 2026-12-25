@@ -177,9 +177,7 @@ impl DoggyDnsHandler {
 pub(super) fn rrl_category(sections: &Sections<'_>) -> RrlCategory {
     match sections.response_code {
         ResponseCode::NXDomain => RrlCategory::NxDomain,
-        ResponseCode::NoError if matches!(sections.class, ResponseClass::Referral) => {
-            RrlCategory::Referral
-        }
+        ResponseCode::NoError if sections.is_referral() => RrlCategory::Referral,
         ResponseCode::NoError if sections.soa.is_some() || sections.answers.is_empty() => {
             RrlCategory::Nodata
         }

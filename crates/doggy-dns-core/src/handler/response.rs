@@ -4,7 +4,8 @@
 use super::rotation::rotated;
 use super::security::rrl_category;
 use super::xdp_payload::{
-    probe_for_xdp_with_shape, serialize_for_xdp_with_shape, xdp_error_payload, xdp_error_probe,
+    max_message_size, probe_for_xdp_with_shape, serialize_for_xdp_with_shape, xdp_error_payload,
+    xdp_error_probe,
 };
 use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
 use doggy_dns_basic::CompiledRrl;
@@ -60,6 +61,7 @@ impl DoggyDnsHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn gate<R: ResponseHandler>(
         &self,
         request: &Request,
@@ -68,6 +70,7 @@ impl DoggyDnsHandler {
         ctx: &QueryContext<'_>,
         plan: &GatePlan,
         early_size: Option<u16>,
+        edns: Option<&Edns>,
     ) -> Result<Option<RrlLimited>, (ResponseInfo, RequestOutcome)> {
         let size_hint = plan.cheap_size.or(early_size);
         self.rrl_gate(
@@ -77,6 +80,7 @@ impl DoggyDnsHandler {
             ctx,
             plan.category,
             size_hint,
+            edns,
             plan.rrl_policy.as_deref(),
         )
         .await
@@ -163,14 +167,16 @@ impl DoggyDnsHandler {
                 self.emit(request, response_handle, &sections, ctx).await
             }
             AuthorityResponse::External(lookup) => {
-                // native/forward map an empty or negative lookup to Err
-                // (NameExists / NoRecordsFound), so an Ok External here is a
-                // positive answer.
+                // A resolver message keeps its own response code and sections;
+                // native/forward turn an empty or negative lookup into Err
+                // instead of an External. Truncation is decided for the client
+                // when the response is encoded, not inherited from upstream.
                 let view = ExternalView::from(&lookup);
+                let response_code = view.response_code();
                 let (answers, authorities, additionals) = view.parts();
                 let sections = Sections {
                     class: ResponseClass::Recursive,
-                    response_code: ResponseCode::NoError,
+                    response_code,
                     answers,
                     authorities,
                     additionals,
@@ -220,11 +226,7 @@ impl DoggyDnsHandler {
                 ResponseCode::NoError | ResponseCode::NXDomain
             );
         let plan = self.gate_plan(request, sections, xdp_cacheable);
-        let (mut tail_start, mut offset) = if plan.probe_early {
-            self.rotation.turn(sections.answers)
-        } else {
-            (0, 0)
-        };
+        let (tail_start, offset) = self.rotation.turn(sections.answers);
         let xdp_probe = |shape, tail_start, offset| {
             serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
                 emit_built_response(request, metadata, sections, tail_start, offset, probe, edns)
@@ -243,19 +245,27 @@ impl DoggyDnsHandler {
         };
         let early_size = early_probe.as_ref().map(|probe| probe.size);
         let limited = match self
-            .gate(request, response_handle, sections, ctx, &plan, early_size)
+            .gate(
+                request,
+                response_handle,
+                sections,
+                ctx,
+                &plan,
+                early_size,
+                edns.as_ref(),
+            )
             .await
         {
             Ok(limited) => limited,
             Err(response) => return response,
         };
 
-        if !plan.probe_early {
-            (tail_start, offset) = self.rotation.turn(sections.answers);
-        }
         let answer_count = sections.answers.len();
-        // A negative is the only variant that carries an SOA.
-        let negative = sections.soa.is_some();
+        let negative = sections.soa.is_some()
+            || sections.response_code == ResponseCode::NXDomain
+            || (sections.response_code == ResponseCode::NoError
+                && sections.answers.is_empty()
+                && !sections.is_referral());
 
         let resp_bytes = if plan.probe_early {
             early_probe.and_then(|probe| probe.payload)
@@ -314,6 +324,7 @@ impl DoggyDnsHandler {
                         resp_bytes,
                         min_ttl,
                     );
+                    outcome.response_code = sections.response_code;
                     outcome.xdp_admission = plan.xdp_admission;
                     outcome
                 };
@@ -391,8 +402,8 @@ impl DoggyDnsHandler {
             soa: soa.as_ref(),
         };
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
-        let plan = self.gate_plan(request, &sections, xdp_cacheable);
         let edns = response_edns(request);
+        let plan = self.gate_plan(request, &sections, xdp_cacheable);
         let error_probe = |shape| {
             xdp_error_probe(
                 request,
@@ -410,7 +421,15 @@ impl DoggyDnsHandler {
         };
         let early_size = early_probe.as_ref().map(|probe| probe.size);
         let limited = match self
-            .gate(request, response_handle, &sections, ctx, &plan, early_size)
+            .gate(
+                request,
+                response_handle,
+                &sections,
+                ctx,
+                &plan,
+                early_size,
+                edns.as_ref(),
+            )
             .await
         {
             Ok(limited) => limited,
@@ -475,6 +494,7 @@ impl DoggyDnsHandler {
         ctx: &QueryContext<'_>,
         category: RrlCategory,
         size_hint: Option<u16>,
+        edns: Option<&Edns>,
         rrl_policy: Option<&CompiledRrl>,
     ) -> Result<Option<RrlLimited>, (ResponseInfo, RequestOutcome)> {
         let limited = self.check_udp_sized(
@@ -483,6 +503,7 @@ impl DoggyDnsHandler {
             sections,
             category,
             size_hint,
+            edns,
             rrl_policy,
         );
         match limited.filter(|limited| !limited.log_only) {
@@ -497,6 +518,7 @@ impl DoggyDnsHandler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_udp_sized(
         &self,
         request: &Request,
@@ -504,6 +526,7 @@ impl DoggyDnsHandler {
         sections: &Sections<'_>,
         category: RrlCategory,
         size_hint: Option<u16>,
+        edns: Option<&Edns>,
         rrl_policy: Option<&CompiledRrl>,
     ) -> Option<RrlLimited> {
         if !client || request.protocol() != Protocol::Udp {
@@ -512,7 +535,7 @@ impl DoggyDnsHandler {
         let policy = rrl_policy?;
         self.rrl
             .limit_sized_with(policy, request.src().ip(), category, || {
-                size_hint.unwrap_or_else(|| candidate_size(request, sections))
+                size_hint.unwrap_or_else(|| candidate_size(request, sections, edns))
             })
     }
 
@@ -527,7 +550,7 @@ impl DoggyDnsHandler {
         let limited = if client && request.protocol() == Protocol::Udp {
             self.rrl
                 .limit_sized(request.src().ip(), RrlCategory::Error, || {
-                    u16::try_from(empty_response_size(request)).unwrap_or(u16::MAX)
+                    bare_error_size(request)
                 })
         } else {
             None
@@ -574,6 +597,17 @@ fn empty_response_size(request: &Request) -> usize {
     12 + request.queries.as_bytes().len() + if request.edns.is_some() { 11 } else { 0 }
 }
 
+// A bare error that exceeds the client's wire limit falls back to hickory's
+// 12-byte header-only SERVFAIL, the same size the encoder reports below.
+fn bare_error_size(request: &Request) -> u16 {
+    let size = empty_response_size(request);
+    if size > usize::from(max_message_size(request.protocol(), request.edns.as_ref())) {
+        12
+    } else {
+        u16::try_from(size).unwrap_or(u16::MAX)
+    }
+}
+
 /// The O(1) size of the common shapes; `None` means the encoder must decide
 /// (a SOA, authorities, additionals or a multi-record answer).
 fn cheap_candidate_size(request: &Request, sections: &Sections<'_>) -> Option<u16> {
@@ -584,8 +618,10 @@ fn cheap_candidate_size(request: &Request, sections: &Sections<'_>) -> Option<u1
         return None;
     }
     let base = empty_response_size(request);
+    let wire_max = usize::from(max_message_size(request.protocol(), request.edns.as_ref()));
     if sections.answers.is_empty() {
-        return Some(u16::try_from(base).unwrap_or(u16::MAX));
+        let size = u16::try_from(base).unwrap_or(u16::MAX);
+        return (usize::from(size) <= wire_max).then_some(size);
     }
     // Hickory seeds compression with the entire question including QTYPE and
     // QCLASS. A shorter first owner cannot match that byte string.
@@ -599,14 +635,17 @@ fn cheap_candidate_size(request: &Request, sections: &Sections<'_>) -> Option<u1
                 _ => None,
             };
             if let Some(data) = data {
-                return Some(u16::try_from(base + owner + 10 + data).unwrap_or(u16::MAX));
+                let estimate = base + owner + 10 + data;
+                if estimate <= wire_max {
+                    return Some(u16::try_from(estimate).unwrap_or(u16::MAX));
+                }
             }
         }
     }
     None
 }
 
-fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
+fn candidate_size(request: &Request, sections: &Sections<'_>, edns: Option<&Edns>) -> u16 {
     if let Some(size) = cheap_candidate_size(request, sections) {
         return size;
     }
@@ -620,8 +659,8 @@ fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
         let mut bytes = slot.take();
         bytes.clear();
         let mut encoder = hickory_proto::serialize::binary::BinEncoder::new(&mut bytes);
-        let edns = response_edns(request);
-        let result = response_builder(request, edns.as_ref())
+        encoder.set_max_size(max_message_size(request.protocol(), request.edns.as_ref()));
+        let result = response_builder(request, edns)
             .build(
                 response_metadata(request, sections.response_code, sections.class),
                 sections.answers.iter(),
@@ -631,7 +670,8 @@ fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
             )
             .destructive_emit(&mut encoder);
         let size = if result.is_err() {
-            u16::MAX
+            // Hickory's send path falls back to a 12-byte header-only SERVFAIL.
+            12
         } else {
             u16::try_from(bytes.len()).unwrap_or(u16::MAX)
         };
@@ -642,7 +682,7 @@ fn candidate_size(request: &Request, sections: &Sections<'_>) -> u16 {
     })
 }
 
-fn emit_built_response(
+pub(super) fn emit_built_response(
     request: &Request,
     metadata: Metadata,
     sections: &Sections<'_>,
@@ -716,6 +756,13 @@ impl<'a> ExternalView<'a> {
                     .unwrap_or_default(),
             },
             _ => Self::Empty,
+        }
+    }
+
+    fn response_code(&self) -> ResponseCode {
+        match self {
+            Self::Message(message) => message.metadata.response_code,
+            _ => ResponseCode::NoError,
         }
     }
 
@@ -849,5 +896,54 @@ async fn send_error<R: ResponseHandler>(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RecordType};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::str::FromStr;
+
+    #[test]
+    fn candidate_size_falls_back_to_the_hickory_error_header() {
+        let long_names = [
+            format!(
+                "{}.{}.{}.{}.",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(60)
+            ),
+            format!(
+                "{}.{}.{}.{}.",
+                "e".repeat(63),
+                "f".repeat(63),
+                "g".repeat(63),
+                "h".repeat(60)
+            ),
+        ];
+        let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+        for long_name in &long_names {
+            let mut query = Query::new();
+            query.set_name(Name::from_str(long_name).expect("long query name"));
+            query.set_query_type(RecordType::A);
+            message.add_query(query);
+        }
+        let bytes = message.to_vec().expect("encode request");
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 53000);
+        let request = Request::from_bytes(bytes, src, Protocol::Udp).expect("parse request");
+        let sections = Sections {
+            class: ResponseClass::NoFlags,
+            response_code: ResponseCode::NoError,
+            answers: Records::empty(),
+            authorities: Records::empty(),
+            additionals: Records::empty(),
+            soa: None,
+        };
+        assert_eq!(candidate_size(&request, &sections, None), 12);
+        assert_eq!(bare_error_size(&request), 12);
     }
 }
