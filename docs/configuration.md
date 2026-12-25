@@ -282,7 +282,9 @@ Integrity hashes detect damage and provide no authentication.
 An asynchronous writer saves only accepted versions. A crash before the
 atomic replacement can leave an older LKG. Keep the volume private and check
 `/readyz` under `signals.config` for `available`, `rejected`, `lkgActive`
-and `persisted`. The `available` flag reports whether the last SDK read
+and `persisted`. `rejected` is set only when the candidate is invalid,
+unbuildable or requires restart; a read or validation timeout is reported as
+`failed`. The `available` flag reports whether the last SDK read
 succeeded. It can remain true during a disconnect when the SDK serves a
 snapshot. Offline nodes cannot observe revocations. During emergency
 revocation also secure their state volumes and network access.
@@ -293,9 +295,9 @@ Replace the local TOML file atomically and send `kill -HUP <pid>`. The daemon
 reads the path supplied at startup, expands environment references and
 validates the entire file. Check the log for `configuration reload applied`,
 `unchanged`, `rejected` (invalid, unbuildable or unsupported candidate) or
-`failed` (a remote source read or subscription error). An invalid, unbuildable
-or unsupported change leaves the previous configuration active, including its
-MCP representation.
+`failed` (a source read, validation timeout or subscription error). An invalid,
+unbuildable or unsupported change leaves the previous configuration active,
+including its MCP representation.
 Fix the file before restarting. There is no automatic file watcher.
 
 | Change | Effect |

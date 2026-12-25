@@ -52,7 +52,9 @@ handler and MCP adapters through one `ArcSwap`. Each DNS message pins a handler
 before dispatch. A cache flush or query explanation holds its selected
 adapters until completion. Existing calls release old resources naturally.
 SQL interval changes wake the existing poller after publication. A reload
-does not replace the listener, ACL/RRL state, view catalog or XDP manager.
+does not replace the listener, the shared ACL/RRL handles, the view catalog
+handle or the XDP manager; baselines, overrides and catalog contents update in
+place.
 
 ## Request flow
 
@@ -201,7 +203,8 @@ filters the key before the SDK sees it.
 | New name during backoff | Cache only | `SERVFAIL` on a miss |
 
 For a new name, a cache miss alone cannot confirm an unknown service.
-After an answer, a background task registers the listener. An in-flight
+After an answer (or an armed cache probe), a background task registers the
+listener. An in-flight
 set prevents duplicate registration. The ledger records successful subscriptions
 only. Pushes replace whole instance lists in the SDK cache. Usable instances are
 parsed from the SDK `Arc` snapshot and memoized per name only while that exact

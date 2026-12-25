@@ -29,6 +29,7 @@
   persisting LKG. A stale expected generation is rejected before acting, and a
   generation change before publication reports `superseded`. Reload phases are
   time-bounded and never block the management loop indefinitely.
+  A queued request whose caller stopped waiting before it starts is skipped.
   `get_reload_status` and `/readyz` under `signals.reload` report source,
   loadedFrom, generation, lastResult, remote success/applied timestamps,
   inProgress, persisted, kernelPending, overrides and lastError. Generation
