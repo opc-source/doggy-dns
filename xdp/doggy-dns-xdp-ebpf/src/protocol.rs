@@ -27,14 +27,14 @@ pub(crate) const UDP_HDR_LEN: usize = core::mem::size_of::<UdpHdr>();
 /// [`copy_chunk`] for why this shape matters to the verifier.
 pub(crate) const COPY_CHUNK: usize = 16;
 
-#[repr(C)]
+#[repr(C, packed)]
 pub(crate) struct EthHdr {
     pub dst: [u8; 6],
     pub src: [u8; 6],
     pub h_proto: u16,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 pub(crate) struct IpHdr {
     pub ihl_ver: u8, // version (4 bits) + IHL (4 bits)
     pub tos: u8,
@@ -55,7 +55,7 @@ impl IpHdr {
     }
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 pub(crate) struct Ipv6Hdr {
     pub ver_tc_flow: u32,
     pub payload_len: u16,
@@ -71,7 +71,7 @@ pub(crate) const IPV4_SADDR_OFF: usize = 12;
 pub(crate) const IPV6_SADDR_OFF: usize = core::mem::offset_of!(Ipv6Hdr, saddr);
 pub(crate) const IPV6_DADDR_OFF: usize = core::mem::offset_of!(Ipv6Hdr, daddr);
 
-#[repr(C)]
+#[repr(C, packed)]
 pub(crate) struct UdpHdr {
     pub source: u16,
     pub dest: u16,
@@ -106,8 +106,9 @@ pub(crate) fn copy_chunk(dst: usize, src: *const u8, src_off: usize) {
 /// unaligned packet and map accesses and emits one `ldxh`/`stxh` or
 /// `ldxw`/`stxw`; `read_unaligned` would be lowered to byte loads instead.
 /// They are only ever used on packet memory inside the bounds checks in
-/// `dns.rs` and the cache rewrite modules (`cache/v4.rs`, `cache/v6.rs`), which
-/// is why no alignment-bearing reference is formed.
+/// `dns.rs` and the cache rewrite modules (`cache/v4.rs`, `cache/v6.rs`).
+/// The wire header structs are `#[repr(C, packed)]`, so referencing them at
+/// their on-wire offsets stays alignment-sound.
 #[inline(always)]
 pub(crate) fn swap_u16(p: *mut u8, a: usize, b: usize) {
     unsafe {

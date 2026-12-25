@@ -138,10 +138,9 @@ where
     /// capped at `limit` rows.
     ///
     /// A cold lookup with many MX/SRV/NS targets otherwise issues two queries
-    /// per target inside the same read transaction. The statement returns rows
-    /// ordered by name and type; they are regrouped into target order below.
-    /// When the total exceeds `limit`, the cap keeps the alphabetically first
-    /// rows; the caller warns and truncates the section.
+    /// per target inside the same read transaction. The statement orders rows
+    /// by the target's answer position, then type; the caller still regroups
+    /// them into target order and truncates at `limit`.
     async fn load_additional_records(
         &mut self,
         targets: &[LowerName],
@@ -152,37 +151,48 @@ where
         }
         let names: Vec<String> = targets.iter().map(|target| target.to_ascii()).collect();
         let baseline = self.view == DEFAULT_VIEW_NAME;
-        let mut segments: Vec<&str> = Vec::with_capacity(names.len() + 9);
+        let mut segments: Vec<String> = Vec::with_capacity(names.len() * 2 + 12);
         if baseline {
             segments.push(
                 "SELECT r.name, r.record_type, r.ttl, c.rdata FROM rrsets r \
-                 JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                 JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = "
+                    .to_string(),
             );
         } else {
             segments.push(
                 "SELECT s.name, s.record_type, s.ttl, c.rdata FROM (\
                     SELECT r.id, r.name, r.record_type, r.ttl FROM rrsets r \
-                    WHERE r.zone_id = ",
+                    WHERE r.zone_id = "
+                    .to_string(),
             );
         }
-        segments.push(" AND r.name IN (");
-        segments.extend(names.iter().skip(1).map(|_| ", "));
-        segments.push(") AND r.record_type IN (");
-        segments.push(", ");
+        segments.push(" AND r.name IN (".to_string());
+        segments.extend(names.iter().skip(1).map(|_| ", ".to_string()));
+        segments.push(") AND r.record_type IN (".to_string());
+        segments.push(", ".to_string());
         if baseline {
-            segments.push(") AND r.view = ");
-            segments.push(" ORDER BY r.name, r.record_type, c.ordinal LIMIT ");
-            segments.push("");
+            segments.push(") AND r.view = ".to_string());
+            segments.push(" ORDER BY CASE r.name WHEN ".to_string());
         } else {
-            segments.push(") AND r.view IN (");
-            segments.push(VIEW_MERGE_OVERLAY);
+            segments.push(") AND r.view IN (".to_string());
+            segments.push(VIEW_MERGE_OVERLAY.to_string());
             segments.push(
                 ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id)\
                  ) s JOIN records c ON c.rrset_id = s.id \
-                 ORDER BY s.name, s.record_type, c.ordinal LIMIT ",
+                 ORDER BY CASE s.name WHEN "
+                    .to_string(),
             );
-            segments.push("");
         }
+        let prefix = if baseline { "r" } else { "s" };
+        for (index, _) in names.iter().enumerate() {
+            let tail = if index + 1 == names.len() {
+                format!(" THEN {index} END, {prefix}.record_type, c.ordinal LIMIT ")
+            } else {
+                format!(" THEN {index} WHEN ")
+            };
+            segments.push(tail);
+        }
+        segments.push(String::new());
         let sql = render_sql::<DB>(&segments);
         let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str())).bind(self.zone_id);
         for name in &names {
@@ -196,6 +206,9 @@ where
         } else {
             query = query.bind(self.view).bind(self.view);
         }
+        for name in &names {
+            query = query.bind(name.as_str());
+        }
         query = query.bind(i64::try_from(limit)?);
         let mut rows = query.fetch(&mut *self.conn);
         let mut grouped: HashMap<String, (Vec<Record>, HashMap<u16, usize>)> =
@@ -208,7 +221,8 @@ where
             let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
                 .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
             let blob: Vec<u8> = row.try_get("rdata")?;
-            let data = rdata::decode(RecordType::from(code), &blob)?;
+            let data = rdata::decode(RecordType::from(code), &blob)
+                .map_err(|_| invalid_zone(self.origin, "record rdata"))?;
             if parsed_owner
                 .as_ref()
                 .is_none_or(|(name, _)| name != &stored)
@@ -322,7 +336,8 @@ where
             let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
                 .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
             let blob: Vec<u8> = row.try_get("rdata")?;
-            let data = rdata::decode(RecordType::from(code), &blob)?;
+            let data = rdata::decode(RecordType::from(code), &blob)
+                .map_err(|_| invalid_zone(self.origin, "record rdata"))?;
             records.push(Record::from_rdata(owner_name.clone(), ttl, data));
         }
         Ok(records)

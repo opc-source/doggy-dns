@@ -10,12 +10,12 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
+use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlCategory};
 use doggy_dns_testutil::{
     CapturingHandler, MockZoneHandler, authoritative_authority, dns_request_with_class,
     dns_request_with_opcode, external_authority, external_negative_soa, test_soa,
 };
-use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, NS, TSIG};
 use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
@@ -242,6 +242,118 @@ async fn handler_with_resolver_sets_ra_on_early_errors() {
         message.metadata.recursion_available,
         "a configured resolver must advertise RA even on an early error"
     );
+}
+
+async fn external_response(
+    qname: &str,
+    reply: impl Fn(&LowerName) -> Message + Send + Sync + 'static,
+) -> (Option<Message>, RequestOutcome) {
+    let upstream = MockZoneHandler::new(ZoneType::External, ".", move |name, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::Response(reply(name))))
+    });
+    let chain = AuthorityChain::new(vec![(
+        "recursive".to_string(),
+        external_authority(upstream),
+    )]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        false,
+        AnswerRotation::new(false),
+    );
+    let request = make_dns_request(qname, RecordType::A);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+    (
+        mock.message(),
+        capture.outcome().expect("outcome not captured"),
+    )
+}
+
+#[tokio::test]
+async fn external_response_keeps_upstream_rcode_without_upstream_truncation() {
+    let (message, outcome) = external_response("chain.example.", |name| {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NXDomain;
+        message.metadata.truncation = true;
+        message.add_answer(Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::A(A(Ipv4Addr::new(10, 0, 0, 1))),
+        ));
+        message
+    })
+    .await;
+    let message = message.expect("response not captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        !message.metadata.truncation,
+        "upstream TC must not dictate the client response"
+    );
+    assert_eq!(outcome.response_code, ResponseCode::NXDomain);
+    assert!(outcome.negative, "an upstream NXDOMAIN is negative");
+}
+
+#[tokio::test]
+async fn external_nodata_with_soa_is_negative() {
+    let (message, outcome) = external_response("missing.example.com.", |_| {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NoError;
+        message.authorities.push(test_soa("example.com.", 60));
+        message
+    })
+    .await;
+    let message = message.expect("response not captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(outcome.response_code, ResponseCode::NoError);
+    assert!(
+        outcome.negative,
+        "an upstream NODATA with an SOA is a negative answer"
+    );
+}
+
+#[tokio::test]
+async fn external_referral_is_not_negative_and_categorized_as_referral() {
+    let (_, outcome) = external_response("sub.example.com.", |name| {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NoError;
+        message.authorities.push(Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::NS(NS(Name::from_str("ns.example.com.").expect("ns name"))),
+        ));
+        message
+    })
+    .await;
+    assert!(!outcome.negative, "NS-only authorities are a referral");
+    assert_eq!(outcome.xdp_rrl_category, Some(RrlCategory::Referral));
+}
+
+#[tokio::test]
+async fn external_positive_with_authority_ns_is_not_a_referral() {
+    let (message, outcome) = external_response("www.example.com.", |name| {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NoError;
+        message.add_answer(Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::A(A(Ipv4Addr::new(10, 0, 0, 1))),
+        ));
+        message.authorities.push(Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::NS(NS(Name::from_str("ns.example.com.").expect("ns name"))),
+        ));
+        message
+    })
+    .await;
+    let message = message.expect("response not captured");
+    assert_eq!(message.answers.len(), 1);
+    assert!(!outcome.negative, "a positive answer is not negative");
+    assert_eq!(outcome.xdp_rrl_category, Some(RrlCategory::Positive));
 }
 
 #[tokio::test]

@@ -317,7 +317,7 @@ impl SubscriptionLedger {
         // Re-check after reserving so concurrent first queries cannot push the
         // combined set past the limit; a reservation that loses the race is
         // withdrawn before any subscription work is spawned.
-        if self.subscribed.len() + self.in_flight.len() > self.limit {
+        if self.subscribed.len() + self.in_flight.len() + self.retiring.len() > self.limit {
             self.in_flight.remove(service);
             self.parsed.remove(service);
             if !self.warned_full.swap(true, Ordering::AcqRel) {
@@ -530,6 +530,34 @@ mod tests {
         drop(ledger.retiring_guard("old".to_string()));
         drop(ledger.retiring_guard("edge".to_string()));
         assert!(!ledger.is_retiring("old"));
+    }
+
+    #[tokio::test]
+    async fn retiring_subscriptions_still_occupy_the_limit() {
+        let ledger = SubscriptionLedger::with_limit(2);
+        ledger.subscribed.insert(
+            "old".to_string(),
+            SubscriptionEntry {
+                last_used: 10,
+                confirmed: true,
+            },
+        );
+        let expired = ledger.take_idle(100, 50);
+        assert_eq!(expired, vec!["old".to_string()]);
+        assert!(ledger.is_retiring("old"));
+
+        assert!(ledger.arm("first", || async { Ok::<(), &'static str>(()) }));
+        assert!(
+            !ledger.arm("second", || async { Ok::<(), &'static str>(()) }),
+            "a retiring name still holds its slot until unsubscribe completes"
+        );
+        assert_eq!(
+            ledger.count() + ledger.in_flight.len() + ledger.retiring.len(),
+            2
+        );
+
+        drop(ledger.retiring_guard("old".to_string()));
+        assert!(ledger.arm("second", || async { Ok::<(), &'static str>(()) }));
     }
 
     #[test]

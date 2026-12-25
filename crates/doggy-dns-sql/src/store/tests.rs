@@ -114,6 +114,60 @@ async fn an_emptied_view_rrset_falls_back_to_default_under_any() {
     }
 }
 
+/// The glue LIMIT must keep targets in answer order, not alphabetical order,
+/// in both the baseline query and the view merge query.
+#[tokio::test]
+async fn additional_records_keep_target_order_under_the_cap() {
+    for (view, network) in [(DEFAULT_VIEW_NAME, [192, 0, 2]), ("city", [10, 0, 0])] {
+        let mut conn = memory_db().await;
+        let origin = LowerName::from(Name::from_str("example.com.").expect("origin"));
+        let late = LowerName::from(Name::from_str("z.example.com.").expect("late target"));
+        let early = LowerName::from(Name::from_str("a.example.com.").expect("early target"));
+        insert_rrset(
+            &mut conn,
+            1,
+            view,
+            &late,
+            RecordType::A,
+            &RData::A(A(Ipv4Addr::new(network[0], network[1], network[2], 10))),
+        )
+        .await;
+        insert_rrset(
+            &mut conn,
+            2,
+            view,
+            &early,
+            RecordType::A,
+            &RData::A(A(Ipv4Addr::new(network[0], network[1], network[2], 20))),
+        )
+        .await;
+        let extra = rdata::encode(&RData::A(A(Ipv4Addr::new(
+            network[0], network[1], network[2], 11,
+        ))))
+        .expect("encode");
+        sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata) VALUES (1, 1, ?1)")
+            .bind(extra)
+            .execute(&mut conn)
+            .await
+            .expect("insert second late record");
+
+        let mut store = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, view, true);
+        let glue = store
+            .additional_records(&[late, early], 2)
+            .await
+            .expect("glue lookup");
+        assert_eq!(
+            glue[0].len(),
+            2,
+            "the first target must fill the cap in view {view}"
+        );
+        assert!(
+            glue[1].is_empty(),
+            "the later target is truncated first in view {view}"
+        );
+    }
+}
+
 /// Batched glue reads obey the same empty-view fallback as typed reads.
 #[tokio::test]
 async fn emptied_view_glue_falls_back_to_default() {

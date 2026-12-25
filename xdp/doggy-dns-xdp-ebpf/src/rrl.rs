@@ -161,7 +161,10 @@ pub(crate) fn charge(family: u8, src: *const u8, end: usize, category: u8, size:
     let byte_cost = if byte_rate == 0 {
         0
     } else {
-        (u64::from(size) * 1_000_000_000).div_ceil(byte_rate)
+        // Branchless ceiling: size is at most u16::MAX, so the numerator
+        // cannot overflow. Avoids div_ceil's remainder branch, which
+        // multiplies verifier states in the bucket path.
+        (u64::from(size) * 1_000_000_000 + byte_rate - 1) / byte_rate
     };
     let next_byte = row.next_byte.max(now) + byte_cost;
     if (interval != 0 && next_response > now + window_ns.max(interval))

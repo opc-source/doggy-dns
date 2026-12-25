@@ -283,7 +283,7 @@ pub(crate) fn write_truncated_reply(
 ///
 /// Shared by the IPv4 and IPv6 cache stages: only the header swap and, for
 /// IPv6, the checksum tail call after this differ. `Ok(None)` means the resize
-/// failed before the frame changed, so the caller drops and counts an RRL drop;
+/// to the truncated length failed, so the caller drops and counts an RRL drop;
 /// `Err` means the header write failed after the resize, so the frame can no
 /// longer be passed on and the caller propagates the drop.
 ///
@@ -293,7 +293,7 @@ pub(crate) fn write_truncated_reply(
 pub(crate) fn prepare_truncated_reply(
     ctx: &XdpContext,
     dns_offset: usize,
-    old_dns_len: usize,
+    current_dns_len: usize,
     question_len: usize,
     entry: &CacheValue,
     query_flags: u16,
@@ -301,7 +301,7 @@ pub(crate) fn prepare_truncated_reply(
 ) -> Result<Option<usize>, ()> {
     let opt_len = if has_opt { OPT_RR_LEN } else { 0 };
     let truncated_len = DNS_HDR_LEN + question_len + opt_len;
-    let delta = truncated_len as i32 - old_dns_len as i32;
+    let delta = truncated_len as i32 - current_dns_len as i32;
     if unsafe { bpf_xdp_adjust_tail(ctx.ctx, delta) } != 0 {
         return Ok(None);
     }

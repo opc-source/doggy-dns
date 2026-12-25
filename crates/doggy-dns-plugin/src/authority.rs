@@ -423,9 +423,7 @@ impl AuthorityHandler for ZoneAuthority {
             Kind::External { owns_negatives } => *owns_negatives,
         };
         let mut explain = AuthorityExplain::unsupported(Some(authoritative));
-        if explain.matched_zone.is_none() {
-            explain.matched_zone = self.zones.longest_match(name).cloned();
-        }
+        explain.matched_zone = self.zones.longest_match(name).cloned();
         Some(explain)
     }
 }

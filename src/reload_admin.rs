@@ -337,28 +337,34 @@ impl ReloadState {
     #[cfg(test)]
     pub(crate) fn set_override(&self, field: &str, active: bool) -> u64 {
         let guard = self.lock_mutation();
-        self.set_override_locked(&guard, field, active)
+        self.set_override_locked(&guard, field, active, false)
     }
 
     /// Apply an override while holding the mutation writer the policy change
     /// itself was made under, so generation and policy cannot drift apart.
+    /// `changed` is true when an already-active override's effective policy was
+    /// replaced with a different value.
     pub(crate) fn set_override_locked(
         &self,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
         field: &str,
         active: bool,
+        changed: bool,
     ) -> u64 {
         let mut status = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if status.overrides.iter().any(|name| name == field) == active {
+        let membership_changed = status.overrides.iter().any(|name| name == field) != active;
+        if !membership_changed && !changed {
             return status.generation;
         }
-        status.overrides.retain(|name| name != field);
-        if active {
-            status.overrides.push(field.to_string());
-            status.overrides.sort();
+        if membership_changed {
+            status.overrides.retain(|name| name != field);
+            if active {
+                status.overrides.push(field.to_string());
+                status.overrides.sort();
+            }
         }
         status.generation += 1;
         let generation = status.generation;

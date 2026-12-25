@@ -3132,6 +3132,149 @@ mod linux_tests {
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
 
+    /// A cache hit that falls back from kernel RRL (the bypass window while a
+    /// policy is installed) must pass the original query to userspace without
+    /// replaying the cached reply or allocating a kernel bucket.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_rrl_fallback_passes_the_query() {
+        let port: u16 = 5574;
+        let pin = pin_path("rrl-fallback", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+
+        use aya::maps::{Array, Map, MapData, PerCpuHashMap, loaded_maps};
+        use doggy_dns_xdp::types::{RRL_ROW_LEN, RrlKey};
+        use doggy_dns_xdp_abi::{RRL_BYPASS, RrlRuntimeConfig};
+
+        let map_ids = |name: &'static str| {
+            loaded_maps().filter_map(move |info| {
+                let info = info.ok()?;
+                (info.name_as_str() == Some(name)).then(|| info.id())
+            })
+        };
+        let existing_config: Vec<_> = map_ids("RRL_CONFIG").collect();
+        let existing_buckets: Vec<_> = map_ids("RRL_BUCKETS").collect();
+        let mut attach = attach_lo(&config_for(&pin), port);
+        let config_id = map_ids("RRL_CONFIG")
+            .find(|id| !existing_config.contains(id))
+            .expect("new RRL_CONFIG");
+        let bucket_id = map_ids("RRL_BUCKETS")
+            .find(|id| !existing_buckets.contains(id))
+            .expect("new RRL_BUCKETS");
+        let mut config = Array::<_, RrlRuntimeConfig>::try_from(Map::Array(
+            MapData::from_id(config_id).expect("open RRL_CONFIG"),
+        ))
+        .expect("open RRL_CONFIG array");
+        let buckets = PerCpuHashMap::<_, RrlKey, [u8; RRL_ROW_LEN]>::try_from(Map::PerCpuHashMap(
+            MapData::from_id(bucket_id).expect("open RRL_BUCKETS"),
+        ))
+        .expect("open per-CPU prefix table");
+        let stats = attach.manager.take_stats();
+        let mut cache = attach.manager.take_cache();
+
+        let name = "rrl-fallback.example.";
+        let qname = Name::from_str(name).expect("name");
+        let cached = response_bytes(name, ResponseCode::NoError);
+        let (key, value) = fixture_entry(
+            &qname,
+            1,
+            1,
+            ResponseCode::NoError,
+            &cached,
+            Some(60),
+            30,
+            now_ktime_ns(),
+        );
+        cache.insert(&key, &value).expect("insert positive entry");
+
+        let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+
+        // With RRL disabled the cache hit replays from the kernel.
+        let first_id: u16 = 0x7141;
+        sender
+            .send_to(&query_for(&qname, first_id), ("127.0.0.1", port))
+            .expect("send baseline query");
+        let reply = recv_datagram(&sender).expect("cached reply not answered in time");
+        let mut expected = cached;
+        expected[..2].copy_from_slice(&first_id.to_be_bytes());
+        assert_eq!(
+            reply, expected,
+            "the cache hit must replay before the RRL bypass"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
+        assert_eq!(snapshot.hit, 1, "baseline hit counter: {snapshot:?}");
+        assert!(
+            buckets.keys().next().is_none(),
+            "disabled RRL must not allocate a prefix"
+        );
+
+        // Put RRL in the bypass state used while `XdpRrl::apply` installs a
+        // policy: the hit must fall back to userspace without charging.
+        let installed = config.get(&0, 0).expect("read RRL_CONFIG");
+        let mut bypass = installed;
+        bypass.enabled = RRL_BYPASS;
+        config.set(0, &bypass, 0).expect("set RRL bypass");
+
+        let second_id: u16 = 0x7142;
+        let query = query_for(&qname, second_id);
+        let sender_port = sender.local_addr().expect("sender address").port();
+        let sniffer = open_lo_sniffer();
+        sender
+            .send_to(&query, ("127.0.0.1", port))
+            .expect("send query during bypass");
+        let forwarded =
+            recv_datagram(&listener).expect("bypassed cache hit was not passed to userspace");
+        let frame_len = 14 + 20 + 8 + query.len();
+        let mut tapped_lengths = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        while tokio::time::Instant::now() < deadline {
+            while let Some(frame) = recv_tapped_frame(sniffer) {
+                if tapped_dns_payload(&frame, sender_port, port) == Some(query.as_slice()) {
+                    tapped_lengths.push(frame.len());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Safety: `sniffer` is a valid open fd returned by `open_lo_sniffer`.
+        unsafe { libc::close(sniffer) };
+        assert_eq!(
+            forwarded, query,
+            "RRL fallback must pass the untouched query with its original length"
+        );
+        assert!(
+            !tapped_lengths.is_empty(),
+            "the sniffer must see the query passed to userspace"
+        );
+        assert!(
+            tapped_lengths.iter().all(|&len| len == frame_len),
+            "RRL fallback must keep the frame at {frame_len} bytes, got {tapped_lengths:?}"
+        );
+        assert!(
+            recv_datagram_with_timeout(&sender, Duration::from_millis(100)).is_none(),
+            "RRL fallback must not replay the cached reply"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
+        assert_eq!(
+            snapshot.hit, 1,
+            "RRL fallback must not count a replayed hit: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.rrl_dropped + snapshot.rrl_truncated + snapshot.rrl_logged,
+            0,
+            "RRL fallback must not charge or act on the hit: {snapshot:?}"
+        );
+        assert!(
+            buckets.keys().next().is_none(),
+            "RRL fallback must not allocate a prefix"
+        );
+
+        config.set(0, &installed, 0).expect("restore RRL_CONFIG");
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
     /// A low per-CPU rate must still refill under a stream of hits closer than
     /// the old millisecond granularity. The old refill computed
     /// `elapsed_ms * rate / 1000` and advanced `last_ns` by whole

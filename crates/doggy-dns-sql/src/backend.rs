@@ -183,19 +183,19 @@ pub(crate) trait SqlBackend: Database {
 /// every placeholder is filled by exactly one `.bind(...)` on the rendered
 /// statement. The SQL text and the bind list are therefore written once, next
 /// to each other, and cannot drift apart.
-pub(crate) fn render_sql<DB: SqlBackend>(segments: &[&str]) -> String {
+pub(crate) fn render_sql<DB: SqlBackend>(segments: &[impl AsRef<str>]) -> String {
     // Every segment but the last is followed by one placeholder, and the
     // placeholders are at most a few bytes each (`?`, `$n`).
     debug_assert!(
         !segments.is_empty(),
         "render_sql needs at least one literal segment"
     );
-    let literals: usize = segments.iter().map(|segment| segment.len()).sum();
+    let literals: usize = segments.iter().map(|segment| segment.as_ref().len()).sum();
     let mut sql = String::with_capacity(literals + segments.len() * 4);
-    sql.push_str(segments[0]);
+    sql.push_str(segments[0].as_ref());
     for (index, segment) in segments[1..].iter().enumerate() {
         DB::push_placeholder(index + 1, &mut sql);
-        sql.push_str(segment);
+        sql.push_str(segment.as_ref());
     }
     sql
 }

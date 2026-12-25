@@ -141,7 +141,7 @@ impl Acl {
             tracing::warn!(
                 %error,
                 "failed to sync ACL to the XDP kernel map; the kernel keeps its previous \
-                 header (or stays disabled) and is logged here, not retried"
+                 header (or stays disabled) until a later sync succeeds"
             );
         }
     }

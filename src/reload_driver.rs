@@ -138,6 +138,9 @@ async fn handle_reload_request(
     dns_handle: &tokio::runtime::Handle,
     state: &reload_admin::ReloadState,
 ) {
+    if request.reply.is_closed() {
+        return;
+    }
     let generation = state.generation();
     if let Some(expected) = request.expected_generation
         && expected != generation
@@ -227,5 +230,70 @@ mod tests {
     fn sighup_targets_the_startup_configuration_source() {
         assert!(matches!(hup_event(false), ReloadEvent::Local));
         assert!(matches!(hup_event(true), ReloadEvent::Remote(None)));
+    }
+
+    #[tokio::test]
+    async fn a_closed_caller_is_skipped_before_acting() {
+        use crate::plugins::Resources;
+        use crate::reload::Factory;
+        use crate::reload_admin::ReloadRequest;
+        use doggy_dns_basic::{ViewCatalog, ViewPolicy};
+        use doggy_dns_control::reload_control::LoadedFrom;
+        use doggy_dns_core::handler::AnswerRotation;
+
+        let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+        let path = dir.path().join("doggy-dns.toml");
+        std::fs::write(
+            &path,
+            "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+             [[plugins]]\nname='upstream'\nkind='forward'\n\
+             upstream=['127.0.0.1:9']\n",
+        )
+        .expect("write config");
+        let loaded = doggy_dns_basic::load_config(&path).expect("load config");
+        let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+        let views = ViewPolicy::new(Arc::clone(&view_catalog));
+        let handle = tokio::runtime::Handle::current();
+        let build = crate::plugins::build_authority_chain(
+            &loaded.config,
+            Resources::new(),
+            &views,
+            &handle,
+        )
+        .await
+        .expect("build chain");
+        let factory = Factory {
+            middleware: Vec::new(),
+            acl: doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl"),
+            rrl: doggy_dns_core::security::Rrl::disabled(),
+            views,
+            kernel: None,
+            xdp_enabled: false,
+            purge: None,
+            rotation: AnswerRotation::new(false),
+            dns_handle: handle.clone(),
+        };
+        let state = Arc::new(reload_admin::ReloadState::new(
+            loaded.config.delivery.source,
+            LoadedFrom::File,
+            None,
+            None,
+        ));
+        let mut coordinator =
+            reload::Coordinator::new(factory, loaded, build, view_catalog, Arc::clone(&state));
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        let request = ReloadRequest {
+            dry_run: false,
+            expected_generation: None,
+            reply,
+        };
+        handle_reload_request(request, None, &mut coordinator, &handle, &state).await;
+        assert_eq!(state.generation(), 1, "a skipped request must not publish");
+        assert_eq!(
+            state.snapshot().last_result.as_deref(),
+            Some("applied"),
+            "a skipped request must not record a reload result"
+        );
     }
 }
