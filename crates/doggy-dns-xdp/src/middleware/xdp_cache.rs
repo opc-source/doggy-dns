@@ -128,8 +128,15 @@ impl Middleware for XdpCacheMiddleware {
         // payload; reuse its admission hash and question length instead of
         // reparsing or hashing the raw wire again. A caller that builds
         // RequestOutcome directly leaves it unset, so fall back to classifying
-        // the request here.
-        let Some(admission) = outcome.resolve_xdp_admission(|| xdp_cache_admission(request)) else {
+        // the request here. A payload-less response with a recorded rejection
+        // (weighted bypass) still retires an expired entry, so it reclassifies
+        // to obtain the key; it can never reach the insert branch below.
+        let admission = if payload.is_none() {
+            outcome.resolve_retire_admission(|| xdp_cache_admission(request))
+        } else {
+            outcome.resolve_xdp_admission(|| xdp_cache_admission(request))
+        };
+        let Some(admission) = admission else {
             return;
         };
         let shape = match admission.shape {

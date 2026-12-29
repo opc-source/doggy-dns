@@ -15,9 +15,12 @@
   `default`. The in-process refresh passes an explicit view instead.
 - `default` is the baseline and a view only adds or overrides — no tombstone.
   An RRset is view-first; `names_has`/`is_cut` are unions, so a `default` cut
-  applies to every view; `NXDOMAIN` only when neither view has the name. Rows of
-  an undeclared view are invisible to lazy reads and skipped by a snapshot
-  build, with one `warn` per undeclared view. SOA/serial stay per zone.
+  applies to every view; `NXDOMAIN` only when neither view has the name.
+  The weight switch uses the same union: only the selected view's row (a
+  historical id resolved to `default` reads `default`) or the `default` row
+  counts, never another declared view's row. Rows of an undeclared view are
+  invisible to lazy reads and skipped by a snapshot build, with one `warn` per
+  undeclared view. SOA/serial stay per zone.
 - XDP selects from the same catalog and keys the cache per view, so a hit never
   crosses views; an expired entry elects one refresh leader per view, and a
   purge has no view dimension.

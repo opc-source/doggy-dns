@@ -94,6 +94,12 @@ pub(crate) enum CachedValue {
         authorities: Arc<[Record]>,
         additionals: Arc<[Record]>,
     },
+    Weighted {
+        answers: Arc<[Record]>,
+        additionals: Arc<[Record]>,
+        start: usize,
+        weights: Arc<[u32]>,
+    },
 }
 
 impl CachedValue {
@@ -135,6 +141,18 @@ impl CachedValue {
                 authorities: Arc::clone(authorities),
                 additionals: Arc::clone(additionals),
             },
+            Self::Weighted {
+                answers,
+                additionals,
+                start,
+                weights,
+            } => AuthorityResponse::Weighted {
+                answers: Arc::clone(answers),
+                additionals: Arc::clone(additionals),
+                start: *start,
+                weights: Arc::clone(weights),
+                overlay: false,
+            },
         }
     }
 
@@ -151,6 +169,16 @@ impl CachedValue {
             Self::Negative { soa, .. } => record_bytes(soa),
             Self::ChainedNegative { answers, soa, .. } => {
                 section_bytes(answers) + record_bytes(soa)
+            }
+            Self::Weighted {
+                answers,
+                additionals,
+                weights,
+                ..
+            } => {
+                section_bytes(answers)
+                    + section_bytes(additionals)
+                    + weights.len() * std::mem::size_of::<u32>()
             }
         };
         sections + std::mem::size_of::<Self>()

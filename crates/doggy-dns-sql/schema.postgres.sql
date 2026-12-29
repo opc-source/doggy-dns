@@ -25,6 +25,7 @@ CREATE TABLE names (
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND right(name, 1) = '.'),
     is_cut      BIGINT NOT NULL DEFAULT 0,
+    weighted    BIGINT NOT NULL DEFAULT 0 CHECK (weighted IN (0, 1)),
     PRIMARY KEY (zone_id, view, name)
 );
 
@@ -50,5 +51,6 @@ CREATE TABLE records (
     rrset_id     BIGINT NOT NULL REFERENCES rrsets(id) ON DELETE CASCADE,
     ordinal      BIGINT NOT NULL,
     rdata        BYTEA NOT NULL,
+    weight       BIGINT NOT NULL DEFAULT 1 CHECK (weight BETWEEN 0 AND 100),
     PRIMARY KEY (rrset_id, ordinal)
 );

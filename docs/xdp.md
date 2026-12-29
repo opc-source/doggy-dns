@@ -379,6 +379,9 @@ diagram leaves out:
 - **IPv6 needs a bare UDP next header** — extension headers and fragments go
   to userspace. Cache replay covers both families; the key carries no address
   family, so one entry serves both.
+- **Weighted answers bypass the kernel cache** — SQL weighted A/AAAA answers
+  are never written to or served from XDP, so a hit cannot freeze one selected
+  record.
 - **A cached reply must fit the frame's tailroom** — `bpf_xdp_adjust_tail`
   cannot grow a packet beyond what the device/mode allows. When a cached reply
   does not fit, the query is passed to userspace and the entry is kept. On

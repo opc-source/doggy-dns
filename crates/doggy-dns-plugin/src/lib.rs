@@ -6,6 +6,7 @@ pub mod explain;
 pub mod naming;
 pub mod plugin;
 pub mod response;
+mod weight;
 pub mod xdp;
 pub mod zone_handler;
 pub mod zone_scope;

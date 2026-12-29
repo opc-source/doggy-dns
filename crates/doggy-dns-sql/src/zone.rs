@@ -3,7 +3,7 @@
 
 use crate::ZoneMetadata;
 use crate::backend::{SqlBackend, render_sql};
-use crate::error::{SignedZoneError, invalid_zone};
+use crate::error::{SignedZoneError, invalid_zone, validate_record_weight};
 use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::rdata;
 use crate::snapshot::{SnapshotRrset, SnapshotRrsetBuilder, ViewData, ZoneSnapshot};
@@ -304,7 +304,7 @@ where
         let mut skipped_soa = HashSet::new();
         let mut record_count = 0usize;
         let sql = render_sql::<DB>(&[
-            "SELECT r.id, r.view, r.name, r.record_type, r.ttl, c.rdata \
+            "SELECT r.id, r.view, r.name, r.record_type, r.ttl, c.rdata, c.weight \
              FROM rrsets r JOIN records c ON c.rrset_id = r.id \
              WHERE r.zone_id = ",
             " ORDER BY r.id, c.ordinal",
@@ -336,9 +336,13 @@ where
             let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
                 .map_err(|_| invalid_zone(&origin, "rrset ttl"))?;
             let blob: Vec<u8> = row.try_get("rdata")?;
-            bytes = bytes.saturating_add(stored.len() + blob.len() + 64);
+            let collect_weight = matches!(record_type, RecordType::A | RecordType::AAAA);
+            bytes = bytes.saturating_add(
+                stored.len() + blob.len() + 64 + if collect_weight { 4 } else { 0 },
+            );
             let data = rdata::decode(record_type, &blob)
                 .map_err(|_| invalid_zone(&origin, "record rdata"))?;
+            let weight = validate_record_weight(&origin, row.try_get::<i64, _>("weight")?)?;
             let sets = rrset_builders
                 .entry(view_id)
                 .or_default()
@@ -353,6 +357,9 @@ where
                         return Err(invalid_zone(&origin, "records per rrset"));
                     }
                     records.push(record);
+                    if collect_weight {
+                        sets[i].weights.push(weight);
+                    }
                 }
                 Err(i) => {
                     if sets.len() >= MAX_RRSETS_PER_NAME {
@@ -363,6 +370,11 @@ where
                         SnapshotRrsetBuilder {
                             record_type,
                             records: vec![record],
+                            weights: if collect_weight {
+                                vec![weight]
+                            } else {
+                                Vec::new()
+                            },
                         },
                     );
                 }
@@ -378,6 +390,7 @@ where
                         .map(|builder| SnapshotRrset {
                             record_type: builder.record_type,
                             records: builder.records.into(),
+                            weights: builder.weights.into(),
                         })
                         .collect(),
                 );
@@ -398,7 +411,10 @@ where
         warned: &mut HashSet<String>,
         bytes: &mut usize,
     ) -> Result<HashMap<u32, ViewData>> {
-        let sql = render_sql::<DB>(&["SELECT view, name, is_cut FROM names WHERE zone_id = ", ""]);
+        let sql = render_sql::<DB>(&[
+            "SELECT view, name, is_cut, weighted FROM names WHERE zone_id = ",
+            "",
+        ]);
         let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(zone_id)
             .fetch(&mut *self.conn);
@@ -414,6 +430,14 @@ where
             let data = per_view.entry(view_id).or_default();
             if row.try_get::<i64, _>("is_cut")? != 0 {
                 data.cuts.insert(name.clone());
+            }
+            let weighted = match row.try_get::<i64, _>("weighted")? {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid_zone(origin, "name weighted")),
+            };
+            if weighted {
+                data.weighted_names.insert(name.clone());
             }
             data.names.insert(name);
         }

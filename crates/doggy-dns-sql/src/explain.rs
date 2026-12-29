@@ -65,6 +65,48 @@ pub(crate) fn classify_response(
             }),
             None,
         ),
+        AuthorityResponse::Weighted { overlay, .. } => (
+            Some(ResultExplain {
+                status: "NOERROR".to_string(),
+                aa: authoritative && !*overlay,
+                ra: !authoritative || *overlay,
+            }),
+            None,
+        ),
         AuthorityResponse::External(_) => (None, Some("lookup_error")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::Record;
+    use std::sync::Arc;
+
+    fn weighted(overlay: bool) -> AuthorityResponse {
+        AuthorityResponse::Weighted {
+            answers: Arc::<[Record]>::from([]),
+            additionals: Arc::<[Record]>::from([]),
+            start: 0,
+            weights: Arc::<[u32]>::from([]),
+            overlay,
+        }
+    }
+
+    #[test]
+    fn weighted_explain_matches_authoritative_and_overlay_classes() {
+        let (result, reason) = classify_response(&weighted(false), true);
+        assert_eq!(reason, None);
+        let result = result.expect("authoritative weighted explain");
+        assert_eq!(result.status, "NOERROR");
+        assert!(result.aa);
+        assert!(!result.ra);
+
+        let (result, reason) = classify_response(&weighted(true), false);
+        assert_eq!(reason, None);
+        let result = result.expect("overlay weighted explain");
+        assert_eq!(result.status, "NOERROR");
+        assert!(!result.aa);
+        assert!(result.ra);
     }
 }

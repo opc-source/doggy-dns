@@ -423,3 +423,78 @@ async fn startup_refuses_invalid_metadata() {
     };
     assert!(is_invalid_zone(&error), "{error:#}");
 }
+
+#[tokio::test]
+async fn the_schema_defaults_and_bounds_weight_columns() {
+    let db = TempDb::new().await;
+    let mut conn = writer(&db.url()).await;
+    let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
+
+    let bad_switch = sqlx::query(
+        "INSERT INTO names (zone_id, name, is_cut, weighted) \
+         VALUES (?1, 'bad.example.com.', 0, 2)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await;
+    assert!(bad_switch.is_err(), "weighted must be 0 or 1");
+
+    insert_name(&mut conn, zone_id, "www.example.com.", false).await;
+    let switch: i64 = sqlx::query_scalar(
+        "SELECT weighted FROM names WHERE zone_id = ?1 AND name = 'www.example.com.'",
+    )
+    .bind(zone_id)
+    .fetch_one(&mut conn)
+    .await
+    .expect("read name switch");
+    assert_eq!(switch, 0);
+
+    sqlx::query(
+        "INSERT INTO rrsets (zone_id, name, record_type, ttl) \
+         VALUES (?1, 'www.example.com.', 1, 60)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await
+    .expect("insert rrset");
+    let rrset_id: i64 = sqlx::query_scalar("SELECT last_insert_rowid()")
+        .fetch_one(&mut conn)
+        .await
+        .expect("rrset id");
+    for (ordinal, weight) in [(0i64, -1i64), (1, 101)] {
+        let result = sqlx::query(
+            "INSERT INTO records (rrset_id, ordinal, rdata, weight) \
+             VALUES (?1, ?2, x'00000000', ?3)",
+        )
+        .bind(rrset_id)
+        .bind(ordinal)
+        .bind(weight)
+        .execute(&mut conn)
+        .await;
+        assert!(result.is_err(), "weight {weight} must be rejected");
+    }
+    sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata) VALUES (?1, 0, x'00000000')")
+        .bind(rrset_id)
+        .execute(&mut conn)
+        .await
+        .expect("default weight record");
+    let weight: i64 =
+        sqlx::query_scalar("SELECT weight FROM records WHERE rrset_id = ?1 AND ordinal = 0")
+            .bind(rrset_id)
+            .fetch_one(&mut conn)
+            .await
+            .expect("read weight");
+    assert_eq!(weight, 1);
+    for (ordinal, weight) in [(1i64, 100i64), (2, 0)] {
+        sqlx::query(
+            "INSERT INTO records (rrset_id, ordinal, rdata, weight) \
+             VALUES (?1, ?2, x'00000000', ?3)",
+        )
+        .bind(rrset_id)
+        .bind(ordinal)
+        .bind(weight)
+        .execute(&mut conn)
+        .await
+        .expect("boundary weight must be accepted");
+    }
+}

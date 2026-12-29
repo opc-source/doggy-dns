@@ -497,6 +497,108 @@ macro_rules! contract_tests {
                     .expect("zone");
                 assert_eq!(metadata.serial(), u32::MAX);
             }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn the_schema_bounds_weight_columns() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let zone_id = db
+                    .seed_a_zone(
+                        &mut conn,
+                        "example.com.",
+                        "www.example.com.",
+                        Ipv4Addr::new(192, 0, 2, 1),
+                    )
+                    .await;
+
+                let bad_switch = conn
+                    .execute(&format!(
+                        "UPDATE names SET weighted = 2 \
+                         WHERE zone_id = {zone_id} AND name = 'www.example.com.'"
+                    ))
+                    .await
+                    .expect_err("weighted must be 0 or 1");
+                db.assert_check_rejected(&bad_switch);
+
+                for weight in [-1i64, 101] {
+                    let bad_weight = conn
+                        .execute(&format!(
+                            "UPDATE records SET weight = {weight} WHERE rrset_id IN (\
+                             SELECT id FROM rrsets WHERE zone_id = {zone_id} \
+                             AND name = 'www.example.com.' AND record_type = 1)"
+                        ))
+                        .await
+                        .expect_err("record weight must stay in 0..=100");
+                    db.assert_check_rejected(&bad_weight);
+                }
+            }
+
+            #[tokio::test]
+            #[ignore = "needs the backend service container"]
+            async fn weighted_a_records_keep_all_candidates_and_weights() {
+                let db = backend_db!($ctor);
+                let mut conn = db.writer().await;
+                let zone_id = db.insert_zone(&mut conn, "example.com.", 1).await;
+                db.insert_name(&mut conn, zone_id, "www.example.com.", false)
+                    .await;
+                db.set_name_weighted(&mut conn, zone_id, "www.example.com.", true)
+                    .await;
+                let first = Ipv4Addr::new(192, 0, 2, 1);
+                let second = Ipv4Addr::new(192, 0, 2, 2);
+                db.insert_weighted_a(
+                    &mut conn,
+                    zone_id,
+                    "www.example.com.",
+                    &[(0, first), (5, second)],
+                )
+                .await;
+                drop(conn);
+
+                let source = SqlZoneSource::connect(
+                    db.url(),
+                    2,
+                    SqlSourceConfig::default(),
+                    Arc::new(ViewCatalog::empty()),
+                )
+                .expect("connect");
+                let origin = lower("example.com.");
+                let name = lower("www.example.com.");
+                let lazy = source
+                    .lookup(&origin, DEFAULT_VIEW_ID, &name, RecordType::A)
+                    .await
+                    .expect("lookup");
+                let snapshot = source.snapshot(&origin).await.expect("build").expect("zone");
+                let fast = snapshot
+                    .answer(
+                        &SqlSourceConfig::default(),
+                        DEFAULT_VIEW_ID,
+                        &name,
+                        RecordType::A,
+                    )
+                    .await
+                    .expect("snapshot answer");
+                for (label, response) in [("lazy", lazy.response), ("snapshot", fast)] {
+                    let AuthorityResponse::Weighted {
+                        answers,
+                        start,
+                        weights,
+                        ..
+                    } = response
+                    else {
+                        panic!("{label}: expected a weighted answer, got {response:?}");
+                    };
+                    assert_eq!(start, 0, "{label}");
+                    assert_eq!(answers.len(), 2, "{label}: all candidates survive");
+                    assert_eq!(weights.as_ref(), &[0, 5], "{label}");
+                    assert!(
+                        answers.iter().all(|record| record.ttl == 60),
+                        "{label}: the stored TTL survives"
+                    );
+                    assert_eq!(answers[0].data, RData::A(A(first)), "{label}");
+                    assert_eq!(answers[1].data, RData::A(A(second)), "{label}");
+                }
+            }
         }
     };
 }

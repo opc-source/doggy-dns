@@ -42,6 +42,7 @@ CREATE TABLE names (
     name        VARCHAR(255) COLLATE utf8mb4_0900_as_cs NOT NULL
                 CHECK (name = lower(name) AND right(name, 1) = '.'),
     is_cut      BIGINT NOT NULL DEFAULT 0,
+    weighted    BIGINT NOT NULL DEFAULT 0 CHECK (weighted IN (0, 1)),
     PRIMARY KEY (zone_id, view, name),
     CONSTRAINT names_zone_fk FOREIGN KEY (zone_id) REFERENCES zones(id)
         ON DELETE CASCADE
@@ -71,6 +72,7 @@ CREATE TABLE records (
     rrset_id     BIGINT NOT NULL,
     ordinal      BIGINT NOT NULL,
     rdata        MEDIUMBLOB NOT NULL,
+    weight       BIGINT NOT NULL DEFAULT 1 CHECK (weight BETWEEN 0 AND 100),
     PRIMARY KEY (rrset_id, ordinal),
     CONSTRAINT records_rrset_fk FOREIGN KEY (rrset_id) REFERENCES rrsets(id)
         ON DELETE CASCADE

@@ -49,18 +49,21 @@ pub struct ZoneSnapshot {
 pub(crate) struct ViewData {
     pub(crate) names: HashSet<LowerName>,
     pub(crate) cuts: HashSet<LowerName>,
+    pub(crate) weighted_names: HashSet<LowerName>,
     pub(crate) rrsets: HashMap<LowerName, Vec<SnapshotRrset>>,
 }
 
 pub(crate) struct SnapshotRrset {
     pub(crate) record_type: RecordType,
     pub(crate) records: Arc<[Record]>,
+    pub(crate) weights: Arc<[u32]>,
 }
 
 /// Build-time rows before they are frozen into [`SnapshotRrset`]s.
 pub(crate) struct SnapshotRrsetBuilder {
     pub(crate) record_type: RecordType,
     pub(crate) records: Vec<Record>,
+    pub(crate) weights: Vec<u32>,
 }
 
 /// The selected view's rows layered over `default`'s. Every read tries the view
@@ -109,17 +112,29 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         else {
             return Ok(None);
         };
+        let weighted = matches!(record_type, RecordType::A | RecordType::AAAA)
+            && (self
+                .view
+                .is_some_and(|view| view.weighted_names.contains(lookup))
+                || self.default.weighted_names.contains(lookup));
         if lookup == owner {
-            return Ok(Some(RecordSet::Shared(Arc::clone(&set.records))));
+            return Ok(Some(RecordSet::Shared {
+                records: Arc::clone(&set.records),
+                weights: Arc::clone(&set.weights),
+                weighted,
+            }));
         }
         // Wildcard synthesis rewrites every owner, so this path still copies.
         let owner = Name::from(owner.clone());
-        Ok(Some(RecordSet::Owned(
-            set.records
+        Ok(Some(RecordSet::Owned {
+            records: set
+                .records
                 .iter()
                 .map(|record| Record::from_rdata(owner.clone(), record.ttl, record.data.clone()))
                 .collect(),
-        )))
+            weights: set.weights.to_vec(),
+            weighted,
+        }))
     }
 
     fn negative_soa(&self, config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {

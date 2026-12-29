@@ -1,7 +1,7 @@
 //! Lazy SQL reads for one zone: the `ZoneStore` over a read transaction.
 
 use crate::backend::{SqlBackend, render_sql};
-use crate::error::invalid_zone;
+use crate::error::{invalid_zone, validate_record_weight};
 use crate::limits::{MAX_ANY_RECORDS, MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::query::{ZoneStore, ensure_any_limits};
 use crate::rdata;
@@ -154,13 +154,13 @@ where
         let mut segments: Vec<String> = Vec::with_capacity(names.len() * 2 + 12);
         if baseline {
             segments.push(
-                "SELECT r.name, r.record_type, r.ttl, c.rdata FROM rrsets r \
+                "SELECT r.name, r.record_type, r.ttl, c.rdata, c.weight FROM rrsets r \
                  JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = "
                     .to_string(),
             );
         } else {
             segments.push(
-                "SELECT s.name, s.record_type, s.ttl, c.rdata FROM (\
+                "SELECT s.name, s.record_type, s.ttl, c.rdata, c.weight FROM (\
                     SELECT r.id, r.name, r.record_type, r.ttl FROM rrsets r \
                     WHERE r.zone_id = "
                     .to_string(),
@@ -223,6 +223,7 @@ where
             let blob: Vec<u8> = row.try_get("rdata")?;
             let data = rdata::decode(RecordType::from(code), &blob)
                 .map_err(|_| invalid_zone(self.origin, "record rdata"))?;
+            validate_record_weight(self.origin, row.try_get::<i64, _>("weight")?)?;
             if parsed_owner
                 .as_ref()
                 .is_none_or(|(name, _)| name != &stored)
@@ -264,28 +265,63 @@ where
         lookup: &LowerName,
         owner: &LowerName,
         ty: Option<RecordType>,
-    ) -> Result<Vec<Record>> {
+    ) -> Result<(Vec<Record>, Vec<u32>, bool)> {
         let name = lookup.to_ascii();
         let (predicate, code, cap) = match ty {
             Some(ty) => (" AND r.record_type = ", ty, MAX_RECORDS_PER_RRSET),
             None => (" AND r.record_type <> ", RecordType::SOA, MAX_ANY_RECORDS),
         };
         let baseline = self.view == DEFAULT_VIEW_NAME;
-        let sql = if baseline {
+        let collect_weights = matches!(ty, Some(RecordType::A) | Some(RecordType::AAAA));
+        // A non-baseline view bounds the name lookup in a subquery before
+        // ordering; otherwise SQLite can scan the entire zone in type order
+        // for a merged ANY.
+        let sql = if baseline && collect_weights {
             render_sql::<DB>(&[
-                "SELECT r.record_type, r.ttl, c.rdata FROM rrsets r \
-                 JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                "SELECT r.record_type, r.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
+                 FROM rrsets r JOIN records c ON c.rrset_id = r.id \
+                 CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
+                 COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = ",
+                " AND name = ",
+                " AND view IN (",
+                ", 'default')) n WHERE r.zone_id = ",
                 " AND r.name = ",
                 predicate,
                 " AND r.view = ",
                 " ORDER BY r.record_type, c.ordinal LIMIT ",
                 "",
             ])
-        } else {
-            // Bound the name lookup before ordering. Otherwise SQLite can
-            // scan the entire zone in type order for a merged ANY.
+        } else if baseline {
             render_sql::<DB>(&[
-                "SELECT s.record_type, s.ttl, c.rdata FROM (\
+                "SELECT r.record_type, r.ttl, c.rdata, c.weight \
+                 FROM rrsets r JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                " AND r.name = ",
+                predicate,
+                " AND r.view = ",
+                " ORDER BY r.record_type, c.ordinal LIMIT ",
+                "",
+            ])
+        } else if collect_weights {
+            render_sql::<DB>(&[
+                "SELECT s.record_type, s.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
+                 FROM (\
+                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                " AND r.name = ",
+                predicate,
+                " AND r.view IN (",
+                VIEW_MERGE_OVERLAY,
+                ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT ",
+                ") s JOIN records c ON c.rrset_id = s.id \
+                 CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
+                 COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = ",
+                " AND name = ",
+                " AND view IN (",
+                ", 'default')) n ORDER BY s.record_type, c.ordinal LIMIT ",
+                "",
+            ])
+        } else {
+            render_sql::<DB>(&[
+                "SELECT s.record_type, s.ttl, c.rdata, c.weight FROM (\
                     SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
                 " AND r.name = ",
                 predicate,
@@ -296,18 +332,43 @@ where
                 "",
             ])
         };
-        let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(self.zone_id)
-            .bind(name.as_str())
-            .bind(i64::from(u16::from(code)))
-            .bind(self.view);
-        if !baseline {
-            query = query
+        let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()));
+        query = match (baseline, collect_weights) {
+            (true, true) => query
+                .bind(self.zone_id)
+                .bind(name.as_str())
                 .bind(self.view)
-                .bind(i64::try_from(MAX_RRSETS_PER_NAME + 1)?);
-        }
+                .bind(self.zone_id)
+                .bind(name.as_str())
+                .bind(i64::from(u16::from(code)))
+                .bind(self.view),
+            (true, false) => query
+                .bind(self.zone_id)
+                .bind(name.as_str())
+                .bind(i64::from(u16::from(code)))
+                .bind(self.view),
+            (false, true) => query
+                .bind(self.zone_id)
+                .bind(name.as_str())
+                .bind(i64::from(u16::from(code)))
+                .bind(self.view)
+                .bind(self.view)
+                .bind(i64::try_from(MAX_RRSETS_PER_NAME + 1)?)
+                .bind(self.zone_id)
+                .bind(name.as_str())
+                .bind(self.view),
+            (false, false) => query
+                .bind(self.zone_id)
+                .bind(name.as_str())
+                .bind(i64::from(u16::from(code)))
+                .bind(self.view)
+                .bind(self.view)
+                .bind(i64::try_from(MAX_RRSETS_PER_NAME + 1)?),
+        };
         let mut rows = query.bind(i64::try_from(cap + 1)?).fetch(&mut *self.conn);
         let mut records = Vec::new();
+        let mut weights = Vec::new();
+        let mut weighted = false;
         let owner_name = Name::from(owner.clone());
         let mut previous = None;
         let apex = ty.is_none() && lookup == self.origin;
@@ -338,9 +399,20 @@ where
             let blob: Vec<u8> = row.try_get("rdata")?;
             let data = rdata::decode(RecordType::from(code), &blob)
                 .map_err(|_| invalid_zone(self.origin, "record rdata"))?;
+            let weight = validate_record_weight(self.origin, row.try_get::<i64, _>("weight")?)?;
+            if collect_weights {
+                let min_weighted = row.try_get::<i64, _>("min_weighted")?;
+                let max_weighted = row.try_get::<i64, _>("max_weighted")?;
+                weighted = match (min_weighted, max_weighted) {
+                    (0, 0) => false,
+                    (0, 1) | (1, 1) => true,
+                    _ => return Err(invalid_zone(self.origin, "name weighted")),
+                };
+                weights.push(weight);
+            }
             records.push(Record::from_rdata(owner_name.clone(), ttl, data));
         }
-        Ok(records)
+        Ok((records, weights, weighted))
     }
 }
 
@@ -413,12 +485,21 @@ where
         owner: &LowerName,
         record_type: RecordType,
     ) -> Result<Option<crate::query::RecordSet>> {
-        let records = self.load_records(lookup, owner, Some(record_type)).await?;
-        Ok((!records.is_empty()).then_some(crate::query::RecordSet::Owned(records)))
+        let (records, weights, weighted) =
+            self.load_records(lookup, owner, Some(record_type)).await?;
+        Ok(
+            (!records.is_empty()).then_some(crate::query::RecordSet::Owned {
+                records,
+                weights,
+                weighted,
+            }),
+        )
     }
 
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {
-        self.load_records(lookup, owner, None).await
+        self.load_records(lookup, owner, None)
+            .await
+            .map(|(records, _, _)| records)
     }
 
     async fn additional_records(

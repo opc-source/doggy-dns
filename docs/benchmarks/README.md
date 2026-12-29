@@ -15,4 +15,4 @@ resolver, hot reload, tighter XDP admission and RRL rules) are not covered.
 | `reuseport-perf-report-2026-11-02.md` | 2026-11-02 | SO_REUSEPORT sockets |
 | `allocator-ab.md` | 2026-11 | system vs jemalloc A/B |
 | `sql-load-report-2026-12-04.md` | 2026-12-04 | SQL lazy/snapshot load |
-| `macos-local-test-report.md` | 2026-11 | macOS local test session |
+| `macos-local-test-report.md` | 2026-11, 2026-12 | macOS local test session and SQL weighted e2e load |

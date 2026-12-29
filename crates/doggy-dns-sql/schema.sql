@@ -35,6 +35,8 @@ CREATE TABLE names (
     name        TEXT NOT NULL
                 CHECK (name = lower(name) AND substr(name, -1) = '.'),
     is_cut      INTEGER NOT NULL DEFAULT 0,
+    weighted    INTEGER NOT NULL DEFAULT 0
+                CHECK (weighted IN (0, 1)),
     -- The primary key is the per-(zone, view) name lookup index; `names_cuts`
     -- below serves the cut-list read.
     PRIMARY KEY (zone_id, view, name)
@@ -80,5 +82,7 @@ CREATE TABLE records (
     rrset_id     INTEGER NOT NULL REFERENCES rrsets(id),
     ordinal      INTEGER NOT NULL,
     rdata        BLOB NOT NULL,
+    weight       INTEGER NOT NULL DEFAULT 1
+                 CHECK (weight BETWEEN 0 AND 100),
     PRIMARY KEY (rrset_id, ordinal)
 );

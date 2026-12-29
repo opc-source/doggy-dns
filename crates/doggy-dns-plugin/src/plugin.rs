@@ -120,7 +120,9 @@ pub struct RequestOutcome {
     /// Cache admission decision and key fields classified once when the XDP
     /// payload was prepared. `None` means the handler did not classify the
     /// request; `Some(XdpAdmission::Rejected)` records a refused
-    /// classification so the cache middleware never hashes the wire twice.
+    /// classification so the cache middleware reuses it instead of hashing the
+    /// wire again. A payload-less rejected response may still be reclassified
+    /// to retire a stale entry.
     pub xdp_admission: Option<XdpAdmission>,
 }
 
@@ -135,6 +137,21 @@ impl RequestOutcome {
             Some(XdpAdmission::Admitted(admission)) => Some(admission),
             Some(XdpAdmission::Rejected) => None,
             None => classify(),
+        }
+    }
+
+    /// The cache admission for a payload-less response that may retire a stale
+    /// XDP entry. A handler that deliberately bypassed insertion records
+    /// `Rejected`, but the request may still be classifiable: stale mode retires
+    /// an expired entry with its key. A request the kernel cannot classify
+    /// stays `None`, so nothing is retired.
+    pub fn resolve_retire_admission(
+        &self,
+        classify: impl FnOnce() -> Option<XdpCacheAdmission>,
+    ) -> Option<XdpCacheAdmission> {
+        match self.xdp_admission {
+            Some(XdpAdmission::Rejected) => classify(),
+            _ => self.resolve_xdp_admission(classify),
         }
     }
 

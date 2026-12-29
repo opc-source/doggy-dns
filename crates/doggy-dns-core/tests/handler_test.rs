@@ -10,7 +10,7 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
-use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlCategory};
+use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlCategory, XdpAdmission};
 use doggy_dns_testutil::{
     CapturingHandler, MockZoneHandler, authoritative_authority, dns_request_with_class,
     dns_request_with_opcode, external_authority, external_negative_soa, test_soa,
@@ -2168,5 +2168,131 @@ async fn chained_nodata_keeps_its_negative_verdict_on_rrl_slip() {
     let outcome = capture.outcome().expect("outcome");
     assert!(outcome.negative);
     assert_eq!(outcome.answers, 0);
+    assert!(outcome.response_bytes.is_none());
+}
+
+struct WeightedAuthority {
+    overlay: bool,
+}
+
+#[async_trait::async_trait]
+impl AuthorityHandler for WeightedAuthority {
+    async fn lookup(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        _request_info: Option<&RequestInfo<'_>>,
+        _options: LookupOptions,
+        _view: u32,
+    ) -> LookupControlFlow<AuthorityResponse, LookupError> {
+        if record_type != RecordType::A {
+            return LookupControlFlow::Skip;
+        }
+        let owner = Name::from(name.clone());
+        let record = |octet: u8| {
+            Record::from_rdata(
+                owner.clone(),
+                60,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, octet))),
+            )
+        };
+        LookupControlFlow::Break(Ok(AuthorityResponse::Weighted {
+            answers: vec![record(1), record(2)].into(),
+            additionals: [].into(),
+            start: 0,
+            weights: vec![0, 5].into(),
+            overlay: self.overlay,
+        }))
+    }
+
+    fn is_authoritative(&self) -> bool {
+        !self.overlay
+    }
+}
+
+#[tokio::test]
+async fn weighted_answer_selects_one_record_and_bypasses_xdp() {
+    let chain = AuthorityChain::new(vec![(
+        "weighted".to_string(),
+        Arc::new(WeightedAuthority { overlay: false }) as Arc<dyn AuthorityHandler>,
+    )]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    );
+    let request = make_dns_request("www.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    let message = mock.message().expect("response");
+    assert!(message.metadata.authoritative, "AA must be set");
+    assert!(!message.metadata.recursion_available, "RA must be clear");
+    assert_eq!(
+        message.answers.len(),
+        1,
+        "weighted answer selects one record"
+    );
+    assert_eq!(
+        message.answers[0].data,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 2)))
+    );
+    let outcome = capture.outcome().expect("outcome not captured");
+    assert_eq!(
+        outcome.xdp_admission,
+        Some(XdpAdmission::Rejected),
+        "weighted answer must bypass the XDP cache"
+    );
+    assert!(
+        outcome.response_bytes.is_none(),
+        "no XDP payload for a weighted answer"
+    );
+}
+
+#[tokio::test]
+async fn weighted_overlay_answer_sets_ra_and_clears_aa() {
+    let chain = AuthorityChain::new(vec![(
+        "weighted".to_string(),
+        Arc::new(WeightedAuthority { overlay: true }) as Arc<dyn AuthorityHandler>,
+    )]);
+    let capture = Arc::new(OutcomeCaptureMiddleware::new());
+    let handler = DoggyDnsHandler::new(
+        vec![capture.clone() as Arc<dyn Middleware>],
+        Arc::new(chain),
+        true,
+        AnswerRotation::new(false),
+    );
+    let request = make_dns_request("www.example.com.", RecordType::A);
+    let mock = CapturingHandler::new();
+    handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    assert_eq!(mock.response_code(), Some(ResponseCode::NoError));
+    let message = mock.message().expect("response");
+    assert!(
+        !message.metadata.authoritative,
+        "an overlay weighted answer clears AA"
+    );
+    assert!(
+        message.metadata.recursion_available,
+        "an overlay weighted answer sets RA"
+    );
+    assert_eq!(message.answers.len(), 1);
+    assert_eq!(
+        message.answers[0].data,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 2)))
+    );
+    let outcome = capture.outcome().expect("outcome not captured");
+    assert_eq!(
+        outcome.xdp_admission,
+        Some(XdpAdmission::Rejected),
+        "an overlay weighted answer still bypasses the XDP cache"
+    );
     assert!(outcome.response_bytes.is_none());
 }

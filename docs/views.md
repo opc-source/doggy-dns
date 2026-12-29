@@ -103,6 +103,11 @@ Snapshot metrics
   `any = "full"` would mix a CNAME with other types.
 - Bump `zones.soa_serial` on every change as usual: one serial covers every
   view, and a snapshot rebuild reloads all of them together.
+- Weighted A/AAAA mode follows the union: a `names.weighted = 1` row in the
+  selected view or `default` enables it for that `(zone, view, name)`, and a
+  view cannot cancel `default`'s switch. `records.weight` travels with the
+  RRset that wins the per-type merge, and weighted answers are sampled in
+  userspace on every response rather than frozen in the lazy cache or XDP.
 - Rows under a view the configuration does not declare are invisible to lazy
   reads; a snapshot build skips them and logs one `warn` per undeclared view,
   so a stale or renamed view cannot fail the build on its own data — except

@@ -33,6 +33,19 @@ pub fn enter_chain(
         Ok(response @ (AuthorityResponse::Referral { .. } | AuthorityResponse::Overlay { .. })) => {
             LookupControlFlow::Break(Ok(response))
         }
+        Ok(AuthorityResponse::Weighted {
+            answers,
+            additionals,
+            start,
+            weights,
+            ..
+        }) => LookupControlFlow::Break(Ok(AuthorityResponse::Weighted {
+            answers,
+            additionals,
+            start,
+            weights,
+            overlay: true,
+        })),
         Ok(_) => LookupControlFlow::Skip,
         Err(error) if authoritative => LookupControlFlow::Break(Err(error)),
         Err(error) => LookupControlFlow::Continue(Err(error)),
@@ -72,7 +85,91 @@ pub enum AuthorityResponse {
         answers: Arc<[Record]>,
         additionals: Arc<[Record]>,
     },
+    /// Positive weighted answer: `answers[start..]` is an A/AAAA RRset whose
+    /// weights are `weights`, and the handler selects one positive-weight record
+    /// per response and bypasses the XDP cache. `overlay` selects the AA/RA
+    /// class after a non-authoritative chain conversion.
+    Weighted {
+        answers: Arc<[Record]>,
+        additionals: Arc<[Record]>,
+        start: usize,
+        weights: Arc<[u32]>,
+        overlay: bool,
+    },
     /// Keep Hickory's resolver result intact so the handler can borrow
     /// the records from both `Resolved` and `Response`.
     External(AuthLookup),
+}
+
+/// Selects the weighted record for a `Weighted` response. Malformed metadata
+/// or all-zero weights fall back to the full candidate slice; SQL guarantees
+/// positive weights reach the handler.
+pub fn resolve_weighted(answers: &Arc<[Record]>, start: usize, weights: &[u32]) -> Arc<[Record]> {
+    let end = answers.len();
+    if start > end || weights.len() != end - start {
+        return Arc::clone(answers);
+    }
+    if end - start <= 1 {
+        return Arc::clone(answers);
+    }
+    let Some(offset) = crate::weight::pick_weighted(weights) else {
+        return Arc::clone(answers);
+    };
+    let mut selected = Vec::with_capacity(start + 1);
+    selected.extend(answers[..start].iter().cloned());
+    selected.push(answers[start + offset].clone());
+    selected.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::RData;
+    use hickory_proto::rr::rdata::A;
+    use std::net::Ipv4Addr;
+
+    fn a_record(octet: u8) -> Record {
+        Record::from_rdata(
+            hickory_proto::rr::Name::from_ascii("www.example.com.").expect("name"),
+            60,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, octet))),
+        )
+    }
+
+    #[test]
+    fn resolve_weighted_keeps_prefix_and_picks_one_positive_record() {
+        let records: Arc<[Record]> = vec![a_record(1), a_record(2), a_record(3)].into();
+        let selected = resolve_weighted(&records, 1, &[0, 7]);
+        assert_eq!(selected.len(), 2, "prefix plus one selected record");
+        assert_eq!(selected[0].data, records[0].data);
+        assert_eq!(selected[1].data, records[2].data);
+    }
+
+    #[test]
+    fn resolve_weighted_falls_back_for_malformed_or_all_zero_weights() {
+        let records: Arc<[Record]> = vec![a_record(1), a_record(2)].into();
+        let malformed = resolve_weighted(&records, 0, &[1]);
+        assert_eq!(malformed.len(), 2);
+        let zero = resolve_weighted(&records, 0, &[0, 0]);
+        assert_eq!(zero.len(), 2);
+    }
+
+    #[test]
+    fn enter_chain_marks_weighted_overlay_non_authoritative() {
+        let answers: Arc<[Record]> = vec![a_record(1)].into();
+        let flow = enter_chain(
+            false,
+            Ok(AuthorityResponse::Weighted {
+                answers,
+                additionals: [].into(),
+                start: 0,
+                weights: vec![1].into(),
+                overlay: false,
+            }),
+        );
+        let LookupControlFlow::Break(Ok(AuthorityResponse::Weighted { overlay, .. })) = flow else {
+            panic!("weighted overlay must break the chain as Weighted");
+        };
+        assert!(overlay, "overlay flag set for a non-authoritative owner");
+    }
 }

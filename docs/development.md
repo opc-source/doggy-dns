@@ -333,7 +333,17 @@ python3 scripts/sql_e2e_load.py --duration 30 --workers 4 --window 32
 python3 scripts/sql_e2e_load.py --load-mode snapshot --report target/sql-e2e-snapshot.json
 python3 scripts/sql_e2e_load.py --load-mode mixed --bump-serial \
     --report target/sql-e2e-mixed.json
+python3 scripts/sql_e2e_load.py --weighted-names-percent 50 \
+    --record-weights 5,0,7 --report target/sql-e2e-weighted.json
 ```
+
+`--weighted-names-percent` deterministically sets `names.weighted = 1` on the
+fixture copy for `rowid % 100 < N` (`0..100`, default 0), leaving the source
+fixture untouched. `--record-weights` assigns comma-separated weights in
+`0..=100` to A/AAAA records by ordinal, repeating the last value for higher
+ordinals; other record types keep their stored weight. The report records both
+settings and `weighted_queries`, the share of sampled queries whose A/AAAA
+answer resolves to a weighted owner or in-zone CNAME endpoint.
 
 It samples existing names plus the manifest's NXDOMAIN candidates from
 authoritative zones, writes them to a dnsperf query file, and reports QPS,
