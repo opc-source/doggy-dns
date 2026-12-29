@@ -134,6 +134,27 @@ impl BackendDb {
             "unexpected message for the rejected insert: {message}"
         );
     }
+
+    /// A CHECK violation when the schema leaves the constraint name
+    /// backend-generated, so the caller only pins that a CHECK rejected it.
+    pub fn assert_check_rejected(&self, error: &sqlx::Error) {
+        let sqlx::Error::Database(db) = error else {
+            panic!("expected a constraint violation, got {error}");
+        };
+        let (state, message) = (db.code(), db.message());
+        match self.kind {
+            TestKind::Postgres => {
+                assert_eq!(state.as_deref(), Some("23514"), "not a CHECK violation");
+            }
+            TestKind::MySql => {
+                assert_eq!(state.as_deref(), Some("HY000"), "not a CHECK violation");
+            }
+        }
+        assert!(
+            message.to_ascii_lowercase().contains("check"),
+            "unexpected message for the rejected update: {message}"
+        );
+    }
 }
 
 fn with_search_path(url: &str, schema: &str) -> String {

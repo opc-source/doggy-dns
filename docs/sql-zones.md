@@ -53,6 +53,17 @@ previous metadata in service. PostgreSQL and MySQL poll the `zones` manifest.
 SQLite detects commits via `PRAGMA data_version`, but snapshot replacement
 still requires a serial advance.
 
+- *Record weights are opt-in per owner name.* `names.weighted` (0/1, default
+  0) turns weighted A/AAAA selection on for that `(zone, view, name)`; a view
+  or `default` row both count, and views cannot cancel a `default` switch.
+  `records.weight` is an integer in `0..=100`, default 1: weighted mode
+  selects one positive-weight record per response, `0` excludes a record, and
+  an all-zero RRset answers NODATA. Apex needs its own `names` row to carry
+  the switch. Invalid values fail closed like other corrupt records. Lower
+  `rrsets.ttl` when enabling weight mode so clients re-query quickly; the
+  service does not clamp TTL. Lazy caches keep all candidates and selection
+  happens on every userspace response, while XDP caching is bypassed for
+  weighted answers.
 - *Write no DNSSEC RRsets.* `DS`, `RRSIG`, `NSEC`, `DNSKEY`, `NSEC3` or
   `NSEC3PARAM` in any view prevent loading the zone. Each metadata round
   drops signed handlers even at an unchanged serial. Until then, installed

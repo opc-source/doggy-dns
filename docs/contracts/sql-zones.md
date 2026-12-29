@@ -57,6 +57,18 @@
   records for a full `ANY`, 4096 additional-section records and 32 additional
   targets. Count the synthesized apex SOA as one RRset and one record in a full
   `ANY` after merging views.
+  A/AAAA answers follow the owner name's weight switch: when the selected
+  view's row or the `default` row for the stored owner has `weighted = 1`, the
+  SQL layer returns every candidate record with its weight as a weighted
+  answer. The userspace handler selects one positive-weight record per
+  response; an all-zero RRset answers NODATA (through the CNAME chain with its
+  SOA). With no such row, every record returns unchanged and `weight` is
+  ignored. Only
+  the queried A/AAAA answer is weighted: full `ANY`, additional glue and
+  referrals keep all stored records, including `weight = 0`. Wildcards and
+  CNAME chains test the stored RRset owner. Weighted answers bypass the XDP
+  cache. The service keeps `rrsets.ttl`; operators/control planes lower it
+  when enabling weight mode.
 - Include `view` in [names and RRset keys](../views.md#sql-storage).
   SQL commits leave XDP entries intact, including unbounded stale replay
   while refresh fails. See [lookup and refresh](../architecture.md#sql-zones),

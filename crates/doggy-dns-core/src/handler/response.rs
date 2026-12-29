@@ -9,7 +9,7 @@ use super::xdp_payload::{
 };
 use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
 use doggy_dns_basic::CompiledRrl;
-use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_plugin::response::{AuthorityResponse, resolve_weighted};
 use doggy_dns_plugin::{RequestOutcome, RrlAction, RrlCategory, RrlLimited};
 use doggy_dns_plugin::{XdpAdmission, XdpCacheShape, xdp_cache_admission};
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, MessageType, Metadata, ResponseCode};
@@ -39,10 +39,15 @@ impl DoggyDnsHandler {
         request: &Request,
         sections: &Sections<'_>,
         xdp_cacheable: bool,
+        xdp_bypass: bool,
     ) -> GatePlan {
-        let xdp_admission = xdp_cacheable.then(|| {
-            xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
-        });
+        let xdp_admission = if xdp_bypass {
+            Some(XdpAdmission::Rejected)
+        } else {
+            xdp_cacheable.then(|| {
+                xdp_cache_admission(request).map_or(XdpAdmission::Rejected, XdpAdmission::Admitted)
+            })
+        };
         let xdp_shape = xdp_admission
             .and_then(XdpAdmission::admitted)
             .map(|admission| admission.shape);
@@ -108,7 +113,8 @@ impl DoggyDnsHandler {
                     additionals: Records::borrowed(&additionals),
                     soa: None,
                 };
-                self.emit(request, response_handle, &sections, ctx).await
+                self.emit(request, response_handle, &sections, ctx, false)
+                    .await
             }
             AuthorityResponse::Negative {
                 response_code, soa, ..
@@ -121,7 +127,8 @@ impl DoggyDnsHandler {
                     additionals: Records::empty(),
                     soa: Some(&soa),
                 };
-                self.emit(request, response_handle, &sections, ctx).await
+                self.emit(request, response_handle, &sections, ctx, false)
+                    .await
             }
             AuthorityResponse::ChainedNegative {
                 response_code,
@@ -136,7 +143,8 @@ impl DoggyDnsHandler {
                     additionals: Records::empty(),
                     soa: Some(&soa),
                 };
-                self.emit(request, response_handle, &sections, ctx).await
+                self.emit(request, response_handle, &sections, ctx, false)
+                    .await
             }
             AuthorityResponse::Referral {
                 authorities,
@@ -150,7 +158,8 @@ impl DoggyDnsHandler {
                     additionals: Records::borrowed(&additionals),
                     soa: None,
                 };
-                self.emit(request, response_handle, &sections, ctx).await
+                self.emit(request, response_handle, &sections, ctx, false)
+                    .await
             }
             AuthorityResponse::Overlay {
                 answers,
@@ -164,7 +173,31 @@ impl DoggyDnsHandler {
                     additionals: Records::borrowed(&additionals),
                     soa: None,
                 };
-                self.emit(request, response_handle, &sections, ctx).await
+                self.emit(request, response_handle, &sections, ctx, false)
+                    .await
+            }
+            AuthorityResponse::Weighted {
+                answers,
+                additionals,
+                start,
+                weights,
+                overlay,
+            } => {
+                let answers = resolve_weighted(&answers, start, &weights);
+                let sections = Sections {
+                    class: if overlay {
+                        ResponseClass::Recursive
+                    } else {
+                        ResponseClass::Authoritative
+                    },
+                    response_code: ResponseCode::NoError,
+                    answers: Records::borrowed(&answers),
+                    authorities: Records::empty(),
+                    additionals: Records::borrowed(&additionals),
+                    soa: None,
+                };
+                self.emit(request, response_handle, &sections, ctx, true)
+                    .await
             }
             AuthorityResponse::External(lookup) => {
                 // A resolver message keeps its own response code and sections;
@@ -182,7 +215,8 @@ impl DoggyDnsHandler {
                     additionals,
                     soa: None,
                 };
-                self.emit(request, response_handle, &sections, ctx).await
+                self.emit(request, response_handle, &sections, ctx, false)
+                    .await
             }
         }
     }
@@ -214,6 +248,7 @@ impl DoggyDnsHandler {
         response_handle: &mut R,
         sections: &Sections<'_>,
         ctx: &QueryContext<'_>,
+        bypass_xdp: bool,
     ) -> (ResponseInfo, RequestOutcome) {
         // The category is computed once and kept on the outcome even when no
         // verdict is returned: the XDP cache stamps it so a later `set_rrl` can
@@ -221,11 +256,12 @@ impl DoggyDnsHandler {
         let edns = response_edns(request);
         let metadata = response_metadata(request, sections.response_code, sections.class);
         let xdp_cacheable = self.xdp_enabled
+            && !bypass_xdp
             && matches!(
                 sections.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             );
-        let plan = self.gate_plan(request, sections, xdp_cacheable);
+        let plan = self.gate_plan(request, sections, xdp_cacheable, bypass_xdp);
         let (tail_start, offset) = self.rotation.turn(sections.answers);
         let xdp_probe = |shape, tail_start, offset| {
             serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
@@ -403,7 +439,7 @@ impl DoggyDnsHandler {
         };
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
         let edns = response_edns(request);
-        let plan = self.gate_plan(request, &sections, xdp_cacheable);
+        let plan = self.gate_plan(request, &sections, xdp_cacheable, false);
         let error_probe = |shape| {
             xdp_error_probe(
                 request,

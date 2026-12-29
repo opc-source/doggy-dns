@@ -27,29 +27,72 @@ pub struct SqlSourceConfig {
 /// One RRset returned by a store. A snapshot hands out a shared slice without
 /// copying; a lazy read owns the freshly decoded records.
 pub(crate) enum RecordSet {
-    Shared(Arc<[Record]>),
-    Owned(Vec<Record>),
+    Shared {
+        records: Arc<[Record]>,
+        weights: Arc<[u32]>,
+        weighted: bool,
+    },
+    Owned {
+        records: Vec<Record>,
+        weights: Vec<u32>,
+        weighted: bool,
+    },
 }
 
 impl RecordSet {
     pub(crate) fn as_slice(&self) -> &[Record] {
         match self {
-            Self::Shared(records) => records,
-            Self::Owned(records) => records,
+            Self::Shared { records, .. } => records,
+            Self::Owned { records, .. } => records,
+        }
+    }
+
+    pub(crate) fn weights(&self) -> &[u32] {
+        match self {
+            Self::Shared { weights, .. } => weights,
+            Self::Owned { weights, .. } => weights,
+        }
+    }
+
+    pub(crate) fn weighted(&self) -> bool {
+        match self {
+            Self::Shared { weighted, .. } | Self::Owned { weighted, .. } => *weighted,
         }
     }
 
     pub(crate) fn into_vec(self) -> Vec<Record> {
         match self {
-            Self::Shared(records) => records.iter().cloned().collect(),
-            Self::Owned(records) => records,
+            Self::Shared { records, .. } => records.iter().cloned().collect(),
+            Self::Owned { records, .. } => records,
         }
     }
 
     pub(crate) fn into_arc(self) -> Arc<[Record]> {
         match self {
-            Self::Shared(records) => records,
-            Self::Owned(records) => records.into(),
+            Self::Shared { records, .. } => records,
+            Self::Owned { records, .. } => records.into(),
+        }
+    }
+
+    pub(crate) fn into_weighted(self) -> (Arc<[Record]>, Arc<[u32]>) {
+        match self {
+            Self::Shared {
+                records, weights, ..
+            } => (records, weights),
+            Self::Owned {
+                records, weights, ..
+            } => (records.into(), weights.into()),
+        }
+    }
+
+    pub(crate) fn into_vec_and_weights(self) -> (Vec<Record>, Arc<[u32]>) {
+        match self {
+            Self::Shared {
+                records, weights, ..
+            } => (records.iter().cloned().collect(), weights),
+            Self::Owned {
+                records, weights, ..
+            } => (records, weights.into()),
         }
     }
 }
@@ -145,6 +188,40 @@ pub(crate) trait ZoneStore: Send {
         Ok(out)
     }
     async fn has_dnssec(&mut self) -> Result<bool>;
+}
+
+enum AnswerChoice {
+    Plain(RecordSet),
+    Weighted(RecordSet),
+    Empty,
+}
+
+fn answer_choice(record_type: RecordType, set: RecordSet) -> AnswerChoice {
+    if !matches!(record_type, RecordType::A | RecordType::AAAA) || !set.weighted() {
+        return AnswerChoice::Plain(set);
+    }
+    if set.weights().iter().all(|&weight| weight == 0) {
+        return AnswerChoice::Empty;
+    }
+    AnswerChoice::Weighted(set)
+}
+
+async fn positive_weighted_answer<S: ZoneStore>(
+    store: &mut S,
+    zone: &ZoneRow,
+    answers: impl Into<Arc<[Record]>>,
+    start: usize,
+    weights: Arc<[u32]>,
+) -> Result<AuthorityResponse> {
+    let answers: Arc<[Record]> = answers.into();
+    let additionals = additionals_for(store, zone, &answers).await?;
+    Ok(AuthorityResponse::Weighted {
+        answers,
+        additionals: additionals.into(),
+        start,
+        weights,
+        overlay: false,
+    })
 }
 
 /// The closest delegation cut at or above `name`, in the selected view or in
@@ -261,7 +338,17 @@ pub(crate) async fn answer<S: ZoneStore>(
     if record_type != RecordType::ANY
         && let Some(answers) = store.rrset(name, name, record_type).await?
     {
-        return positive_answer(store, zone, answers).await;
+        return match answer_choice(record_type, answers) {
+            AnswerChoice::Plain(records) => positive_answer(store, zone, records).await,
+            AnswerChoice::Weighted(records) => {
+                let (answers, weights) = records.into_weighted();
+                positive_weighted_answer(store, zone, answers, 0, weights).await
+            }
+            AnswerChoice::Empty => Ok(negative(
+                store.negative_soa(config, zone),
+                ResponseCode::NoError,
+            )),
+        };
     }
     // The apex exists even without a `names` row of its own: the `zones` row
     // makes it. Falling through to wildcard synthesis there would walk above
@@ -294,6 +381,7 @@ pub(crate) async fn answer<S: ZoneStore>(
     }
     let Some(WildcardMatch {
         answers,
+        weights,
         cname_target,
     }) = wildcard_synthesis(config, store, zone, name, record_type).await?
     else {
@@ -310,7 +398,10 @@ pub(crate) async fn answer<S: ZoneStore>(
             store.negative_soa(config, zone),
             ResponseCode::NoError,
         )),
-        _ => positive_answer(store, zone, answers).await,
+        _ => match weights {
+            Some(weights) => positive_weighted_answer(store, zone, answers, 0, weights).await,
+            None => positive_answer(store, zone, answers).await,
+        },
     }
 }
 
@@ -322,6 +413,7 @@ pub(crate) async fn answer<S: ZoneStore>(
 /// not "not found".
 struct WildcardMatch {
     answers: Vec<Record>,
+    weights: Option<Arc<[u32]>>,
     cname_target: Option<LowerName>,
 }
 
@@ -358,12 +450,14 @@ async fn wildcard_synthesis<S: ZoneStore>(
             };
             return Ok(Some(WildcardMatch {
                 answers,
+                weights: None,
                 cname_target: None,
             }));
         }
         let answers = store.all_rrsets(&wildcard, qname).await?;
         return Ok(Some(WildcardMatch {
             answers,
+            weights: None,
             cname_target: None,
         }));
     }
@@ -375,19 +469,37 @@ async fn wildcard_synthesis<S: ZoneStore>(
         let target = cname_target_of(answers.as_slice())?;
         return Ok(Some(WildcardMatch {
             answers: answers.into_vec(),
+            weights: None,
             cname_target: Some(target),
         }));
     }
     if let Some(answers) = store.rrset(&wildcard, qname, qtype).await? {
         // `rrset` stamps the owner, so the records already carry the qname; the
         // `*` label itself never reaches the wire.
-        return Ok(Some(WildcardMatch {
-            answers: answers.into_vec(),
-            cname_target: None,
+        return Ok(Some(match answer_choice(qtype, answers) {
+            AnswerChoice::Plain(records) => WildcardMatch {
+                answers: records.into_vec(),
+                weights: None,
+                cname_target: None,
+            },
+            AnswerChoice::Weighted(records) => {
+                let (answers, weights) = records.into_vec_and_weights();
+                WildcardMatch {
+                    answers,
+                    weights: Some(weights),
+                    cname_target: None,
+                }
+            }
+            AnswerChoice::Empty => WildcardMatch {
+                answers: Vec::new(),
+                weights: None,
+                cname_target: None,
+            },
         }));
     }
     Ok(Some(WildcardMatch {
         answers: Vec::new(),
+        weights: None,
         cname_target: None,
     }))
 }
@@ -438,8 +550,20 @@ async fn chase_chain<S: ZoneStore>(
         }
         if at_apex || store.names_has(&current).await? {
             if let Some(records) = store.rrset(&current, &current, qtype).await? {
-                append_chain_answers(&mut answers, records.into_vec())?;
-                return positive_answer(store, zone, answers).await;
+                match answer_choice(qtype, records) {
+                    AnswerChoice::Plain(records) => {
+                        append_chain_answers(&mut answers, records.into_vec())?;
+                        return positive_answer(store, zone, answers).await;
+                    }
+                    AnswerChoice::Weighted(records) => {
+                        let (weighted, weights) = records.into_vec_and_weights();
+                        let start = answers.len();
+                        append_chain_answers(&mut answers, weighted)?;
+                        return positive_weighted_answer(store, zone, answers, start, weights)
+                            .await;
+                    }
+                    AnswerChoice::Empty => break ResponseCode::NoError,
+                }
             }
             let Some(chain) = store.rrset(&current, &current, RecordType::CNAME).await? else {
                 break ResponseCode::NoError;
@@ -447,19 +571,26 @@ async fn chase_chain<S: ZoneStore>(
             current = cname_target_of(chain.as_slice())?;
             append_chain_answers(&mut answers, chain.into_vec())?;
         } else {
-            let Some(synthesized) =
-                wildcard_synthesis(config, store, zone, &current, qtype).await?
+            let Some(WildcardMatch {
+                answers: synthesized_answers,
+                weights,
+                cname_target,
+            }) = wildcard_synthesis(config, store, zone, &current, qtype).await?
             else {
                 break ResponseCode::NXDomain;
             };
-            if synthesized.answers.is_empty() {
+            if synthesized_answers.is_empty() {
                 break ResponseCode::NoError;
             }
-            append_chain_answers(&mut answers, synthesized.answers)?;
-            let Some(next) = synthesized.cname_target else {
-                return positive_answer(store, zone, answers).await;
-            };
-            current = next;
+            let start = answers.len();
+            append_chain_answers(&mut answers, synthesized_answers)?;
+            match (weights, cname_target) {
+                (Some(weights), None) => {
+                    return positive_weighted_answer(store, zone, answers, start, weights).await;
+                }
+                (_, Some(next)) => current = next,
+                (None, None) => return positive_answer(store, zone, answers).await,
+            }
         }
         links += 1;
         if links > MAX_CNAME_LINKS {

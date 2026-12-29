@@ -271,6 +271,67 @@ impl BackendDb {
         assert_eq!(affected, 1, "set authoritative matched no zone row: {zone}");
     }
 
+    /// Toggle the weighted A/AAAA switch on one `names` row.
+    pub async fn set_name_weighted(
+        &self,
+        conn: &mut Writer,
+        zone_id: i64,
+        name: &str,
+        weighted: bool,
+    ) {
+        let affected = exec_on!(
+            conn,
+            "UPDATE names SET weighted = $1 WHERE zone_id = $2 AND name = $3",
+            "UPDATE names SET weighted = ? WHERE zone_id = ? AND name = ?",
+            i64::from(weighted),
+            zone_id,
+            name
+        )
+        .await
+        .expect("set name weighted");
+        assert_eq!(
+            affected, 1,
+            "set name weighted matched no names row: {name}"
+        );
+    }
+
+    /// Insert one `A` RRset whose records carry explicit weights.
+    pub async fn insert_weighted_a(
+        &self,
+        conn: &mut Writer,
+        zone_id: i64,
+        name: &str,
+        entries: &[(i64, Ipv4Addr)],
+    ) {
+        let rrset_id = insert_id!(
+            conn,
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+             VALUES ($1, $2, $3, $4, 60) RETURNING id",
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) VALUES (?, ?, ?, ?, 60)",
+            zone_id,
+            "default",
+            name,
+            i64::from(u16::from(RecordType::A))
+        )
+        .await
+        .expect("insert weighted rrset");
+        for (ordinal, (weight, ip)) in entries.iter().enumerate() {
+            let rdata = doggy_dns_sql::rdata::encode(&RData::A(A(*ip))).expect("encode a");
+            exec_on!(
+                conn,
+                "INSERT INTO records (rrset_id, ordinal, rdata, weight) \
+                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO records (rrset_id, ordinal, rdata, weight) VALUES (?, ?, ?, ?)",
+                rrset_id,
+                i64::try_from(ordinal).expect("ordinal fits i64"),
+                rdata,
+                *weight
+            )
+            .await
+            .expect("insert weighted record");
+        }
+    }
+
     /// Rewrite the `A` record at `name`; the harness' RRsets hold one ordinal,
     /// so a wrong key shows up here as a 0-row write. A serial bump has to
     /// accompany this for a metadata poller to notice.

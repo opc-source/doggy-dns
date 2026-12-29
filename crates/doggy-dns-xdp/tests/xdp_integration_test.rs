@@ -4356,4 +4356,49 @@ mod linux_tests {
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
+
+    #[test]
+    #[ignore] // Linux, bpffs and CAP_BPF.
+    fn xdp_weighted_bypass_retires_only_its_expired_view() {
+        use doggy_dns_plugin::{Middleware, RequestOutcome, RrlCategory, XdpAdmission};
+        use doggy_dns_testutil::dns_request;
+        use doggy_dns_xdp::middleware::XdpCacheMiddleware;
+
+        let port = 5789;
+        let pin = pin_path("weighted-retire", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+        let config = XdpConfig {
+            refresh_mode: XdpRefreshMode::Stale,
+            ..config_for(&pin)
+        };
+        let mut attach = attach_lo(&config, port);
+        let mut cache = attach.manager.take_cache();
+        let writer = XdpCacheMiddleware::new(cache.try_clone().expect("cache handle"), &config);
+        let name = "weighted-retire.example.";
+        let request = dns_request(1, name, RecordType::A, None);
+        let (key, value) = fixture_entry(
+            &Name::from_str(name).expect("name"),
+            1,
+            1,
+            ResponseCode::NoError,
+            &response_bytes(name, ResponseCode::NoError),
+            Some(1),
+            30,
+            0,
+        );
+        let other = CacheKey { view_id: 9, ..key };
+        cache.insert(&key, &value).expect("expired answer");
+        cache.insert(&other, &value).expect("other view");
+
+        // A weighted answer bypasses insertion (Rejected, no payload), but a
+        // stale-mode reply still retires the expired entry for the request.
+        let mut outcome = RequestOutcome::success("sql".into(), 1, None, Some(30));
+        outcome.xdp_rrl_category = Some(RrlCategory::Positive);
+        outcome.xdp_admission = Some(XdpAdmission::Rejected);
+        writer.after_request(&request, 0, &outcome);
+        assert!(cache.get(&key).expect("read").is_none());
+        assert!(cache.get(&other).expect("read").is_some());
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
 }

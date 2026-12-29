@@ -13,11 +13,15 @@ async fn memory_db() -> SqliteConnection {
         .await
         .expect("open in-memory sqlite");
     for sql in [
+        "CREATE TABLE names (zone_id INTEGER NOT NULL, view TEXT NOT NULL, \
+         name TEXT NOT NULL, is_cut INTEGER NOT NULL DEFAULT 0, \
+         weighted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (zone_id, view, name))",
         "CREATE TABLE rrsets (id INTEGER PRIMARY KEY, zone_id INTEGER NOT NULL, \
          view TEXT NOT NULL, name TEXT NOT NULL, record_type INTEGER NOT NULL, \
          ttl INTEGER NOT NULL, UNIQUE (zone_id, view, name, record_type))",
         "CREATE TABLE records (rrset_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, \
-         rdata BLOB NOT NULL, PRIMARY KEY (rrset_id, ordinal))",
+         rdata BLOB NOT NULL, weight INTEGER NOT NULL DEFAULT 1, \
+         PRIMARY KEY (rrset_id, ordinal))",
     ] {
         sqlx::query(sql)
             .execute(&mut conn)

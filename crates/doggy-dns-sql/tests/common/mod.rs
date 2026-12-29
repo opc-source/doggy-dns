@@ -226,3 +226,63 @@ pub async fn insert_cname(conn: &mut SqliteConnection, zone_id: i64, name: &str,
 pub async fn insert_a_record(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
     insert_rrset(conn, zone_id, name, RecordType::A, 60, &[RData::A(A(ip))]).await;
 }
+
+/// Toggle the weight-mode switch for one `(zone, view, name)`; the names row
+/// must already exist.
+pub async fn set_name_weighted(
+    conn: &mut SqliteConnection,
+    zone_id: i64,
+    view: &str,
+    name: &str,
+    weighted: bool,
+) {
+    let updated = sqlx::query(
+        "UPDATE names SET weighted = ?1 WHERE zone_id = ?2 AND view = ?3 AND name = ?4",
+    )
+    .bind(i64::from(weighted))
+    .bind(zone_id)
+    .bind(view)
+    .bind(name)
+    .execute(&mut *conn)
+    .await
+    .expect("set name weighted");
+    assert_eq!(updated.rows_affected(), 1, "names row must exist");
+}
+
+/// Insert an RRset with explicit `(weight, rdata)` rows, writing ordinals in
+/// slice order.
+pub async fn insert_rrset_weighted(
+    conn: &mut SqliteConnection,
+    zone_id: i64,
+    view: &str,
+    name: &str,
+    record_type: RecordType,
+    ttl: i64,
+    entries: &[(i64, RData)],
+) {
+    let rrset_id = sqlx::query(
+        "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(zone_id)
+    .bind(view)
+    .bind(name)
+    .bind(i64::from(u16::from(record_type)))
+    .bind(ttl)
+    .execute(&mut *conn)
+    .await
+    .expect("insert weighted rrset")
+    .last_insert_rowid();
+    for (ordinal, (weight, rdata)) in entries.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO records (rrset_id, ordinal, rdata, weight) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(rrset_id)
+        .bind(ordinal as i64)
+        .bind(rdata::encode(rdata).expect("encode rdata"))
+        .bind(weight)
+        .execute(&mut *conn)
+        .await
+        .expect("insert weighted record");
+    }
+}

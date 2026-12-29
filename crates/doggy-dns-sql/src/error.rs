@@ -1,6 +1,7 @@
 //! Permanent zone-data errors: conditions that cannot clear by waiting for the
 //! database, so a refresh round must not retry them forever.
 
+use crate::limits::MAX_RECORD_WEIGHT;
 use hickory_proto::rr::LowerName;
 use std::fmt;
 
@@ -66,4 +67,12 @@ pub(crate) fn invalid_zone(origin: &LowerName, field: &'static str) -> anyhow::E
         origin: origin.clone(),
         field,
     })
+}
+
+/// Validate a stored `records.weight` against the schema's legal range.
+pub(crate) fn validate_record_weight(origin: &LowerName, weight: i64) -> anyhow::Result<u32> {
+    u32::try_from(weight)
+        .ok()
+        .filter(|&weight| weight <= MAX_RECORD_WEIGHT)
+        .ok_or_else(|| invalid_zone(origin, "record weight"))
 }

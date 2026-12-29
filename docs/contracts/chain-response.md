@@ -24,6 +24,10 @@
   - `Referral`: `AA=0`, `RA=0`; NS in the authority section and glue in the
     additional one.
   - `Overlay`: `AA=0`, `RA=1`; a non-authoritative zone owner's positive answer.
+  - `Weighted`: authoritative `AA=1`, `RA=0`; a non-authoritative owner is
+    converted to an overlay (`AA=0`, `RA=1`). One positive-weight record is
+    selected per response before emission from the trailing A/AAAA RRset after
+    `start`; weighted answers bypass the XDP cache.
   - `External`: `AA=0`, `RA=1`; a native/forward/recursive lookup in hickory's
     shape. An upstream response keeps its response code; truncation is decided
     by doggy-dns for the client.

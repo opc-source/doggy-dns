@@ -41,7 +41,9 @@ pub struct XdpCacheAdmission {
 ///
 /// `None` on [`RequestOutcome`](crate::RequestOutcome) means the handler did
 /// not classify the request; `Rejected` records that it did and refused, so
-/// the cache middleware never walks and hashes the wire a second time.
+/// the cache middleware reuses it instead of walking and hashing the wire
+/// again (a payload-less rejected response may still be reclassified to retire
+/// a stale entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdpAdmission {
     Admitted(XdpCacheAdmission),

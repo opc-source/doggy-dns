@@ -439,8 +439,8 @@ impl LazyZoneHandler {
 }
 
 /// The cache key, value and TTL for a response. `External` is never cached,
-/// and neither is `Overlay`: the source only ever produces `Answer`, so the
-/// overlay variant is finalized by the `AuthorityHandler` wrapper after the
+/// and neither is `Overlay`: the source only ever produces `Answer` or
+/// `Weighted`, so an overlay is finalized by `enter_chain` on lookup after the
 /// response was stored, if at all.
 fn cached_form(
     name: &LowerName,
@@ -504,6 +504,25 @@ fn cached_form(
                 additionals: Arc::clone(additionals),
             },
             min_ttl(authorities)
+                .into_iter()
+                .chain(min_ttl(additionals))
+                .min(),
+        )),
+        AuthorityResponse::Weighted {
+            answers,
+            additionals,
+            start,
+            weights,
+            ..
+        } => Some((
+            route.key(name, Slot::Typed(record_type)),
+            CachedValue::Weighted {
+                answers: Arc::clone(answers),
+                additionals: Arc::clone(additionals),
+                start: *start,
+                weights: Arc::clone(weights),
+            },
+            min_ttl(answers)
                 .into_iter()
                 .chain(min_ttl(additionals))
                 .min(),

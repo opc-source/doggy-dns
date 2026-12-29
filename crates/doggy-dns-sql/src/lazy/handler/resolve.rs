@@ -135,7 +135,9 @@ impl LazyZoneHandler {
                 let entry = cache.peek(&previous)?;
                 if !matches!(
                     entry.value,
-                    CachedValue::Positive { .. } | CachedValue::Referral { .. }
+                    CachedValue::Positive { .. }
+                        | CachedValue::Weighted { .. }
+                        | CachedValue::Referral { .. }
                 ) {
                     return None;
                 }
