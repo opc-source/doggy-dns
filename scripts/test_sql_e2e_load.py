@@ -779,5 +779,232 @@ class VerdictHelpersTest(unittest.TestCase):
                            load.default_settle_timeout(10))
 
 
+class WeightedFixtureTest(unittest.TestCase):
+    def test_record_weights_parse_and_validate(self):
+        self.assertEqual(load.parse_record_weights("5, 0, 7"), (5, 0, 7))
+        self.assertEqual(load.parse_record_weights("1"), (1,))
+        for bad in ("", " ", "5,,7", "-1", "101", "abc", "5,"):
+            with self.assertRaises(ValueError, msg=bad):
+                load.parse_record_weights(bad)
+
+    @staticmethod
+    def _fixture(directory):
+        path = Path(directory) / "src.db"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE zones (id INTEGER PRIMARY KEY, "
+            "authoritative INTEGER NOT NULL DEFAULT 1, "
+            "load_mode TEXT NOT NULL DEFAULT 'lazy')"
+        )
+        conn.execute("INSERT INTO zones (id, authoritative) VALUES (1, 1)")
+        conn.execute(
+            "CREATE TABLE names (zone_id INTEGER NOT NULL, "
+            "view TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, "
+            "is_cut INTEGER NOT NULL DEFAULT 0, "
+            "weighted INTEGER NOT NULL DEFAULT 0, "
+            "PRIMARY KEY (zone_id, view, name))"
+        )
+        conn.executemany(
+            "INSERT INTO names (zone_id, view, name) VALUES (1, 'default', ?)",
+            [("a.example.",), ("b.example.",),
+             ("c.example.",), ("d.example.",)],
+        )
+        conn.execute(
+            "CREATE TABLE rrsets (id INTEGER PRIMARY KEY, zone_id INTEGER, "
+            "view TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, "
+            "record_type INTEGER NOT NULL, ttl INTEGER NOT NULL DEFAULT 60)"
+        )
+        conn.executemany(
+            "INSERT INTO rrsets (id, zone_id, view, name, record_type) "
+            "VALUES (?, 1, 'default', ?, ?)",
+            [(1, "a.example.", 1), (2, "b.example.", 28),
+             (3, "c.example.", 15)],
+        )
+        conn.execute(
+            "CREATE TABLE records (rrset_id INTEGER NOT NULL, "
+            "ordinal INTEGER NOT NULL, rdata BLOB NOT NULL, "
+            "weight INTEGER NOT NULL DEFAULT 1, "
+            "PRIMARY KEY (rrset_id, ordinal))"
+        )
+        conn.executemany(
+            "INSERT INTO records (rrset_id, ordinal, rdata, weight) "
+            "VALUES (?, ?, x'00000000', 1)",
+            [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 0), (3, 1)],
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    @staticmethod
+    def _weights(path):
+        conn = sqlite3.connect(path)
+        try:
+            return {
+                "names": conn.execute(
+                    "SELECT name, weighted FROM names ORDER BY name"
+                ).fetchall(),
+                "records": conn.execute(
+                    "SELECT rrset_id, ordinal, weight FROM records "
+                    "ORDER BY rrset_id, ordinal"
+                ).fetchall(),
+            }
+        finally:
+            conn.close()
+
+    def test_weighted_copy_sets_names_and_address_record_weights_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self._fixture(tmp)
+            workdir = Path(tmp) / "work"
+            workdir.mkdir()
+            copy = load.prepare_fixture(
+                source, workdir, "lazy", seed=0,
+                weighted_names_percent=3, record_weights=(5, 0, 7),
+            )
+            original = self._weights(source)
+            self.assertEqual(
+                original["names"],
+                [("a.example.", 0), ("b.example.", 0),
+                 ("c.example.", 0), ("d.example.", 0)],
+            )
+            self.assertTrue(
+                all(weight == 1 for _, _, weight in original["records"]),
+                "the source fixture must stay untouched",
+            )
+            copy_state = self._weights(copy)
+            self.assertEqual(
+                copy_state["names"],
+                [("a.example.", 1), ("b.example.", 1),
+                 ("c.example.", 0), ("d.example.", 0)],
+                "rowid % 100 < percent selects weighted names deterministically",
+            )
+            self.assertEqual(
+                copy_state["records"],
+                [
+                    (1, 0, 5), (1, 1, 0), (1, 2, 7),
+                    (2, 0, 5), (2, 1, 0),
+                    (3, 0, 1), (3, 1, 1),
+                ],
+                "address ordinals use the weight list; other types stay untouched",
+            )
+
+    def test_zero_percent_leaves_the_fixture_weights_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self._fixture(tmp)
+            conn = sqlite3.connect(source)
+            conn.execute("UPDATE names SET weighted = 1")
+            conn.execute("UPDATE records SET weight = 3")
+            conn.commit()
+            conn.close()
+            workdir = Path(tmp) / "work"
+            workdir.mkdir()
+            copy = load.prepare_fixture(
+                source, workdir, "lazy", seed=0, weighted_names_percent=0
+            )
+            state = self._weights(copy)
+            self.assertTrue(all(weighted == 1 for _, weighted in state["names"]))
+            self.assertTrue(all(weight == 3 for _, _, weight in state["records"]))
+
+    def test_invalid_weighted_options_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self._fixture(tmp)
+            workdir = Path(tmp) / "work"
+            workdir.mkdir()
+            for percent, weights in ((-1, (1,)), (101, (1,)),
+                                     (50, ()), (50, (101,))):
+                with self.assertRaises(ValueError):
+                    load.prepare_fixture(
+                        source, workdir, "lazy", seed=0,
+                        weighted_names_percent=percent, record_weights=weights,
+                    )
+
+    def test_weighted_query_stats_follow_owner_switch_and_cname_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "zones.db"
+            conn = sqlite3.connect(fixture)
+            conn.execute(
+                "CREATE TABLE zones (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+                "authoritative INTEGER NOT NULL DEFAULT 1)"
+            )
+            conn.executemany(
+                "INSERT INTO zones (id, name, authoritative) VALUES (?, ?, ?)",
+                [(1, "example.com.", 1), (2, "other.test.", 1)],
+            )
+            conn.execute(
+                "CREATE TABLE names (zone_id INTEGER, view TEXT, name TEXT, "
+                "weighted INTEGER NOT NULL DEFAULT 0, "
+                "is_cut INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.executemany(
+                "INSERT INTO names VALUES (?, 'default', ?, ?, ?)",
+                [
+                    (1, "www.example.com.", 1, 0),
+                    (1, "plain.example.com.", 0, 0),
+                    (1, "alias.example.com.", 0, 0),
+                    (1, "alias-plain.example.com.", 1, 0),
+                    (1, "alias-cut.example.com.", 0, 0),
+                    (1, "v6.example.com.", 1, 0),
+                    (1, "cut.example.com.", 0, 1),
+                    (1, "ns.cut.example.com.", 1, 0),
+                    (2, "www.other.test.", 1, 0),
+                ],
+            )
+            conn.execute(
+                "CREATE TABLE rrsets (id INTEGER PRIMARY KEY, zone_id INTEGER, "
+                "view TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, "
+                "record_type INTEGER NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE records (rrset_id INTEGER, ordinal INTEGER, "
+                "rdata BLOB NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO rrsets (id, zone_id, view, name, record_type) "
+                "VALUES (?, ?, 'default', ?, ?)",
+                [
+                    (1, 1, "www.example.com.", 1),
+                    (2, 1, "plain.example.com.", 1),
+                    (3, 1, "alias.example.com.", 5),
+                    (4, 1, "alias-plain.example.com.", 5),
+                    (5, 1, "v6.example.com.", 28),
+                    (6, 2, "www.other.test.", 1),
+                    (7, 1, "ns.cut.example.com.", 1),
+                    (8, 1, "alias-cut.example.com.", 5),
+                ],
+            )
+            cname_www = b"\x03www\x07example\x03com\x00"
+            cname_plain = b"\x05plain\x07example\x03com\x00"
+            cname_cut = b"\x02ns\x03cut\x07example\x03com\x00"
+            conn.executemany(
+                "INSERT INTO records VALUES (?, 0, ?)",
+                [(1, b"\x0a\x00\x00\x01"), (2, b"\x0a\x00\x00\x02"),
+                 (3, cname_www), (4, cname_plain),
+                 (5, b"\x20\x01\x0d\xb8" + b"\x00" * 12),
+                 (6, b"\x0a\x00\x00\x03"),
+                 (7, b"\x0a\x00\x00\x04"), (8, cname_cut)],
+            )
+            conn.commit()
+            conn.close()
+
+            queries = [
+                ("www.example.com.", 1, load.OWNER_NAME_RCODES),
+                ("plain.example.com.", 1, load.OWNER_NAME_RCODES),
+                ("alias.example.com.", 1, load.OWNER_NAME_RCODES),
+                ("alias-plain.example.com.", 1, load.OWNER_NAME_RCODES),
+                ("v6.example.com.", 28, load.OWNER_NAME_RCODES),
+                ("v6.example.com.", 1, load.OWNER_NAME_RCODES),
+                ("www.example.com.", 5, load.OWNER_NAME_RCODES),
+                ("nx.example.com.", 1, load.OWNER_MISS_RCODES),
+                ("www.other.test.", 1, load.OWNER_NAME_RCODES),
+                ("ns.cut.example.com.", 1, load.OWNER_NAME_RCODES),
+                ("alias-cut.example.com.", 1, load.OWNER_NAME_RCODES),
+            ]
+            stats = load.weighted_query_stats(fixture, queries)
+            self.assertEqual(stats, {
+                "sampled": 11,
+                "matched": 4,
+                "share": round(4 / 11, 4),
+            })
+
+
 if __name__ == "__main__":
     unittest.main()

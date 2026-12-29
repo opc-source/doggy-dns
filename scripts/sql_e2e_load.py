@@ -15,14 +15,21 @@ positive and negative paths are exercised:
     python3 scripts/sql_e2e_load.py --duration 12 --workers 4
     python3 scripts/sql_e2e_load.py --duration 12 --workers 4 --load-mode snapshot \\
         --report target/sql-e2e-snapshot.json
+    python3 scripts/sql_e2e_load.py --duration 30 --workers 4 \\
+        --weighted-names-percent 50 --record-weights 5,0,7 \\
+        --report target/sql-e2e-weighted.json
 
 `--load-mode` rewrites `zones.load_mode` in a copy of the fixture, so the lazy
 and snapshot rounds read the same rows; `mixed` alternates within each
 authoritative/overlay group. `--bump-serial` moves every serial after the
 warm-up, so the measured pass also exercises the poll, lazy epoch retirement and
-snapshot rebuilds. The verdict fails if the zones did not load in the requested
-mode, the matching counters did not move, `/readyz` disagrees with the database,
-or the source reported a failed round.
+snapshot rebuilds. `--weighted-names-percent` enables `names.weighted` on a
+deterministic subset of the fixture copy (`rowid mod 100 < N`) and assigns
+`--record-weights` by ordinal to its A/AAAA records (the last value repeats,
+other types stay untouched); the source fixture is never modified. The verdict
+fails if the zones did not load in the requested mode, the matching counters
+did not move, `/readyz` disagrees with the database, or the source reported a
+failed round.
 
 Overlay zones are not sampled: dnsperf reports aggregate RCODE counts, so a
 `REFUSED` cannot be attributed to the name that produced it. The overlay
@@ -595,15 +602,202 @@ def free_port(used=()):
         return port
 
 
-def prepare_fixture(fixture, workdir, load_mode, seed):
+def parse_record_weights(raw):
+    """Parse a comma-separated ordinal weight list (each in 0..=100)."""
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(part == "" for part in parts):
+        raise ValueError(
+            "record weights must be a comma-separated list of 0..=100 integers"
+        )
+    try:
+        weights = tuple(int(part) for part in parts)
+    except ValueError:
+        raise ValueError(
+            "record weights must be a comma-separated list of 0..=100 integers"
+        ) from None
+    if any(weight < 0 or weight > 100 for weight in weights):
+        raise ValueError("record weights must be between 0 and 100")
+    return weights
+
+
+def decode_wire_name(blob):
+    """Decode an uncompressed wire-format DNS name, or None if malformed."""
+    labels = []
+    index = 0
+    while index < len(blob):
+        length = blob[index]
+        index += 1
+        if length == 0:
+            return ".".join(labels) + "." if labels else "."
+        if length & 0xC0 or index + length > len(blob):
+            return None
+        try:
+            labels.append(blob[index:index + length].decode("ascii"))
+        except UnicodeDecodeError:
+            return None
+        index += length
+    return None
+
+
+def weighted_query_stats(fixture, queries):
+    """Share of sampled queries whose A/AAAA answer is owned by a weighted name.
+
+    Follows an in-zone CNAME chain to the endpoint RRset, matching the server's
+    weighted-owner rule at the stored RRset owner. Wildcard synthesis is not
+    counted; the fixture's sampled names are existing owners.
+    """
+    total = len(queries)
+    if total == 0:
+        return {"sampled": 0, "matched": 0, "share": 0.0}
+    conn = sqlite3.connect(f"file:{fixture}?mode=ro", uri=True)
+    try:
+        zones = sorted(
+            conn.execute(
+                "SELECT id, name FROM zones WHERE authoritative = 1"
+            ).fetchall(),
+            key=lambda zone: -len(zone[1]),
+        )
+
+        def zone_for(name):
+            for zone_id, origin in zones:
+                if name.endswith(origin):
+                    return zone_id, origin
+            return None
+
+        cut_cache = {}
+
+        def under_cut(zone_id, origin, name):
+            key = (zone_id, name)
+            if key not in cut_cache:
+                result = False
+                if name == origin or name.endswith("." + origin):
+                    labels = name[:-1].split(".")
+                    origin_labels = origin[:-1].split(".")
+                    # The apex is never a delegation cut of itself.
+                    for index in range(len(labels) - len(origin_labels)):
+                        ancestor = ".".join(labels[index:]) + "."
+                        row = conn.execute(
+                            "SELECT is_cut FROM names "
+                            "WHERE zone_id = ? AND view = 'default' AND name = ?",
+                            (zone_id, ancestor),
+                        ).fetchone()
+                        if row and row[0]:
+                            result = True
+                            break
+                cut_cache[key] = result
+            return cut_cache[key]
+
+        name_cache = {}
+
+        def weighted(zone_id, name):
+            key = (zone_id, name)
+            if key not in name_cache:
+                row = conn.execute(
+                    "SELECT weighted FROM names "
+                    "WHERE zone_id = ? AND view = 'default' AND name = ?",
+                    (zone_id, name),
+                ).fetchone()
+                name_cache[key] = bool(row and row[0])
+            return name_cache[key]
+
+        rrset_cache = {}
+
+        def rrset_present(zone_id, name, record_type):
+            key = (zone_id, name, record_type)
+            if key not in rrset_cache:
+                row = conn.execute(
+                    "SELECT 1 FROM rrsets r WHERE r.zone_id = ? "
+                    "AND r.view = 'default' AND r.name = ? "
+                    "AND r.record_type = ? AND EXISTS ("
+                    "SELECT 1 FROM records c WHERE c.rrset_id = r.id) LIMIT 1",
+                    (zone_id, name, record_type),
+                ).fetchone()
+                rrset_cache[key] = row is not None
+            return rrset_cache[key]
+
+        cname_cache = {}
+
+        def cname_target(zone_id, name):
+            key = (zone_id, name)
+            if key not in cname_cache:
+                row = conn.execute(
+                    "SELECT c.rdata FROM rrsets r "
+                    "JOIN records c ON c.rrset_id = r.id "
+                    "WHERE r.zone_id = ? AND r.view = 'default' "
+                    "AND r.name = ? AND r.record_type = 5 "
+                    "ORDER BY c.ordinal LIMIT 1",
+                    (zone_id, name),
+                ).fetchone()
+                cname_cache[key] = (
+                    decode_wire_name(bytes(row[0])) if row else None
+                )
+            return cname_cache[key]
+
+        match_cache = {}
+
+        def matches(name, qtype, allowed_rcodes):
+            if qtype not in (1, 28) or 3 in allowed_rcodes:
+                return False
+            key = (name, qtype)
+            if key in match_cache:
+                return match_cache[key]
+            zone_id = zone_for(name)
+            result = False
+            if zone_id is not None:
+                zone_id, origin = zone_id
+                current = name
+                seen = set()
+                for _ in range(9):
+                    if current in seen:
+                        break
+                    seen.add(current)
+                    if under_cut(zone_id, origin, current):
+                        break
+                    if rrset_present(zone_id, current, qtype):
+                        result = weighted(zone_id, current)
+                        break
+                    if not rrset_present(zone_id, current, 5):
+                        break
+                    target = cname_target(zone_id, current)
+                    if target is None:
+                        break
+                    current = target
+            match_cache[key] = result
+            return result
+
+        matched = sum(
+            1 for name, qtype, allowed in queries
+            if matches(name, qtype, allowed)
+        )
+        return {
+            "sampled": total,
+            "matched": matched,
+            "share": round(matched / total, 4),
+        }
+    finally:
+        conn.close()
+
+
+def prepare_fixture(fixture, workdir, load_mode, seed,
+                    weighted_names_percent=0, record_weights=(5, 0, 7)):
     """Copy the fixture and set every zone's `load_mode` for this run.
 
     The copy keeps the generated fixture reusable: a lazy and a snapshot round
     read the same rows and differ only in the `zones.load_mode` column. `mixed`
     shuffles each authoritative/overlay group with the run's seed and then
     alternates, so both modes get a representative mix of zone sizes rather
-    than one class each.
+    than one class each. A positive `weighted_names_percent` also selects
+    names deterministically (`rowid mod 100 < percent`) and assigns
+    `record_weights` by ordinal to A/AAAA records, repeating the last entry for
+    higher ordinals; other record types keep their stored weight.
     """
+    if not 0 <= weighted_names_percent <= 100:
+        raise ValueError("weighted_names_percent must be between 0 and 100")
+    if weighted_names_percent > 0:
+        if not record_weights or any(
+            weight < 0 or weight > 100 for weight in record_weights
+        ):
+            raise ValueError("record_weights must be a non-empty list in 0..=100")
     target = workdir / "zones.db"
     try:
         shutil.copyfile(fixture, target)
@@ -635,6 +829,28 @@ def prepare_fixture(fixture, workdir, load_mode, seed):
             conn.executemany("UPDATE zones SET load_mode = ? WHERE id = ?", updates)
         else:
             conn.execute("UPDATE zones SET load_mode = ?", (load_mode,))
+        if weighted_names_percent > 0:
+            try:
+                conn.execute(
+                    "UPDATE names SET weighted = CASE WHEN (rowid % 100) < ? "
+                    "THEN 1 ELSE 0 END",
+                    (weighted_names_percent,),
+                )
+                cases = " ".join(
+                    f"WHEN {ordinal} THEN {weight}"
+                    for ordinal, weight in enumerate(record_weights)
+                )
+                conn.execute(
+                    "UPDATE records SET weight = CASE ordinal "
+                    f"{cases} ELSE {record_weights[-1]} END "
+                    "WHERE rrset_id IN (SELECT id FROM rrsets "
+                    "WHERE record_type IN (1, 28))"
+                )
+            except sqlite3.OperationalError as error:
+                raise SystemExit(
+                    "weighted runs need names.weighted and records.weight "
+                    f"columns; regenerate the fixture ({error})"
+                )
         conn.commit()
     finally:
         conn.close()
@@ -731,6 +947,14 @@ def main(argv):
                         help="load_mode to write into the fixture copy: lazy, snapshot, "
                              "or mixed (alternating zones); snapshot loads every zone "
                              "into memory at startup")
+    parser.add_argument("--weighted-names-percent", type=int, default=0,
+                        help="deterministically set names.weighted=1 on the fixture copy "
+                             "for rowid mod 100 below N (0..100); the source fixture is "
+                             "untouched")
+    parser.add_argument("--record-weights", default="5,0,7",
+                        help="comma-separated weights (0..100) assigned to A/AAAA record "
+                             "ordinals when weighted names are enabled; the last value "
+                             "repeats")
     parser.add_argument("--settle-timeout", type=float, default=None,
                         help="seconds to wait for a bumped serial to reach /readyz "
                              "(default: 30 s + 3 s per zone, at least 60 s)")
@@ -772,6 +996,12 @@ def main(argv):
         raise SystemExit("--observability-interval must be positive")
     if args.startup_timeout <= 0:
         raise SystemExit("--startup-timeout must be positive")
+    if not 0 <= args.weighted_names_percent <= 100:
+        raise SystemExit("--weighted-names-percent must be between 0 and 100")
+    try:
+        record_weights = parse_record_weights(args.record_weights)
+    except ValueError as error:
+        raise SystemExit(f"--record-weights: {error}")
     if shutil.which(args.dnsperf) is None:
         raise SystemExit(f"{args.dnsperf} is not on PATH")
 
@@ -794,7 +1024,11 @@ def main(argv):
         shutil.rmtree(xdp_pin.parent, ignore_errors=True)
 
     workdir = Path(tempfile.mkdtemp(prefix="doggy-sql-e2e-"))
-    run_fixture = prepare_fixture(fixture, workdir, args.load_mode, args.seed)
+    run_fixture = prepare_fixture(
+        fixture, workdir, args.load_mode, args.seed,
+        weighted_names_percent=args.weighted_names_percent,
+        record_weights=record_weights,
+    )
     config_text = render_config(
         dns_port, control_port, run_fixture, zones, args.server_threads,
         args.cache_size, args.max_inflight, args.max_cache_bytes, xdp_pin,
@@ -805,12 +1039,23 @@ def main(argv):
     log_path = workdir / "server.log"
 
     queries = sample_queries(run_fixture, manifest, args.limit, args.seed)
+    weighted_stats = (
+        weighted_query_stats(run_fixture, queries)
+        if args.weighted_names_percent > 0
+        else {"sampled": len(queries), "matched": 0, "share": 0.0}
+    )
     queries_path = workdir / "queries.txt"
     queries_path.write_text("\n".join(dnsperf_query_lines(queries)) + "\n")
     print(f"fixture: {fixture} -> {run_fixture} ({manifest.get('totals', {})}), "
           f"load_mode {args.load_mode}")
     print(f"queries: {len(queries)} sampled; {len(zones)} zones; dnsperf "
           f"-c {args.workers} -T {args.workers} -q {args.window}, {args.duration}s")
+    print(
+        f"weighted: names {args.weighted_names_percent}%, record weights "
+        f"{list(record_weights) if args.weighted_names_percent > 0 else 'untouched'}; "
+        f"sampled queries entering weighted A/AAAA: {weighted_stats['matched']}/"
+        f"{weighted_stats['sampled']} ({weighted_stats['share'] * 100:.1f}%)"
+    )
 
     env = dict(os.environ)
     env.setdefault("RUST_LOG", "warn")
@@ -916,6 +1161,7 @@ def main(argv):
             summary["xdp_attached"] = xdp_attached
             summary["dnsperf_version"] = parsed["version"]
             summary["fixture"] = manifest.get("totals", {})
+            summary["weighted_queries"] = weighted_stats
             summary["pid"] = process.pid
             summary["config"] = {
                 "workers": args.workers,
@@ -927,6 +1173,11 @@ def main(argv):
                 "xdp": xdp_pin is not None,
                 "cache_size": args.cache_size,
                 "max_inflight": args.max_inflight,
+                "weighted_names_percent": args.weighted_names_percent,
+                "record_weights": (
+                    list(record_weights)
+                    if args.weighted_names_percent > 0 else []
+                ),
             }
 
             verdict, ok = compute_verdict(
