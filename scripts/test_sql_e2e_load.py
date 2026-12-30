@@ -490,6 +490,40 @@ class VerdictTest(unittest.TestCase):
         _, ok = load.compute_verdict(100, {}, self.server(), 0, [], True, True)
         self.assertTrue(ok)
 
+    def test_xdp_serving_accepts_zero_sql_lookups_when_modes_loaded(self):
+        cached = self.snapshot_server(snapshot_lookups=0)
+        _, ok = load.compute_verdict(
+            100, {}, cached, 0, [], True, True, "snapshot"
+        )
+        self.assertTrue(ok, "XDP cache hits need not reach snapshot lookup counters")
+        _, ok = load.compute_verdict(
+            100, {}, cached, 0, [], False, False, "snapshot"
+        )
+        self.assertFalse(ok, "without XDP serving, zero snapshot lookups is a failure")
+        lazy = self.server(lazy_hits=0)
+        _, ok = load.compute_verdict(100, {}, lazy, 0, [], True, True, "lazy")
+        self.assertTrue(ok)
+        _, ok = load.compute_verdict(100, {}, lazy, 0, [], False, False, "lazy")
+        self.assertFalse(ok)
+        mixed = self.server(lazy_zones=1, snapshot_zones=1, lazy_hits=0,
+                            snapshot_lookups=0)
+        _, ok = load.compute_verdict(100, {}, mixed, 0, [], True, True, "mixed")
+        self.assertTrue(ok)
+        _, ok = load.compute_verdict(100, {}, mixed, 0, [], False, False, "mixed")
+        self.assertFalse(ok)
+
+    def test_xdp_serving_still_requires_a_serial_bump_rebuild(self):
+        server = self.snapshot_server(snapshot_lookups=0, snapshot_builds=0)
+        _, ok = load.compute_verdict(
+            100, {}, server, 0, [], True, True, "snapshot", True
+        )
+        self.assertFalse(ok, "XDP hits must not hide a missed snapshot rebuild")
+        _, ok = load.compute_verdict(
+            100, {}, self.snapshot_server(snapshot_lookups=0, snapshot_builds=1),
+            0, [], True, True, "snapshot", True,
+        )
+        self.assertTrue(ok)
+
     def test_client_error_fails(self):
         _, ok = load.compute_verdict(
             100, {}, self.server(), 0, ["dnsperf exited 1"], False, False
