@@ -28,31 +28,44 @@ sql_read_impl!(
                 Lazy(Arc<LazyZoneHandler>, Option<ZoneMetadata>),
                 Snapshot(Arc<SnapshotZoneHandler>, Option<ZoneSnapshot>),
             }
-            // Prepare zones concurrently so a view change's wall-clock cost is
-            // bounded by one zone's build timeout, not the sum over every zone.
-            let prepared = handlers.into_iter().map(|(origin, handler)| async move {
-                match handler.as_ref() {
-                    ZoneHandler::Lazy(handler) => {
-                        let metadata = tokio::time::timeout(
-                            METADATA_READ_TIMEOUT,
-                            self.source.metadata_for_views(&origin, views),
-                        )
+            // Bound the fan-out to the pool size so more zones than pooled
+            // connections cannot queue on sqlx's acquire timeout before the
+            // per-zone budget applies. Zones beyond one pool connection run in
+            // waves; the caller's reload deadline bounds the whole call.
+            let permits = Arc::new(tokio::sync::Semaphore::new(self.source.max_connections()));
+            let prepared = handlers.into_iter().map(|(origin, handler)| {
+                let permits = Arc::clone(&permits);
+                async move {
+                    let _permit = permits
+                        .acquire()
                         .await
-                        .map_err(|_| {
-                            anyhow::anyhow!("metadata read for a view change timed out")
-                        })??;
-                        Ok::<_, anyhow::Error>(PreparedOne::Lazy(Arc::clone(handler), metadata))
-                    }
-                    ZoneHandler::Snapshot(handler) => {
-                        let snapshot = tokio::time::timeout(
-                            SNAPSHOT_BUILD_TIMEOUT,
-                            self.source.snapshot_for_views(&origin, views),
-                        )
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!("snapshot build for a view change timed out")
-                        })??;
-                        Ok::<_, anyhow::Error>(PreparedOne::Snapshot(Arc::clone(handler), snapshot))
+                        .map_err(|_| anyhow::anyhow!("view preparation cancelled"))?;
+                    match handler.as_ref() {
+                        ZoneHandler::Lazy(handler) => {
+                            let metadata = tokio::time::timeout(
+                                METADATA_READ_TIMEOUT,
+                                self.source.metadata_for_views(&origin, views),
+                            )
+                            .await
+                            .map_err(|_| {
+                                anyhow::anyhow!("metadata read for a view change timed out")
+                            })??;
+                            Ok::<_, anyhow::Error>(PreparedOne::Lazy(Arc::clone(handler), metadata))
+                        }
+                        ZoneHandler::Snapshot(handler) => {
+                            let snapshot = tokio::time::timeout(
+                                SNAPSHOT_BUILD_TIMEOUT,
+                                self.source.snapshot_for_views(&origin, views),
+                            )
+                            .await
+                            .map_err(|_| {
+                                anyhow::anyhow!("snapshot build for a view change timed out")
+                            })??;
+                            Ok::<_, anyhow::Error>(PreparedOne::Snapshot(
+                                Arc::clone(handler),
+                                snapshot,
+                            ))
+                        }
                     }
                 }
             });

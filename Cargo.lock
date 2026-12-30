@@ -827,6 +827,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "tikv-jemallocator",
  "tokio",
  "toml",

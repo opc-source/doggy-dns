@@ -50,8 +50,9 @@ Commit each change with a forward serial increment, including changes to
 `zones.authoritative` and `load_mode`. Use unsigned 32-bit serials and steps
 smaller than 2^31 (RFC 1982). A rollback or a step of exactly 2^31 leaves the
 previous metadata in service. PostgreSQL and MySQL poll the `zones` manifest.
-SQLite detects commits via `PRAGMA data_version`, but snapshot replacement
-still requires a serial advance.
+SQLite detects commits via `PRAGMA data_version`, but a SQL-triggered snapshot
+replacement still requires a serial advance. A view-declaration reload may
+replace data at the same serial; see [views.md](views.md).
 
 - *Record weights are opt-in per owner name.* `names.weighted` (0/1, default
   0) turns weighted A/AAAA selection on for that `(zone, view, name)`; a view
@@ -111,7 +112,9 @@ Snapshot queries read only memory. Each build reads the whole zone in one
 transaction with a 300 s deadline. Startup runs builds serially and rejects
 corrupt records and signed zones. There is no size cap. Plan for two copies
 plus temporary storage during rebuilds. Check `sql.snapshot.records`,
-`sql.snapshot.bytes` and `/readyz` for the installed footprint.
+`sql.snapshot.bytes` and `/readyz` for the installed footprint;
+`sql.snapshot.bytes` counts record and name payloads and is an estimate that
+omits collection and allocation overhead.
 
 A lazy-to-snapshot switch publishes the new metadata before building.
 If the metadata round stops before the build starts, the next round can

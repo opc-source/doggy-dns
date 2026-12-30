@@ -83,10 +83,7 @@ async fn lazy_any_is_servfail(url: &str, name: &str) -> bool {
             SqlZoneSource::connect(url, 4, FULL_ANY, Arc::clone(&views)).expect("connect source"),
         ),
         vec![lower("example.com.")],
-        LazyZoneConfig {
-            any: AnyPolicy::Full,
-            ..LazyZoneConfig::default()
-        },
+        LazyZoneConfig::default(),
         views,
         Arc::new(SourceHealth::default()),
         true,

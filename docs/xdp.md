@@ -290,8 +290,11 @@ diagram leaves out:
   cache write admitted the entry only when the stored OPT is clean (version 0,
   extended RCODE and flags zero, no options), so every other OPT byte already
   matches. A client whose advertised payload cannot hold the reply is passed to
-  userspace instead. A NoError negative without an
-  SOA (native's `NameExists`) ends exactly at the question, so it has no tail;
+  userspace instead: the kernel gate compares the live client's raw advertised
+  size against the stored reply, while reply sizing and RRL byte accounting
+  treat an advertised UDP size below 512 as 512 (RFC 6891), matching the echoed
+  response OPT hickory encodes. A NoError negative without an SOA (native's
+  `NameExists`) ends exactly at the question, so it has no tail;
   a NODATA or an NXDOMAIN that carries the zone SOA is stored and replayed with
   it, so the cached AA/RA survive as well. A cached reply shorter than the live
   question can only be another name's entry under a hash collision — copying it

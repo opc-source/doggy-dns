@@ -32,6 +32,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/e2e-images.env'
+      - 'scripts/e2e-local.sh'
       - '.github/workflows/nacos-ci.yml'
   pull_request:
     branches: [main]
@@ -44,45 +45,15 @@ jobs:
   nacos-e2e:
     name: Nacos End-to-End Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Start Nacos (standalone, embedded Derby)
-        run: |
-          set -a
-          . scripts/e2e-images.env
-          set +a
-          docker run -d --name nacos \
-            -e MODE=standalone \
-            -e NACOS_AUTH_ENABLE=false \
-            -e JVM_XMS=512m \
-            -e JVM_XMX=512m \
-            -p 127.0.0.1:9848:9848 \
-            "$NACOS_IMAGE"
       # Expose only gRPC so accidental reliance on the HTTP API breaks this job.
-      - name: Wait for Nacos readiness
-        run: |
-          for attempt in $(seq 1 40); do
-            if docker logs nacos 2>&1 | grep -i 'Nacos started successfully' >/dev/null; then
-              echo "Nacos ready after $attempt attempt(s)"
-              exit 0
-            fi
-            sleep 3
-          done
-          echo "::error::Nacos did not become ready within 120s"
-          docker logs --tail 200 nacos || true
-          exit 1
+      # The container lifecycle, readiness wait and both test commands live in
+      # the shared local/CI harness so the two cannot drift.
       - name: Run Nacos e2e tests
-        run: |
-          cargo test --test nacos_e2e_test -- --ignored --nocapture
-          cargo test --test runtime_smoke_test nacos_config::live_configuration_subscription -- --ignored --nocapture
+        run: CONTAINER_RUNTIME=docker scripts/e2e-local.sh nacos
         env:
-          DOGGY_NACOS_ADDR: 127.0.0.1:8848
           RUST_LOG: info
-      - name: Dump Nacos logs on failure
-        if: failure()
-        run: docker logs --tail 200 nacos || true
-      - name: Stop Nacos
-        if: always()
-        run: docker rm -f nacos || true

@@ -6,6 +6,15 @@ use doggy_dns_basic::net::parse_upstream;
 use doggy_dns_basic::{DoggyDnsConfig, ViewCatalog, ViewPolicy};
 use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_plugin::builtin::forward::ForwardAuthority;
+use doggy_dns_testutil::CapturingHandler;
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{RData, RecordType};
+use hickory_server::net::runtime::TokioTime;
+use hickory_server::server::RequestHandler;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, SqliteConnection};
+use std::net::Ipv4Addr;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +106,18 @@ fn reload_errors_distinguish_source_failures_from_rejected_candidates() {
         ReloadError::classify(restart),
         ReloadError::RestartRequired(_)
     ));
+}
+
+#[test]
+fn classified_restart_errors_carry_field_reasons_for_mcp_outcomes() {
+    let next = toml::from_str::<DoggyDnsConfig>("[server]\nlisten_addr='127.0.0.1'\nport=54\n")
+        .expect("next config");
+    let restart = plan(&config("", ""), &next, &Resources::new())
+        .err()
+        .expect("a port change needs a restart");
+    let error = ReloadError::classify(restart);
+    assert_eq!(error.kind(), "restart_required");
+    assert_eq!(error.restart_reasons(), vec!["server.port".to_string()]);
 }
 
 #[test]
@@ -432,7 +453,13 @@ fn replacing_an_active_policy_override_advances_the_generation() {
 #[test]
 fn only_rejected_candidates_mark_the_config_signal_rejected() {
     assert!(ReloadError::Rejected(anyhow::anyhow!("bad config")).marks_rejected());
-    assert!(ReloadError::RestartRequired(anyhow::anyhow!("listener")).marks_rejected());
+    assert!(
+        ReloadError::RestartRequired(anyhow::Error::new(super::plan::RestartRequired {
+            message: "listener".to_string(),
+            reasons: vec!["server.port".to_string()],
+        }))
+        .marks_rejected()
+    );
     assert!(!ReloadError::Failed(anyhow::anyhow!("timeout")).marks_rejected());
     assert!(!ReloadError::Superseded(7).marks_rejected());
 }
@@ -830,4 +857,267 @@ async fn unchanged_effective_commit_leaves_status_recording_to_the_caller() {
         Some("unchanged"),
         "explicit reload still records unchanged"
     );
+}
+
+struct SqlReloadFixture {
+    _dir: doggy_dns_testutil::TempDir,
+    path: std::path::PathBuf,
+    base: String,
+    url: String,
+    zone_id: i64,
+    authority: Arc<doggy_dns_sql::SqlAuthority>,
+    coordinator: crate::reload::Coordinator,
+    handle: tokio::runtime::Handle,
+}
+
+async fn insert_sql_a(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
+    let rrset_id = sqlx::query(
+        "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+         VALUES (?1, 'default', ?2, ?3, 60)",
+    )
+    .bind(zone_id)
+    .bind(name)
+    .bind(i64::from(u16::from(RecordType::A)))
+    .execute(&mut *conn)
+    .await
+    .expect("insert rrset")
+    .last_insert_rowid();
+    let encoded = doggy_dns_sql::rdata::encode(&RData::A(A(ip))).expect("encode A");
+    sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata) VALUES (?1, 0, ?2)")
+        .bind(rrset_id)
+        .bind(encoded)
+        .execute(&mut *conn)
+        .await
+        .expect("insert record");
+}
+
+async fn replace_sql_a(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
+    sqlx::query(
+        "DELETE FROM records WHERE rrset_id IN \
+         (SELECT id FROM rrsets WHERE zone_id = ?1 AND name = ?2)",
+    )
+    .bind(zone_id)
+    .bind(name)
+    .execute(&mut *conn)
+    .await
+    .expect("delete records");
+    sqlx::query("DELETE FROM rrsets WHERE zone_id = ?1 AND name = ?2")
+        .bind(zone_id)
+        .bind(name)
+        .execute(&mut *conn)
+        .await
+        .expect("delete rrset");
+    insert_sql_a(conn, zone_id, name, ip).await;
+}
+
+async fn sql_reload_fixture() -> SqlReloadFixture {
+    let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("zones.db");
+    let url = format!("sqlite://{}", db_path.display());
+    let options = SqliteConnectOptions::from_str(&url)
+        .expect("sqlite url")
+        .create_if_missing(true);
+    let mut conn = SqliteConnection::connect_with(&options)
+        .await
+        .expect("open temp db");
+    let schema = include_str!("../../crates/doggy-dns-sql/schema.sql");
+    let joined = schema
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for statement in joined
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+    {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut conn)
+            .await
+            .expect("apply schema");
+    }
+    let zone_id = sqlx::query(
+        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, soa_refresh, \
+         soa_retry, soa_expire, soa_minimum, soa_ttl) \
+         VALUES ('example.com.', 'ns1.example.com.', 'admin.example.com.', 10, \
+         3600, 600, 86400, 60, 60)",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("insert zone")
+    .last_insert_rowid();
+    sqlx::query("UPDATE zones SET load_mode = 'snapshot' WHERE id = ?1")
+        .bind(zone_id)
+        .execute(&mut conn)
+        .await
+        .expect("snapshot mode");
+    sqlx::query(
+        "INSERT INTO names (zone_id, view, name, is_cut) \
+         VALUES (?1, 'default', 'www.example.com.', 0)",
+    )
+    .bind(zone_id)
+    .execute(&mut conn)
+    .await
+    .expect("insert name");
+    insert_sql_a(
+        &mut conn,
+        zone_id,
+        "www.example.com.",
+        Ipv4Addr::new(192, 0, 2, 1),
+    )
+    .await;
+    drop(conn);
+
+    let path = dir.path().join("doggy-dns.toml");
+    let base = format!(
+        "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+         [[plugins]]\nname='catalog'\nkind='sql'\ndatabase_url='{url}'\n\
+         zones=['example.com.']\nmetadata_refresh_interval_secs=3600\n\
+         [[views]]\nname='city'\nmatch_clients=['10.1.0.0/16']\n"
+    );
+    std::fs::write(&path, &base).expect("write config");
+    let loaded = doggy_dns_basic::load_config(&path).expect("load config");
+    let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
+    let handle = tokio::runtime::Handle::current();
+    let build = crate::plugins::build_authority_chain(
+        &loaded.config,
+        crate::plugins::Resources::new(),
+        &views,
+        &handle,
+    )
+    .await
+    .expect("build chain");
+    let authority = build.sql.first().expect("sql plugin built").1.clone();
+    let factory = crate::reload::Factory {
+        middleware: Vec::new(),
+        acl: doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl"),
+        rrl: doggy_dns_core::security::Rrl::disabled(),
+        views,
+        kernel: None,
+        xdp_enabled: false,
+        purge: None,
+        rotation: AnswerRotation::new(false),
+        dns_handle: handle.clone(),
+    };
+    let status = crate::reload_admin::ReloadState::new(
+        loaded.config.delivery.source,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    );
+    let coordinator = crate::reload::Coordinator::new(factory, loaded, build, view_catalog, status);
+    SqlReloadFixture {
+        _dir: dir,
+        path,
+        base,
+        url,
+        zone_id,
+        authority,
+        coordinator,
+        handle,
+    }
+}
+
+async fn prepare_added_view(fixture: &SqlReloadFixture) -> crate::reload::coordinator::Prepared {
+    let candidate = format!(
+        "{}[[views]]\nname='town'\nmatch_clients=['10.2.0.0/16']\n",
+        fixture.base
+    );
+    std::fs::write(&fixture.path, candidate).expect("write candidate");
+    fixture
+        .coordinator
+        .prepare(
+            doggy_dns_basic::load_config(&fixture.path).expect("load candidate"),
+            &fixture.handle,
+            super::Deadline::with_budget(Duration::from_secs(10)),
+        )
+        .await
+        .expect("prepare candidate")
+}
+
+#[tokio::test]
+async fn commit_reprepares_sql_views_when_a_metadata_round_interleaves() {
+    let mut fixture = sql_reload_fixture().await;
+    let candidate = prepare_added_view(&fixture).await;
+
+    let mut conn = SqliteConnection::connect(&fixture.url)
+        .await
+        .expect("writer connection");
+    replace_sql_a(
+        &mut conn,
+        fixture.zone_id,
+        "www.example.com.",
+        Ipv4Addr::new(198, 51, 100, 2),
+    )
+    .await;
+    let before = fixture.authority.reload_epoch();
+    fixture
+        .authority
+        .refresh_metadata_sqlite(&mut conn)
+        .await
+        .expect("metadata round");
+    assert!(
+        fixture.authority.reload_epoch() > before,
+        "the metadata round must move the reload epoch between prepare and commit"
+    );
+
+    let applied = fixture
+        .coordinator
+        .commit(
+            candidate,
+            None,
+            super::Deadline::with_budget(Duration::from_secs(10)),
+        )
+        .await
+        .expect("commit candidate");
+    assert!(applied);
+
+    let reply = CapturingHandler::new();
+    let request = doggy_dns_testutil::dns_request(41, "www.example.com.", RecordType::A, None);
+    fixture
+        .coordinator
+        .runtime
+        .handle_request::<_, TokioTime>(&request, reply.clone())
+        .await;
+    let message = reply.message().expect("serialized response");
+    let addresses: Vec<Ipv4Addr> = message
+        .answers
+        .iter()
+        .filter_map(|record| match &record.data {
+            RData::A(A(ip)) => Some(*ip),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        addresses,
+        vec![Ipv4Addr::new(198, 51, 100, 2)],
+        "commit must publish snapshot data re-prepared after the interleaving metadata round"
+    );
+}
+
+#[tokio::test]
+async fn commit_times_out_when_the_sql_reload_barrier_is_held() {
+    let mut fixture = sql_reload_fixture().await;
+    let candidate = prepare_added_view(&fixture).await;
+
+    let guard = fixture.authority.reload_barrier().lock_owned().await;
+    let started = tokio::time::Instant::now();
+    let error = fixture
+        .coordinator
+        .commit(
+            candidate,
+            None,
+            super::Deadline::with_budget(Duration::from_millis(50)),
+        )
+        .await
+        .expect_err("commit must time out while the SQL reload barrier is held");
+    assert_eq!(error.kind(), "failed");
+    assert!(
+        error.message().contains("SQL reload barrier"),
+        "{}",
+        error.message()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(guard);
 }

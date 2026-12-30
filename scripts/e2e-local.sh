@@ -131,10 +131,21 @@ run_nacos() {
         -e JVM_XMS=512m -e JVM_XMX=512m \
         -p 127.0.0.1:9848:9848 \
         "$NACOS_IMAGE" >/dev/null
-    wait_until nacos nacos_ready "$nacos"
+    if ! wait_until nacos nacos_ready "$nacos"; then
+        "$runtime" logs "$nacos" >&2 || true
+        return 1
+    fi
     local -x DOGGY_NACOS_ADDR=127.0.0.1:8848
-    cargo test --test nacos_e2e_test -- --ignored --nocapture
-    cargo test --test runtime_smoke_test nacos_config::live_configuration_subscription -- --ignored --nocapture
+    local rc=0
+    cargo test --test nacos_e2e_test -- --ignored --nocapture || rc=1
+    if ((rc == 0)); then
+        cargo test --test runtime_smoke_test nacos_config::live_configuration_subscription \
+            -- --ignored --nocapture || rc=1
+    fi
+    if ((rc != 0)); then
+        "$runtime" logs "$nacos" >&2 || true
+    fi
+    return "$rc"
 }
 
 run_recursive() {

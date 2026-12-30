@@ -16,14 +16,14 @@ use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::middleware::logging::LoggingMiddleware;
 use doggy_dns_core::security::{Acl, AclWriter, Rrl, RrlWriter};
 use doggy_dns_plugin::Middleware;
-use doggy_dns_sql::PreparedViews;
+use doggy_dns_sql::{PreparedViews, SqlAuthority};
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::plan::{Plan, RestartRequired, plan};
-use super::report::{describe_changes, outcome, restart_reasons};
+use super::report::{describe_changes, outcome};
 use super::{CONFIG_READ_TIMEOUT, Deadline, KERNEL_SYNC_TIMEOUT, PREPARE_TIMEOUT};
 
 struct Snapshot {
@@ -71,7 +71,7 @@ impl Factory {
     fn snapshot(
         &self,
         config: &DoggyDnsConfig,
-        content: &str,
+        config_snapshot: ConfigSnapshot,
         build: AuthorityBuild,
         views: Arc<ViewCatalog>,
     ) -> Snapshot {
@@ -92,7 +92,7 @@ impl Factory {
         );
         let tools = Arc::new(RuntimeTools {
             plugins: snapshots_from(&config.plugins),
-            config: ConfigSnapshot::capture(content),
+            config: config_snapshot,
             cache_control: build_cache_admin(
                 self.purge.clone(),
                 build.caches,
@@ -157,6 +157,16 @@ impl ReloadError {
         matches!(self, Self::Rejected(_) | Self::RestartRequired(_))
     }
 
+    pub(crate) fn restart_reasons(&self) -> Vec<String> {
+        match self {
+            Self::RestartRequired(error) => error
+                .downcast_ref::<RestartRequired>()
+                .map(|restart| restart.reasons.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn message(&self) -> String {
         let message = match self {
             Self::Failed(error) | Self::Rejected(error) | Self::RestartRequired(error) => {
@@ -192,10 +202,11 @@ struct Change {
     next: DoggyDnsConfig,
     plan: Plan,
     views: Arc<ViewCatalog>,
+    /// View data prepared before the remote recheck and committed under the
+    /// barrier; the epoch detects a metadata round that ran in between.
+    sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews, u64)>,
     acl: Option<(doggy_dns_basic::AclConfig, CompiledAcl)>,
     rrl: Option<CompiledRrl>,
-    sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews)>,
-    _sql_reload_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Acquire both policy writers without blocking the management runtime.
@@ -279,6 +290,46 @@ fn spawn_kernel_reconcile<F>(
     });
 }
 
+async fn lock_sql_reload_barrier(
+    authority: &SqlAuthority,
+    deadline: Deadline,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ReloadError> {
+    let wait = deadline.remaining("SQL reload barrier")?;
+    tokio::time::timeout(wait, authority.reload_barrier().lock_owned())
+        .await
+        .map_err(|_| {
+            ReloadError::failed(anyhow::anyhow!(
+                "reload deadline exceeded waiting for the SQL reload barrier"
+            ))
+        })
+}
+
+async fn prepare_sql_views(
+    authority: &SqlAuthority,
+    views: &ViewCatalog,
+    deadline: Deadline,
+) -> Result<PreparedViews, ReloadError> {
+    // A SQL read or build failure is a source failure, not a candidate
+    // validation error: keep it `Failed` so a remote candidate stays retryable.
+    let wait = deadline.remaining("SQL view preparation")?;
+    tokio::time::timeout(wait, authority.prepare_views(views))
+        .await
+        .map_err(|_| ReloadError::failed(anyhow::anyhow!("SQL view preparation timed out")))?
+        .map_err(|error| {
+            ReloadError::failed(anyhow::anyhow!("could not prepare SQL views: {error}"))
+        })
+}
+
+async fn capture_config_snapshot(raw: String) -> Result<ConfigSnapshot, ReloadError> {
+    tokio::task::spawn_blocking(move || ConfigSnapshot::capture(&raw))
+        .await
+        .map_err(|error| {
+            ReloadError::failed(anyhow::anyhow!(
+                "configuration snapshot task failed: {error}"
+            ))
+        })
+}
+
 enum KernelTaskOutcome {
     Ok,
     Failed(String),
@@ -330,7 +381,8 @@ impl Coordinator {
         status: Arc<crate::reload_admin::ReloadState>,
     ) -> Self {
         let resources = std::mem::take(&mut build.resources);
-        let snapshot = factory.snapshot(&loaded.config, &loaded.raw, build, Arc::clone(&views));
+        let config_snapshot = ConfigSnapshot::capture(&loaded.raw);
+        let snapshot = factory.snapshot(&loaded.config, config_snapshot, build, Arc::clone(&views));
         Self {
             runtime: Runtime(Arc::new(ArcSwap::from_pointee(snapshot))),
             factory,
@@ -366,7 +418,9 @@ impl Coordinator {
         )
         .await
         .map_err(|_| ReloadError::failed(anyhow::anyhow!("configuration read timed out")))?
-        .map_err(ReloadError::rejected)?
+        .map_err(|error| {
+            ReloadError::failed(anyhow::anyhow!("configuration read task failed: {error}"))
+        })?
         .map_err(|_| {
             ReloadError::rejected(anyhow::anyhow!(
                 "could not read or validate the configuration file"
@@ -389,9 +443,8 @@ impl Coordinator {
         deadline: Deadline,
     ) -> Result<Prepared, ReloadError> {
         let budget = deadline.remaining("prepare")?.min(PREPARE_TIMEOUT);
-        match tokio::time::timeout(budget, self.prepare_inner(loaded, dns)).await {
-            Ok(Ok(prepared)) => Ok(prepared),
-            Ok(Err(error)) => Err(ReloadError::classify(error)),
+        match tokio::time::timeout(budget, self.prepare_inner(loaded, dns, deadline)).await {
+            Ok(result) => result,
             Err(_) => Err(ReloadError::failed(anyhow::anyhow!(
                 "configuration preparation timed out"
             ))),
@@ -402,7 +455,8 @@ impl Coordinator {
         &self,
         loaded: LoadedConfig,
         dns: &tokio::runtime::Handle,
-    ) -> Result<Prepared> {
+        deadline: Deadline,
+    ) -> Result<Prepared, ReloadError> {
         let LoadedConfig {
             config: next,
             raw,
@@ -414,7 +468,7 @@ impl Coordinator {
             // replaced with an environment reference of the same value.
             let current = self.runtime.0.load_full();
             let mut tools = (*current.tools).clone();
-            tools.config = ConfigSnapshot::capture(&raw);
+            tools.config = capture_config_snapshot(raw).await?;
             return Ok(Prepared {
                 snapshot: Snapshot {
                     handler: current.handler.clone(),
@@ -428,7 +482,7 @@ impl Coordinator {
             rrl: compiled_rrl,
             views: compiled_views,
         } = runtime;
-        let mut plan = plan(&self.config, &next, &self.resources)?;
+        let mut plan = plan(&self.config, &next, &self.resources).map_err(ReloadError::classify)?;
         let acl = plan
             .acl
             .as_ref()
@@ -436,7 +490,9 @@ impl Coordinator {
         let rrl = plan.rrl.as_ref().map(|_| compiled_rrl);
         let views = if plan.views {
             let mut catalog = compiled_views;
-            catalog.extend_history(&self.views)?;
+            catalog
+                .extend_history(&self.views)
+                .map_err(ReloadError::rejected)?;
             Arc::new(catalog)
         } else {
             Arc::clone(&self.views)
@@ -445,32 +501,36 @@ impl Coordinator {
         let mut build =
             plugins::build_authority_chain(&next, plan.resources, &self.factory.views, dns)
                 .await
-                .map_err(|error| anyhow::anyhow!("could not prepare candidate plugins: {error}"))?;
+                .map_err(|error| {
+                    ReloadError::rejected(anyhow::anyhow!(
+                        "could not prepare candidate plugins: {error}"
+                    ))
+                })?;
         plan.resources = std::mem::take(&mut build.resources);
         let mut sql_views = Vec::new();
-        let mut sql_reload_guards = Vec::new();
         if views_declarations_changed {
             for resource in plan.resources.values() {
                 if let plugins::Resource::Sql(authority) = resource {
-                    let guard = authority.reload_barrier().lock_owned().await;
-                    let prepared = authority.prepare_views(&views).await?;
-                    sql_reload_guards.push(guard);
-                    sql_views.push((Arc::clone(authority), prepared));
+                    let guard = lock_sql_reload_barrier(authority, deadline).await?;
+                    let epoch = authority.reload_epoch();
+                    let prepared = prepare_sql_views(authority, &views, deadline).await?;
+                    drop(guard);
+                    sql_views.push((Arc::clone(authority), prepared, epoch));
                 }
             }
         }
+        let config_snapshot = capture_config_snapshot(raw).await?;
         Ok(Prepared {
             snapshot: self
                 .factory
-                .snapshot(&next, &raw, build, Arc::clone(&views)),
+                .snapshot(&next, config_snapshot, build, Arc::clone(&views)),
             change: Some(Change {
                 next,
                 plan,
                 views,
+                sql_views,
                 acl,
                 rrl,
-                sql_views,
-                _sql_reload_guards: sql_reload_guards,
             }),
         })
     }
@@ -483,10 +543,13 @@ impl Coordinator {
         expected_generation: Option<u64>,
         deadline: Deadline,
     ) -> Result<bool, ReloadError> {
-        let wait = deadline.remaining("commit")?;
-        let _commit_guard =
-            match tokio::time::timeout(wait, self.status.begin_commit_async(expected_generation))
-                .await
+        let Some(change) = candidate.change else {
+            let wait = deadline.remaining("commit")?;
+            let _commit_guard = match tokio::time::timeout(
+                wait,
+                self.status.begin_commit_async(expected_generation),
+            )
+            .await
             {
                 Ok(Ok(guard)) => guard,
                 Ok(Err(generation)) => return Err(ReloadError::Superseded(generation)),
@@ -496,7 +559,6 @@ impl Coordinator {
                     )));
                 }
             };
-        let Some(change) = candidate.change else {
             self.last_changes.clear();
             self.runtime.0.store(Arc::new(candidate.snapshot));
             tracing::info!(
@@ -510,10 +572,9 @@ impl Coordinator {
             next,
             plan,
             views,
+            sql_views,
             acl,
             rrl,
-            sql_views,
-            _sql_reload_guards,
         } = change;
         let Plan {
             resources,
@@ -522,6 +583,37 @@ impl Coordinator {
             rrl: _,
             views: views_changed,
         } = plan;
+        // View data was read during prepare; if a metadata round ran between
+        // that read and here, the epoch moved and the read is redone under the
+        // barrier. Taking the barriers and re-preparing before the mutation
+        // guard and policy writers keeps long SQL reads from holding either;
+        // the guards stay through publication so no metadata round can
+        // interleave with the committed catalog.
+        let mut sql_reload_guards = Vec::with_capacity(sql_views.len());
+        let mut committed_views = Vec::with_capacity(sql_views.len());
+        for (authority, prepared, epoch) in sql_views {
+            let guard = lock_sql_reload_barrier(&authority, deadline).await?;
+            let prepared = if authority.reload_epoch() == epoch {
+                prepared
+            } else {
+                prepare_sql_views(&authority, &views, deadline).await?
+            };
+            sql_reload_guards.push(guard);
+            committed_views.push(prepared);
+        }
+        let wait = deadline.remaining("commit")?;
+        let _commit_guard =
+            match tokio::time::timeout(wait, self.status.begin_commit_async(expected_generation))
+                .await
+            {
+                Ok(Ok(guard)) => guard,
+                Ok(Err(generation)) => return Err(ReloadError::Superseded(generation)),
+                Err(_) => {
+                    return Err(ReloadError::failed(anyhow::anyhow!(
+                        "reload deadline exceeded during commit"
+                    )));
+                }
+            };
         // A reload that leaves ACL, RRL and views alone needs no kernel write,
         // except to finish a publication an earlier reload still owes.
         let acl_changed = acl.is_some();
@@ -585,13 +677,13 @@ impl Coordinator {
         // Publish SQL data first, then the shared catalog and handler snapshot:
         // a request still on the old chain keeps its old view ids while the new
         // catalog takes effect with the data prepared for it.
-        for (_, prepared) in sql_views {
+        for prepared in committed_views {
             prepared.commit();
         }
         if views_changed {
             self.factory.views.replace_validated(Arc::clone(&views));
         }
-        drop(_sql_reload_guards);
+        drop(sql_reload_guards);
         self.runtime.0.store(Arc::new(candidate.snapshot));
         // Only the single management writer adjusts shared scheduling.
         // No candidate changes the running poller before publication.
@@ -710,7 +802,8 @@ impl Coordinator {
             },
             Err(error) => {
                 let message = error.to_string();
-                let result = if error.downcast_ref::<RestartRequired>().is_some() {
+                let restart = error.downcast_ref::<RestartRequired>();
+                let result = if restart.is_some() {
                     "restart_required"
                 } else {
                     "rejected"
@@ -720,11 +813,9 @@ impl Coordinator {
                     dry_run: true,
                     generation,
                     changes: Vec::new(),
-                    restart_required: if result == "restart_required" {
-                        restart_reasons(&self.config, &next)
-                    } else {
-                        Vec::new()
-                    },
+                    restart_required: restart
+                        .map(|restart| restart.reasons.clone())
+                        .unwrap_or_default(),
                     message: Some(message),
                 }
             }

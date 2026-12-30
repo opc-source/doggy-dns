@@ -165,7 +165,7 @@ pub(crate) async fn build_authority_chain(
                         );
                         let backend = source.backend();
                         let origins = parse_zone_list(i, &settings.zones)?;
-                        let config = LazyZoneConfig::from_tuning(&tuning, any);
+                        let config = LazyZoneConfig::from_tuning(&tuning);
                         let source_health = Arc::new(SourceHealth::default());
                         let authority = Arc::new(
                             SqlAuthority::build_with_policy(

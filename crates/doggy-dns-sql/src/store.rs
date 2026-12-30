@@ -1,6 +1,6 @@
 //! Lazy SQL reads for one zone: the `ZoneStore` over a read transaction.
 
-use crate::backend::{SqlBackend, render_sql, sql_read_impl};
+use crate::backend::{SqlBackend, render_sql_into, sql_read_impl};
 use crate::error::{invalid_zone, validate_record_weight};
 use crate::limits::{MAX_ANY_RECORDS, MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::query::{ZoneStore, ensure_any_limits};
@@ -63,6 +63,8 @@ pub(crate) struct SqlStore<'a, DB: SqlBackend> {
     /// reuses the rendered `IN` statement and key list without reallocating.
     probe_sql: String,
     probe_keys: Vec<String>,
+    /// Reusable statement buffer for the hot record reads.
+    sql: String,
 }
 
 impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
@@ -81,6 +83,7 @@ impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
             has_cuts,
             probe_sql: String::new(),
             probe_keys: Vec::new(),
+            sql: String::new(),
         }
     }
 
@@ -209,8 +212,11 @@ sql_read_impl!(
                 segments.push(tail);
             }
             segments.push(String::new());
-            let sql = render_sql::<DB>(&segments);
-            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str())).bind(self.zone_id);
+            let zone_id = self.zone_id;
+            let view = self.view;
+            let Self { conn, sql, .. } = self;
+            render_sql_into::<DB>(&segments, sql);
+            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str())).bind(zone_id);
             for name in &names {
                 query = query.bind(name.as_str());
             }
@@ -218,15 +224,15 @@ sql_read_impl!(
                 .bind(i64::from(u16::from(RecordType::A)))
                 .bind(i64::from(u16::from(RecordType::AAAA)));
             if baseline {
-                query = query.bind(self.view);
+                query = query.bind(view);
             } else {
-                query = query.bind(self.view).bind(self.view);
+                query = query.bind(view).bind(view);
             }
             for name in &names {
                 query = query.bind(name.as_str());
             }
             query = query.bind(i64::try_from(limit)?);
-            let mut rows = query.fetch(&mut *self.conn);
+            let mut rows = query.fetch(&mut **conn);
             let mut grouped: HashMap<String, (Vec<Record>, HashMap<u16, usize>)> =
                 HashMap::with_capacity(targets.len());
             let mut parsed_owner: Option<(String, Name)> = None;
@@ -401,7 +407,8 @@ sql_read_impl!(
                 segment_count - 1,
                 "load_records bind count matches placeholders"
             );
-            let sql = render_sql::<DB>(&segments[..segment_count]);
+            let Self { conn, sql, .. } = self;
+            render_sql_into::<DB>(&segments[..segment_count], sql);
             let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()));
             for bind in &binds[..bind_count] {
                 query = match *bind {
@@ -409,7 +416,7 @@ sql_read_impl!(
                     Bind::Text(value) => query.bind(value),
                 };
             }
-            let mut rows = query.fetch(&mut *self.conn);
+            let mut rows = query.fetch(&mut **conn);
             let mut records = Vec::new();
             let mut weights = Vec::new();
             let mut weighted = false;
@@ -471,6 +478,29 @@ sql_read_impl!(trait ZoneStore, impl<DB> SqlStore<'_, DB> {
 
     async fn names_has(&mut self, name: &LowerName) -> Result<bool> {
         self.load_name_present(name, false).await
+    }
+
+    async fn deepest_cut(
+        &mut self,
+        origin: &LowerName,
+        name: &LowerName,
+    ) -> Result<Option<LowerName>> {
+        if !self.has_cuts || !origin.zone_of(name) {
+            return Ok(None);
+        }
+        let mut ancestors = Vec::new();
+        let mut probe = name.clone();
+        while probe != *origin {
+            ancestors.push(probe.clone());
+            probe = probe.base_name();
+        }
+        if ancestors.is_empty() {
+            return Ok(None);
+        }
+        let cuts = self.load_names_in(&ancestors, true).await?;
+        Ok(ancestors
+            .into_iter()
+            .find(|candidate| cuts.contains(&candidate.to_ascii())))
     }
 
     async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {

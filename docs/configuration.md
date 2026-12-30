@@ -544,9 +544,10 @@ it, so a miss does not enter the client-cache path. A background sweep runs
 every 60 s once the ledger holds more than a quarter of `max_subscriptions`,
 and unsubscribes names not queried for 15 min (touch timestamps update at most
 once per sweep interval, which is added as grace, so retirement can follow up
-to one interval later; removing a name from the ledger lets a later query
-confirm and subscribe it again); it pauses while Nacos is in a failure streak
-at or past the backoff threshold, until a success resets it.
+to one interval later; at most 64 names retire per sweep, so a large idle
+ledger drains over several ticks; removing a name from the ledger lets a later
+query confirm and subscribe it again); it pauses while Nacos is in a failure
+streak at or past the backoff threshold, until a success resets it.
 Changing `max_subscriptions` requires a restart.
 
 `service_pattern` selects which names may reach Nacos. A configured pattern is a

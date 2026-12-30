@@ -4,7 +4,9 @@ use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use std::collections::HashMap;
 
-use super::plan::{Plan, enabled, reload_fields, replaceable, restart_fields};
+#[cfg(test)]
+pub(super) use super::plan::restart_reasons;
+use super::plan::{Plan, enabled, reload_fields};
 
 pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) -> ReloadOutcome {
     ReloadOutcome {
@@ -35,99 +37,6 @@ fn global_change_fields(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<Stri
         fields.push("views".to_string());
     }
     fields
-}
-
-pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {
-    let mut reasons = Vec::new();
-    let mut server = Vec::new();
-    if old.server.listen_addr != next.server.listen_addr {
-        server.push("server.listen_addr");
-    }
-    if old.server.port != next.server.port {
-        server.push("server.port");
-    }
-    if old.server.tcp_timeout != next.server.tcp_timeout {
-        server.push("server.tcp_timeout");
-    }
-    if old.server.shutdown_timeout != next.server.shutdown_timeout {
-        server.push("server.shutdown_timeout");
-    }
-    if old.server.worker_threads != next.server.worker_threads {
-        server.push("server.worker_threads");
-    }
-    if old.server.reuseport_listen_num != next.server.reuseport_listen_num {
-        server.push("server.reuseport_listen_num");
-    }
-    if old.server.cpu_affinity != next.server.cpu_affinity {
-        server.push("server.cpu_affinity");
-    }
-    if old.server.tls != next.server.tls {
-        server.push("server.tls");
-    }
-    if old.server.https != next.server.https {
-        server.push("server.https");
-    }
-    reasons.extend(server.into_iter().map(str::to_string));
-    if old.delivery != next.delivery {
-        reasons.push("config".to_string());
-    }
-    if old.observability != next.observability {
-        let log_format_changed = old.observability.log_format != next.observability.log_format;
-        if log_format_changed {
-            reasons.push("observability.log_format".to_string());
-        }
-        let mut comparable = next.observability.clone();
-        comparable.log_format = old.observability.log_format.clone();
-        if old.observability != comparable {
-            reasons.push("observability".to_string());
-        }
-    }
-    if old.xdp != next.xdp {
-        reasons.push("xdp".to_string());
-    }
-    if old.control != next.control {
-        reasons.push("control".to_string());
-    }
-    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (p.name(), p)).collect();
-    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (p.name(), p)).collect();
-    let mut names: Vec<&str> = old_enabled
-        .keys()
-        .chain(new_enabled.keys())
-        .copied()
-        .collect();
-    names.sort();
-    names.dedup();
-    for name in names {
-        match (old_enabled.get(name), new_enabled.get(name)) {
-            (Some(old_plugin), Some(new_plugin)) => {
-                if old_plugin.kind() != new_plugin.kind() {
-                    if !(replaceable(old_plugin) && replaceable(new_plugin)) {
-                        reasons.push(format!("plugins.{name}.kind"));
-                    }
-                    continue;
-                }
-                let fields = reload_fields(old_plugin, new_plugin);
-                let Some(restarting) = restart_fields(&new_plugin.kind(), &fields) else {
-                    continue;
-                };
-                for field in restarting {
-                    reasons.push(format!("plugins.{name}.{field}"));
-                }
-            }
-            (Some(old_plugin), None) => {
-                if !replaceable(old_plugin) {
-                    reasons.push(format!("plugins.{name}"));
-                }
-            }
-            (None, Some(new_plugin)) => {
-                if !replaceable(new_plugin) {
-                    reasons.push(format!("plugins.{name}"));
-                }
-            }
-            (None, None) => {}
-        }
-    }
-    reasons
 }
 
 pub(super) fn describe_changes(

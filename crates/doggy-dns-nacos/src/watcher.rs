@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub use crate::backoff::{FailureBackoff, NACOS_FAILURE_BACKOFF, NACOS_FAILURE_THRESHOLD};
 pub use crate::filter::ServiceFilter;
-pub use crate::instances::{CachedInstance, cache_hit_of, usable_instances};
+pub use crate::instances::{CachedInstance, usable_instances};
 
 mod subscriptions;
 pub(crate) use subscriptions::SubscriptionLedger;
@@ -64,9 +64,10 @@ pub enum QueryEntry {
     /// about a name this process has never confirmed, and serving it ahead of a
     /// live server would hold the previous run's addresses for a TTL.
     ServerFirst,
-    /// Not confirmed and the failure window is open: the client's cache is the
-    /// only source, and a name it does not hold is refused without waiting on the
-    /// registry.
+    /// Not confirmed and the failure window is open: read the client's cache
+    /// only when the ledger already holds a subscription for the name; any other
+    /// name is refused without reading the cache, arming a subscription or
+    /// waiting on the registry.
     CacheOnly,
 }
 
@@ -114,8 +115,10 @@ impl NamingEventListener for NoopListener {
 /// those rules.
 ///
 /// A call that reaches the server and fails, or one that outlives the bound, is
-/// counted by [`FailureBackoff`]; the window it opens leaves the client's cache as
-/// the only source for names not yet subscribed.
+/// counted by [`FailureBackoff`]; while the window it opens is active, only a
+/// name with an active subscription reads the client cache. Every other name is
+/// refused without reading the cache, arming a subscription or asking the
+/// registry.
 ///
 /// A query maps to a service name under one of the configured zones: every
 /// label above `<service>.<zone>` is part of the service name. The namespace
@@ -139,6 +142,25 @@ impl NacosServiceWatcher {
         filter: ServiceFilter,
         max_subscriptions: usize,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::with_cache_dir(
+            server_addr,
+            namespace,
+            group,
+            filter,
+            max_subscriptions,
+            None,
+        )
+        .await
+    }
+
+    async fn with_cache_dir(
+        server_addr: &str,
+        namespace: &str,
+        group: &str,
+        filter: ServiceFilter,
+        max_subscriptions: usize,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
             max_subscriptions > 0,
             "nacos max_subscriptions must be greater than 0"
@@ -157,6 +179,10 @@ impl NacosServiceWatcher {
             // live server gives afterwards. It also keeps a Nacos outage at boot
             // from failing the build (the client retries in the background).
             .naming_load_cache_at_start(true);
+        let props = match cache_dir {
+            Some(cache_dir) => props.cache_dir(cache_dir),
+            None => props,
+        };
 
         let naming_service = NamingServiceBuilder::new(props).build().await?;
 
@@ -186,10 +212,11 @@ impl ServiceCatalog for NacosServiceWatcher {
     /// ledger keeps a `subscribe` call off the steady-state path, every call that
     /// reaches Nacos is capped at [`NACOS_LOOKUP_TIMEOUT`] and every cache read
     /// taken instead of a call at [`NACOS_CACHE_READ_TIMEOUT`], and while the
-    /// [`FailureBackoff`] window is open a name the client cache does not hold is
-    /// refused outright. The group and namespace are client configuration, not
-    /// DNS labels: every label above the matched zone is the service name, and
-    /// this client only ever asks the one pair it was built with.
+    /// [`FailureBackoff`] window is open a name without an active subscription is
+    /// refused outright without reading the cache. The group and namespace are
+    /// client configuration, not DNS labels: every label above the matched zone
+    /// is the service name, and this client only ever asks the one pair it was
+    /// built with.
     async fn instances(&self, service: &str) -> CatalogAnswer {
         if !self.filter.is_selected(service) {
             tracing::debug!(
@@ -227,13 +254,15 @@ impl ServiceCatalog for NacosServiceWatcher {
                     .unwrap_or(CatalogAnswer::Unavailable),
                 answer => answer,
             },
-            // The window is open and the name is not subscribed: nothing is worth
-            // a wait on the registry, and what the client holds is all there is.
-            QueryEntry::CacheOnly => match self.answer_from_cache(service).await {
+            // The window is open and the name is not confirmed: only a name the
+            // ledger already subscribed may read the client's cache. Arming a
+            // new subscription here would register the SDK's redo task and ask
+            // the registry again, which the window exists to stop.
+            QueryEntry::CacheOnly => match self.answer_from_quiet_cache(service).await {
                 Some(answer) => answer,
                 None => {
                     tracing::debug!(
-                        "nacos backoff window open and the client cache does not hold '{}'; answering SERVFAIL without waiting on the registry",
+                        "nacos backoff window open and '{}' has no active subscription; answering SERVFAIL without waiting on the registry",
                         service
                     );
                     CatalogAnswer::Unavailable
@@ -356,6 +385,31 @@ impl NacosServiceWatcher {
         hit
     }
 
+    /// Cache-only read during the backoff window.
+    ///
+    /// Unlike [`Self::answer_from_cache`], this never arms a subscription and
+    /// requires an active subscribed ledger entry: a name without one would make
+    /// `get_all_instances(subscribe = true)` register the SDK's redo task and
+    /// attempt a registry request, which the backoff window is meant to stop. An
+    /// in-flight or retiring attempt is not an active subscription.
+    async fn answer_from_quiet_cache(&self, service: &str) -> Option<CatalogAnswer> {
+        if !self.subscriptions.contains(service) {
+            return None;
+        }
+        let instances = bounded_call(
+            NACOS_CACHE_READ_TIMEOUT,
+            self.query_naming_service(service, true),
+        )
+        .await
+        .ok()?;
+
+        let hit = self.parsed_answer(service, &instances);
+        if hit.is_some() {
+            self.subscriptions.confirm(service);
+        }
+        hit
+    }
+
     /// Ask the SDK for `service`, reading its naming cache first when
     /// `subscribe` is set.
     ///
@@ -458,8 +512,43 @@ impl NacosServiceWatcher {
         let now = doggy_dns_basic::time::unix_now_secs();
         if self.backoff.record_failure(now) {
             tracing::warn!(
-                "nacos remote failures have reached the {NACOS_FAILURE_THRESHOLD}-in-a-row threshold; holding {NACOS_FAILURE_BACKOFF:?} before asking about a new name again. Names already subscribed, and any the client cache holds, keep answering from it; the rest get SERVFAIL."
+                "nacos remote failures have reached the {NACOS_FAILURE_THRESHOLD}-in-a-row threshold; holding {NACOS_FAILURE_BACKOFF:?} before asking about a new name again. Names already subscribed keep answering from the client cache; the rest get SERVFAIL without reading it."
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filter::ServiceFilter;
+
+    #[tokio::test]
+    async fn quiet_cache_refuses_an_unsubscribed_name_without_arming() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "doggy-dns-nacos-quiet-cache-{}",
+            std::process::id()
+        ));
+        let watcher = NacosServiceWatcher::with_cache_dir(
+            "127.0.0.1:1",
+            "ns",
+            "group",
+            ServiceFilter::from_config(None).expect("default filter"),
+            8,
+            Some(cache_dir.clone()),
+        )
+        .await
+        .expect("watcher builds without a reachable server");
+
+        assert!(
+            watcher
+                .answer_from_quiet_cache("new-service")
+                .await
+                .is_none()
+        );
+        assert_eq!(watcher.subscriptions.count(), 0);
+        assert!(!watcher.subscriptions.is_in_flight("new-service"));
+        assert!(!watcher.subscriptions.is_confirmed("new-service"));
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

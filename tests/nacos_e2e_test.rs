@@ -57,10 +57,10 @@ const POLL: Duration = Duration::from_millis(300);
 /// give up at the same instant.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How fast a query the backoff window refuses must answer. It only reads the
-/// client's own cache, which the watcher bounds well short of
-/// [`NACOS_LOOKUP_TIMEOUT`], so anything near that bound means it waited on the
-/// registry instead; the slack is scheduling jitter, not waiting.
+/// How fast a query the backoff window refuses must answer. An unsubscribed name
+/// is refused without reading the client cache or waiting on the registry, so
+/// anything near [`NACOS_LOOKUP_TIMEOUT`] means it waited on the registry
+/// instead; the slack is scheduling jitter, not waiting.
 const REFUSAL_BOUND: Duration = Duration::from_millis(1_500);
 
 fn nacos_addr() -> String {
@@ -390,10 +390,21 @@ impl DoggyDns {
             .expect("failed to spawn doggy-dns");
 
         // A rejected configuration exits immediately; fail here instead of
-        // polling a dead listener until the deadline.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if let Some(status) = child.try_wait().expect("failed to poll doggy-dns") {
-            panic!("doggy-dns exited with {status} right after start-up");
+        // polling a dead listener until the deadline. Otherwise stop as soon as
+        // the DNS port accepts TCP (or the short grace window ends).
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Some(status) = child.try_wait().expect("failed to poll doggy-dns") {
+                panic!("doggy-dns exited with {status} right after start-up");
+            }
+            if TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+                || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         Self { port, child }
@@ -1004,9 +1015,9 @@ async fn e2e_boot_outage_answers_from_the_client_cache() {
 /// not against [`NACOS_LOOKUP_TIMEOUT`]: a refused port is answered by the client in
 /// well under that bound once the channel has failed, so an absolute timing claim
 /// would hold even with no window at all. A refusal is local work - the watcher
-/// reads the client's own view and gives up on it far short of a round trip, leaving
-/// the SDK's background retry to fill it - so it has to beat even the fastest real
-/// dial.
+/// sees no active subscription and gives up far short of a round trip, without
+/// reading the client cache or arming the SDK's background retry - so it has to
+/// beat even the fastest real dial.
 #[tokio::test]
 #[ignore]
 async fn e2e_backoff_window_refuses_without_waiting() {

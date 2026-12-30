@@ -1,6 +1,6 @@
 //! Lazy-zone tuning.
 
-use doggy_dns_basic::{AnyPolicy, SqlTuning};
+use doggy_dns_basic::SqlTuning;
 use std::time::Duration;
 
 /// Tuning knobs for one lazy zone, mapped from `[[plugins]]`.
@@ -16,14 +16,11 @@ pub struct LazyZoneConfig {
     /// the same cap to the wire TTL; this one keeps the cache entry in step
     /// even when a source hands back a longer negative TTL.
     pub negative_ttl_cap: Option<u32>,
-    /// Shared with the source for lazy zones and handed to the snapshot
-    /// handler, so both modes answer `QTYPE=ANY` the same way.
-    pub any: AnyPolicy,
 }
 
 impl LazyZoneConfig {
     /// Resolve one zone's knobs from the plugin-level effective tuning.
-    pub fn from_tuning(tuning: &SqlTuning, any: AnyPolicy) -> Self {
+    pub fn from_tuning(tuning: &SqlTuning) -> Self {
         Self {
             cache_size: tuning.cache_size as usize,
             max_cache_bytes: tuning.max_cache_bytes as usize,
@@ -32,7 +29,6 @@ impl LazyZoneConfig {
             max_stale: Duration::from_secs(tuning.max_stale_secs),
             min_cache_ttl: Duration::from_secs(tuning.min_cache_ttl_secs),
             negative_ttl_cap: tuning.negative_cache_ttl_secs,
-            any,
         }
     }
 
@@ -50,7 +46,7 @@ impl LazyZoneConfig {
 
 impl Default for LazyZoneConfig {
     fn default() -> Self {
-        Self::from_tuning(&SqlTuning::default(), AnyPolicy::Minimal)
+        Self::from_tuning(&SqlTuning::default())
     }
 }
 
@@ -75,6 +71,5 @@ mod tests {
             Duration::from_secs(tuning.min_cache_ttl_secs)
         );
         assert_eq!(config.negative_ttl_cap, tuning.negative_cache_ttl_secs);
-        assert_eq!(config.any, AnyPolicy::Minimal);
     }
 }

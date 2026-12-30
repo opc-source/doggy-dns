@@ -107,6 +107,24 @@ impl From<RecordSet> for Arc<[Record]> {
 pub(crate) trait ZoneStore: Send {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool>;
     async fn names_has(&mut self, name: &LowerName) -> Result<bool>;
+    /// Deepest cut strictly below `origin` on `name`'s path.
+    async fn deepest_cut(
+        &mut self,
+        origin: &LowerName,
+        name: &LowerName,
+    ) -> Result<Option<LowerName>> {
+        if !origin.zone_of(name) {
+            return Ok(None);
+        }
+        let mut probe = name.clone();
+        while probe != *origin {
+            if self.is_cut(&probe).await? {
+                return Ok(Some(probe));
+            }
+            probe = probe.base_name();
+        }
+        Ok(None)
+    }
     /// Whether any label strictly below `origin` on `name`'s path is a cut.
     async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {
         if !origin.zone_of(name) {
