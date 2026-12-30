@@ -2,7 +2,7 @@
 
 狗狗 DNS，可以 DaemonSet 或中心化权威部署，作为本地代理也完全冇问题。试试 AI Coding 有多强，一天做了在以前应该需要一两个月的事，作者水平不够而它拔高了所有技术能力。几乎所有代码由 AI 生成，只小改了些字符！！！
 
-A Rust-based service discovery DNS server built on [hickory-dns](https://github.com/hickory-dns/hickory-dns), inspired by CoreDNS's plugin architecture. Resolves service names from registries like Nacos to IP addresses via standard DNS queries.
+A Rust-based service discovery DNS server built on [hickory-dns](https://github.com/hickory-dns/hickory-dns), inspired by CoreDNS's plugin architecture. Resolves service names from registries like Nacos to IP addresses via standard DNS queries, and can also serve authoritative SQL zones.
 
 > **能力范围**：DaemonSet、中心化、节点本地部署都成立。作为权威服务器，本域应答
 > 语义正确（答案与负应答 `AA=1` 带 zone SOA、委派带 glue、域外 `REFUSED`，
@@ -154,10 +154,7 @@ RUST_LOG=doggy_dns=debug ./target/release/doggy-dns config/doggy-dns.toml
 dig @127.0.0.1 -p 15353 www.google.com A
 dig @127.0.0.1 -p 15353 user-service.nacos.local A
 
-# Tests / benchmarks / coverage
-cargo test --workspace
-cargo bench --workspace
-cargo tarpaulin --config tarpaulin.toml
+# Tests, benchmarks and coverage: see docs/development.md#build-test-bench-coverage
 ```
 
 ## Documentation

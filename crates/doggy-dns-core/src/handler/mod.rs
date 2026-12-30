@@ -8,6 +8,7 @@
 mod explain;
 mod refresh;
 mod response;
+mod response_size;
 mod rotation;
 mod security;
 mod xdp_payload;
@@ -90,6 +91,9 @@ pub(crate) enum ResponseClass {
 pub(super) enum Records<'a> {
     Borrowed(&'a [Record]),
     Refs(&'a [&'a Record]),
+    /// A slice prefix followed by one selected record, used by weighted
+    /// answers so selection borrows instead of rebuilding the record list.
+    PrefixPlusOne(&'a [Record], &'a Record),
 }
 
 impl<'a> Records<'a> {
@@ -105,10 +109,15 @@ impl<'a> Records<'a> {
         Self::Refs(records)
     }
 
+    pub(super) fn prefix_plus_one(prefix: &'a [Record], selected: &'a Record) -> Self {
+        Self::PrefixPlusOne(prefix, selected)
+    }
+
     pub(super) fn len(self) -> usize {
         match self {
             Self::Borrowed(records) => records.len(),
             Self::Refs(records) => records.len(),
+            Self::PrefixPlusOne(prefix, _) => prefix.len() + 1,
         }
     }
 
@@ -120,6 +129,10 @@ impl<'a> Records<'a> {
         match self {
             Self::Borrowed(records) => RecordsIter::Borrowed(records.iter()),
             Self::Refs(records) => RecordsIter::Refs(records.iter()),
+            Self::PrefixPlusOne(prefix, selected) => RecordsIter::PrefixPlusOne {
+                prefix: prefix.iter(),
+                selected: Some(selected),
+            },
         }
     }
 }
@@ -137,6 +150,10 @@ impl<'a> IntoIterator for Records<'a> {
 pub(super) enum RecordsIter<'a> {
     Borrowed(std::slice::Iter<'a, Record>),
     Refs(std::slice::Iter<'a, &'a Record>),
+    PrefixPlusOne {
+        prefix: std::slice::Iter<'a, Record>,
+        selected: Option<&'a Record>,
+    },
 }
 
 impl<'a> Iterator for RecordsIter<'a> {
@@ -146,6 +163,7 @@ impl<'a> Iterator for RecordsIter<'a> {
         match self {
             Self::Borrowed(records) => records.next(),
             Self::Refs(records) => records.next().copied(),
+            Self::PrefixPlusOne { prefix, selected } => prefix.next().or_else(|| selected.take()),
         }
     }
 }
@@ -155,6 +173,9 @@ impl DoubleEndedIterator for RecordsIter<'_> {
         match self {
             Self::Borrowed(records) => records.next_back(),
             Self::Refs(records) => records.next_back().copied(),
+            Self::PrefixPlusOne { prefix, selected } => {
+                selected.take().or_else(|| prefix.next_back())
+            }
         }
     }
 }
@@ -181,16 +202,7 @@ impl Sections<'_> {
         if !self.answers.is_empty() {
             return false;
         }
-        let mut ns = false;
-        let mut soa = false;
-        for record in self.authorities.iter() {
-            match record.record_type() {
-                RecordType::NS => ns = true,
-                RecordType::SOA => soa = true,
-                _ => {}
-            }
-        }
-        ns && !soa
+        doggy_dns_plugin::response::authorities_form_referral(self.authorities.iter())
     }
 }
 

@@ -1,4 +1,3 @@
-use crate::authority::CatalogAnswer;
 use nacos_sdk::api::naming::ServiceInstance;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -87,22 +86,4 @@ pub fn usable_instances(instances: &[ServiceInstance]) -> Arc<[CachedInstance]> 
         );
     }
     all.into()
-}
-
-/// What a list of instances can answer for `service`, if anything.
-///
-/// Some when the list holds at least one parseable address: healthy enabled
-/// instances are preferred, and an all-unhealthy or all-disabled list falls
-/// back to every parseable instance. The list carries no presence flag, so an
-/// empty result cannot distinguish an unknown name from a known service with
-/// no parseable address: both read as authoritative NXDOMAIN rather than
-/// NODATA. A cache miss therefore stays a miss; the caller asks the server or
-/// refuses, instead of turning absence into a negative answer.
-pub fn cache_hit_of(service: &str, instances: &[ServiceInstance]) -> Option<CatalogAnswer> {
-    let usable = usable_instances(instances);
-    if usable.is_empty() {
-        tracing::debug!("nacos has no usable instance of '{}'", service);
-        return None;
-    }
-    Some(CatalogAnswer::Instances(usable))
 }

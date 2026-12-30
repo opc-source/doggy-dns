@@ -134,10 +134,16 @@ impl SqlAuthority {
         }
     }
 
-    /// Lock held from view preparation through publication to keep metadata
-    /// poll rounds from interleaving with a catalog swap.
+    /// Lock a reload holds while reading view data or publishing a catalog
+    /// swap, so metadata poll rounds cannot interleave with either.
     pub fn reload_barrier(&self) -> Arc<tokio::sync::Mutex<()>> {
         on_inner!(self, inner => Arc::clone(&inner.reload_barrier))
+    }
+
+    /// Changes whenever a metadata round or snapshot install acquires the
+    /// reload barrier; a reload compares it under the barrier before commit.
+    pub fn reload_epoch(&self) -> u64 {
+        on_inner!(self, inner => inner.reload_epoch.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub async fn prepare_views(&self, views: &ViewCatalog) -> anyhow::Result<PreparedViews> {

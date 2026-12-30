@@ -76,6 +76,8 @@ hickory-proto = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
 nacos-sdk = { workspace = true }
 reqwest = { workspace = true }
+# Reload tests exercise a real SQLite-backed SQL plugin through the config path.
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 toml = { workspace = true }
 
 # The `xdp` feature only has an implementation on Linux (`src/xdp/linux.rs`);

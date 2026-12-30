@@ -427,8 +427,9 @@ Requirements and caveats:
   appear until the first non-empty profile is flushed.
 - The Collector needs the profiles feature gate and pipeline (see above);
   Vector cannot receive profiles at all.
-- Release builds should include debug symbols for useful function names
-  (`[profile.release] debug = 1`).
+- Release builds keep their symbol table for useful function names: the
+  workspace release profile uses `strip = "debuginfo"`, which drops DWARF but
+  keeps `.symtab`; do not switch it to `strip = "symbols"`.
 - Collection windows with no CPU samples are skipped (no empty profile is sent),
   which is why the signal is off by default along with its sampling overhead.
 

@@ -185,7 +185,7 @@ fn bench_handler_pipeline_nacos_hit_rotation(c: &mut Criterion) {
     );
 }
 
-/// The XDP negative payload: `xdp_error_payload` serializes the SOA-bearing
+/// The XDP negative payload: `xdp_error` serializes the SOA-bearing
 /// NXDOMAIN that the cache serves during an outage.
 fn bench_handler_pipeline_nacos_nxdomain_xdp(c: &mut Criterion) {
     bench_pipeline(

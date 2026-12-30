@@ -1,12 +1,10 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_nacos::authority::CatalogAnswer;
 use doggy_dns_nacos::test_support::SubscriptionProbe;
 use doggy_dns_nacos::watcher::{
     CachedInstance, FailureBackoff, NACOS_CACHE_READ_TIMEOUT, NACOS_FAILURE_BACKOFF,
     NACOS_FAILURE_THRESHOLD, NACOS_LOOKUP_TIMEOUT, NACOS_SUBSCRIPTION_IDLE_TTL,
-    NACOS_SUBSCRIPTION_SWEEP_INTERVAL, QueryEntry, ServiceFilter, cache_hit_of, entry_of,
-    usable_instances,
+    NACOS_SUBSCRIPTION_SWEEP_INTERVAL, QueryEntry, ServiceFilter, entry_of, usable_instances,
 };
 use nacos_sdk::api::naming::ServiceInstance;
 use regex::Regex;
@@ -607,9 +605,10 @@ fn the_entry_table_picks_the_source_from_three_inputs() {
         // process has never confirmed, and serving it would hold the previous run's
         // addresses behind a live server.
         (false, true, false, QueryEntry::ServerFirst),
-        // Inside the window the cache is the only source, and a name it does not hold
-        // is refused rather than paid for twice. A proven outage is not unproven by a
-        // reply that came before it.
+        // Inside the window only a name with an active subscription reads the
+        // cache; any other name is refused without arming a subscription or
+        // waiting on the registry. A proven outage is not unproven by a reply
+        // that came before it.
         (false, false, true, QueryEntry::CacheOnly),
         (false, true, true, QueryEntry::CacheOnly),
     ];
@@ -628,30 +627,21 @@ fn the_entry_table_picks_the_source_from_three_inputs() {
 #[test]
 fn a_cache_read_answers_only_with_instances() {
     let usable = vec![make_service_instance("10.0.0.1", 8080, true, true)];
-    let answer = cache_hit_of("order", &usable).expect("a usable instance is answerable");
-    match answer {
-        CatalogAnswer::Instances(instances) => {
-            assert_eq!(instances.len(), 1);
-            assert_eq!(instances[0].ip, IpAddr::from([10, 0, 0, 1]));
-        }
-        other => panic!("expected the instances to be served, got {other:?}"),
-    }
+    let answer = usable_instances(&usable);
+    assert_eq!(answer.len(), 1);
+    assert_eq!(answer[0].ip, IpAddr::from([10, 0, 0, 1]));
 
     assert!(
-        cache_hit_of("order", &[]).is_none(),
+        usable_instances(&[]).is_empty(),
         "an empty list must fall through, not be answered as NXDOMAIN"
     );
     let unhealthy = vec![make_service_instance("10.0.0.2", 8080, false, true)];
-    match cache_hit_of("order", &unhealthy).expect("an all-unhealthy list is a fallback answer") {
-        CatalogAnswer::Instances(instances) => {
-            assert_eq!(instances.len(), 1);
-            assert_eq!(instances[0].ip, IpAddr::from([10, 0, 0, 2]));
-        }
-        other => panic!("expected the fallback instance to be served, got {other:?}"),
-    }
+    let fallback = usable_instances(&unhealthy);
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].ip, IpAddr::from([10, 0, 0, 2]));
     let unparsable = vec![make_service_instance("not-an-ip", 8080, false, true)];
     assert!(
-        cache_hit_of("order", &unparsable).is_none(),
+        usable_instances(&unparsable).is_empty(),
         "a list with no parseable address says as little as an empty one"
     );
 }

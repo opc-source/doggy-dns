@@ -239,20 +239,27 @@ pub(crate) trait SqlBackend: Database {
 /// statement. The SQL text and the bind list are therefore written once, next
 /// to each other, and cannot drift apart.
 pub(crate) fn render_sql<DB: SqlBackend>(segments: &[impl AsRef<str>]) -> String {
-    // Every segment but the last is followed by one placeholder, and the
-    // placeholders are at most a few bytes each (`?`, `$n`).
+    let mut sql = String::new();
+    render_sql_into::<DB>(segments, &mut sql);
+    sql
+}
+
+/// Render one statement into a caller-owned buffer, avoiding a fresh
+/// allocation on every lookup. Every segment but the last is followed by one
+/// placeholder.
+pub(crate) fn render_sql_into<DB: SqlBackend>(segments: &[impl AsRef<str>], sql: &mut String) {
     debug_assert!(
         !segments.is_empty(),
         "render_sql needs at least one literal segment"
     );
+    sql.clear();
     let literals: usize = segments.iter().map(|segment| segment.as_ref().len()).sum();
-    let mut sql = String::with_capacity(literals + segments.len() * 4);
+    sql.reserve(literals + segments.len() * 4);
     sql.push_str(segments[0].as_ref());
     for (index, segment) in segments[1..].iter().enumerate() {
-        DB::push_placeholder(index + 1, &mut sql);
+        DB::push_placeholder(index + 1, sql);
         sql.push_str(segment.as_ref());
     }
-    sql
 }
 
 impl SqlBackend for sqlx::Sqlite {

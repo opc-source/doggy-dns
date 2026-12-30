@@ -184,26 +184,34 @@ impl RecursiveAuthority {
         }
     }
 
-    fn map_error(&self, error: &RecursorError) -> (ResponseCode, LookupError) {
+    fn error_code(&self, error: &RecursorError) -> ResponseCode {
         match error {
             RecursorError::Negative(data) => {
-                let mut no_records = NoRecords::from(data.clone());
+                if data.is_nx_domain() {
+                    ResponseCode::NXDomain
+                } else {
+                    ResponseCode::NoError
+                }
+            }
+            RecursorError::Net(error) => resolver_support::classify_error(error).0,
+            _ => ResponseCode::ServFail,
+        }
+    }
+
+    fn lookup_error_from(&self, error: RecursorError) -> LookupError {
+        match error {
+            RecursorError::Negative(data) => {
+                let mut no_records = NoRecords::from(data);
                 if no_records.soa.is_some() {
                     resolver_support::clamp_negative_soa(&mut no_records, self.max_ttl);
                 }
-                resolver_support::no_records_error(no_records)
+                resolver_support::no_records_error(no_records).1
             }
             RecursorError::Net(error) => {
-                let (code, lookup_error) = resolver_support::classify_error(error);
-                (
-                    code,
-                    resolver_support::carry_negative_soa(error.clone(), lookup_error, self.max_ttl),
-                )
+                let (_, lookup_error) = resolver_support::classify_error(&error);
+                resolver_support::carry_negative_soa(error, lookup_error, self.max_ttl)
             }
-            _ => (
-                ResponseCode::ServFail,
-                LookupError::ResponseCode(ResponseCode::ServFail),
-            ),
+            _ => LookupError::ResponseCode(ResponseCode::ServFail),
         }
     }
 }
@@ -280,7 +288,7 @@ impl ZoneHandler for RecursiveAuthority {
                 LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
             }
             Ok(Ok(Err(error))) => {
-                let (code, lookup_error) = self.map_error(&error);
+                let code = self.error_code(&error);
                 let negative = resolver_support::is_negative(code);
                 span.record("otel.status_code", if negative { "OK" } else { "ERROR" });
                 if negative {
@@ -290,6 +298,7 @@ impl ZoneHandler for RecursiveAuthority {
                 } else {
                     tracing::warn!(query = %name, qtype = ?rtype, response_code = ?code, "recursive upstream error");
                 }
+                let lookup_error = self.lookup_error_from(error);
                 resolver_support::resolver_flow(code, lookup_error)
             }
             Ok(Ok(Ok(message))) => {

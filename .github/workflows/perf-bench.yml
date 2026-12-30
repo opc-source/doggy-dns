@@ -27,7 +27,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +36,8 @@ jobs:
     name: Bench
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -116,6 +117,7 @@ jobs:
       # can legitimately be absent: this is a report-only job.
       - name: Assemble PR comment body
         if: |
+          always() &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
         run: |
@@ -130,10 +132,52 @@ jobs:
           } > /tmp/comment-body.md
         env:
           BENCH_LABEL: ${{ inputs.label }}
-      - name: Post PR comment
-        if: |
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        uses: ./.github/actions/pr-comment
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          body-file: /tmp/comment-body.md
+          name: perf-bench-${{ inputs.package }}-${{ inputs.bench }}
+          path: |
+            /tmp/bench-base.txt
+            /tmp/bench-pr.txt
+            /tmp/bench-main.txt
+            /tmp/comment-body.md
+          if-no-files-found: ignore
+
+  # The comment job never checks out or executes PR code; it only reads the
+  # report artifact produced by the read-only `bench` job and posts it.
+  comment:
+    name: Comment
+    needs: bench
+    if: |
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download report artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: perf-bench-${{ inputs.package }}-${{ inputs.bench }}
+          path: /tmp/perf-artifacts
+      - name: Post PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const file = '/tmp/perf-artifacts/comment-body.md';
+            if (!fs.existsSync(file)) {
+              core.info('comment-body.md was not produced; skipping comment');
+              return;
+            }
+            const body = fs.readFileSync(file, 'utf8');
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });

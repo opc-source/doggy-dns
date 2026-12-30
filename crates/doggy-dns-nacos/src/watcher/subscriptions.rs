@@ -30,6 +30,11 @@ const SUBSCRIPTION_TOUCH_INTERVAL_SECS: i64 = 60;
 /// serialise a whole ledger behind per-name timeouts.
 const SWEEP_UNSUBSCRIBE_CONCURRENCY: usize = 8;
 
+/// Maximum names retired by one sweep tick. Retiring a whole large ledger at
+/// once would hold every slot in `retiring` until its unsubscribe runs, so new
+/// queries would be refused for hours; a bounded batch frees slots steadily.
+const SWEEP_UNSUBSCRIBE_BATCH: usize = 64;
+
 struct ParsedSnapshot {
     source: Arc<Vec<ServiceInstance>>,
     usable: Arc<[CachedInstance]>,
@@ -330,8 +335,9 @@ impl SubscriptionLedger {
     }
 
     /// Remove names idle for at least `idle_ttl_secs`, marking them retiring
-    /// until the SDK unsubscribe finishes.
-    pub(crate) fn take_idle(&self, now: i64, idle_ttl_secs: i64) -> Vec<String> {
+    /// until the SDK unsubscribe finishes. At most `max_batch` names retire per
+    /// call so a large idle ledger cannot monopolize every slot at once.
+    pub(crate) fn take_idle(&self, now: i64, idle_ttl_secs: i64, max_batch: usize) -> Vec<String> {
         let idle = |last_used: i64| now.saturating_sub(last_used) >= idle_ttl_secs;
         // Scan under the shared read lock so a large ledger does not block
         // query lookups; the exclusive lock only removes candidates that are
@@ -349,8 +355,11 @@ impl SubscriptionLedger {
             return Vec::new();
         }
         let mut state = self.write();
-        let mut expired = Vec::with_capacity(candidates.len());
+        let mut expired = Vec::with_capacity(candidates.len().min(max_batch));
         for name in candidates {
+            if expired.len() >= max_batch {
+                break;
+            }
             let Some(entry) = state.subscribed.get(&name) else {
                 continue;
             };
@@ -498,7 +507,9 @@ impl NacosServiceWatcher {
         // interval as grace so a name is never unsubscribed before the full idle TTL.
         let idle_secs = i64::try_from(NACOS_SUBSCRIPTION_IDLE_TTL.as_secs()).unwrap_or(i64::MAX);
         let threshold = idle_secs.saturating_add(SUBSCRIPTION_TOUCH_INTERVAL_SECS);
-        let expired = self.subscriptions.take_idle(now, threshold);
+        let expired = self
+            .subscriptions
+            .take_idle(now, threshold, SWEEP_UNSUBSCRIBE_BATCH);
         let mut pending = expired.into_iter();
         let mut tasks = tokio::task::JoinSet::new();
         loop {
@@ -595,13 +606,31 @@ mod tests {
     }
 
     #[test]
+    fn idle_eviction_can_be_bounded_per_sweep() {
+        let ledger = SubscriptionLedger::with_limit(8);
+        for index in 0..5 {
+            subscribe(&ledger, &format!("svc-{index}"), 10, false);
+        }
+        let first = ledger.take_idle(100, 50, 2);
+        assert_eq!(first.len(), 2);
+        assert_eq!(ledger.lock().occupied(), 5);
+        let second = ledger.take_idle(100, 50, 10);
+        assert_eq!(second.len(), 3);
+        assert_eq!(
+            ledger.lock().occupied(),
+            5,
+            "retiring names keep their slots"
+        );
+    }
+
+    #[test]
     fn idle_subscriptions_are_removed_and_retired() {
         let ledger = SubscriptionLedger::with_limit(8);
         subscribe(&ledger, "old", 10, false);
         subscribe(&ledger, "fresh", 100, false);
         subscribe(&ledger, "edge", 50, false);
 
-        let expired = ledger.take_idle(100, 50);
+        let expired = ledger.take_idle(100, 50, usize::MAX);
         assert!(expired.contains(&"old".to_string()));
         assert!(expired.contains(&"edge".to_string()));
         assert!(!expired.contains(&"fresh".to_string()));
@@ -621,7 +650,7 @@ mod tests {
     async fn retiring_subscriptions_still_occupy_the_limit() {
         let ledger = SubscriptionLedger::with_limit(2);
         subscribe(&ledger, "old", 10, true);
-        let expired = ledger.take_idle(100, 50);
+        let expired = ledger.take_idle(100, 50, usize::MAX);
         assert_eq!(expired, vec!["old".to_string()]);
         assert!(ledger.is_retiring("old"));
 
@@ -641,7 +670,7 @@ mod tests {
         let ledger = SubscriptionLedger::with_limit(8);
         subscribe(&ledger, "old", 10, false);
         subscribe(&ledger, "edge", 10, false);
-        let expired = ledger.take_idle(100, 50);
+        let expired = ledger.take_idle(100, 50, usize::MAX);
         assert!(expired.contains(&"old".to_string()));
         let guard = ledger.retiring_guard("old".to_string());
         drop(guard);
@@ -679,7 +708,10 @@ mod tests {
         assert!(!ledger.is_confirmed("probe"));
         ledger.confirm("probe");
         assert!(ledger.is_confirmed("probe"));
-        assert_eq!(ledger.take_idle(10_000, 900), vec!["probe".to_string()]);
+        assert_eq!(
+            ledger.take_idle(10_000, 900, usize::MAX),
+            vec!["probe".to_string()]
+        );
         assert!(!ledger.is_confirmed("probe"));
     }
 
@@ -722,7 +754,10 @@ mod tests {
     fn cache_probe_refuses_a_retiring_name_without_arming() {
         let ledger = SubscriptionLedger::with_limit(8);
         subscribe(&ledger, "old", 10, true);
-        assert_eq!(ledger.take_idle(100, 50), vec!["old".to_string()]);
+        assert_eq!(
+            ledger.take_idle(100, 50, usize::MAX),
+            vec!["old".to_string()]
+        );
         let armed = std::cell::Cell::new(false);
         let allowed = ledger.arm_cache_probe("old", || armed.set(true));
         assert!(!allowed);
@@ -756,9 +791,12 @@ mod tests {
         let ledger = SubscriptionLedger::with_limit(8);
         subscribe(&ledger, "active", 10, false);
         let _ = ledger.touch_and_is_confirmed("active", 90);
-        assert!(ledger.take_idle(120, 60).is_empty());
+        assert!(ledger.take_idle(120, 60, usize::MAX).is_empty());
         assert!(ledger.contains("active"));
-        assert_eq!(ledger.take_idle(150, 60), vec!["active".to_string()]);
+        assert_eq!(
+            ledger.take_idle(150, 60, usize::MAX),
+            vec!["active".to_string()]
+        );
     }
 
     #[test]
@@ -891,7 +929,10 @@ mod tests {
     fn parsed_answer_does_not_memoize_a_retired_name() {
         let ledger = SubscriptionLedger::with_limit(8);
         subscribe(&ledger, "probe", 10, true);
-        assert_eq!(ledger.take_idle(10_000, 900), vec!["probe".to_string()]);
+        assert_eq!(
+            ledger.take_idle(10_000, 900, usize::MAX),
+            vec!["probe".to_string()]
+        );
         let instances = Arc::new(vec![service_instance("10.0.0.1")]);
         assert!(ledger.parsed_answer("probe", &instances).is_some());
         assert!(
@@ -935,7 +976,10 @@ mod tests {
         let instances = Arc::new(vec![service_instance("10.0.0.1")]);
         assert!(ledger.parsed_answer("probe", &instances).is_some());
         assert!(ledger.lock().parsed.contains_key("probe"));
-        assert_eq!(ledger.take_idle(10_000, 900), vec!["probe".to_string()]);
+        assert_eq!(
+            ledger.take_idle(10_000, 900, usize::MAX),
+            vec!["probe".to_string()]
+        );
         assert!(!ledger.lock().parsed.contains_key("probe"));
     }
 

@@ -22,9 +22,7 @@ pub use wrapper::SqlAuthority;
 use crate::backend::{SqlBackend, sql_read_impl};
 use crate::lazy::{LazyZoneConfig, LazyZoneHandler};
 use crate::snapshot::SnapshotZoneHandler;
-use crate::source::{
-    GenericSource, LoadedZone, SqlSourceConfig, ZoneSnapshot, is_permanent_zone_error,
-};
+use crate::source::{GenericSource, LoadedZone, ZoneSnapshot, is_permanent_zone_error};
 use crate::{SourceHealth, ZoneMetadata, ZoneStats};
 use doggy_dns_basic::view::ViewPolicy;
 use doggy_dns_plugin::authority::AuthorityHandler;
@@ -118,10 +116,14 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// delayed, so a zone that cannot build (over its budget, or a busy
     /// connection) does not rebuild every poll and starve the zones after it.
     build_retries: BuildRetries,
-    /// Serializes a reload's prepare/commit (holding the catalog swap) against
-    /// normal metadata rounds, so a poll cannot apply metadata read under the
-    /// old catalog while a new-view preparation is in flight.
+    /// Serializes reload view publication against normal metadata rounds, so a
+    /// poll cannot apply metadata read under the old catalog while a new-view
+    /// preparation or commit is in flight.
     reload_barrier: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped every time a metadata round or snapshot install acquires
+    /// [`Self::reload_barrier`]. A reload records it under the barrier while
+    /// preparing views and re-prepares in commit if it moved meanwhile.
+    reload_epoch: AtomicU64,
 }
 
 /// One loaded zone's stats plus how long since its metadata was read.
@@ -300,6 +302,7 @@ sql_read_impl!(
                 poll_interval: tokio::sync::watch::channel(Duration::ZERO).0,
                 build_retries: BuildRetries::new(),
                 reload_barrier: Arc::new(tokio::sync::Mutex::new(())),
+                reload_epoch: AtomicU64::new(0),
             };
             for (origin, zone) in loaded {
                 match zone {
@@ -425,13 +428,7 @@ sql_read_impl!(
 /// loaded zone map.
 impl<DB: SqlBackend> Inner<DB> {
     fn install_snapshot(&self, origin: &LowerName, snapshot: ZoneSnapshot) {
-        let handler = SnapshotZoneHandler::new(
-            snapshot,
-            SqlSourceConfig {
-                negative_ttl_cap: self.zone_config.negative_ttl_cap,
-                any: self.zone_config.any,
-            },
-        );
+        let handler = SnapshotZoneHandler::new(snapshot, self.source.source_config());
         self.zones
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

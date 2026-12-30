@@ -12,10 +12,8 @@ test layout.
    `AGENTS.md` for a cross-cutting rule) plus the linked `docs/*.md` when a
    guarantee changes.
 2. Add or update a pinning test for the same guarantee in the owning crate.
-3. Run the gate from `docs/development.md`:
-   `cargo fmt --all -- --check`,
-   `cargo clippy --all-features --all-targets -- -D warnings`,
-   `cargo test --workspace`, and `cargo bench --no-run --workspace`.
+3. Run the gate in
+   [docs/development.md](docs/development.md#build-test-bench-coverage).
 4. Linux-only XDP changes also need the kernel suites described under
    [XDP kernel tests from macOS](docs/development.md#xdp-kernel-tests-from-macos)
    or the XDP CI workflow.
@@ -32,6 +30,7 @@ test layout.
 
 ## History
 
+The project was built largely with AI coding assistance and refined by hand.
 Historical design specs and implementation plans live under
 [docs/superpowers](docs/superpowers); keep new ADR-style decisions in the PR
 description or a dated spec there.

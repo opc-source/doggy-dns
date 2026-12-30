@@ -55,10 +55,16 @@ jobs:
         run: cargo tarpaulin --config tarpaulin.toml
 
       - name: Upload coverage to Codecov
+        id: codecov
+        continue-on-error: true
         uses: codecov/codecov-action@v7
         with:
           files: cobertura.xml
           # This repository has no CODECOV_TOKEN secret; tokenless uploads are
           # rejected on a protected branch ("Token required because branch is
-          # protected"), so an upload failure must not fail the coverage build.
-          fail_ci_if_error: false
+          # protected"). Continue on error so an upload failure warns and keeps
+          # the coverage job green.
+          fail_ci_if_error: true
+      - name: Warn when coverage upload failed
+        if: steps.codecov.outcome != 'success'
+        run: echo "::warning::Codecov upload failed; coverage is advisory and this run stays green."

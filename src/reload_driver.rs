@@ -243,7 +243,7 @@ async fn handle_reload_request(
                 dry_run: false,
                 generation: state.generation(),
                 changes: Vec::new(),
-                restart_required: Vec::new(),
+                restart_required: error.restart_reasons(),
                 message: Some(error.message()),
             }));
         }

@@ -11,18 +11,121 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug)]
-pub(super) struct RestartRequired(pub(super) String);
+pub(super) struct RestartRequired {
+    pub(super) message: String,
+    pub(super) reasons: Vec<String>,
+}
 
 impl std::fmt::Display for RestartRequired {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for RestartRequired {}
 
-pub(super) fn restart_required(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(RestartRequired(message.into()))
+pub(super) fn restart_required(
+    old: &DoggyDnsConfig,
+    next: &DoggyDnsConfig,
+    message: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(RestartRequired {
+        message: message.into(),
+        reasons: restart_reasons(old, next),
+    })
+}
+
+pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Vec<String> {
+    let mut reasons = Vec::new();
+    let mut server = Vec::new();
+    if old.server.listen_addr != next.server.listen_addr {
+        server.push("server.listen_addr");
+    }
+    if old.server.port != next.server.port {
+        server.push("server.port");
+    }
+    if old.server.tcp_timeout != next.server.tcp_timeout {
+        server.push("server.tcp_timeout");
+    }
+    if old.server.shutdown_timeout != next.server.shutdown_timeout {
+        server.push("server.shutdown_timeout");
+    }
+    if old.server.worker_threads != next.server.worker_threads {
+        server.push("server.worker_threads");
+    }
+    if old.server.reuseport_listen_num != next.server.reuseport_listen_num {
+        server.push("server.reuseport_listen_num");
+    }
+    if old.server.cpu_affinity != next.server.cpu_affinity {
+        server.push("server.cpu_affinity");
+    }
+    if old.server.tls != next.server.tls {
+        server.push("server.tls");
+    }
+    if old.server.https != next.server.https {
+        server.push("server.https");
+    }
+    reasons.extend(server.into_iter().map(str::to_string));
+    if old.delivery != next.delivery {
+        reasons.push("config".to_string());
+    }
+    if old.observability != next.observability {
+        let log_format_changed = old.observability.log_format != next.observability.log_format;
+        if log_format_changed {
+            reasons.push("observability.log_format".to_string());
+        }
+        let mut comparable = next.observability.clone();
+        comparable.log_format = old.observability.log_format.clone();
+        if old.observability != comparable {
+            reasons.push("observability".to_string());
+        }
+    }
+    if old.xdp != next.xdp {
+        reasons.push("xdp".to_string());
+    }
+    if old.control != next.control {
+        reasons.push("control".to_string());
+    }
+    let old_enabled: HashMap<_, _> = enabled(old).map(|p| (p.name(), p)).collect();
+    let new_enabled: HashMap<_, _> = enabled(next).map(|p| (p.name(), p)).collect();
+    let mut names: Vec<&str> = old_enabled
+        .keys()
+        .chain(new_enabled.keys())
+        .copied()
+        .collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        match (old_enabled.get(name), new_enabled.get(name)) {
+            (Some(old_plugin), Some(new_plugin)) => {
+                if old_plugin.kind() != new_plugin.kind() {
+                    if !(replaceable(old_plugin) && replaceable(new_plugin)) {
+                        reasons.push(format!("plugins.{name}.kind"));
+                    }
+                    continue;
+                }
+                let fields = reload_fields(old_plugin, new_plugin);
+                let Some(restarting) = restart_fields(&new_plugin.kind(), &fields) else {
+                    continue;
+                };
+                for field in restarting {
+                    reasons.push(format!("plugins.{name}.{field}"));
+                }
+            }
+            (Some(old_plugin), None) => {
+                if !replaceable(old_plugin) {
+                    reasons.push(format!("plugins.{name}"));
+                }
+            }
+            (None, Some(new_plugin)) => {
+                if !replaceable(new_plugin) {
+                    reasons.push(format!("plugins.{name}"));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    reasons
 }
 
 pub(super) fn enabled(config: &DoggyDnsConfig) -> impl Iterator<Item = &PluginConfig> {
@@ -68,6 +171,8 @@ pub(super) fn plan(
         && *control == next.control)
     {
         return Err(restart_required(
+            old,
+            next,
             "configuration contains changes requiring restart",
         ));
     }
@@ -79,26 +184,31 @@ pub(super) fn plan(
     let mut resources = Resources::new();
     let mut intervals = Vec::new();
     for new in enabled(next) {
-        let Some(old) = previous.remove(new.name()) else {
+        let Some(old_plugin) = previous.remove(new.name()) else {
             if !replaceable(new) {
-                return Err(restart_required(format!(
-                    "adding {} requires restart",
-                    new.kind().as_str()
-                )));
+                return Err(restart_required(
+                    old,
+                    next,
+                    format!("adding {} requires restart", new.kind().as_str()),
+                ));
             }
             continue;
         };
-        if old.kind() != new.kind() {
-            if !(replaceable(old) && replaceable(new)) {
-                return Err(restart_required("changing plugin kind requires restart"));
+        if old_plugin.kind() != new.kind() {
+            if !(replaceable(old_plugin) && replaceable(new)) {
+                return Err(restart_required(
+                    old,
+                    next,
+                    "changing plugin kind requires restart",
+                ));
             }
             continue;
         }
         let resource = current.get(new.name()).context("missing active plugin")?;
-        let fields = reload_fields(old, new);
-        let reusable = match (old, new) {
+        let fields = reload_fields(old_plugin, new);
+        let reusable = match (old_plugin, new) {
             (PluginConfig::Sql(old_sql), PluginConfig::Sql(new_sql)) => {
-                check_reloadable(new, &fields)?;
+                check_reloadable(old, next, new, &fields)?;
                 if new_sql.tuning().metadata_refresh_interval_secs
                     != old_sql.tuning().metadata_refresh_interval_secs
                 {
@@ -112,7 +222,7 @@ pub(super) fn plan(
             }
             (PluginConfig::Nacos(..), PluginConfig::Nacos(..))
             | (PluginConfig::Recursive(..), PluginConfig::Recursive(..)) => {
-                check_reloadable(new, &fields)?;
+                check_reloadable(old, next, new, &fields)?;
                 true
             }
             (PluginConfig::Native(..), PluginConfig::Native(..)) => {
@@ -134,6 +244,8 @@ pub(super) fn plan(
     }
     if !previous.into_values().all(replaceable) {
         return Err(restart_required(
+            old,
+            next,
             "removing a managed backend requires restart",
         ));
     }
@@ -169,12 +281,18 @@ fn upstream_equivalent(old: &ForwardPluginConfig, new: &ForwardPluginConfig) -> 
     }
 }
 
-fn check_reloadable(new: &PluginConfig, fields: &[String]) -> Result<()> {
+fn check_reloadable(
+    old: &DoggyDnsConfig,
+    next: &DoggyDnsConfig,
+    new: &PluginConfig,
+    fields: &[String],
+) -> Result<()> {
     match restart_fields(&new.kind(), fields) {
-        Some(restarting) if !restarting.is_empty() => Err(restart_required(format!(
-            "changing {} backend requires restart",
-            new.kind().as_str()
-        ))),
+        Some(restarting) if !restarting.is_empty() => Err(restart_required(
+            old,
+            next,
+            format!("changing {} backend requires restart", new.kind().as_str()),
+        )),
         _ => Ok(()),
     }
 }

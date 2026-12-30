@@ -111,31 +111,21 @@ pub(super) fn probe_for_xdp_with_shape(
     })
 }
 
-/// The XDP cache payload for a negative response that carries no answer
-/// records: NXDOMAIN and NODATA share this shape, and the SOA in the
-/// authority section identifies the zone.
-pub(super) fn xdp_error_payload(
+/// The XDP probe for a negative response that carries no answer records:
+/// NXDOMAIN and NODATA share this shape, and the SOA in the authority
+/// section identifies the zone. `full_size` selects the encoder's wire limit
+/// for RRL byte accounting instead of the XDP cache cap.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn xdp_error(
     request: &Request,
     shape: XdpCacheShape,
     edns: Option<&Edns>,
-    response_code: ResponseCode,
-    class: ResponseClass,
-    soa: Option<&Record>,
-) -> Option<Vec<u8>> {
-    serialize_for_xdp_with_shape(request, shape, edns, |probe, edns| {
-        emit_error_response(request, edns, response_code, class, soa, probe)
-    })
-}
-
-pub(super) fn xdp_error_probe(
-    request: &Request,
-    shape: XdpCacheShape,
-    edns: Option<&Edns>,
+    full_size: bool,
     response_code: ResponseCode,
     class: ResponseClass,
     soa: Option<&Record>,
 ) -> Option<XdpProbe> {
-    probe_for_xdp_with_shape(request, shape, edns, true, |probe, edns| {
+    probe_for_xdp_with_shape(request, shape, edns, full_size, |probe, edns| {
         emit_error_response(request, edns, response_code, class, soa, probe)
     })
 }
@@ -160,8 +150,11 @@ fn emit_error_response(
     emit_built_response(request, metadata, &sections, 0, 0, probe, edns)
 }
 
-/// Compute the max message size for the BinEncoder, matching hickory-server's internal logic.
-/// RFC 6891 treats EDNS payloads below 512 as 512.
+/// Compute the max message size for the BinEncoder, matching hickory's response
+/// encoder: the echoed response OPT goes through `Edns::set_max_payload`, which
+/// floors an advertised UDP payload below 512 to 512 (RFC 6891). The kernel
+/// replay gate separately compares the live client's raw advertised payload
+/// against the stored reply and passes oversized replays to userspace.
 pub(super) fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::op::Edns>) -> u16 {
     match protocol {
         Protocol::Udp => match edns {
@@ -174,8 +167,8 @@ pub(super) fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::
 
 #[cfg(test)]
 mod tests {
-    use super::super::response::response_edns;
-    use super::{ResponseClass, serialize_for_xdp_with_shape, xdp_error_payload};
+    use super::super::response::{response_builder, response_edns};
+    use super::{ResponseClass, serialize_for_xdp_with_shape, xdp_error};
     use doggy_dns_plugin::xdp_cache_shape;
     use doggy_dns_testutil::dns_request;
     use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
@@ -213,14 +206,16 @@ mod tests {
 
         let shape = xdp_cache_shape(&request).expect("clean OPT is cacheable");
         let edns = response_edns(&request);
-        let bytes = xdp_error_payload(
+        let bytes = xdp_error(
             &request,
             shape,
             edns.as_ref(),
+            false,
             ResponseCode::NoError,
             ResponseClass::Authoritative,
             None,
         )
+        .and_then(|probe| probe.payload)
         .expect("a clean OPT reply must be admitted");
 
         assert_eq!(&bytes[10..12], &1u16.to_be_bytes(), "ARCOUNT must be 1");
@@ -411,6 +406,79 @@ mod tests {
         assert!(
             emitted_len <= MAX_RESPONSE_SIZE,
             "probe emitted {emitted_len} bytes past the {MAX_RESPONSE_SIZE}-byte cap"
+        );
+    }
+
+    /// RFC 6891 treats an advertised UDP payload below 512 as 512, and the
+    /// echoed response OPT goes through hickory's clamped setter, so the probe
+    /// and RRL size must use 512 too. The kernel replay gate checks the raw
+    /// per-client value separately and passes oversized replays to userspace.
+    #[test]
+    fn advertised_payload_below_512_is_floored_for_response_sizing() {
+        let mut record = Record::from_rdata(
+            Name::root(),
+            0,
+            RData::OPT(hickory_proto::rr::rdata::opt::OPT::new(Vec::new())),
+        );
+        record.dns_class = hickory_proto::rr::DNSClass::from(300);
+        let edns = Edns::from(&record);
+        assert_eq!(edns.max_payload(), 300);
+        assert_eq!(super::max_message_size(Protocol::Udp, Some(&edns)), 512);
+        assert_eq!(super::max_message_size(Protocol::Udp, None), 512);
+
+        let mut message = query_message(1234);
+        let mut opt = Record::from_rdata(
+            Name::root(),
+            0,
+            RData::OPT(hickory_proto::rr::rdata::opt::OPT::new(Vec::new())),
+        );
+        opt.dns_class = hickory_proto::rr::DNSClass::from(300);
+        message.add_additional(opt);
+        let request = request_from_message(&message);
+        assert_eq!(
+            request
+                .edns
+                .as_ref()
+                .expect("request keeps OPT")
+                .max_payload(),
+            512,
+            "hickory floors an advertised OPT payload below 512 while parsing"
+        );
+        let response_edns = response_edns(&request).expect("response echoes OPT");
+        assert_eq!(
+            response_edns.max_payload(),
+            512,
+            "the response OPT setter floors the advertised payload"
+        );
+        let name = Name::from_str("my-svc.example.").expect("valid name");
+        let records: Vec<Record> = (0..22)
+            .map(|i| Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(10, 0, 0, i)))))
+            .collect();
+        let metadata = super::response_metadata(
+            &request,
+            ResponseCode::NoError,
+            ResponseClass::Authoritative,
+        );
+        let probe = super::probe_for_xdp_with_shape(
+            &request,
+            xdp_cache_shape(&request).expect("clean OPT is cacheable"),
+            Some(&response_edns),
+            false,
+            |encoder, edns| {
+                response_builder(&request, edns)
+                    .build(metadata, records.iter(), &[], &[], &[])
+                    .destructive_emit(encoder)
+                    .is_ok()
+            },
+        )
+        .expect("probe emits");
+        let payload = probe
+            .payload
+            .expect("a complete reply under the floored 512 limit is admitted");
+        assert!(
+            payload.len() > 300 && payload.len() <= MAX_RESPONSE_SIZE,
+            "expected a complete reply above the raw advertised size, got {} bytes",
+            payload.len()
         );
     }
 }

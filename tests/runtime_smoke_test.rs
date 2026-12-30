@@ -2165,6 +2165,20 @@ async fn mcp_reload_and_status_report_generation_plan_and_overrides() {
             .is_some_and(|fields| fields.contains(&serde_json::json!("server.port"))),
         "{dry}"
     );
+    let rejected = call_tool(
+        control,
+        session,
+        "reload_config",
+        serde_json::json!({"dry_run": false}),
+    )
+    .await;
+    assert_eq!(rejected["result"], "restart_required", "{rejected}");
+    assert!(
+        rejected["restartRequired"]
+            .as_array()
+            .is_some_and(|fields| fields.contains(&serde_json::json!("server.port"))),
+        "{rejected}"
+    );
     let status = call_tool(control, session, "get_reload_status", serde_json::json!({})).await;
     assert_eq!(status["generation"], 4, "{status}");
     drop(child);

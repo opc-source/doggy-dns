@@ -41,10 +41,21 @@ pub(crate) enum LoadedZone {
 pub(crate) struct GenericSource<DB: SqlBackend> {
     pool: Pool<DB>,
     options: <DB::Connection as Connection>::Options,
+    max_connections: usize,
     config: SqlSourceConfig,
     /// The process-wide view policy. A lookup's view id is mapped to the view
     /// name the rows are written under; an unknown id is `default`.
     views: ViewPolicy,
+}
+
+impl<DB: SqlBackend> GenericSource<DB> {
+    pub(crate) fn max_connections(&self) -> usize {
+        self.max_connections.max(1)
+    }
+
+    pub(crate) fn source_config(&self) -> SqlSourceConfig {
+        self.config
+    }
 }
 
 sql_read_impl!(
@@ -65,6 +76,7 @@ sql_read_impl!(
             Ok(Self {
                 pool,
                 options,
+                max_connections: max_connections as usize,
                 config,
                 views: views.into(),
             })
@@ -295,14 +307,7 @@ sql_read_impl!(#[async_trait::async_trait] trait ZoneSource, impl<DB> GenericSou
                 );
                 if previous != serial && origin.zone_of(name) {
                     store.enable_cut_probes();
-                    let mut probe = name.clone();
-                    while probe != *origin {
-                        if store.is_cut(&probe).await? {
-                            cut = Some(probe);
-                            break;
-                        }
-                        probe = probe.base_name();
-                    }
+                    cut = store.deepest_cut(&zone.origin_lower, name).await?;
                 }
             }
             if let Some(cut) = cut {

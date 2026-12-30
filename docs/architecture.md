@@ -202,7 +202,7 @@ filters the key before the SDK sees it.
 | Subscribed | SDK naming cache | SDK may fetch on a miss |
 | New name, registry has never answered | Disk-loaded naming cache | Confirm with the registry |
 | New name, registry previously answered | Registry with `subscribe = false` | Cache if the call fails |
-| New name during backoff | Cache only | `SERVFAIL` on a miss |
+| Unsubscribed name during backoff | Refused without cache or registry access | `SERVFAIL` |
 
 For a new name, a cache miss alone cannot confirm an unknown service.
 After an answer (or an armed cache probe), a background task registers the

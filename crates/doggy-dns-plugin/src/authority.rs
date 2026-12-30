@@ -313,14 +313,7 @@ fn authoritative_message(
 /// verdict; an SOA in the authority section makes it a negative instead.
 fn is_referral(message: &Message) -> bool {
     message.metadata.response_code == ResponseCode::NoError
-        && message
-            .authorities
-            .iter()
-            .any(|record| record.record_type() == RecordType::NS)
-        && !message
-            .authorities
-            .iter()
-            .any(|record| record.record_type() == RecordType::SOA)
+        && crate::response::authorities_form_referral(message.authorities.iter())
 }
 
 /// RFC 2308 caps a negative answer at `min(SOA.TTL, SOA.MINIMUM)`; clamping

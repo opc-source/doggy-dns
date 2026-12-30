@@ -138,7 +138,7 @@ set -o pipefail
     bpf-linker --version
     export CARGO_TARGET_DIR=/review/target
     cargo test --locked -p doggy-dns-xdp
-    test -n "$(find target/debug/build/doggy-dns-xdp-*/out/ebpf \
+    test -n "$(find "$CARGO_TARGET_DIR/debug/build" -path '*/out/ebpf/*' \
       -name doggy-dns-xdp-ebpf -type f -size +0c -print -quit)"
     cargo test --locked --no-fail-fast -p doggy-dns-xdp \
       --test xdp_integration_test --test xdp_acl_test \

@@ -127,7 +127,13 @@ fn main() -> Result<()> {
 
     // The DNS sockets are bound and served on the DNS runtime's workers; the
     // management runtime on this thread carries everything else.
-    let dns_runtime = dns::build_runtime(&config.server)?;
+    let dns_runtime = match dns::build_runtime(&config.server) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            telemetry.shutdown();
+            return Err(error);
+        }
+    };
     let dns_handle = dns_runtime.handle();
 
     tracing::info!("management runtime built");

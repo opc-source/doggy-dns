@@ -132,4 +132,40 @@ mod tests {
         assert_eq!(rotation.turn(answers), (0, 1));
         assert_eq!(rotation.turn(answers), (0, 0));
     }
+
+    #[test]
+    fn prefix_plus_one_matches_a_flat_record_list_in_both_directions() {
+        let records = records();
+        let selected = Record::from_rdata(
+            Name::from_str("svc.example.").expect("name"),
+            60,
+            RData::A(A(Ipv4Addr::new(10, 0, 0, 3))),
+        );
+        let combined = Records::prefix_plus_one(&records, &selected);
+        assert_eq!(combined.len(), 3);
+
+        let forward: Vec<_> = combined.iter().map(|record| &record.data).collect();
+        let mut backward: Vec<_> = combined.iter().rev().map(|record| &record.data).collect();
+        backward.reverse();
+        assert_eq!(forward, backward);
+        assert_eq!(
+            forward.last().copied(),
+            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 3))))
+        );
+
+        let mut mixed = combined.iter();
+        assert_eq!(
+            mixed.next().map(|record| &record.data),
+            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 1))))
+        );
+        assert_eq!(
+            mixed.next_back().map(|record| &record.data),
+            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 3))))
+        );
+        assert_eq!(
+            mixed.next().map(|record| &record.data),
+            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 2))))
+        );
+        assert!(mixed.next().is_none());
+    }
 }

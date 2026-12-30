@@ -174,6 +174,8 @@ sql_read_impl!(
             // generation check discards a build a view reload already superseded.
             let round = {
                 let _reload_guard = self.reload_barrier.lock().await;
+                self.reload_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let metadata = self.apply_metadata_round(conn);
                 match metadata_timeout {
                     Some(limit) => match tokio::time::timeout(limit, metadata).await {
@@ -274,6 +276,8 @@ sql_read_impl!(
                 // A lazy handler rebuilt here must not race a reload that already
                 // collected the previous handler for its view metadata update.
                 let _reload_guard = self.reload_barrier.lock().await;
+                self.reload_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 self.reshard_lazy(Vec::new());
             }
             // A committed metadata round proves the source answered, even when a
@@ -686,6 +690,8 @@ sql_read_impl!(
                     // a declaration change since the build started makes its rows
                     // stale (including lazy-to-snapshot and startup builds).
                     let _reload_guard = self.reload_barrier.lock().await;
+                    self.reload_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     if self.source.views_generation() != view_generation {
                         let replaced = pending.previous_generation.is_some_and(|expected| {
                             pending

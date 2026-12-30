@@ -59,10 +59,7 @@ async fn authority_with(url: &str, views: Arc<ViewCatalog>, any: AnyPolicy) -> A
                     .expect("connect source"),
             ),
             vec![lower("example.com.")],
-            LazyZoneConfig {
-                any,
-                ..LazyZoneConfig::default()
-            },
+            LazyZoneConfig::default(),
             views,
             Arc::new(SourceHealth::default()),
             true,
@@ -1941,6 +1938,7 @@ async fn metadata_refresh_waits_for_the_reload_barrier() {
     .await;
     let views = catalog();
     let authority = authority(&db.url(), Arc::clone(&views)).await;
+    let before = authority.reload_epoch();
 
     let barrier = authority.reload_barrier();
     let guard = barrier.clone().lock_owned().await;
@@ -1962,6 +1960,10 @@ async fn metadata_refresh_waits_for_the_reload_barrier() {
     .await
     .expect("refresh finishes once the barrier is released")
     .expect("refresh succeeds");
+    assert!(
+        authority.reload_epoch() > before,
+        "a metadata round bumps the reload epoch so a prepared view sees the interleave"
+    );
 }
 
 fn town_of(views: &ViewCatalog) -> u32 {

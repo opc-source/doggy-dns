@@ -101,24 +101,46 @@ pub enum AuthorityResponse {
     External(AuthLookup),
 }
 
+/// The index of the weighted record selected from `answers[start..]`, or `None`
+/// when the metadata is malformed, the candidates are already a single record,
+/// or every weight is zero. SQL and Nacos guarantee positive weights reach the
+/// handler.
+pub fn pick_weighted_index(answers_len: usize, start: usize, weights: &[u32]) -> Option<usize> {
+    if start > answers_len || weights.len() != answers_len - start {
+        return None;
+    }
+    if answers_len - start <= 1 {
+        return None;
+    }
+    crate::weight::pick_weighted(weights).map(|offset| start + offset)
+}
+
 /// Selects the weighted record for a `Weighted` response. Malformed metadata
-/// or all-zero weights fall back to the full candidate slice; SQL and Nacos
-/// guarantee positive weights reach the handler.
+/// or all-zero weights fall back to the full candidate slice.
 pub fn resolve_weighted(answers: &Arc<[Record]>, start: usize, weights: &[u32]) -> Arc<[Record]> {
-    let end = answers.len();
-    if start > end || weights.len() != end - start {
-        return Arc::clone(answers);
-    }
-    if end - start <= 1 {
-        return Arc::clone(answers);
-    }
-    let Some(offset) = crate::weight::pick_weighted(weights) else {
+    let Some(index) = pick_weighted_index(answers.len(), start, weights) else {
         return Arc::clone(answers);
     };
     let mut selected = Vec::with_capacity(start + 1);
     selected.extend(answers[..start].iter().cloned());
-    selected.push(answers[start + offset].clone());
+    selected.push(answers[index].clone());
     selected.into()
+}
+
+/// Whether an authority section has the referral shape: NS records and no SOA.
+/// Shared by the plugin message adapter and the core response sections so the
+/// two cannot drift.
+pub fn authorities_form_referral<'a>(records: impl IntoIterator<Item = &'a Record>) -> bool {
+    let mut ns = false;
+    let mut soa = false;
+    for record in records {
+        match record.record_type() {
+            hickory_proto::rr::RecordType::NS => ns = true,
+            hickory_proto::rr::RecordType::SOA => soa = true,
+            _ => {}
+        }
+    }
+    ns && !soa
 }
 
 #[cfg(test)]

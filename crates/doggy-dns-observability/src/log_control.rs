@@ -21,17 +21,22 @@ use tracing_subscriber::{Layer, fmt};
 /// `opentelemetry*` crate and only `tracing_opentelemetry` needs its own.
 const OTLP_SELF_OFF: &str = "opentelemetry=off,tracing_opentelemetry=off";
 
-/// `EnvFilter` picks the longest matching target, so a directive naming an
-/// `opentelemetry*` or `tracing_opentelemetry*` target would out-rank
-/// [`OTLP_SELF_OFF`]. Every target in those crates contains this fragment, so a
-/// directive must be refused when it does.
-const OTEL_TARGET_FRAGMENT: &str = "opentelemetry";
+/// Target crate roots the OTLP output must never forward: `EnvFilter` picks
+/// the longest matching target, so a directive naming one of these would
+/// out-rank [`OTLP_SELF_OFF`].
+const OTEL_TARGET_ROOTS: [&str; 2] = ["opentelemetry", "tracing_opentelemetry"];
 
 /// Whether a directive string may name one of the OTel crates the OTLP output
 /// must never forward; installing it would let the bridge re-export the SDK's
-/// own logs.
+/// own logs. Only the directive's target (everything before `=` or `[`, and
+/// its first `::` segment) is compared, so an unrelated target such as
+/// `my_opentelemetry_metrics` is not refused by substring.
 pub(crate) fn targets_otel(directives: &str) -> bool {
-    directives.contains(OTEL_TARGET_FRAGMENT)
+    directives.split(',').any(|directive| {
+        let target = directive.split(['=', '[']).next().unwrap_or("").trim();
+        let root = target.split("::").next().unwrap_or("");
+        OTEL_TARGET_ROOTS.iter().any(|otel| root.starts_with(otel))
+    })
 }
 
 pub(crate) type BoxedLayer<S> = Box<dyn tracing_subscriber::Layer<S> + Send + Sync + 'static>;
@@ -261,5 +266,25 @@ fn compose(directives: &str, suffix: &str) -> String {
         directives.to_string()
     } else {
         format!("{directives},{suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::targets_otel;
+
+    #[test]
+    fn otel_targets_are_refused_by_crate_root() {
+        assert!(targets_otel("opentelemetry=debug"));
+        assert!(targets_otel("info,opentelemetry_sdk::trace=trace"));
+        assert!(targets_otel("tracing_opentelemetry=debug"));
+        assert!(targets_otel("opentelemetry[span]=debug"));
+    }
+
+    #[test]
+    fn unrelated_targets_containing_the_word_are_allowed() {
+        assert!(!targets_otel("my_opentelemetry_metrics=debug"));
+        assert!(!targets_otel("info,doggy_dns=debug"));
+        assert!(!targets_otel(""));
     }
 }
