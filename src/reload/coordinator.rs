@@ -4,7 +4,10 @@ use crate::plugins::{self, AuthorityBuild, Resources};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use doggy_dns_basic::{DoggyDnsConfig, LoadedConfig, ViewCatalog, ViewPolicy, load_config};
+use doggy_dns_basic::validate::CompiledRuntime;
+use doggy_dns_basic::{
+    CompiledAcl, CompiledRrl, DoggyDnsConfig, LoadedConfig, ViewCatalog, ViewPolicy, load_config,
+};
 use doggy_dns_control::redact::sanitize_error_message;
 use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use doggy_dns_control::state::RuntimeTools;
@@ -189,6 +192,8 @@ struct Change {
     next: DoggyDnsConfig,
     plan: Plan,
     views: Arc<ViewCatalog>,
+    acl: Option<(doggy_dns_basic::AclConfig, CompiledAcl)>,
+    rrl: Option<CompiledRrl>,
     sql_views: Vec<(Arc<doggy_dns_sql::SqlAuthority>, PreparedViews)>,
     _sql_reload_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -227,7 +232,7 @@ pub(super) async fn acquire_policy_writers<'a>(
 /// or newer reload from interleaving with this final publication.
 fn spawn_kernel_reconcile<F>(
     wait: F,
-    kernel: Option<Arc<dyn crate::kernel::KernelPort>>,
+    kernel: Arc<dyn crate::kernel::KernelPort>,
     acl: Arc<Acl>,
     rrl: Arc<Rrl>,
     views: ViewPolicy,
@@ -235,9 +240,6 @@ fn spawn_kernel_reconcile<F>(
 ) where
     F: Future<Output = ()> + Send + 'static,
 {
-    let Some(kernel) = kernel else {
-        return;
-    };
     tokio::spawn(async move {
         wait.await;
         let result = tokio::task::spawn_blocking(move || {
@@ -275,6 +277,48 @@ fn spawn_kernel_reconcile<F>(
             ),
         }
     });
+}
+
+enum KernelTaskOutcome {
+    Ok,
+    Failed(String),
+    TaskFailed(tokio::task::JoinError),
+    TimedOut,
+}
+
+/// Run one bounded blocking kernel call and schedule reconciliation if it
+/// overruns its budget.
+async fn run_kernel_task<F>(
+    call: F,
+    budget: Duration,
+    kernel: &Arc<dyn crate::kernel::KernelPort>,
+    acl: &Arc<Acl>,
+    rrl: &Arc<Rrl>,
+    views: &ViewPolicy,
+    reason: &'static str,
+) -> KernelTaskOutcome
+where
+    F: FnOnce() -> std::result::Result<(), String> + Send + 'static,
+{
+    let mut task = tokio::task::spawn_blocking(call);
+    match tokio::time::timeout(budget, &mut task).await {
+        Ok(Ok(Ok(()))) => KernelTaskOutcome::Ok,
+        Ok(Ok(Err(error))) => KernelTaskOutcome::Failed(error),
+        Ok(Err(error)) => KernelTaskOutcome::TaskFailed(error),
+        Err(_) => {
+            spawn_kernel_reconcile(
+                async move {
+                    let _ = task.await;
+                },
+                Arc::clone(kernel),
+                Arc::clone(acl),
+                Arc::clone(rrl),
+                views.clone(),
+                reason,
+            );
+            KernelTaskOutcome::TimedOut
+        }
+    }
 }
 
 impl Coordinator {
@@ -329,8 +373,12 @@ impl Coordinator {
             ))
         })?;
         let candidate = self.prepare(loaded, dns, deadline).await?;
-        self.commit(candidate, expected_generation, deadline)
-            .await?;
+        if !self
+            .commit(candidate, expected_generation, deadline)
+            .await?
+        {
+            self.status.record_unchanged();
+        }
         Ok(())
     }
 
@@ -356,7 +404,10 @@ impl Coordinator {
         dns: &tokio::runtime::Handle,
     ) -> Result<Prepared> {
         let LoadedConfig {
-            config: next, raw, ..
+            config: next,
+            raw,
+            runtime,
+            ..
         } = loaded;
         if self.config == next {
             // The unexpanded spelling may have changed, e.g. a literal was
@@ -372,9 +423,19 @@ impl Coordinator {
                 change: None,
             });
         }
+        let CompiledRuntime {
+            acl: compiled_acl,
+            rrl: compiled_rrl,
+            views: compiled_views,
+        } = runtime;
         let mut plan = plan(&self.config, &next, &self.resources)?;
+        let acl = plan
+            .acl
+            .as_ref()
+            .map(|config| (config.clone(), compiled_acl));
+        let rrl = plan.rrl.as_ref().map(|_| compiled_rrl);
         let views = if plan.views {
-            let mut catalog = ViewCatalog::compile(&next.views)?;
+            let mut catalog = compiled_views;
             catalog.extend_history(&self.views)?;
             Arc::new(catalog)
         } else {
@@ -406,18 +467,22 @@ impl Coordinator {
                 next,
                 plan,
                 views,
+                acl,
+                rrl,
                 sql_views,
                 _sql_reload_guards: sql_reload_guards,
             }),
         })
     }
 
+    /// Publish a prepared candidate. Returns `false` when the effective
+    /// configuration is unchanged, leaving outcome reporting to the caller.
     pub(crate) async fn commit(
         &mut self,
         candidate: Prepared,
         expected_generation: Option<u64>,
         deadline: Deadline,
-    ) -> Result<(), ReloadError> {
+    ) -> Result<bool, ReloadError> {
         let wait = deadline.remaining("commit")?;
         let _commit_guard =
             match tokio::time::timeout(wait, self.status.begin_commit_async(expected_generation))
@@ -434,43 +499,29 @@ impl Coordinator {
         let Some(change) = candidate.change else {
             self.last_changes.clear();
             self.runtime.0.store(Arc::new(candidate.snapshot));
-            self.status.record_unchanged();
             tracing::info!(
                 generation = self.status.generation(),
                 "configuration reload unchanged"
             );
-            return Ok(());
+            return Ok(false);
         };
         let changes = describe_changes(&self.config, &change.next, &change.plan);
         let Change {
             next,
             plan,
             views,
+            acl,
+            rrl,
             sql_views,
             _sql_reload_guards,
         } = change;
         let Plan {
             resources,
             intervals,
-            acl,
-            rrl,
+            acl: _,
+            rrl: _,
             views: views_changed,
         } = plan;
-        let acl = acl
-            .map(|config| {
-                config
-                    .compile()
-                    .map(|compiled| (config, compiled))
-                    .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))
-            })
-            .transpose()?;
-        let rrl = rrl
-            .map(|config| {
-                config
-                    .compile()
-                    .map_err(|error| ReloadError::rejected(anyhow::anyhow!(error)))
-            })
-            .transpose()?;
         // A reload that leaves ACL, RRL and views alone needs no kernel write,
         // except to finish a publication an earlier reload still owes.
         let acl_changed = acl.is_some();
@@ -491,31 +542,32 @@ impl Coordinator {
         };
         if let Some(kernel) = kernel.clone() {
             let begin_budget = deadline.bounded("kernel bypass", KERNEL_SYNC_TIMEOUT)?;
-            let task_kernel = Arc::clone(&kernel);
-            let mut begin = tokio::task::spawn_blocking(move || task_kernel.begin_reload());
-            match tokio::time::timeout(begin_budget, &mut begin).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => {
+            let outcome = run_kernel_task(
+                {
+                    let kernel = Arc::clone(&kernel);
+                    move || kernel.begin_reload()
+                },
+                begin_budget,
+                &kernel,
+                &self.factory.acl,
+                &self.factory.rrl,
+                &self.factory.views,
+                "kernel bypass",
+            )
+            .await;
+            match outcome {
+                KernelTaskOutcome::Ok => {}
+                KernelTaskOutcome::Failed(error) => {
                     return Err(ReloadError::failed(anyhow::anyhow!(
                         "kernel bypass failed: {error}"
                     )));
                 }
-                Ok(Err(error)) => {
+                KernelTaskOutcome::TaskFailed(error) => {
                     return Err(ReloadError::failed(anyhow::anyhow!(
                         "kernel bypass task failed: {error}"
                     )));
                 }
-                Err(_) => {
-                    spawn_kernel_reconcile(
-                        async move {
-                            let _ = begin.await;
-                        },
-                        Some(kernel),
-                        Arc::clone(&self.factory.acl),
-                        Arc::clone(&self.factory.rrl),
-                        self.factory.views.clone(),
-                        "kernel bypass",
-                    );
+                KernelTaskOutcome::TimedOut => {
                     return Err(ReloadError::failed(anyhow::anyhow!(
                         "kernel bypass timed out"
                     )));
@@ -561,33 +613,32 @@ impl Coordinator {
                 .remaining("kernel publication")
                 .unwrap_or(Duration::ZERO)
                 .min(KERNEL_SYNC_TIMEOUT);
-            let task_kernel = Arc::clone(&kernel);
-            let mut finish = tokio::task::spawn_blocking(move || task_kernel.finish_reload(update));
-            match tokio::time::timeout(finish_budget, &mut finish).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => tracing::warn!(
+            let outcome = run_kernel_task(
+                {
+                    let kernel = Arc::clone(&kernel);
+                    move || kernel.finish_reload(update)
+                },
+                finish_budget,
+                &kernel,
+                &self.factory.acl,
+                &self.factory.rrl,
+                &self.factory.views,
+                "kernel policy publication",
+            )
+            .await;
+            match outcome {
+                KernelTaskOutcome::Ok => {}
+                KernelTaskOutcome::Failed(error) => tracing::warn!(
                     %error,
                     "kernel policy publication pending; affected traffic stays on the userspace bypass"
                 ),
-                Ok(Err(error)) => tracing::warn!(
+                KernelTaskOutcome::TaskFailed(error) => tracing::warn!(
                     %error,
                     "kernel policy publication task failed; pending state may not be reported"
                 ),
-                Err(_) => {
-                    spawn_kernel_reconcile(
-                        async move {
-                            let _ = finish.await;
-                        },
-                        Some(kernel),
-                        Arc::clone(&self.factory.acl),
-                        Arc::clone(&self.factory.rrl),
-                        self.factory.views.clone(),
-                        "kernel policy publication",
-                    );
-                    tracing::warn!(
-                        "kernel policy publication timed out; reconciling when the kernel task completes"
-                    );
-                }
+                KernelTaskOutcome::TimedOut => tracing::warn!(
+                    "kernel policy publication timed out; reconciling when the kernel task completes"
+                ),
             }
         }
         drop(writers);
@@ -597,7 +648,7 @@ impl Coordinator {
         self.last_changes = changes;
         let generation = self.status.record_applied();
         tracing::info!(generation, "configuration reload applied");
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) async fn dry_run_local(&self) -> ReloadOutcome {
@@ -628,7 +679,11 @@ impl Coordinator {
     }
 
     pub(crate) fn dry_run(&self, loaded: LoadedConfig) -> ReloadOutcome {
-        let LoadedConfig { config: next, .. } = loaded;
+        let LoadedConfig {
+            config: next,
+            runtime,
+            ..
+        } = loaded;
         let generation = self.status.generation();
         if self.config == next {
             return ReloadOutcome {
@@ -638,11 +693,11 @@ impl Coordinator {
                 ..ReloadOutcome::default()
             };
         }
-        if next.views != self.config.views
-            && let Err(error) = ViewCatalog::compile(&next.views)
-                .and_then(|mut catalog| catalog.extend_history(&self.views).map(|_| catalog))
-        {
-            return outcome("rejected", generation, Some(error.to_string()));
+        if next.views != self.config.views {
+            let mut catalog = runtime.views;
+            if let Err(error) = catalog.extend_history(&self.views) {
+                return outcome("rejected", generation, Some(error.to_string()));
+            }
         }
         match plan(&self.config, &next, &self.resources) {
             Ok(plan) => ReloadOutcome {

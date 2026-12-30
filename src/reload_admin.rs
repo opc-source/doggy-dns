@@ -213,17 +213,53 @@ impl ReloadState {
             .generation
     }
 
-    pub(crate) fn record_started(&self) {
+    #[cfg(test)]
+    pub(crate) fn timer_armed(&self) -> bool {
+        self.started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn start_timer(&self) {
         *self
             .started
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
+    }
+
+    pub(crate) fn record_started(&self) {
+        self.start_timer();
         let mut status = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         status.in_progress = true;
         status.last_error = None;
+    }
+
+    /// Arm the duration timer for a periodic remote poll. An unchanged poll
+    /// records no outcome, but one that applies or fails must still report how
+    /// long it took.
+    pub(crate) fn record_poll_started(&self) {
+        self.start_timer();
+    }
+
+    /// Refresh gauges after an unchanged periodic remote poll without touching
+    /// `lastResult`, `inProgress` or the reload outcome metric.
+    pub(crate) fn record_poll_unchanged(&self) {
+        let snapshot = {
+            let mut started = self
+                .started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *started = None;
+            self.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        self.sync_metrics(None, &snapshot);
     }
 
     pub(crate) fn lock_mutation(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -388,11 +424,24 @@ pub(crate) struct ReloadRequest {
 pub(crate) struct ReloadAdminHandle {
     state: Arc<ReloadState>,
     requests: mpsc::Sender<ReloadRequest>,
+    timeout: std::time::Duration,
 }
 
 impl ReloadAdminHandle {
     pub(crate) fn new(state: Arc<ReloadState>, requests: mpsc::Sender<ReloadRequest>) -> Self {
-        Self { state, requests }
+        Self::with_timeout(state, requests, crate::reload::MCP_RELOAD_TIMEOUT)
+    }
+
+    fn with_timeout(
+        state: Arc<ReloadState>,
+        requests: mpsc::Sender<ReloadRequest>,
+        timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            state,
+            requests,
+            timeout,
+        }
     }
 }
 
@@ -404,21 +453,124 @@ impl ReloadAdmin for ReloadAdminHandle {
         expected_generation: Option<u64>,
     ) -> Result<ReloadOutcome, ReloadAdminError> {
         let (reply, response) = oneshot::channel();
-        self.requests
-            .send(ReloadRequest {
-                dry_run,
-                expected_generation,
-                reply,
-            })
-            .await
-            .map_err(|_| ReloadAdminError::Internal("reload loop is not running".to_string()))?;
-        tokio::time::timeout(crate::reload::MCP_RELOAD_TIMEOUT, response)
-            .await
-            .map_err(|_| ReloadAdminError::Internal("reload request timed out".to_string()))?
-            .map_err(|_| ReloadAdminError::Internal("reload request was cancelled".to_string()))?
+        let request = ReloadRequest {
+            dry_run,
+            expected_generation,
+            reply,
+        };
+        // Queue admission and the driver reply share one bound, so a full
+        // request queue cannot block the MCP caller indefinitely.
+        tokio::time::timeout(self.timeout, async {
+            self.requests.send(request).await.map_err(|_| {
+                ReloadAdminError::Internal("reload loop is not running".to_string())
+            })?;
+            response.await.map_err(|_| {
+                ReloadAdminError::Internal("reload request was cancelled".to_string())
+            })?
+        })
+        .await
+        .map_err(|_| ReloadAdminError::Internal("reload request timed out".to_string()))?
     }
 
     fn reload_status(&self) -> ReloadStatus {
         self.state.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> Arc<ReloadState> {
+        ReloadState::new(doggy_dns_basic::Source::Local, LoadedFrom::File, None, None)
+    }
+
+    #[test]
+    fn a_periodic_poll_arms_the_duration_timer_without_touching_status() {
+        let state = state();
+        state.record_error("failed", "boom".to_string());
+        state.record_poll_started();
+        let status = state.snapshot();
+        assert!(
+            !status.in_progress,
+            "a periodic poll must not show in progress"
+        );
+        assert_eq!(status.last_result.as_deref(), Some("failed"));
+        assert!(status.last_error.is_some());
+        assert!(
+            state.timer_armed(),
+            "a poll that applies or fails must still report how long it took"
+        );
+        state.record_poll_unchanged();
+        assert!(!state.timer_armed(), "an unchanged poll records no outcome");
+    }
+
+    #[tokio::test]
+    async fn a_full_request_queue_times_out_instead_of_blocking() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (reply, _response) = oneshot::channel();
+        tx.send(ReloadRequest {
+            dry_run: true,
+            expected_generation: None,
+            reply,
+        })
+        .await
+        .expect("prefill queue");
+        let admin =
+            ReloadAdminHandle::with_timeout(state(), tx, std::time::Duration::from_millis(50));
+        let started = tokio::time::Instant::now();
+        let error = admin
+            .reload_config(false, None)
+            .await
+            .expect_err("a full queue must time out");
+        assert_eq!(
+            error,
+            ReloadAdminError::Internal("reload request timed out".to_string())
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_request_times_out_instead_of_blocking() {
+        let (tx, _rx) = mpsc::channel(1);
+        let admin =
+            ReloadAdminHandle::with_timeout(state(), tx, std::time::Duration::from_millis(50));
+        let error = admin
+            .reload_config(false, None)
+            .await
+            .expect_err("an unprocessed request must time out");
+        assert_eq!(
+            error,
+            ReloadAdminError::Internal("reload request timed out".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_loop_and_dropped_reply_keep_their_error_messages() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let admin = ReloadAdminHandle::with_timeout(state(), tx, std::time::Duration::from_secs(1));
+        let error = admin
+            .reload_config(false, None)
+            .await
+            .expect_err("closed loop must fail");
+        assert_eq!(
+            error,
+            ReloadAdminError::Internal("reload loop is not running".to_string())
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let admin = ReloadAdminHandle::with_timeout(state(), tx, std::time::Duration::from_secs(1));
+        let caller = tokio::spawn(async move { admin.reload_config(true, None).await });
+        let request = rx.recv().await.expect("queued request");
+        drop(request.reply);
+        let error = caller
+            .await
+            .expect("join")
+            .expect_err("dropped reply must fail");
+        assert_eq!(
+            error,
+            ReloadAdminError::Internal("reload request was cancelled".to_string())
+        );
     }
 }

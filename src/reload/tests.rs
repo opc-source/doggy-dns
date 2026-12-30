@@ -753,3 +753,81 @@ async fn kernel_bypass_failure_rejects_the_whole_reload() {
         "a rejected reload keeps the generation"
     );
 }
+
+#[tokio::test]
+async fn unchanged_effective_commit_leaves_status_recording_to_the_caller() {
+    let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+    let path = dir.path().join("doggy-dns.toml");
+    let base = "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+                [[plugins]]\nname='upstream'\nkind='forward'\n\
+                upstream=['127.0.0.1:9']\n";
+    std::fs::write(&path, base).expect("write config");
+    let loaded = doggy_dns_basic::load_config(&path).expect("load config");
+    let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
+    let handle = tokio::runtime::Handle::current();
+    let build = crate::plugins::build_authority_chain(
+        &loaded.config,
+        crate::plugins::Resources::new(),
+        &views,
+        &handle,
+    )
+    .await
+    .expect("build chain");
+    let factory = crate::reload::Factory {
+        middleware: Vec::new(),
+        acl: doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl"),
+        rrl: doggy_dns_core::security::Rrl::disabled(),
+        views,
+        kernel: None,
+        xdp_enabled: false,
+        purge: None,
+        rotation: AnswerRotation::new(false),
+        dns_handle: handle.clone(),
+    };
+    let status = Arc::new(crate::reload_admin::ReloadState::new(
+        loaded.config.delivery.source,
+        doggy_dns_control::reload_control::LoadedFrom::Nacos,
+        None,
+        None,
+    ));
+    status.record_error("failed", "prior failure".to_string());
+    let mut coordinator =
+        crate::reload::Coordinator::new(factory, loaded, build, view_catalog, Arc::clone(&status));
+
+    std::fs::write(&path, format!("{base}# comment-only edit\n")).expect("write candidate");
+    let candidate = coordinator
+        .prepare(
+            doggy_dns_basic::load_config(&path).expect("load candidate"),
+            &handle,
+            super::Deadline::with_budget(Duration::from_secs(5)),
+        )
+        .await
+        .expect("prepare candidate");
+    let changed = coordinator
+        .commit(
+            candidate,
+            None,
+            super::Deadline::with_budget(Duration::from_secs(5)),
+        )
+        .await
+        .expect("commit unchanged effective config");
+    assert!(
+        !changed,
+        "comment-only edit must not report an applied change"
+    );
+    let after_poll = status.snapshot();
+    assert_eq!(after_poll.last_result.as_deref(), Some("failed"));
+    assert!(after_poll.last_error.is_some());
+    assert_eq!(after_poll.generation, 1);
+
+    coordinator
+        .reload(&handle, None)
+        .await
+        .expect("local reload succeeds");
+    assert_eq!(
+        status.snapshot().last_result.as_deref(),
+        Some("unchanged"),
+        "explicit reload still records unchanged"
+    );
+}

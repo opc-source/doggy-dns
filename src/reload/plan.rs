@@ -170,16 +170,26 @@ fn upstream_equivalent(old: &ForwardPluginConfig, new: &ForwardPluginConfig) -> 
 }
 
 fn check_reloadable(new: &PluginConfig, fields: &[String]) -> Result<()> {
-    let Some(allowed) = reloadable_fields(&new.kind()) else {
-        return Ok(());
-    };
-    if fields.iter().all(|field| allowed.contains(&field.as_str())) {
-        return Ok(());
+    match restart_fields(&new.kind(), fields) {
+        Some(restarting) if !restarting.is_empty() => Err(restart_required(format!(
+            "changing {} backend requires restart",
+            new.kind().as_str()
+        ))),
+        _ => Ok(()),
     }
-    Err(restart_required(format!(
-        "changing {} backend requires restart",
-        new.kind().as_str()
-    )))
+}
+
+/// Same-kind changed fields that are not reloadable in place. `None` is a
+/// replaceable kind whose field changes never require a restart.
+pub(super) fn restart_fields(kind: &PluginKind, fields: &[String]) -> Option<Vec<String>> {
+    let allowed = reloadable_fields(kind)?;
+    Some(
+        fields
+            .iter()
+            .filter(|field| !allowed.contains(&field.as_str()))
+            .cloned()
+            .collect(),
+    )
 }
 
 /// Fields an active plugin of `kind` accepts in place. `None` means the plugin
@@ -194,14 +204,10 @@ pub(super) fn reloadable_fields(kind: &PluginKind) -> Option<&'static [&'static 
     }
 }
 
-/// Every field that differs between two same-kind plugin entries.
-///
-/// Each field list drives both the exhaustive destructure and the diff, so a
-/// new config field fails to compile until it is added here. Both the reload
-/// planner and the dry-run report consume this one diff.
 /// Plugin fields that matter to a reload decision. Nacos `max_subscriptions`
 /// is compared by its effective value, so omitting the default and spelling it
 /// out are equivalent for reload just as they are for the runtime policy.
+/// Both the reload planner and the dry-run report consume this one diff.
 pub(super) fn reload_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
     let mut fields = changed_plugin_fields(old, new);
     if let (PluginConfig::Nacos(old_nacos), PluginConfig::Nacos(new_nacos)) = (old, new)
@@ -212,6 +218,10 @@ pub(super) fn reload_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<Strin
     fields
 }
 
+/// Every field that differs between two same-kind plugin entries.
+///
+/// Each field list drives both the exhaustive destructure and the diff, so a
+/// new config field fails to compile until it is added here.
 pub(super) fn changed_plugin_fields(old: &PluginConfig, new: &PluginConfig) -> Vec<String> {
     macro_rules! diff {
         ($variant:ident, $ty:ident, [$($field:ident),* $(,)?]) => {

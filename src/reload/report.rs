@@ -4,7 +4,7 @@ use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_control::reload_control::{PlannedChange, ReloadOutcome};
 use std::collections::HashMap;
 
-use super::plan::{Plan, enabled, reload_fields, reloadable_fields, replaceable};
+use super::plan::{Plan, enabled, reload_fields, replaceable, restart_fields};
 
 pub(super) fn outcome(result: &str, generation: u64, message: Option<String>) -> ReloadOutcome {
     ReloadOutcome {
@@ -106,14 +106,12 @@ pub(super) fn restart_reasons(old: &DoggyDnsConfig, next: &DoggyDnsConfig) -> Ve
                     }
                     continue;
                 }
-                let Some(allowed) = reloadable_fields(&new_plugin.kind()) else {
+                let fields = reload_fields(old_plugin, new_plugin);
+                let Some(restarting) = restart_fields(&new_plugin.kind(), &fields) else {
                     continue;
                 };
-                let fields = reload_fields(old_plugin, new_plugin);
-                for field in fields {
-                    if !allowed.contains(&field.as_str()) {
-                        reasons.push(format!("plugins.{name}.{field}"));
-                    }
+                for field in restarting {
+                    reasons.push(format!("plugins.{name}.{field}"));
                 }
             }
             (Some(old_plugin), None) => {

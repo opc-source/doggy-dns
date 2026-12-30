@@ -49,3 +49,5 @@
   override's initial bypass failure still leaves the previous kernel policy
   active until a retry succeeds. For a reload, an initial bypass failure
   rejects the whole candidate. Log failures.
+- A poisoned RRL admission or policy-writer lock is recovered, so limiting and
+  later policy changes keep working instead of failing permanently.

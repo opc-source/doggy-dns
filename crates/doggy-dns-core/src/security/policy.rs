@@ -69,7 +69,7 @@ impl<T> PolicyCell<T> {
             state: self
                 .writer
                 .lock()
-                .expect("policy writer lock is not poisoned"),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         }
     }
 
@@ -77,7 +77,9 @@ impl<T> PolicyCell<T> {
         match self.writer.try_lock() {
             Ok(state) => Some(PolicyWriter { state }),
             Err(TryLockError::WouldBlock) => None,
-            Err(TryLockError::Poisoned(_)) => panic!("policy writer lock is not poisoned"),
+            Err(TryLockError::Poisoned(error)) => Some(PolicyWriter {
+                state: error.into_inner(),
+            }),
         }
     }
 }
@@ -113,5 +115,23 @@ mod tests {
         assert!(cell.try_writer().is_none());
         drop(held);
         assert!(cell.try_writer().is_some());
+    }
+
+    #[test]
+    fn a_poisoned_writer_lock_is_recovered() {
+        let cell = PolicyCell::new(Arc::new(1u32), true);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cell.writer.lock().expect("fresh policy writer lock");
+            panic!("poison the policy writer lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(cell.writer.is_poisoned());
+
+        let mut writer = cell.writer();
+        writer.set_override(Some(Arc::new(2u32)));
+        assert_eq!(*writer.active(), 2);
+        drop(writer);
+        let writer = cell.try_writer().expect("poisoned try_lock recovers");
+        assert_eq!(*writer.active(), 2);
     }
 }

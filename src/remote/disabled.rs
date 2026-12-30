@@ -1,4 +1,4 @@
-use super::Startup;
+use super::{Startup, Wake};
 use anyhow::Result;
 use doggy_dns_basic::Bootstrap;
 use doggy_dns_basic::LoadedConfig;
@@ -43,8 +43,8 @@ impl Remote {
         tokio::spawn(async {})
     }
 
-    pub(crate) async fn wait(&mut self) -> Option<Arc<str>> {
-        None
+    pub(crate) async fn wait(&mut self) -> Wake {
+        Wake::Poll
     }
 
     pub(crate) async fn reload(

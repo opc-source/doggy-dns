@@ -2,19 +2,14 @@
 
 use crate::plugins::NacosWatcher;
 use crate::reload_admin::ReloadState;
-use crate::sql_metrics::SqlSnapshotStore;
-use crate::sql_metrics::project_zones;
+use crate::sql_metrics::{SqlSnapshotStore, sql_signal};
 use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_control::acl_control::{AclAdmin, AclAdminError, AclPolicy, AclState};
-use doggy_dns_control::live::{
-    LazyZoneSignal, LiveState, SnapshotZoneSignal, SqlSignal, SqlZoneSignal,
-};
+use doggy_dns_control::live::LiveState;
 use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
 use doggy_dns_control::rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 use doggy_dns_core::security::{Acl, AclStatus, Rrl, RrlStatus};
-use doggy_dns_observability::SqlZoneMode;
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
-use doggy_dns_sql::SqlSnapshot;
 use std::sync::Arc;
 
 /// Register the live runtime signals the control plane reports: one per
@@ -40,76 +35,13 @@ pub(crate) fn build_live_state(
     if let Some(store) = sql {
         for label in store.labels() {
             let store = Arc::clone(store);
-            live.register_sql(label.clone(), move || {
-                store
-                    .get(&label)
-                    .as_deref()
-                    .map(sql_signal)
-                    .unwrap_or_default()
+            live.register(label.clone(), move || {
+                sql_signal(store.get(&label).as_deref())
             });
         }
     }
     live.register_xdp(move || xdp_attached);
     live
-}
-
-/// Render one collector snapshot. The zone list is already sorted by origin.
-fn sql_signal(snapshot: &SqlSnapshot) -> SqlSignal {
-    let zones = project_zones(snapshot)
-        .into_iter()
-        .map(|zone| {
-            let (lazy, snapshot) = match zone.mode {
-                SqlZoneMode::Lazy => (
-                    Some(LazyZoneSignal {
-                        entries: zone.gauges.lazy_entries as usize,
-                        bytes: zone.gauges.lazy_bytes as usize,
-                        retired_entries: zone.gauges.lazy_retired_entries as usize,
-                        retired_bytes: zone.gauges.lazy_retired_bytes as usize,
-                        hits: zone.counters.lazy_hits,
-                        misses: zone.counters.lazy_misses,
-                        stale_hits: zone.counters.lazy_stale_hits,
-                        outage_stale_hits: zone.counters.lazy_outage_stale_hits,
-                        retired_hits: zone.counters.lazy_retired_hits,
-                        refreshes: zone.counters.lazy_refreshes,
-                        failures: zone.counters.lazy_failures,
-                        rejected_stale: zone.counters.lazy_rejected_stale,
-                        rejected_inflight: zone.counters.lazy_rejected_inflight,
-                        in_flight: zone.gauges.lazy_in_flight as usize,
-                    }),
-                    None,
-                ),
-                SqlZoneMode::Snapshot => (
-                    None,
-                    Some(SnapshotZoneSignal {
-                        records: zone.gauges.snapshot_records as usize,
-                        bytes: zone.gauges.snapshot_bytes as usize,
-                        builds: zone.counters.snapshot_builds,
-                        build_failures: zone.counters.snapshot_build_failures,
-                        lookups: zone.counters.snapshot_lookups,
-                        lookup_failures: zone.counters.snapshot_lookup_failures,
-                    }),
-                ),
-            };
-            SqlZoneSignal {
-                origin: zone.origin,
-                serial: zone.serial,
-                authoritative: zone.authoritative,
-                mode: zone.mode.as_str().to_string(),
-                epoch: zone.epoch,
-                metadata_age_secs: zone.metadata_age_secs,
-                lazy,
-                snapshot,
-            }
-        })
-        .collect();
-    SqlSignal {
-        configured: snapshot.configured,
-        loaded: snapshot.zones.len(),
-        refresh_failures: snapshot.refresh_failures,
-        poll_age_secs: snapshot.poll_age.map(|age| age.as_secs()),
-        source_down: snapshot.source_down,
-        zones,
-    }
 }
 
 pub(crate) fn acl_admin(acl: Arc<Acl>, reload: Arc<ReloadState>) -> Arc<dyn AclAdmin> {

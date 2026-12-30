@@ -28,13 +28,29 @@
   run validates without constructing connections, changing kernel maps or
   persisting LKG. A stale expected generation is rejected before acting, and a
   generation change before publication reports `superseded`. Reload phases are
-  time-bounded and never block the management loop indefinitely.
-  A queued request whose caller stopped waiting before it starts is skipped.
+  time-bounded and never block the management loop indefinitely. Queue admission
+  and the reply wait share one MCP timeout, so a full request queue times out
+  instead of blocking the caller. A queued request whose caller stopped waiting
+  before it starts is skipped.
   `get_reload_status` and `/readyz` under `signals.reload` report source,
   loadedFrom, generation, lastResult, remote success/applied timestamps,
   inProgress, persisted, kernelPending, overrides and lastError. Generation
   starts at 1 and increments on effective baseline publication and runtime
   override changes only; unchanged, failed, rejected, superseded and dry-run
   attempts keep it. `get_config` includes the effective `overrides` list.
+- A periodic Nacos poll that finds no effective change refreshes the
+  remote-success timestamp and availability without changing `lastResult`,
+  setting `inProgress` or recording a reload outcome (a comment-only edit is
+  still persisted as LKG); explicit SIGHUP and listener notifications still
+  record `unchanged` normally.
+- `get_config` parse errors keep the `config_parse_error` code and
+  `failed to parse config: ` prefix; the parser detail is sanitized like a
+  reload error, so URL credentials and sensitive assignments never appear in
+  the response.
 - Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `dns.config.*`,
   `sql.*`, `tokio.runtime.*`) are contracts: see [observability.md](../observability.md).
+- A poisoned internal lock never latches a control-plane failure: policy
+  writers, RRL admission, the admin resolution sink/observer locks and the
+  recursive prime state behind `/readyz` recover the guard, and a `json_text`
+  tool response body that cannot be serialized returns `internal_error` instead
+  of panicking.

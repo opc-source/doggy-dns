@@ -34,92 +34,6 @@ pub struct ConfigSignal {
     pub persisted: bool,
 }
 
-/// One loaded SQL zone's cache and refresh stats, as of the collector's last
-/// tick. Neutral by design: the control plane renders whatever the binary hands
-/// it and cannot depend on `doggy-dns-sql` to learn the shape.
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlZoneSignal {
-    pub origin: String,
-    pub serial: u32,
-    /// Whether this zone is an authoritative owner or an overlay, read from the
-    /// zone's own `zones.authoritative` column.
-    pub authoritative: bool,
-    /// `lazy` or `snapshot`, from the zone's `zones.load_mode` column.
-    pub mode: String,
-    pub epoch: u64,
-    /// Seconds since this zone's metadata was read successfully, or since its
-    /// snapshot was built.
-    pub metadata_age_secs: u64,
-    /// Present only for a lazy zone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lazy: Option<LazyZoneSignal>,
-    /// Present only for a snapshot zone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<SnapshotZoneSignal>,
-}
-
-/// Cache and source counters of a lazy zone.
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LazyZoneSignal {
-    pub entries: usize,
-    pub bytes: usize,
-    pub retired_entries: usize,
-    pub retired_bytes: usize,
-    pub hits: u64,
-    pub misses: u64,
-    pub stale_hits: u64,
-    /// Stale answers served while the database was unavailable.
-    pub outage_stale_hits: u64,
-    /// Answers served from the generation retired by the latest serial move.
-    pub retired_hits: u64,
-    pub refreshes: u64,
-    pub failures: u64,
-    pub rejected_stale: u64,
-    /// Lookups refused because the zone's in-flight limit was reached.
-    pub rejected_inflight: u64,
-    /// Lookups currently holding an in-flight permit.
-    pub in_flight: usize,
-}
-
-/// Footprint and build counters of an in-memory snapshot zone.
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SnapshotZoneSignal {
-    /// Records held in memory.
-    pub records: usize,
-    /// Estimated bytes held in memory.
-    pub bytes: usize,
-    /// Successful builds, startup included.
-    pub builds: u64,
-    /// Rebuild failures that kept the previous data.
-    pub build_failures: u64,
-    pub lookups: u64,
-    pub lookup_failures: u64,
-}
-
-/// One SQL plugin's signal, from the collector's shared snapshot. Every loaded
-/// zone is listed, sorted by origin; `configured > loaded` is how a zone that
-/// never loaded stays visible, and `pollAgeSecs: null` means the
-/// `data_version` poll has not answered yet. `/readyz` reports, it does not
-/// judge.
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlSignal {
-    pub configured: usize,
-    pub loaded: usize,
-    /// Metadata refresh rounds that failed since the process started, including
-    /// a round that failed only because a snapshot build did.
-    pub refresh_failures: u64,
-    /// Seconds since the `data_version` poll last answered; `null` when it
-    /// never has.
-    pub poll_age_secs: Option<u64>,
-    /// Whether the refresh task currently considers the database unavailable.
-    pub source_down: bool,
-    pub zones: Vec<SqlZoneSignal>,
-}
-
 /// Root-reachability signal for one `recursive` plugin. Neutral shape: the
 /// binary fills it from `PrimeState`, the control crate never depends on the
 /// plugin.
@@ -214,20 +128,6 @@ impl LiveState {
     pub fn register_config(&mut self, probe: impl Fn() -> ConfigSignal + Send + Sync + 'static) {
         self.register("config", move || {
             serde_json::to_value(probe()).expect("config signal is serializable")
-        });
-    }
-
-    /// Signal for one `sql` plugin: `{"zones": [...]}`.
-    ///
-    /// The caller passes the plugin's chain name (`sql[<name>]`), which is unique per plugin and deliberately
-    /// not namespaced further.
-    pub fn register_sql(
-        &mut self,
-        name: impl Into<String>,
-        probe: impl Fn() -> SqlSignal + Send + Sync + 'static,
-    ) {
-        self.register(name, move || {
-            serde_json::to_value(probe()).expect("sql signal is serializable")
         });
     }
 

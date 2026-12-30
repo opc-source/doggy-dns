@@ -1,3 +1,4 @@
+use super::Wake;
 use super::lkg;
 use crate::reload::{Deadline, ReloadError};
 use anyhow::{Context, Result, anyhow};
@@ -20,6 +21,37 @@ struct Status {
     rejected: bool,
 }
 
+/// Whether `start_watching` has been attempted. The SDK has no listener
+/// removal API, so a failed or timed-out registration is not retried: a
+/// second `add_listener` call could register the listener twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Subscription {
+    #[default]
+    Unregistered,
+    Attempted,
+    Subscribed,
+}
+
+impl Subscription {
+    fn needs_registration(self) -> bool {
+        matches!(self, Self::Unregistered)
+    }
+
+    fn begin_registration(self) -> Self {
+        match self {
+            Self::Unregistered => Self::Attempted,
+            other => other,
+        }
+    }
+
+    fn registered(self) -> Self {
+        match self {
+            Self::Attempted => Self::Subscribed,
+            other => other,
+        }
+    }
+}
+
 pub(crate) struct Remote {
     bootstrap: Arc<Bootstrap>,
     client: NacosConfigWatcher,
@@ -28,7 +60,7 @@ pub(crate) struct Remote {
     status: watch::Sender<Status>,
     updates_tx: watch::Sender<Option<Arc<str>>>,
     updates_rx: watch::Receiver<Option<Arc<str>>>,
-    subscribed: bool,
+    subscription: Subscription,
     accepted: Arc<str>,
     retry: u64,
     lkg_applied_at: Option<u64>,
@@ -54,6 +86,16 @@ fn retry_delay(seconds: u64) -> Duration {
 }
 
 const READ_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Without a registered listener no notification will arrive, so keep polling
+/// on the retry timer even after a successful read cleared `retry`.
+fn wait_timeout_secs(subscription: Subscription, retry: u64) -> Option<u64> {
+    if subscription == Subscription::Subscribed && retry == 0 {
+        None
+    } else {
+        Some(if retry == 0 { 5 } else { retry })
+    }
+}
 
 async fn read_config(client: &NacosConfigWatcher, timeout: Duration) -> Result<Arc<str>> {
     let content = tokio::time::timeout(timeout, client.get_current_config())
@@ -140,7 +182,7 @@ pub(super) async fn connect(bootstrap: Arc<Bootstrap>) -> Result<super::Startup>
             status,
             updates_tx,
             updates_rx,
-            subscribed: false,
+            subscription: Subscription::Unregistered,
             accepted,
             retry: 0,
             lkg_applied_at,
@@ -243,19 +285,18 @@ impl Remote {
             .submit(self.status.borrow().revision, self.accepted.clone());
     }
 
-    pub async fn wait(&mut self) -> Option<Arc<str>> {
-        let changed = if self.retry == 0 {
-            self.updates_rx.changed().await.is_ok()
-        } else {
-            matches!(
-                tokio::time::timeout(retry_delay(self.retry), self.updates_rx.changed()).await,
+    pub async fn wait(&mut self) -> Wake {
+        let changed = match wait_timeout_secs(self.subscription, self.retry) {
+            None => self.updates_rx.changed().await.is_ok(),
+            Some(seconds) => matches!(
+                tokio::time::timeout(retry_delay(seconds), self.updates_rx.changed()).await,
                 Ok(Ok(()))
-            )
+            ),
         };
         if changed {
-            self.updates_rx.borrow_and_update().clone()
+            Wake::Notified(self.updates_rx.borrow_and_update().clone())
         } else {
-            None
+            Wake::Poll
         }
     }
 
@@ -287,8 +328,11 @@ impl Remote {
         dns: &tokio::runtime::Handle,
     ) -> Result<bool, ReloadError> {
         let deadline = Deadline::new();
-        if !self.subscribed {
+        if self.subscription.needs_registration() {
             let budget = deadline.bounded("Nacos subscription", READ_DEADLINE)?;
+            // Mark the attempt before awaiting so a timeout or error cannot
+            // trigger a second `add_listener` on the next reload.
+            self.subscription = self.subscription.begin_registration();
             let updates = self.updates_tx.clone();
             let watched = tokio::time::timeout(
                 budget,
@@ -299,13 +343,16 @@ impl Remote {
             .await;
             let failure = match watched {
                 Ok(Ok(())) => {
-                    self.subscribed = true;
+                    self.subscription = self.subscription.registered();
                     None
                 }
                 Ok(Err(error)) => Some(error.context("Nacos subscription failed")),
                 Err(_) => Some(anyhow!("Nacos subscription timed out")),
             };
             if let Some(error) = failure {
+                tracing::warn!(
+                    "Nacos subscription will not be retried; periodic reads and SIGHUP continue without listener notifications"
+                );
                 self.retry = (self.retry * 2).clamp(1, 60);
                 self.status.send_modify(|s| s.available = false);
                 return Err(ReloadError::failed(error));
@@ -340,12 +387,11 @@ impl Remote {
                 continue;
             }
             deadline.check("remote commit")?;
-            coordinator
+            updated = coordinator
                 .commit(prepared, expected_generation, deadline)
                 .await?;
             self.accepted = observed;
             self.persist();
-            updated = true;
             break;
         }
         self.retry = 0;
@@ -374,6 +420,36 @@ mod tests {
         let rejected = accept_composed(Ok(None)).err().expect("rejected");
         assert_eq!(rejected.kind(), "rejected");
         assert!(rejected.marks_rejected());
+    }
+
+    #[test]
+    fn subscription_registration_is_attempted_at_most_once() {
+        let mut subscription = Subscription::Unregistered;
+        assert!(subscription.needs_registration());
+        subscription = subscription.begin_registration();
+        assert_eq!(subscription, Subscription::Attempted);
+        assert!(
+            !subscription.needs_registration(),
+            "a failed or timed-out attempt must not register again"
+        );
+        assert_eq!(
+            subscription.begin_registration(),
+            Subscription::Attempted,
+            "repeated attempts keep the attempted state"
+        );
+        subscription = subscription.registered();
+        assert_eq!(subscription, Subscription::Subscribed);
+        assert!(!subscription.needs_registration());
+        assert_eq!(subscription.begin_registration(), Subscription::Subscribed);
+    }
+
+    #[test]
+    fn wait_polls_whenever_no_listener_is_registered() {
+        assert_eq!(wait_timeout_secs(Subscription::Subscribed, 0), None);
+        assert_eq!(wait_timeout_secs(Subscription::Subscribed, 7), Some(7));
+        assert_eq!(wait_timeout_secs(Subscription::Attempted, 0), Some(5));
+        assert_eq!(wait_timeout_secs(Subscription::Attempted, 7), Some(7));
+        assert_eq!(wait_timeout_secs(Subscription::Unregistered, 0), Some(5));
     }
 
     #[test]

@@ -824,6 +824,7 @@ dependencies = [
  "hickory-server",
  "nacos-sdk",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tikv-jemallocator",
@@ -978,6 +979,7 @@ dependencies = [
  "doggy-dns-plugin",
  "hickory-proto",
  "hickory-server",
+ "tokio",
 ]
 
 [[package]]

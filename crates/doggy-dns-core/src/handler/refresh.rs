@@ -68,6 +68,22 @@ fn failed_resolution() -> Resolution {
 #[derive(Clone, Default)]
 struct CapturingSink(Arc<Mutex<Option<Resolution>>>);
 
+impl CapturingSink {
+    fn store(&self, resolution: Resolution) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resolution);
+    }
+
+    fn take(&self) -> Option<Resolution> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
 #[async_trait]
 impl ResponseHandler for CapturingSink {
     async fn send_response<'a>(
@@ -111,7 +127,7 @@ impl ResponseHandler for CapturingSink {
             ),
         };
 
-        *self.0.lock().expect("resolution sink poisoned") = Some(resolution);
+        self.store(resolution);
         Ok(info)
     }
 }
@@ -133,13 +149,13 @@ impl ResolutionObserver {
         *self
             .answered_by
             .lock()
-            .expect("resolution observer poisoned") = name;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = name;
     }
 
     fn take(&self) -> Option<String> {
         self.answered_by
             .lock()
-            .expect("resolution observer poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .map(|name| name.to_string())
     }
@@ -207,12 +223,41 @@ pub async fn resolve_in_process(
             }),
         )
         .await;
-    let mut resolution = sink
-        .0
-        .lock()
-        .expect("resolution sink poisoned")
-        .take()
-        .unwrap_or_else(failed_resolution);
+    let mut resolution = sink.take().unwrap_or_else(failed_resolution);
     resolution.answered_by = observer.take();
     resolution
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_sink_lock_is_recovered() {
+        let sink = CapturingSink::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = sink.0.lock().expect("fresh sink lock");
+            panic!("poison the resolution sink");
+        }));
+        assert!(poisoned.is_err());
+        assert!(sink.0.is_poisoned());
+        sink.store(failed_resolution());
+        assert_eq!(
+            sink.take().expect("stored resolution").rcode,
+            ResponseCode::ServFail
+        );
+    }
+
+    #[test]
+    fn a_poisoned_observer_lock_is_recovered() {
+        let observer = ResolutionObserver::new();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = observer.answered_by.lock().expect("fresh observer lock");
+            panic!("poison the resolution observer");
+        }));
+        assert!(poisoned.is_err());
+        assert!(observer.answered_by.is_poisoned());
+        observer.record(Some(Arc::from("sql[example.com]")));
+        assert_eq!(observer.take().as_deref(), Some("sql[example.com]"));
+    }
 }
