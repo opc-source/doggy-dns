@@ -17,6 +17,11 @@
 - Cap positives and referrals at `positive_ttl` when a TTL is available.
   Otherwise use `negative_ttl`, also used for NXDOMAIN and NODATA. Both
   negative cases count as `negative_hit` on replay.
+- A cache write never overwrites a live entry in place: concurrent writers
+  retire and retry a bounded number of times, and a key that stays contested
+  keeps the existing complete value. Cache writes never fail a DNS response.
+  A poisoned per-key cache-writer lock is recovered, so cache writes and stale
+  retirements keep working instead of panicking.
 - `off` passes every expired query. In `stale` mode one leader per
   `refresh_lease_secs` lease refreshes in userspace (racing leaders bounded
   by CPU count). Only leaders count as `expired`. Other replays count as

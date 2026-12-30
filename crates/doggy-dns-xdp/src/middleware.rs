@@ -1,6 +1,5 @@
 use crate::cache::make_cache_key;
 use crate::types::{CacheKey, CacheValue};
-use doggy_dns_xdp_abi::{OPT_RR_LEN, OPT_TYPE};
 use hickory_proto::rr::Name;
 
 /// Whether a stored reply ends with the clean 11-byte OPT an EDNS entry
@@ -9,18 +8,9 @@ use hickory_proto::rr::Name;
 /// The kernel patches the trailer by offset, so an entry flagged
 /// `FLAG_HAS_OPT` whose bytes do not actually end in a clean OPT would corrupt
 /// the replay. The userspace builder produces one; this is the cheap admission
-/// guard against a future serialization change.
-pub fn payload_ends_with_clean_opt(bytes: &[u8]) -> bool {
-    let Some(start) = bytes.len().checked_sub(OPT_RR_LEN) else {
-        return false;
-    };
-    let opt = &bytes[start..];
-    opt[0] == 0
-        && u16::from_be_bytes([opt[1], opt[2]]) == OPT_TYPE
-        && u16::from_be_bytes([opt[5], opt[6]]) == 0
-        && u16::from_be_bytes([opt[7], opt[8]]) == 0
-        && u16::from_be_bytes([opt[9], opt[10]]) == 0
-}
+/// guard against a future serialization change. The byte check itself is the
+/// shared ABI predicate the kernel parser also uses.
+pub use doggy_dns_xdp_abi::payload_ends_with_clean_opt;
 
 /// Compute cache key and value for a DNS response.
 ///

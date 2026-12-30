@@ -3,28 +3,44 @@
 mod sql;
 
 use crate::DoggyDnsConfig;
+use crate::acl::CompiledAcl;
 use crate::observability::ObservabilityConfig;
 use crate::plugin::{PluginConfig, PluginKind};
-use crate::xdp::XdpRefreshMode;
+use crate::rrl::CompiledRrl;
+use crate::view::ViewCatalog;
+use crate::xdp::{XdpAttachMode, XdpHookMode, XdpRefreshMode};
 use std::collections::HashSet;
 
+/// Compiled policy artifacts produced by runtime validation, so a reload can
+/// publish the ACL, RRL and view rules without compiling them a second time.
+#[derive(Debug, Clone)]
+pub struct CompiledRuntime {
+    pub acl: CompiledAcl,
+    pub rrl: CompiledRrl,
+    pub views: ViewCatalog,
+}
+
 pub fn validate_config(config: &DoggyDnsConfig) -> anyhow::Result<()> {
+    validate_config_compiled(config).map(|_| ())
+}
+
+pub(crate) fn validate_config_compiled(config: &DoggyDnsConfig) -> anyhow::Result<CompiledRuntime> {
     validate_bootstrap(config)?;
     validate_runtime(config)
 }
 
-pub(crate) fn validate_runtime(config: &DoggyDnsConfig) -> anyhow::Result<()> {
-    config
+pub(crate) fn validate_runtime(config: &DoggyDnsConfig) -> anyhow::Result<CompiledRuntime> {
+    let acl = config
         .acl
         .compile()
         .map_err(|error| anyhow::anyhow!("acl: {error}"))?;
-    config
+    let rrl = config
         .rrl
         .compile()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     validate_plugins(&config.plugins)?;
-    let views = crate::view::ViewCatalog::compile(&config.views)
-        .map_err(|error| anyhow::anyhow!("views: {error}"))?;
+    let views =
+        ViewCatalog::compile(&config.views).map_err(|error| anyhow::anyhow!("views: {error}"))?;
     if !views.is_empty()
         && !config
             .plugins
@@ -33,7 +49,7 @@ pub(crate) fn validate_runtime(config: &DoggyDnsConfig) -> anyhow::Result<()> {
     {
         anyhow::bail!("views require at least one enabled `sql` plugin");
     }
-    Ok(())
+    Ok(CompiledRuntime { acl, rrl, views })
 }
 
 pub(crate) fn validate_bootstrap(config: &DoggyDnsConfig) -> anyhow::Result<()> {
@@ -91,6 +107,11 @@ pub(crate) fn validate_bootstrap(config: &DoggyDnsConfig) -> anyhow::Result<()> 
     }
     config.delivery.validate()?;
     validate_observability(&config.observability)?;
+    anyhow::ensure!(
+        config.xdp.attach_mode != XdpAttachMode::Manual
+            || config.xdp.hook_mode != XdpHookMode::Native,
+        "xdp.hook_mode = \"native\" requires xdp.attach_mode = \"auto\""
+    );
     if config.xdp.enabled {
         anyhow::ensure!(
             config.xdp.cache_size > 0,

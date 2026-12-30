@@ -25,7 +25,7 @@ use aya_ebpf::maps::lpm_trie::Key;
 use aya_ebpf::programs::XdpContext;
 use doggy_dns_xdp_abi::{
     ACL_DENY_ACTION_DROP, ACL_DENY_ACTION_REFUSE, AclRuntimeConfig, PROG_INDEX_CACHE,
-    PROG_INDEX_CACHE_V6, PROG_INDEX_CACHE_V6_FINISH,
+    PROG_INDEX_CACHE_V6, PROG_INDEX_CACHE_V6_FINISH, QnameLabel, qname_label_step,
 };
 
 const DNS_RCODE_REFUSED: u16 = 0x0005;
@@ -207,15 +207,15 @@ fn question_is_well_formed(ctx: &XdpContext, dns_offset: usize, old_dns_len: usi
             return false;
         }
         let label = unsafe { *(p as *const u8) } as usize;
-        consumed += 1;
-        if label == 0 {
-            terminated = true;
-            break;
+        match qname_label_step(label, consumed, MAX_QNAME_LEN) {
+            QnameLabel::Root(next) => {
+                consumed = next;
+                terminated = true;
+                break;
+            }
+            QnameLabel::Label(next) => consumed = next,
+            QnameLabel::Invalid => return false,
         }
-        if label > 63 || consumed + label > MAX_QNAME_LEN {
-            return false;
-        }
-        consumed += label;
     }
     if !terminated {
         return false;

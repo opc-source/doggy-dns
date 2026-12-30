@@ -188,6 +188,7 @@ source = "local"
 # refresh_mode = "stale"      # Replay an expired entry while one query refreshes
 # refresh_lease_secs = 2      # One refresh leader per entry per lease, seconds
 # attach_mode = "auto"        # "auto" or "manual"
+# hook_mode = "auto"          # "auto" lets the kernel choose, "native" requires driver XDP
 # pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
 #                             # The loader adds _vN (cache format version).
 #                             # bpffs paths must not contain a dot.

@@ -16,8 +16,8 @@ use doggy_dns_plugin::{
 use hickory_proto::op::ResponseCode;
 use hickory_server::server::Request;
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Middleware that populates the XDP DNS cache after each request.
 ///
@@ -42,7 +42,13 @@ pub struct XdpCacheMiddleware {
     /// Per-key writer locks: serializes refreshes and stale retirements for
     /// the same name hash across worker threads in every mode, so a rewrite
     /// never competes with itself through the EEXIST remove-and-retry path.
-    writers: [std::sync::Mutex<()>; 64],
+    writers: [Mutex<()>; 64],
+}
+
+fn lock_writer(writers: &[Mutex<()>; 64], name_hash: u64) -> MutexGuard<'_, ()> {
+    writers[name_hash as usize % writers.len()]
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Sharing the template across threads is the whole point of the field, so
@@ -76,7 +82,7 @@ impl XdpCacheMiddleware {
             negative_ttl: config.negative_ttl,
             warned_clone_failure: AtomicBool::new(false),
             stale_mode: matches!(config.refresh_mode, doggy_dns_basic::XdpRefreshMode::Stale),
-            writers: std::array::from_fn(|_| std::sync::Mutex::new(())),
+            writers: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 }
@@ -218,9 +224,7 @@ impl Middleware for XdpCacheMiddleware {
             }
             let (_, cache) = slot.as_mut().expect("handle initialised above");
 
-            let _guard = self.writers[key.name_hash as usize % self.writers.len()]
-                .lock()
-                .expect("cache writer lock");
+            let _guard = lock_writer(&self.writers, key.name_hash);
             let Some(value) = value else {
                 if let Err(error) = cache.retire_stale(&key, now_ns) {
                     tracing::warn!(%error, %qname, "failed to retire stale XDP entry");
@@ -231,5 +235,22 @@ impl Middleware for XdpCacheMiddleware {
                 tracing::warn!(error = %e, qname = %qname, "failed to write XDP cache entry");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_writer_lock_is_recovered() {
+        let writers: [Mutex<()>; 64] = std::array::from_fn(|_| Mutex::new(()));
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = writers[0].lock().expect("fresh writer lock");
+            panic!("poison the cache writer lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(writers[0].is_poisoned());
+        let _guard = lock_writer(&writers, 0);
     }
 }

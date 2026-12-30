@@ -8,7 +8,7 @@ use aya::maps::{HashMap, IterableMap, Map, MapData, MapType};
 use std::io;
 use std::os::fd::AsFd;
 
-use crate::cache::{PurgeFilter, matches_filter};
+use crate::cache::{InsertAttempt, InsertOutcome, PurgeFilter, insert_with_retry, matches_filter};
 use crate::pin::PinnedCacheShape;
 use crate::types::{CacheKey, CacheValue};
 
@@ -35,28 +35,38 @@ impl DnsCacheMap {
     /// torn header/payload pair. `BPF_NOEXIST` is only atomic when the key is
     /// absent, so a concurrent loser retires the old element first and retries:
     /// the key is briefly absent, which passes queries to userspace instead of
-    /// showing them a torn value.
+    /// showing them a torn value. Retries are bounded (see
+    /// [`crate::cache::INSERT_MAX_ATTEMPTS`]): a key that stays contested keeps
+    /// the existing complete value and succeeds as a best-effort write instead
+    /// of spinning a worker thread or replacing it with a possible torn copy.
     pub fn insert(&mut self, key: &CacheKey, value: &CacheValue) -> Result<()> {
         // BPF_NOEXIST
         const NOEXIST: u64 = 1;
-        loop {
-            match self.inner.insert(key, value, NOEXIST) {
-                Ok(()) => return Ok(()),
+        let inner = &mut self.inner;
+        match insert_with_retry(
+            inner,
+            |inner| match inner.insert(key, value, NOEXIST) {
+                Ok(()) => InsertAttempt::Written,
                 Err(aya::maps::MapError::SyscallError(e))
                     if e.io_error.kind() == io::ErrorKind::AlreadyExists =>
                 {
-                    match self.inner.remove(key) {
-                        Ok(()) | Err(aya::maps::MapError::KeyNotFound) => {}
-                        Err(aya::maps::MapError::SyscallError(e))
-                            if e.io_error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                    // Let the concurrent winner finish so one writer does not
-                    // keep retiring the other's fresh value.
-                    std::thread::yield_now();
+                    InsertAttempt::Exists
                 }
-                Err(error) => return Err(error.into()),
-            }
+                Err(error) => InsertAttempt::Failed(error),
+            },
+            |inner| match inner.remove(key) {
+                Ok(()) | Err(aya::maps::MapError::KeyNotFound) => Ok(()),
+                Err(aya::maps::MapError::SyscallError(e))
+                    if e.io_error.kind() == io::ErrorKind::NotFound =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+            std::thread::yield_now,
+        ) {
+            InsertOutcome::Written | InsertOutcome::Contested => Ok(()),
+            InsertOutcome::Map(error) => Err(error.into()),
         }
     }
 

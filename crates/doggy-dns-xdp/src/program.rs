@@ -22,9 +22,9 @@ use crate::rrl::XdpRrl;
 use crate::stats::XdpStatsReader;
 use crate::types::{REFRESH_MODE_OFF, REFRESH_MODE_STALE, XdpRuntimeConfig};
 use crate::views::XdpViews;
-use doggy_dns_basic::acl::AclConfig;
-use doggy_dns_basic::rrl::RrlConfig;
-use doggy_dns_basic::{ViewCatalog, XdpAttachMode, XdpConfig, XdpRefreshMode};
+use doggy_dns_basic::acl::CompiledAcl;
+use doggy_dns_basic::rrl::CompiledRrl;
+use doggy_dns_basic::{ViewCatalog, XdpAttachMode, XdpConfig, XdpHookMode, XdpRefreshMode};
 use doggy_dns_xdp_abi::{PROG_INDEX_CACHE, PROG_INDEX_CACHE_V6, PROG_INDEX_CACHE_V6_FINISH};
 
 /// Manages the XDP eBPF program lifecycle: loading, map setup, and attach.
@@ -58,8 +58,8 @@ impl XdpManager {
     pub fn new(
         config: &XdpConfig,
         dns_port: u16,
-        acl: &AclConfig,
-        rrl: &RrlConfig,
+        acl: &CompiledAcl,
+        rrl: &CompiledRrl,
         views: &ViewCatalog,
     ) -> Result<Self> {
         let iface =
@@ -121,7 +121,7 @@ impl XdpManager {
         };
 
         let rrl_bucket_entries = crate::rrl_bucket_entries(
-            rrl.max_table_size,
+            rrl.config().max_table_size,
             usize::try_from(crate::rrl::cpu_count()).unwrap_or(1),
         );
         let mut ebpf = EbpfLoader::new()
@@ -201,11 +201,8 @@ impl XdpManager {
         // Fill the ACL maps before anything can run: the userspace policy is
         // the source of truth, and a half-installed kernel copy must not filter.
         let mut acl_maps = XdpAcl::from_ebpf(&mut ebpf)?;
-        let compiled = acl
-            .compile()
-            .map_err(|error| anyhow::anyhow!("invalid acl config: {error}"))?;
         acl_maps
-            .apply(&compiled)
+            .apply(acl)
             .map_err(|error| anyhow::anyhow!("failed to seed kernel ACL: {error}"))?;
 
         // Seed the kernel RRL policy before attach. The separate core limiter
@@ -213,11 +210,8 @@ impl XdpManager {
         // first `set_rrl`; seeding here means the fast path is covered even
         // before that hand-off.
         let mut rrl_maps = XdpRrl::from_ebpf(&mut ebpf)?;
-        let compiled_rrl = rrl
-            .compile()
-            .map_err(|error| anyhow::anyhow!("invalid rrl config: {error}"))?;
         rrl_maps
-            .apply(&compiled_rrl)
+            .apply(rrl)
             .map_err(|error| anyhow::anyhow!("failed to seed kernel RRL: {error}"))?;
 
         // Seed the kernel view tables before attach. The cache key carries the
@@ -270,10 +264,16 @@ impl XdpManager {
             // `attach` takes a `NetworkInterface`, which borrows a C string.
             let iface_c =
                 CString::new(iface.as_str()).context("interface name contains a NUL byte")?;
+            let hook_mode = attach_hook_mode(config.hook_mode);
             Some(
                 program
-                    .attach(iface_c.as_c_str(), XdpMode::Default)
-                    .context(format!("failed to attach XDP to interface {iface}"))?,
+                    .attach(iface_c.as_c_str(), hook_mode)
+                    .with_context(|| {
+                        format!(
+                            "failed to attach XDP to interface {iface} (hook_mode={})",
+                            config.hook_mode
+                        )
+                    })?,
             )
         } else {
             None
@@ -369,6 +369,18 @@ impl XdpRuntimeConfigMap {
         self.inner
             .set(0, &config, 0)
             .map_err(|error| format!("write XDP_CONFIG views_enabled={wanted}: {error}"))
+    }
+}
+
+/// Translate the configured hook mode into aya's attach mode.
+///
+/// `Auto` keeps the historical kernel-chosen default; `Native` asks the driver
+/// explicitly, so an interface without native XDP support fails the attach
+/// with the error naming the requested mode instead of silently using generic.
+fn attach_hook_mode(mode: XdpHookMode) -> XdpMode {
+    match mode {
+        XdpHookMode::Auto => XdpMode::Default,
+        XdpHookMode::Native => XdpMode::Driver,
     }
 }
 
@@ -477,4 +489,21 @@ fn log_cache_provenance(
         "reusing the pinned DNS_CACHE map although it does not fit this configuration; \
          the pinned map's own values win until its file is removed"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_hook_mode_maps_configured_modes() {
+        assert!(matches!(
+            attach_hook_mode(XdpHookMode::Auto),
+            XdpMode::Default
+        ));
+        assert!(matches!(
+            attach_hook_mode(XdpHookMode::Native),
+            XdpMode::Driver
+        ));
+    }
 }

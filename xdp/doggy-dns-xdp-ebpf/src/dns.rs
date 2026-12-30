@@ -8,36 +8,14 @@ use crate::protocol::{COPY_CHUNK, copy_chunk, read_u16_be, write_u16_be};
 use aya_ebpf::helpers::bpf_xdp_adjust_tail;
 use aya_ebpf::programs::XdpContext;
 use doggy_dns_xdp_abi::{
-    BYTE_HIGHS, BYTE_ONES, CacheValue, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, OPT_RR_LEN, OPT_TYPE,
-    fnv1a_word, lower_word,
+    BYTE_HIGHS, BYTE_ONES, CacheValue, FNV_OFFSET_BASIS, MAX_RESPONSE_SIZE, OPT_RR_LEN, QnameLabel,
+    clean_opt_payload, fnv1a_word, lower_word, qname_label_step,
 };
-
-// A QNAME is at most 255 bytes on the wire, including the root label.
-pub(crate) const MAX_QNAME_LEN: usize = 255;
-pub(crate) const DNS_HDR_LEN: usize = 12;
-// The only class this server owns data for; other classes are passed to
-// userspace, which answers REFUSED.
-pub(crate) const DNS_CLASS_IN: u16 = 1;
-// Zone transfers are refused before the authority chain in userspace.
-pub(crate) const DNS_TYPE_IXFR: u16 = 251;
-pub(crate) const DNS_TYPE_AXFR: u16 = 252;
-// The shortest possible cached reply: header, a one-byte QNAME (the root) and
-// QTYPE/QCLASS. Entries below this are diagnosed as poisoned before the
-// resize; the tail copy guards its whole-chunk writes on its own.
-pub(crate) const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
-// The longest a plain query can be: header, a maximum QNAME and QTYPE/QCLASS.
-// A longer claimed payload carries sections a `TC=1` or `REFUSED` reply clears
-// without accounting for their bytes.
-pub(crate) const MAX_PLAIN_QUERY_LEN: usize = DNS_HDR_LEN + MAX_QNAME_LEN + 4;
-// Client-owned header bits: recursion desired and checking disabled. Every hit
-// echoes the live query's values; neither bit is part of the cache key.
-pub(crate) const DNS_FLAG_RD: u16 = 0x0100;
-pub(crate) const DNS_FLAG_CD: u16 = 0x0010;
-pub(crate) const DNS_FLAG_TC: u16 = 0x0200;
-// Query/response bit, and the opcode field's position and mask.
-pub(crate) const DNS_FLAG_QR: u16 = 0x8000;
-pub(crate) const DNS_OPCODE_SHIFT: u16 = 11;
-pub(crate) const DNS_OPCODE_MASK: u16 = 0x7800;
+pub(crate) use doggy_dns_xdp_abi::{
+    DNS_CLASS_IN, DNS_FLAG_CD, DNS_FLAG_QR, DNS_FLAG_RD, DNS_FLAG_TC, DNS_HDR_LEN, DNS_OPCODE_MASK,
+    DNS_OPCODE_SHIFT, DNS_TYPE_AXFR, DNS_TYPE_IXFR, MAX_PLAIN_QUERY_LEN, MAX_QNAME_LEN,
+    MIN_CACHED_LEN,
+};
 
 /// Index of the first zero byte in the word `zeros` was computed from, or 8 if
 /// there is none.
@@ -151,19 +129,20 @@ pub(crate) fn parse_dns_question(
             return None;
         }
         let label_len = unsafe { *(p as *const u8) } as usize;
-        check_pos += 1;
-        checked += 1;
-        if label_len == 0 {
-            if checked != name_len {
-                return None;
+        match qname_label_step(label_len, checked, name_len) {
+            QnameLabel::Root(next) => {
+                checked = next;
+                if checked != name_len {
+                    return None;
+                }
+                break;
             }
-            break;
+            QnameLabel::Label(next) => {
+                check_pos += 1 + label_len;
+                checked = next;
+            }
+            QnameLabel::Invalid => return None,
         }
-        if label_len > 63 || checked + label_len > name_len {
-            return None;
-        }
-        check_pos += label_len;
-        checked += label_len;
     }
 
     // QTYPE follows the QNAME (pos is already past the root label). Read both
@@ -200,24 +179,9 @@ pub(crate) fn parse_clean_opt(ctx: &XdpContext, opt_offset: usize) -> Option<u16
     if p + OPT_RR_LEN > end {
         return None;
     }
-    let opt = p as *const u8;
     // Safety: the bound above proves eleven readable bytes.
-    if unsafe { *(opt) } != 0 {
-        return None;
-    }
-    if read_u16_be(opt, 1) != OPT_TYPE {
-        return None;
-    }
-    let payload = read_u16_be(opt, 3);
-    // TTL: extended RCODE (1 byte) and version (1 byte), then the flags.
-    if read_u16_be(opt, 5) != 0 || read_u16_be(opt, 7) != 0 {
-        return None;
-    }
-    // RDLEN: no options.
-    if read_u16_be(opt, 9) != 0 {
-        return None;
-    }
-    Some(payload)
+    let opt = unsafe { &*(p as *const [u8; OPT_RR_LEN]) };
+    clean_opt_payload(opt)
 }
 
 /// Patch the replayed reply's trailing OPT for the live client.

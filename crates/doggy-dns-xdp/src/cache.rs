@@ -123,6 +123,198 @@ pub fn matches_filter(key: &CacheKey, filter: &PurgeFilter) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Bounded non-overwriting insert loop
+//
+// The retry policy is pure so the conflict path can be tested without a kernel
+// map; `cache::bpf_map` supplies the aya-backed map operations.
+// ---------------------------------------------------------------------------
+
+/// Total `BPF_NOEXIST` attempts an insert makes before giving up.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const INSERT_MAX_ATTEMPTS: u32 = 3;
+
+/// Outcome of one `BPF_NOEXIST` attempt in [`insert_with_retry`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsertAttempt<E> {
+    /// The key was written.
+    Written,
+    /// The key already existed (`EEXIST`).
+    Exists,
+    /// The map failed for another reason.
+    Failed(E),
+}
+
+/// Outcome of [`insert_with_retry`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InsertOutcome<E> {
+    /// The entry was written.
+    Written,
+    /// Every attempt found a live element; the last conflict was left in place
+    /// so a concurrent writer's fresh value is not retired for nothing. The
+    /// caller treats the write as best-effort and keeps the existing value.
+    Contested,
+    /// A map operation failed with an error other than an insert conflict or a
+    /// benign absence.
+    Map(E),
+}
+
+/// Run the bounded `BPF_NOEXIST -> retire -> yield -> retry` loop with injected
+/// map operations.
+///
+/// A conflict retires the existing element and retries, so a live value is
+/// never overwritten in place. Once [`INSERT_MAX_ATTEMPTS`] attempts have all
+/// conflicted, the existing element is left alone and
+/// [`InsertOutcome::Contested`] is returned: the loop always terminates.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn insert_with_retry<S, E>(
+    state: &mut S,
+    mut insert: impl FnMut(&mut S) -> InsertAttempt<E>,
+    mut remove: impl FnMut(&mut S) -> Result<(), E>,
+    mut yield_now: impl FnMut(),
+) -> InsertOutcome<E> {
+    let mut attempts = 1;
+    loop {
+        match insert(state) {
+            InsertAttempt::Written => return InsertOutcome::Written,
+            InsertAttempt::Failed(error) => return InsertOutcome::Map(error),
+            InsertAttempt::Exists => {
+                if attempts >= INSERT_MAX_ATTEMPTS {
+                    return InsertOutcome::Contested;
+                }
+                attempts += 1;
+                if let Err(error) = remove(state) {
+                    return InsertOutcome::Map(error);
+                }
+                // Let the concurrent winner finish so one writer does not
+                // keep retiring the other's fresh value.
+                yield_now();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod insert_retry_tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TestError {
+        Insert,
+        Remove,
+    }
+
+    #[test]
+    fn insert_success_writes_once_without_retiring() {
+        let mut state = 0u32;
+        let mut removals = 0u32;
+        let result = insert_with_retry(
+            &mut state,
+            |attempts| {
+                *attempts += 1;
+                InsertAttempt::<TestError>::Written
+            },
+            |_| {
+                removals += 1;
+                Ok(())
+            },
+            || panic!("a successful insert must not yield"),
+        );
+        assert_eq!(result, InsertOutcome::<TestError>::Written);
+        assert_eq!(removals, 0);
+    }
+
+    #[test]
+    fn insert_retries_conflicts_then_succeeds() {
+        let mut puts = 0u32;
+        let mut removals = 0u32;
+        let mut yields = 0u32;
+        let result = insert_with_retry(
+            &mut puts,
+            |puts| {
+                *puts += 1;
+                if *puts < 3 {
+                    InsertAttempt::Exists
+                } else {
+                    InsertAttempt::<TestError>::Written
+                }
+            },
+            |_| {
+                removals += 1;
+                Ok(())
+            },
+            || yields += 1,
+        );
+        assert_eq!(result, InsertOutcome::<TestError>::Written);
+        assert_eq!((puts, removals, yields), (3, 2, 2));
+    }
+
+    #[test]
+    fn insert_gives_up_after_the_attempt_budget_and_keeps_the_last_value() {
+        let mut puts = 0u32;
+        let mut removals = 0u32;
+        let mut yields = 0u32;
+        let result = insert_with_retry(
+            &mut puts,
+            |puts| {
+                *puts += 1;
+                InsertAttempt::<TestError>::Exists
+            },
+            |_| {
+                removals += 1;
+                Ok(())
+            },
+            || yields += 1,
+        );
+        assert_eq!(result, InsertOutcome::<TestError>::Contested);
+        // The final conflict is not retired: a live value stays in the map.
+        assert_eq!(
+            (puts, removals, yields),
+            (
+                INSERT_MAX_ATTEMPTS,
+                INSERT_MAX_ATTEMPTS - 1,
+                INSERT_MAX_ATTEMPTS - 1
+            )
+        );
+    }
+
+    #[test]
+    fn insert_propagates_map_errors_without_retrying() {
+        let mut puts = 0u32;
+        let mut removals = 0u32;
+        let mut yields = 0u32;
+        let result = insert_with_retry(
+            &mut puts,
+            |puts| {
+                *puts += 1;
+                InsertAttempt::Failed(TestError::Insert)
+            },
+            |_| {
+                removals += 1;
+                Ok(())
+            },
+            || yields += 1,
+        );
+        assert_eq!(result, InsertOutcome::Map(TestError::Insert));
+        assert_eq!((puts, removals, yields), (1, 0, 0));
+
+        let mut puts = 0u32;
+        let result = insert_with_retry(
+            &mut puts,
+            |puts| {
+                *puts += 1;
+                InsertAttempt::<TestError>::Exists
+            },
+            |_| Err(TestError::Remove),
+            || yields += 1,
+        );
+        assert_eq!(result, InsertOutcome::Map(TestError::Remove));
+        assert_eq!((puts, yields), (1, 0));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Linux-only: BPF map wrapper and kernel-monotonic clock helper
 //
 // Lives in a gated submodule so `aya` code never needs item-level cfg

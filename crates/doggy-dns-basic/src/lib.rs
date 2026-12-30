@@ -50,7 +50,7 @@ pub use server::{HttpsConfig, ResponseConfig, ServerConfig, TlsConfig};
 pub use sql::{SqlBackendKind, classify_sql_url};
 pub use validate::validate_config;
 pub use view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewCatalog, ViewConfig, ViewPolicy};
-pub use xdp::{XdpAttachMode, XdpConfig, XdpRefreshMode};
+pub use xdp::{XdpAttachMode, XdpConfig, XdpHookMode, XdpRefreshMode};
 pub use zone::normalize_zone_name;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

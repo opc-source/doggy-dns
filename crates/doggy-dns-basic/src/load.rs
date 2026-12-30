@@ -1,4 +1,5 @@
 //! Local files contain either a complete configuration or a fixed Nacos bootstrap.
+use crate::validate::CompiledRuntime;
 use crate::{DoggyDnsConfig, NacosConfig};
 use anyhow::{Result, ensure};
 use std::path::PathBuf;
@@ -9,6 +10,8 @@ pub struct LoadedConfig {
     pub path: PathBuf,
     pub config: DoggyDnsConfig,
     pub raw: String,
+    /// Policies compiled while validating [`Self::config`].
+    pub runtime: CompiledRuntime,
 }
 
 pub struct Bootstrap {
@@ -46,11 +49,12 @@ pub fn read_startup(path: impl Into<PathBuf>) -> Result<StartupFile> {
             config,
         })));
     }
-    crate::validate::validate_runtime(&config)?;
+    let runtime = crate::validate::validate_runtime(&config)?;
     Ok(StartupFile::Local(Box::new(LoadedConfig {
         path,
         config,
         raw,
+        runtime,
     })))
 }
 
@@ -83,11 +87,12 @@ impl Bootstrap {
         }
         let raw = toml::to_string(&document)?;
         let config = expand(document)?;
-        crate::validate_config(&config)?;
+        let runtime = crate::validate::validate_config_compiled(&config)?;
         Ok(LoadedConfig {
             path: self.path.clone(),
             config,
             raw,
+            runtime,
         })
     }
 }

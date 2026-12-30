@@ -1,8 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_basic::{
-    AnyPolicy, DoggyDnsConfig, PluginConfig, PluginKind, XdpAttachMode, XdpRefreshMode,
-    load_config, validate_config,
+    AnyPolicy, DoggyDnsConfig, PluginConfig, PluginKind, XdpAttachMode, XdpHookMode,
+    XdpRefreshMode, load_config, validate_config,
 };
 
 #[test]
@@ -780,6 +780,7 @@ port = 53
     assert_eq!(config.xdp.refresh_mode, XdpRefreshMode::Stale);
     assert_eq!(config.xdp.refresh_lease_secs, 2);
     assert_eq!(config.xdp.attach_mode, XdpAttachMode::Auto);
+    assert_eq!(config.xdp.hook_mode, XdpHookMode::Auto);
     assert_eq!(config.xdp.pin_path, "/sys/fs/bpf/doggy-dns/dns_cache");
 }
 
@@ -810,7 +811,98 @@ pin_path = "/sys/fs/bpf/custom/dns_cache"
     assert_eq!(config.xdp.refresh_mode, XdpRefreshMode::Off);
     assert_eq!(config.xdp.refresh_lease_secs, 9);
     assert_eq!(config.xdp.attach_mode, XdpAttachMode::Manual);
+    assert_eq!(config.xdp.hook_mode, XdpHookMode::Auto);
     assert_eq!(config.xdp.pin_path, "/sys/fs/bpf/custom/dns_cache");
+}
+
+#[test]
+fn parse_xdp_hook_mode_native() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+hook_mode = "native"
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
+    assert_eq!(config.xdp.hook_mode, XdpHookMode::Native);
+    validate_config(&config).expect("native hook with auto attach is valid");
+}
+
+#[test]
+fn parse_xdp_invalid_hook_mode_rejected() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+hook_mode = "generic"
+"#;
+    let err = toml::from_str::<DoggyDnsConfig>(toml).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown variant"),
+        "invalid hook mode must fail at parse time: {err}"
+    );
+}
+
+#[test]
+fn validate_xdp_native_hook_with_manual_attach_rejected() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = true
+attach_mode = "manual"
+hook_mode = "native"
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
+    let err = validate_config(&config).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("hook_mode") && message.contains("attach_mode"),
+        "error should name both fields: {message}"
+    );
+}
+
+#[test]
+fn validate_xdp_hook_conflict_rejected_even_when_disabled() {
+    let toml = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[xdp]
+enabled = false
+attach_mode = "manual"
+hook_mode = "native"
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+    let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
+    let err = validate_config(&config).unwrap_err();
+    assert!(
+        err.to_string().contains("hook_mode"),
+        "disabled xdp must still reject a manual/native conflict: {err}"
+    );
 }
 
 #[test]

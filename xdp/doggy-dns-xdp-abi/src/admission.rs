@@ -9,17 +9,11 @@
 //! real eBPF program to catch drift between this model and the verifier-side
 //! implementation.
 
-use crate::{CACHE_SHAPE_EDNS, FNV_OFFSET_BASIS, OPT_RR_LEN, OPT_TYPE, fnv1a_word, lower_word};
-
-pub const ADMISSION_DNS_HDR_LEN: usize = 12;
-pub const ADMISSION_MAX_QNAME_LEN: usize = 255;
-pub const ADMISSION_MAX_UDP_DNS_LEN: usize = 1500;
-pub const ADMISSION_UDP_HDR_LEN: usize = 8;
-pub const ADMISSION_CLASS_IN: u16 = 1;
-const DNS_TYPE_IXFR: u16 = 251;
-const DNS_TYPE_AXFR: u16 = 252;
-const DNS_FLAG_QR: u16 = 0x8000;
-const DNS_OPCODE_SHIFT: u16 = 11;
+use crate::{
+    CACHE_SHAPE_EDNS, DNS_CLASS_IN, DNS_FLAG_QR, DNS_HDR_LEN, DNS_OPCODE_SHIFT, DNS_TYPE_AXFR,
+    DNS_TYPE_IXFR, FNV_OFFSET_BASIS, MAX_QNAME_LEN, MAX_UDP_DNS_LEN, OPT_RR_LEN, QnameLabel,
+    UDP_HDR_LEN, clean_opt_payload, fnv1a_word, lower_word, qname_label_step,
+};
 
 /// The cache-key fields one admitted query produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,10 +38,10 @@ fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
 /// kernel answer).
 pub fn classify(wire: &[u8]) -> Option<Admission> {
     let len = wire.len();
-    if len < ADMISSION_DNS_HDR_LEN {
+    if len < DNS_HDR_LEN {
         return None;
     }
-    if len > ADMISSION_MAX_UDP_DNS_LEN - ADMISSION_UDP_HDR_LEN {
+    if len > MAX_UDP_DNS_LEN - UDP_HDR_LEN {
         return None;
     }
 
@@ -69,31 +63,30 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
     // Structural label walk per RFC 1035: reject compression pointers,
     // reserved label types and labels that contain a zero byte, and stop at
     // the root label — the same shape as the kernel parser.
-    let name_start = ADMISSION_DNS_HDR_LEN;
+    let name_start = DNS_HDR_LEN;
     let mut name_len = 0usize;
     loop {
-        if name_len >= ADMISSION_MAX_QNAME_LEN {
+        if name_len >= MAX_QNAME_LEN {
             return None;
         }
         let label_len = *wire.get(name_start + name_len)? as usize;
-        name_len += 1;
-        if label_len == 0 {
-            break;
+        match qname_label_step(label_len, name_len, MAX_QNAME_LEN) {
+            QnameLabel::Root(next) => {
+                name_len = next;
+                break;
+            }
+            QnameLabel::Label(next) => {
+                // The kernel's zero scan stops inside a label carrying a zero
+                // byte and the structural validation rejects the shortened
+                // name, so such binary labels bypass the cache.
+                let label_start = name_start + name_len + 1;
+                if wire.get(label_start..label_start + label_len)?.contains(&0) {
+                    return None;
+                }
+                name_len = next;
+            }
+            QnameLabel::Invalid => return None,
         }
-        if label_len > 63 || name_len + label_len > ADMISSION_MAX_QNAME_LEN {
-            return None;
-        }
-        if name_start + name_len + label_len > wire.len() {
-            return None;
-        }
-        // The kernel's zero scan stops inside a label carrying a zero byte and
-        // the structural validation rejects the shortened name, so such binary
-        // labels bypass the cache.
-        let label_start = name_start + name_len;
-        if wire.get(label_start..label_start + label_len)?.contains(&0) {
-            return None;
-        }
-        name_len += label_len;
     }
 
     let name_bytes = &wire[name_start..name_start + name_len];
@@ -113,11 +106,11 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
     let qtype = read_u16_be(wire, qtype_offset)?;
     let qclass = read_u16_be(wire, qtype_offset + 2)?;
     let question_len = name_len + 4;
-    let question_end = ADMISSION_DNS_HDR_LEN + question_len;
+    let question_end = DNS_HDR_LEN + question_len;
     if question_end > len {
         return None;
     }
-    if qclass != ADMISSION_CLASS_IN || qtype == DNS_TYPE_IXFR || qtype == DNS_TYPE_AXFR {
+    if qclass != DNS_CLASS_IN || qtype == DNS_TYPE_IXFR || qtype == DNS_TYPE_AXFR {
         return None;
     }
 
@@ -131,17 +124,8 @@ pub fn classify(wire: &[u8]) -> Option<Admission> {
         if opt_offset + OPT_RR_LEN != len {
             return None;
         }
-        let opt = &wire[opt_offset..opt_offset + OPT_RR_LEN];
-        if opt[0] != 0 {
-            return None;
-        }
-        if read_u16_be(opt, 1)? != OPT_TYPE {
-            return None;
-        }
-        let payload = read_u16_be(opt, 3)?;
-        if read_u16_be(opt, 5)? != 0 || read_u16_be(opt, 7)? != 0 || read_u16_be(opt, 9)? != 0 {
-            return None;
-        }
+        let opt = <&[u8; OPT_RR_LEN]>::try_from(wire.get(opt_offset..)?).ok()?;
+        let payload = clean_opt_payload(opt)?;
         (CACHE_SHAPE_EDNS, payload)
     };
 
@@ -173,7 +157,7 @@ mod tests {
     use std::vec::Vec;
 
     fn query(name_wire: &[u8], qtype: u16, qclass: u16) -> Vec<u8> {
-        let mut bytes = vec![0u8; ADMISSION_DNS_HDR_LEN];
+        let mut bytes = vec![0u8; DNS_HDR_LEN];
         bytes[5] = 1; // QDCOUNT = 1
         bytes.extend_from_slice(name_wire);
         bytes.extend_from_slice(&qtype.to_be_bytes());
