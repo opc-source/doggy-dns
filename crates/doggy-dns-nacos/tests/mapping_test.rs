@@ -75,13 +75,11 @@ fn service_name_rejects_a_label_carrying_a_control_byte() {
     // This is untrusted network input heading for the SDK and the logs. The label
     // must be supplied as raw bytes: `&str` labels go through IDNA/UTS46
     // validation, which rejects or rewrites a control byte.
-    let forged = Name::from_labels([
-        b"a\x01b".as_slice(),
-        b"nacos".as_slice(),
-        b"local".as_slice(),
-    ])
-    .expect("raw labels are only length-checked (1..=63 bytes)");
-    assert!(service_name_from_name(&LowerName::from(forged), &zone()).is_none());
+    for label in [b"a\x01b".as_slice(), b"a\x7fb".as_slice()] {
+        let forged = Name::from_labels([label, b"nacos".as_slice(), b"local".as_slice()])
+            .expect("raw labels are only length-checked (1..=63 bytes)");
+        assert!(service_name_from_name(&LowerName::from(forged), &zone()).is_none());
+    }
 }
 
 #[test]
