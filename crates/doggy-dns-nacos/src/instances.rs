@@ -8,6 +8,10 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedInstance {
     pub ip: IpAddr,
+    /// Nacos instance weight in fixed 0.001 units, preserving fractional ratios.
+    pub weight: u32,
+    /// Whether this instance's metadata opts its service RRset into weighting.
+    pub weighted: bool,
 }
 
 impl CachedInstance {
@@ -17,12 +21,36 @@ impl CachedInstance {
     /// address is dropped before the family filter walks the list.
     pub fn from_service_instance(instance: &ServiceInstance) -> Option<Self> {
         match IpAddr::from_str(instance.ip()) {
-            Ok(ip) => Some(Self { ip }),
+            Ok(ip) => Some(Self {
+                ip,
+                weight: scaled_weight(instance.weight()),
+                weighted: instance
+                    .metadata()
+                    .get("dns.weighted")
+                    .is_some_and(|value| value == "true"),
+            }),
             Err(e) => {
                 tracing::warn!("skipping invalid IP '{}': {}", instance.ip(), e);
                 None
             }
         }
+    }
+}
+
+/// Convert Nacos's `f64` weight to fixed-point integer units. Positive weights
+/// always keep at least one unit so fractional values cannot vanish; invalid
+/// and non-positive weights become zero and never win selection.
+fn scaled_weight(weight: f64) -> u32 {
+    if !weight.is_finite() || weight <= 0.0 {
+        return 0;
+    }
+    let scaled = (weight * 1000.0).round();
+    if scaled <= 0.0 {
+        1
+    } else if scaled >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        scaled as u32
     }
 }
 

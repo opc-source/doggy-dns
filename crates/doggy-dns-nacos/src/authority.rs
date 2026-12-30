@@ -1,6 +1,6 @@
 //! Nacos-backed authority: the zone set, its apex data, and the chain adapter.
 
-use crate::mapping::{service_name_from_name, to_dns_records};
+use crate::mapping::{service_name_from_name, to_dns_records, to_weighted_records};
 use crate::watcher::CachedInstance;
 use async_trait::async_trait;
 use doggy_dns_plugin::authority::AuthorityHandler;
@@ -55,6 +55,11 @@ enum Decision {
     Skip,
     /// A positive answer in the answer section.
     Positive(Vec<Record>),
+    /// A positive weighted A/AAAA answer with weights aligned to `answers`.
+    Weighted {
+        answers: Vec<Record>,
+        weights: Vec<u32>,
+    },
     /// NODATA (NoError) or NXDOMAIN, carrying the owning zone's SOA.
     Negative(ResponseCode, Arc<Record>),
     /// The catalog could not answer.
@@ -140,12 +145,22 @@ impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
                 if !matches!(rtype, RecordType::A | RecordType::AAAA) {
                     return Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa));
                 }
-                let records = to_dns_records(name, &instances, self.ttl, rtype);
-                if records.is_empty() {
-                    // Service exists, but has no address of the requested family.
-                    Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa))
+                if instances.iter().any(|instance| instance.weighted) {
+                    let (answers, weights) = to_weighted_records(name, &instances, self.ttl, rtype);
+                    if answers.is_empty() || weights.iter().all(|&weight| weight == 0) {
+                        // The family has no records or every weight is zero.
+                        Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa))
+                    } else {
+                        Decision::Weighted { answers, weights }
+                    }
                 } else {
-                    Decision::Positive(records)
+                    let records = to_dns_records(name, &instances, self.ttl, rtype);
+                    if records.is_empty() {
+                        // Service exists, but has no address of the requested family.
+                        Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa))
+                    } else {
+                        Decision::Positive(records)
+                    }
                 }
             }
             CatalogAnswer::Unknown => {
@@ -180,6 +195,16 @@ impl<C: ServiceCatalog + 'static> AuthorityHandler for NacosAuthority<C> {
                 Ok(AuthorityResponse::Answer {
                     answers: records.into(),
                     additionals: Vec::new().into(),
+                }),
+            ),
+            Decision::Weighted { answers, weights } => enter_chain(
+                self.authoritative,
+                Ok(AuthorityResponse::Weighted {
+                    answers: answers.into(),
+                    additionals: Vec::new().into(),
+                    start: 0,
+                    weights: weights.into(),
+                    overlay: false,
                 }),
             ),
             Decision::Negative(code, soa) => enter_chain(

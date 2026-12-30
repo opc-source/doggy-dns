@@ -102,8 +102,8 @@ pub enum AuthorityResponse {
 }
 
 /// Selects the weighted record for a `Weighted` response. Malformed metadata
-/// or all-zero weights fall back to the full candidate slice; SQL guarantees
-/// positive weights reach the handler.
+/// or all-zero weights fall back to the full candidate slice; SQL and Nacos
+/// guarantee positive weights reach the handler.
 pub fn resolve_weighted(answers: &Arc<[Record]>, start: usize, weights: &[u32]) -> Arc<[Record]> {
     let end = answers.len();
     if start > end || weights.len() != end - start {

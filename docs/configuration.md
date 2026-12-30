@@ -561,6 +561,10 @@ fallback, so a transient all-unhealthy state does not turn the name into
 `NXDOMAIN`. An authoritative zone returns `NXDOMAIN` for an unknown service or
 a confirmed empty list. Failed lookups without cached data return `SERVFAIL`.
 
+Any usable instance metadata `dns.weighted = "true"` opts the service's A/AAAA
+answers into weighted selection using Nacos instance weights; see the
+[Nacos contract](contracts/nacos.md). `max_ttl` remains the record TTL.
+
 `nameservers` gives the zone a public apex: `NS` queries at the apex return the
 configured set, and the first entry becomes the SOA MNAME. Glue belongs to the
 parent zone; doggy-dns does not synthesize address records for nameserver

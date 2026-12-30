@@ -68,19 +68,46 @@ pub fn to_dns_records(
     records.extend(
         instances
             .iter()
-            .filter_map(|instance| match (instance.ip, rtype) {
-                (IpAddr::V4(ipv4), RecordType::A) => Some(Record::from_rdata(
-                    Name::from(name.clone()),
-                    ttl,
-                    RData::A(A(ipv4)),
-                )),
-                (IpAddr::V6(ipv6), RecordType::AAAA) => Some(Record::from_rdata(
-                    Name::from(name.clone()),
-                    ttl,
-                    RData::AAAA(AAAA(ipv6)),
-                )),
-                _ => None,
-            }),
+            .filter_map(|instance| record_for_instance(name, instance, ttl, rtype)),
     );
     records
+}
+
+/// Convert a service's matching-family instances to records and aligned weights.
+pub fn to_weighted_records(
+    name: &LowerName,
+    instances: &[CachedInstance],
+    ttl: u32,
+    rtype: RecordType,
+) -> (Vec<Record>, Vec<u32>) {
+    let mut records = Vec::with_capacity(instances.len());
+    let mut weights = Vec::with_capacity(instances.len());
+    for instance in instances {
+        if let Some(record) = record_for_instance(name, instance, ttl, rtype) {
+            records.push(record);
+            weights.push(instance.weight);
+        }
+    }
+    (records, weights)
+}
+
+fn record_for_instance(
+    name: &LowerName,
+    instance: &CachedInstance,
+    ttl: u32,
+    rtype: RecordType,
+) -> Option<Record> {
+    match (instance.ip, rtype) {
+        (IpAddr::V4(ipv4), RecordType::A) => Some(Record::from_rdata(
+            Name::from(name.clone()),
+            ttl,
+            RData::A(A(ipv4)),
+        )),
+        (IpAddr::V6(ipv6), RecordType::AAAA) => Some(Record::from_rdata(
+            Name::from(name.clone()),
+            ttl,
+            RData::AAAA(AAAA(ipv6)),
+        )),
+        _ => None,
+    }
 }

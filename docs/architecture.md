@@ -209,9 +209,12 @@ set prevents duplicate registration. The ledger records successful subscriptions
 only. Pushes replace whole instance lists in the SDK cache. Usable instances are
 parsed from the SDK `Arc` snapshot and memoized per name only while that exact
 allocation is returned; the memo is not consulted for unledgered names, and
-the idle sweep or a failed/cancelled subscribe drops it. Healthy enabled
-instances are preferred; an all-unhealthy or all-disabled snapshot falls back
-to every parseable instance.
+the idle sweep or a failed/cancelled subscribe drops it. Each parsed instance
+keeps its address, scaled weight and `dns.weighted` metadata flag. Healthy
+enabled instances are preferred; an all-unhealthy or all-disabled snapshot
+falls back to every parseable instance. Any usable instance flagged
+`dns.weighted = "true"` makes A/AAAA answers weighted; see the
+[Nacos contract](contracts/nacos.md).
 
 The following deadlines and backoff settings are fixed in code.
 Registry calls and subscribed reads have a three-second deadline. Cache-only

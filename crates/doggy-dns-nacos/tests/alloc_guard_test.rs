@@ -69,6 +69,8 @@ fn authority() -> NacosAuthority<MapCatalog> {
         "user-service".to_string(),
         Arc::from(vec![CachedInstance {
             ip: IpAddr::from([10, 0, 1, 5]),
+            weight: 1000,
+            weighted: false,
         }]),
     );
     NacosAuthority::new(

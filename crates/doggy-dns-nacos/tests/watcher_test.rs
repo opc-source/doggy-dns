@@ -98,6 +98,98 @@ fn cached_instance_rejects_a_non_address() {
     );
 }
 
+fn weighted_service_instance(ip: &str, weight: f64, metadata: &[(&str, &str)]) -> ServiceInstance {
+    let mut si = make_service_instance(ip, 8080, true, true);
+    si.weight = weight;
+    si.metadata.extend(
+        metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    si
+}
+
+#[test]
+fn cached_instance_scales_nacos_weight_and_reads_weighted_metadata() {
+    let si = weighted_service_instance("10.0.0.1", 2.5, &[("dns.weighted", "true")]);
+    let cached = CachedInstance::from_service_instance(&si).expect("valid IPv4");
+    assert_eq!(cached.weight, 2500, "fractional Nacos weights keep ratio");
+    assert!(cached.weighted);
+}
+
+#[test]
+fn cached_instance_looks_up_exact_dns_weighted_metadata_value() {
+    for (value, expected) in [
+        ("true", true),
+        ("false", false),
+        ("TRUE", false),
+        ("1", false),
+        ("", false),
+    ] {
+        let si = weighted_service_instance("10.0.0.1", 1.0, &[("dns.weighted", value)]);
+        let cached = CachedInstance::from_service_instance(&si).expect("valid IPv4");
+        assert_eq!(
+            cached.weighted, expected,
+            "dns.weighted={value:?} should be {expected}"
+        );
+    }
+    let absent =
+        CachedInstance::from_service_instance(&make_service_instance("10.0.0.1", 8080, true, true))
+            .expect("valid IPv4");
+    assert!(!absent.weighted);
+}
+
+#[test]
+fn cached_instance_converts_nacos_weights_safely() {
+    for (weight, expected) in [
+        (1.0, 1000),
+        (0.5, 500),
+        (0.0004, 1),
+        (0.0, 0),
+        (-1.0, 0),
+        (f64::NAN, 0),
+        (f64::INFINITY, 0),
+        (1e9, u32::MAX),
+    ] {
+        let si = weighted_service_instance("10.0.0.1", weight, &[]);
+        let cached = CachedInstance::from_service_instance(&si).expect("valid IPv4");
+        assert_eq!(cached.weight, expected, "weight {weight} conversion");
+    }
+}
+
+#[test]
+fn usable_instances_keeps_weights_and_reads_flags_from_surviving_instances() {
+    let flagged_unhealthy = weighted_service_instance("10.0.0.2", 3.0, &[("dns.weighted", "true")]);
+    let mut flagged_unhealthy = flagged_unhealthy;
+    flagged_unhealthy.healthy = false;
+    let healthy = weighted_service_instance("10.0.0.1", 2.0, &[]);
+
+    let usable = usable_instances(&[healthy, flagged_unhealthy]);
+
+    assert_eq!(usable.len(), 1);
+    assert_eq!(usable[0].weight, 2000);
+    assert!(
+        !usable[0].weighted,
+        "a filtered-out flagged instance must not opt the answer into weights"
+    );
+}
+
+#[test]
+fn usable_instances_fallback_keeps_flagged_instance() {
+    let mut flagged = weighted_service_instance("10.0.0.2", 3.0, &[("dns.weighted", "true")]);
+    flagged.healthy = false;
+    let mut unflagged = weighted_service_instance("10.0.0.3", 1.0, &[]);
+    unflagged.enabled = false;
+
+    let usable = usable_instances(&[flagged, unflagged]);
+
+    assert_eq!(usable.len(), 2);
+    assert_eq!(usable[0].weight, 3000);
+    assert!(usable[0].weighted);
+    assert_eq!(usable[1].weight, 1000);
+    assert!(!usable[1].weighted);
+}
+
 /// The built-in rule is the application-name rule: word characters, `-`, no
 /// dots. A dot means the registration is not a bare application name (a
 /// `com.foo.Bar` style identifier, or the `group@@service` form some Nacos

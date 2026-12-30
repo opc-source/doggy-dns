@@ -41,6 +41,8 @@ fn bench_authority_chain_nacos_hit(c: &mut Criterion) {
         "my-svc".to_string(),
         vec![CachedInstance {
             ip: "10.0.0.1".parse().unwrap(),
+            weight: 1000,
+            weighted: false,
         }],
     );
     let zone = LowerName::from(Name::from_str("nacos.local.").unwrap());

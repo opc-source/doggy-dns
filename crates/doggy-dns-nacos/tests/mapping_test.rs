@@ -1,7 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_nacos::mapping::{service_name_from_name, to_dns_records};
+use doggy_dns_nacos::mapping::{service_name_from_name, to_dns_records, to_weighted_records};
 use doggy_dns_nacos::test_support::{instances, qname};
+use doggy_dns_nacos::watcher::CachedInstance;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use std::str::FromStr;
 
@@ -179,4 +180,43 @@ fn to_dns_records_preserves_instance_order() {
         .map(|record| record.data.to_string())
         .collect();
     assert_eq!(addresses, ["10.0.1.5", "10.0.1.6", "10.0.1.7"]);
+}
+
+#[test]
+fn to_weighted_records_aligns_weights_with_the_filtered_family() {
+    let name = qname("svc.nacos.local.");
+    let cached = [
+        CachedInstance {
+            ip: "10.0.1.5".parse().expect("IPv4"),
+            weight: 500,
+            weighted: true,
+        },
+        CachedInstance {
+            ip: "2001:db8::1".parse().expect("IPv6"),
+            weight: 700,
+            weighted: true,
+        },
+        CachedInstance {
+            ip: "10.0.1.6".parse().expect("IPv4"),
+            weight: 0,
+            weighted: false,
+        },
+    ];
+
+    let (records, weights) = to_weighted_records(&name, &cached, 6, RecordType::A);
+
+    assert_records_named(&records, &name);
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.data.to_string())
+            .collect::<Vec<_>>(),
+        ["10.0.1.5", "10.0.1.6"]
+    );
+    assert_eq!(weights, [500, 0]);
+
+    let (records, weights) = to_weighted_records(&name, &cached, 6, RecordType::AAAA);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].record_type(), RecordType::AAAA);
+    assert_eq!(weights, [700]);
 }

@@ -97,6 +97,8 @@ fn nacos_handler(instance_count: u8, xdp_enabled: bool, rotate: bool) -> DoggyDn
         (1..=instance_count)
             .map(|i| CachedInstance {
                 ip: Ipv4Addr::new(10, 0, 0, i).into(),
+                weight: 1000,
+                weighted: false,
             })
             .collect(),
     );
