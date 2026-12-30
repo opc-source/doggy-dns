@@ -430,6 +430,54 @@ async fn different_qtypes_are_different_entries() {
     assert_eq!(source.lookups(), 2);
 }
 
+/// A and AAAA race their cold misses for a shared NXDOMAIN. Both read from the
+/// source with no observed entry; the second commit must still be accepted
+/// instead of turning a follower's retry into SERVFAIL.
+#[tokio::test(start_paused = true)]
+async fn concurrent_cold_nxdomain_misses_both_answer() {
+    let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {
+        response_code: ResponseCode::NXDomain,
+        soa: Arc::new(soa("example.com.", 60)),
+    });
+    source.set_blocked(true);
+    // A zero negative TTL makes the first shared NXDOMAIN unusable in
+    // `shared_answer`, so a superseded leader sends its follower through the
+    // retry path rather than straight to the cached shared negative.
+    let config = LazyZoneConfig {
+        negative_ttl_cap: Some(0),
+        ..LazyZoneConfig::default()
+    };
+    let handler = Arc::new(handler_with(
+        source.clone(),
+        metadata("example.com.", 1, &[]),
+        config,
+    ));
+    let query = |record_type| {
+        let handler = Arc::clone(&handler);
+        tokio::spawn(async move { lookup(&handler, "missing.example.com.", record_type).await })
+    };
+    let a_leader = query(RecordType::A);
+    wait_for(|| source.entered() == 1).await;
+    let a_follower = query(RecordType::A);
+    wait_for(|| handler.stats().misses == 2).await;
+    source.set_blocked(false);
+    let aaaa = lookup(&handler, "missing.example.com.", RecordType::AAAA).await;
+    source.release();
+
+    for result in [
+        aaaa,
+        a_leader.await.expect("task"),
+        a_follower.await.expect("task"),
+    ] {
+        match result {
+            LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
+                assert_eq!(response_code, ResponseCode::NXDomain)
+            }
+            other => panic!("expected NXDOMAIN for every concurrent cold miss, got {other}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn nxdomain_is_shared_across_qtypes() {
     let source = FakeSource::new(1, |_, _| AuthorityResponse::Negative {

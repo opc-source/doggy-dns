@@ -11,19 +11,22 @@ mod handler;
 mod poll;
 mod refresh;
 mod retry;
+mod route;
+mod views;
 mod wrapper;
 
 pub(crate) use handler::ZoneHandler;
+pub use views::PreparedViews;
 pub use wrapper::SqlAuthority;
 
-use crate::backend::SqlBackend;
+use crate::backend::{SqlBackend, sql_read_impl};
 use crate::lazy::{LazyZoneConfig, LazyZoneHandler};
 use crate::snapshot::SnapshotZoneHandler;
 use crate::source::{
     GenericSource, LoadedZone, SqlSourceConfig, ZoneSnapshot, is_permanent_zone_error,
 };
 use crate::{SourceHealth, ZoneMetadata, ZoneStats};
-use doggy_dns_basic::view::{ViewCatalog, ViewPolicy};
+use doggy_dns_basic::view::ViewPolicy;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
@@ -32,7 +35,6 @@ use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use retry::BuildRetries;
-use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Type};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -145,408 +147,283 @@ pub struct SqlSnapshot {
     pub zones: Vec<SqlZoneSnapshot>,
 }
 
-impl<DB> Inner<DB>
-where
-    DB: SqlBackend,
-    DB::Arguments: IntoArguments<DB>,
-    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
-    for<'a> &'a str: Encode<'a, DB>,
-    for<'a> &'a str: ColumnIndex<DB::Row>,
-    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
-    for<'a> String: Decode<'a, DB>,
-    for<'a> Vec<u8>: Decode<'a, DB>,
-    i64: Type<DB>,
-    String: Type<DB>,
-    Vec<u8>: Type<DB>,
-    str: Type<DB>,
-{
-    /// Load every zone the database serves. The database owns the set; an
-    /// unreadable database is not fatal — a filter becomes a provisional set
-    /// and a filterless plugin leaves the set unknown, so both answer SERVFAIL
-    /// until the refresh task reaches the database.
-    pub(crate) async fn build(
-        source: Arc<GenericSource<DB>>,
-        origins: Vec<LowerName>,
-        config: LazyZoneConfig,
-        views: impl Into<ViewPolicy>,
-        source_health: Arc<SourceHealth>,
-        default_authoritative: bool,
-    ) -> anyhow::Result<Self> {
-        // The database owns the zone set; a non-empty `origins` is a pre-filter.
-        let filter = (!origins.is_empty()).then(|| {
-            origins
-                .iter()
-                .map(|name| name.to_ascii())
-                .collect::<Vec<_>>()
-        });
+sql_read_impl!(
+    impl<DB> Inner<DB> {
+        /// Load every zone the database serves. The database owns the set; an
+        /// unreadable database is not fatal — a filter becomes a provisional set
+        /// and a filterless plugin leaves the set unknown, so both answer SERVFAIL
+        /// until the refresh task reaches the database.
+        pub(crate) async fn build(
+            source: Arc<GenericSource<DB>>,
+            origins: Vec<LowerName>,
+            config: LazyZoneConfig,
+            views: impl Into<ViewPolicy>,
+            source_health: Arc<SourceHealth>,
+            default_authoritative: bool,
+        ) -> anyhow::Result<Self> {
+            // The database owns the zone set; a non-empty `origins` is a pre-filter.
+            let filter = (!origins.is_empty()).then(|| {
+                origins
+                    .iter()
+                    .map(|name| name.to_ascii())
+                    .collect::<Vec<_>>()
+            });
 
-        let (configured, enumerated) = match tokio::time::timeout(
-            METADATA_READ_TIMEOUT,
-            source.zone_names(),
-        )
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("initial zone enumeration timed out")))
-        {
-            Ok(names) => {
-                if let Some(filter) = &filter {
-                    for name in filter {
-                        if !names.iter().any(|db_name| db_name == name) {
-                            warn!(
-                                zone = %name,
-                                "configured zones filter entry is not in the database; ignored"
-                            );
+            let (configured, enumerated) = match tokio::time::timeout(
+                METADATA_READ_TIMEOUT,
+                source.zone_names(),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("initial zone enumeration timed out")))
+            {
+                Ok(names) => {
+                    if let Some(filter) = &filter {
+                        for name in filter {
+                            if !names.iter().any(|db_name| db_name == name) {
+                                warn!(
+                                    zone = %name,
+                                    "configured zones filter entry is not in the database; ignored"
+                                );
+                            }
                         }
                     }
+                    let filter_set: Option<HashSet<&str>> = filter
+                        .as_ref()
+                        .map(|names| names.iter().map(String::as_str).collect());
+                    let configured = names
+                        .into_iter()
+                        .filter(|name| {
+                            filter_set
+                                .as_ref()
+                                .is_none_or(|set| set.contains(name.as_str()))
+                        })
+                        .filter_map(|name| match Name::from_ascii(&name) {
+                            Ok(name) => Some(LowerName::from(name)),
+                            Err(error) => {
+                                warn!(zone = %name, error = %error, "skipping an invalid zone row");
+                                None
+                            }
+                        })
+                        .collect::<BTreeSet<_>>();
+                    (configured, true)
                 }
-                let filter_set: Option<HashSet<&str>> = filter
-                    .as_ref()
-                    .map(|names| names.iter().map(String::as_str).collect());
-                let configured = names
-                    .into_iter()
-                    .filter(|name| {
-                        filter_set
-                            .as_ref()
-                            .is_none_or(|set| set.contains(name.as_str()))
-                    })
-                    .filter_map(|name| match Name::from_ascii(&name) {
-                        Ok(name) => Some(LowerName::from(name)),
-                        Err(error) => {
-                            warn!(zone = %name, error = %error, "skipping an invalid zone row");
-                            None
-                        }
-                    })
-                    .collect::<BTreeSet<_>>();
-                (configured, true)
-            }
-            // Without a filter there is no provisional set: the authority cannot
-            // claim any name safely, so every query answers SERVFAIL until the
-            // first successful enumeration. With a filter, those zones are the
-            // operator's explicit claim and answer SERVFAIL as before.
-            Err(error) => {
-                if filter.is_some() {
-                    warn!(error = %error, "database unavailable at startup; serving the configured zones");
-                    (origins.iter().cloned().collect::<BTreeSet<_>>(), false)
-                } else {
-                    warn!(error = %error, "database unavailable at startup; every name answers SERVFAIL until it returns");
-                    (BTreeSet::new(), false)
-                }
-            }
-        };
-        let set_known = enumerated || filter.is_some();
-        // Only a filter can supply a provisional set without the database; the
-        // first successful enumeration replaces it with the real one.
-        let provisional = !enumerated && filter.is_some();
-
-        let mut loaded = Vec::with_capacity(configured.len());
-        let mut blocked = HashSet::new();
-        let mut unavailable = !enumerated;
-        // Startup shares the management runtime with the control plane, so a
-        // database that accepts the connection but never answers must not park
-        // it: metadata gets its own budget and a whole snapshot the build one.
-        let metadata_timeout = METADATA_READ_TIMEOUT;
-        for origin in configured.iter().filter(|_| enumerated) {
-            match source
-                .load(origin, metadata_timeout, SNAPSHOT_BUILD_TIMEOUT)
-                .await
-            {
-                Ok(Some(zone)) => loaded.push((origin.clone(), zone)),
-                // Only a successful enumeration proves the origin once existed.
-                Ok(None) if enumerated => {
-                    blocked.insert(origin.clone());
-                    warn!(zone = %origin, "zone disappeared during startup");
-                }
-                Ok(None) => {}
-                // A data condition — DNSSEC RRsets, or a value the columns
-                // cannot represent — is a configuration error, not an
-                // availability one: it cannot clear by waiting for the database,
-                // so startup fails instead of leaving the zone unloaded.
-                Err(error) if is_permanent_zone_error(&error) => return Err(error),
+                // Without a filter there is no provisional set: the authority cannot
+                // claim any name safely, so every query answers SERVFAIL until the
+                // first successful enumeration. With a filter, those zones are the
+                // operator's explicit claim and answer SERVFAIL as before.
                 Err(error) => {
-                    warn!(zone = %origin, error = %error, "zone unavailable at startup");
-                    unavailable = true;
-                    break;
+                    if filter.is_some() {
+                        warn!(error = %error, "database unavailable at startup; serving the configured zones");
+                        (origins.iter().cloned().collect::<BTreeSet<_>>(), false)
+                    } else {
+                        warn!(error = %error, "database unavailable at startup; every name answers SERVFAIL until it returns");
+                        (BTreeSet::new(), false)
+                    }
+                }
+            };
+            let set_known = enumerated || filter.is_some();
+            // Only a filter can supply a provisional set without the database; the
+            // first successful enumeration replaces it with the real one.
+            let provisional = !enumerated && filter.is_some();
+
+            let mut loaded = Vec::with_capacity(configured.len());
+            let mut blocked = HashSet::new();
+            let mut unavailable = !enumerated;
+            // Startup shares the management runtime with the control plane, so a
+            // database that accepts the connection but never answers must not park
+            // it: metadata gets its own budget and a whole snapshot the build one.
+            let metadata_timeout = METADATA_READ_TIMEOUT;
+            for origin in configured.iter().filter(|_| enumerated) {
+                match source
+                    .load(origin, metadata_timeout, SNAPSHOT_BUILD_TIMEOUT)
+                    .await
+                {
+                    Ok(Some(zone)) => loaded.push((origin.clone(), zone)),
+                    // Only a successful enumeration proves the origin once existed.
+                    Ok(None) if enumerated => {
+                        blocked.insert(origin.clone());
+                        warn!(zone = %origin, "zone disappeared during startup");
+                    }
+                    Ok(None) => {}
+                    // A data condition — DNSSEC RRsets, or a value the columns
+                    // cannot represent — is a configuration error, not an
+                    // availability one: it cannot clear by waiting for the database,
+                    // so startup fails instead of leaving the zone unloaded.
+                    Err(error) if is_permanent_zone_error(&error) => return Err(error),
+                    Err(error) => {
+                        warn!(zone = %origin, error = %error, "zone unavailable at startup");
+                        unavailable = true;
+                        break;
+                    }
                 }
             }
-        }
-        // The plugin-level cache budgets belong to the lazy zones. A zone
-        // whose mode startup could not read (the database is down) counts as
-        // lazy, so the per-zone share stays a true slice of the total. Keep
-        // explicit track of those unloaded origins: they are the only ones
-        // whose later snapshot install must resplit the lazy shares.
-        let unloaded: HashSet<LowerName> = {
-            let loaded_origins: HashSet<&LowerName> =
-                loaded.iter().map(|(origin, _)| origin).collect();
-            configured
+            // The plugin-level cache budgets belong to the lazy zones. A zone
+            // whose mode startup could not read (the database is down) counts as
+            // lazy, so the per-zone share stays a true slice of the total. Keep
+            // explicit track of those unloaded origins: they are the only ones
+            // whose later snapshot install must resplit the lazy shares.
+            let unloaded: HashSet<LowerName> = {
+                let loaded_origins: HashSet<&LowerName> =
+                    loaded.iter().map(|(origin, _)| origin).collect();
+                configured
+                    .iter()
+                    .filter(|origin| {
+                        !loaded_origins.contains(*origin) && !blocked.contains(*origin)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let lazy_zones = loaded
                 .iter()
-                .filter(|origin| !loaded_origins.contains(*origin) && !blocked.contains(*origin))
-                .cloned()
-                .collect()
-        };
-        let lazy_zones = loaded
-            .iter()
-            .filter(|(_, zone)| matches!(zone, LoadedZone::Lazy(_)))
-            .count()
-            + unloaded.len();
-        let views = views.into();
-        let authority = Self {
-            source,
-            configured: RwLock::new(configured),
-            blocked: RwLock::new(blocked),
-            filter,
-            set_known: AtomicBool::new(set_known),
-            provisional: AtomicBool::new(provisional),
-            zones: RwLock::new(HashMap::with_capacity(origins.len())),
-            #[cfg(test)]
-            lazy_redistributions: AtomicU64::new(0),
-            zone_config: config.split(lazy_zones),
-            base_config: config,
-            startup_unloaded: RwLock::new(unloaded),
-            views,
-            source_health,
-            default_authoritative,
-            refresh_failures: AtomicU64::new(0),
-            last_poll: RwLock::new(None),
-            poll_interval: tokio::sync::watch::channel(Duration::ZERO).0,
-            build_retries: BuildRetries::new(),
-            reload_barrier: Arc::new(tokio::sync::Mutex::new(())),
-        };
-        for (origin, zone) in loaded {
-            match zone {
-                LoadedZone::Lazy(metadata) => {
-                    let handler =
-                        authority.lazy_handler(&origin, *metadata, authority.zone_config.clone());
-                    authority
-                        .zones
-                        .write()
-                        .expect("zones lock")
-                        .insert(origin, handler);
-                }
-                LoadedZone::Snapshot(snapshot) => {
-                    let (serial, records, bytes) =
-                        (snapshot.serial(), snapshot.records(), snapshot.bytes());
-                    authority.install_snapshot(&origin, *snapshot);
-                    info!(
-                        zone = %origin,
-                        serial,
-                        records,
-                        bytes,
-                        "snapshot loaded"
-                    );
+                .filter(|(_, zone)| matches!(zone, LoadedZone::Lazy(_)))
+                .count()
+                + unloaded.len();
+            let views = views.into();
+            let authority = Self {
+                source,
+                configured: RwLock::new(configured),
+                blocked: RwLock::new(blocked),
+                filter,
+                set_known: AtomicBool::new(set_known),
+                provisional: AtomicBool::new(provisional),
+                zones: RwLock::new(HashMap::with_capacity(origins.len())),
+                #[cfg(test)]
+                lazy_redistributions: AtomicU64::new(0),
+                zone_config: config.split(lazy_zones),
+                base_config: config,
+                startup_unloaded: RwLock::new(unloaded),
+                views,
+                source_health,
+                default_authoritative,
+                refresh_failures: AtomicU64::new(0),
+                last_poll: RwLock::new(None),
+                poll_interval: tokio::sync::watch::channel(Duration::ZERO).0,
+                build_retries: BuildRetries::new(),
+                reload_barrier: Arc::new(tokio::sync::Mutex::new(())),
+            };
+            for (origin, zone) in loaded {
+                match zone {
+                    LoadedZone::Lazy(metadata) => {
+                        let handler = authority.lazy_handler(
+                            &origin,
+                            *metadata,
+                            authority.zone_config.clone(),
+                        );
+                        authority
+                            .zones
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(origin, handler);
+                    }
+                    LoadedZone::Snapshot(snapshot) => {
+                        let (serial, records, bytes) =
+                            (snapshot.serial(), snapshot.records(), snapshot.bytes());
+                        authority.install_snapshot(&origin, *snapshot);
+                        info!(
+                            zone = %origin,
+                            serial,
+                            records,
+                            bytes,
+                            "snapshot loaded"
+                        );
+                    }
                 }
             }
+            info!(
+                zones = authority
+                    .configured
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+                filtered = authority.filter.is_some(),
+                "SQL zone set loaded"
+            );
+            if unavailable {
+                authority.mark_source_down();
+                info!("SQL zones answer SERVFAIL until the database returns");
+            }
+            Ok(authority)
         }
-        info!(
-            zones = authority
-                .configured
+
+        fn lazy_handler(
+            &self,
+            origin: &LowerName,
+            metadata: ZoneMetadata,
+            config: LazyZoneConfig,
+        ) -> Arc<ZoneHandler> {
+            let handler = LazyZoneHandler::new(
+                origin.clone(),
+                self.source.clone(),
+                metadata,
+                config,
+                Arc::clone(&self.source_health),
+                self.views.clone(),
+            );
+            Arc::new(ZoneHandler::Lazy(Arc::new(handler)))
+        }
+
+        /// Whether `origin` was counted as a lazy-but-unloaded startup zone and is
+        /// now loading for the first time. The entry is consumed either way.
+        fn take_startup_unloaded(&self, origin: &LowerName) -> bool {
+            self.startup_unloaded
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(origin)
+        }
+
+        /// Include all additions and flips to lazy before dividing the budgets.
+        fn reshard_lazy(&self, extra: Vec<(LowerName, ZoneMetadata)>) {
+            #[cfg(test)]
+            self.lazy_redistributions.fetch_add(1, Ordering::Relaxed);
+            // Prepare replacements off the routing write lock. Drop the old
+            // caches after publication so readers never wait for LRU cleanup.
+            let mut next = self
+                .zones
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            filtered = authority.filter.is_some(),
-            "SQL zone set loaded"
-        );
-        if unavailable {
-            authority.mark_source_down();
-            info!("SQL zones answer SERVFAIL until the database returns");
-        }
-        Ok(authority)
-    }
-
-    pub(crate) async fn prepare_views(&self, views: &ViewCatalog) -> anyhow::Result<PreparedViews> {
-        let handlers: Vec<(LowerName, Arc<ZoneHandler>)> = self
-            .zones
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(origin, handler)| (origin.clone(), Arc::clone(handler)))
-            .collect();
-        enum PreparedOne {
-            Lazy(Arc<LazyZoneHandler>, Option<ZoneMetadata>),
-            Snapshot(Arc<SnapshotZoneHandler>, Option<ZoneSnapshot>),
-        }
-        // Prepare zones concurrently so a view change's wall-clock cost is
-        // bounded by one zone's build timeout, not the sum over every zone.
-        let prepared = handlers.into_iter().map(|(origin, handler)| async move {
-            match handler.as_ref() {
-                ZoneHandler::Lazy(handler) => {
-                    let metadata = tokio::time::timeout(
-                        METADATA_READ_TIMEOUT,
-                        self.source.metadata_for_views(&origin, views),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("metadata read for a view change timed out"))??;
-                    Ok::<_, anyhow::Error>(PreparedOne::Lazy(Arc::clone(handler), metadata))
-                }
-                ZoneHandler::Snapshot(handler) => {
-                    let snapshot = tokio::time::timeout(
-                        SNAPSHOT_BUILD_TIMEOUT,
-                        self.source.snapshot_for_views(&origin, views),
-                    )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("snapshot build for a view change timed out"))??;
-                    Ok::<_, anyhow::Error>(PreparedOne::Snapshot(Arc::clone(handler), snapshot))
+                .clone();
+            let lazy_count = next.values().filter(|handler| handler.is_lazy()).count();
+            let share = self.base_config.split(lazy_count + extra.len());
+            for (origin, handler) in &mut next {
+                if let Some(lazy) = handler.as_lazy() {
+                    *handler = self.lazy_handler(origin, lazy.metadata_clone(), share.clone());
                 }
             }
-        });
-        let mut lazy = Vec::new();
-        let mut lazy_handlers = Vec::new();
-        let mut snapshots = Vec::new();
-        for result in futures_util::future::join_all(prepared).await {
-            match result? {
-                PreparedOne::Lazy(handler, metadata) => {
-                    lazy_handlers.push(Arc::clone(&handler));
-                    if let Some(metadata) = metadata {
-                        lazy.push((handler, metadata));
-                    }
+            next.reserve(extra.len());
+            let mut added = Vec::with_capacity(extra.len());
+            for (origin, metadata) in extra {
+                let handler = self.lazy_handler(&origin, metadata, share.clone());
+                added.push(origin.clone());
+                next.insert(origin, handler);
+            }
+            std::mem::swap(
+                &mut *self
+                    .zones
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &mut next,
+            );
+            if !added.is_empty() {
+                let mut unloaded = self
+                    .startup_unloaded
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut blocked = self
+                    .blocked
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for origin in added {
+                    unloaded.remove(&origin);
+                    blocked.remove(&origin);
                 }
-                PreparedOne::Snapshot(handler, Some(snapshot)) => {
-                    snapshots.push((handler, snapshot));
-                }
-                PreparedOne::Snapshot(_, None) => {}
-            }
-        }
-        let removed_views = self.views.load().removed_view_ids(views);
-        Ok(PreparedViews {
-            lazy,
-            lazy_handlers,
-            snapshots,
-            removed_views,
-        })
-    }
-
-    fn lazy_handler(
-        &self,
-        origin: &LowerName,
-        metadata: ZoneMetadata,
-        config: LazyZoneConfig,
-    ) -> Arc<ZoneHandler> {
-        let handler = LazyZoneHandler::new(
-            origin.clone(),
-            self.source.clone(),
-            metadata,
-            config,
-            Arc::clone(&self.source_health),
-            self.views.clone(),
-        );
-        Arc::new(ZoneHandler::Lazy(Arc::new(handler)))
-    }
-
-    /// Whether `origin` was counted as a lazy-but-unloaded startup zone and is
-    /// now loading for the first time. The entry is consumed either way.
-    fn take_startup_unloaded(&self, origin: &LowerName) -> bool {
-        self.startup_unloaded
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(origin)
-    }
-
-    /// Include all additions and flips to lazy before dividing the budgets.
-    fn reshard_lazy(&self, extra: Vec<(LowerName, ZoneMetadata)>) {
-        #[cfg(test)]
-        self.lazy_redistributions.fetch_add(1, Ordering::Relaxed);
-        // Prepare replacements off the routing write lock. Drop the old
-        // caches after publication so readers never wait for LRU cleanup.
-        let mut next = self.zones.read().expect("zones lock").clone();
-        let lazy_count = next.values().filter(|handler| handler.is_lazy()).count();
-        let share = self.base_config.split(lazy_count + extra.len());
-        for (origin, handler) in &mut next {
-            if let Some(lazy) = handler.as_lazy() {
-                *handler = self.lazy_handler(origin, lazy.metadata_clone(), share.clone());
-            }
-        }
-        next.reserve(extra.len());
-        let mut added = Vec::with_capacity(extra.len());
-        for (origin, metadata) in extra {
-            let handler = self.lazy_handler(&origin, metadata, share.clone());
-            added.push(origin.clone());
-            next.insert(origin, handler);
-        }
-        std::mem::swap(&mut *self.zones.write().expect("zones lock"), &mut next);
-        if !added.is_empty() {
-            let mut unloaded = self.startup_unloaded.write().expect("unloaded zones lock");
-            let mut blocked = self.blocked.write().expect("blocked zones lock");
-            for origin in added {
-                unloaded.remove(&origin);
-                blocked.remove(&origin);
             }
         }
     }
-}
+);
 
-/// Database data read against a candidate view catalog. Building it performs
-/// the affected SQL reads without changing the live handlers; `commit` publishes
-/// the data beside the new policy.
-pub struct PreparedViews {
-    lazy: Vec<(Arc<LazyZoneHandler>, ZoneMetadata)>,
-    lazy_handlers: Vec<Arc<LazyZoneHandler>>,
-    snapshots: Vec<(Arc<SnapshotZoneHandler>, ZoneSnapshot)>,
-    removed_views: Vec<u32>,
-}
-
-impl PreparedViews {
-    pub fn commit(self) {
-        for handler in &self.lazy_handlers {
-            handler.purge_views(&self.removed_views);
-        }
-        for (handler, metadata) in self.lazy {
-            handler.apply_view_metadata(metadata);
-        }
-        for (handler, snapshot) in self.snapshots {
-            handler.replace(snapshot);
-        }
-    }
-}
-
-/// The rest needs no read-layer bounds: it routes on config and the handlers
-/// already installed.
+/// The rest needs no read-layer bounds: it installs handlers and snapshots the
+/// loaded zone map.
 impl<DB: SqlBackend> Inner<DB> {
-    fn unloaded_authoritative(&self, origin: &LowerName) -> bool {
-        self.default_authoritative
-            || self
-                .blocked
-                .read()
-                .expect("blocked zones lock")
-                .contains(origin)
-    }
-
-    async fn explain_route(
-        &self,
-        name: &LowerName,
-        record_type: RecordType,
-        view: u32,
-    ) -> Option<doggy_dns_plugin::explain::AuthorityExplain> {
-        use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail, SqlExplain};
-        if !self.set_known.load(Ordering::Relaxed) {
-            return Some(AuthorityExplain {
-                matched_zone: None,
-                authoritative: Some(self.default_authoritative),
-                detail: ExplainDetail::Sql(SqlExplain::empty()),
-                reason: Some("zone_set_unknown"),
-            });
-        }
-        let origin = self.owner(name)?;
-        let Some(handler) = self.handler(&origin) else {
-            let tombstoned = self
-                .blocked
-                .read()
-                .expect("blocked zones lock")
-                .contains(&origin);
-            return Some(AuthorityExplain {
-                matched_zone: Some(origin.clone()),
-                authoritative: Some(self.unloaded_authoritative(&origin)),
-                detail: ExplainDetail::Sql(SqlExplain::empty()),
-                reason: Some(if tombstoned {
-                    "zone_tombstoned"
-                } else {
-                    "zone_not_loaded"
-                }),
-            });
-        };
-        match handler.as_ref() {
-            ZoneHandler::Lazy(lazy) => lazy.explain_read_only(name, record_type, view),
-            ZoneHandler::Snapshot(snapshot) => snapshot.explain(name, record_type, view).await,
-        }
-    }
-
     fn install_snapshot(&self, origin: &LowerName, snapshot: ZoneSnapshot) {
         let handler = SnapshotZoneHandler::new(
             snapshot,
@@ -564,40 +441,8 @@ impl<DB: SqlBackend> Inner<DB> {
             );
         self.blocked
             .write()
-            .expect("blocked zones lock")
-            .remove(origin);
-    }
-
-    /// The served zone that owns `name`: the longest served suffix.
-    fn owner(&self, name: &LowerName) -> Option<LowerName> {
-        let configured = self
-            .configured
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut probe = name.clone();
-        loop {
-            if configured.contains(&probe) {
-                return Some(probe);
-            }
-            if probe.num_labels() == 0 {
-                return None;
-            }
-            probe = probe.base_name();
-        }
-    }
-
-    fn handler(&self, origin: &LowerName) -> Option<Arc<ZoneHandler>> {
-        self.zones
-            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(origin)
-            .cloned()
-    }
-
-    /// The loaded handler for the longest served suffix of `name`. A tombstone
-    /// (configured but unloaded) has no handler and therefore no answer.
-    fn owner_handler(&self, name: &LowerName) -> Option<Arc<ZoneHandler>> {
-        self.owner(name).and_then(|origin| self.handler(&origin))
+            .remove(origin);
     }
 
     /// One point-in-time view for the metrics collector, which stores it for
@@ -721,5 +566,89 @@ impl<DB: SqlBackend> CachePurge for Inner<DB> {
         if let Some(handler) = self.owner_handler(&lower) {
             CachePurge::clear_name(handler.as_ref(), name, record_types);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::SqlSourceConfig;
+    use doggy_dns_basic::AnyPolicy;
+    use doggy_dns_basic::view::{ViewCatalog, ViewPolicy};
+    use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
+    use hickory_proto::rr::{LowerName, Name, RecordType};
+    use hickory_server::zone_handler::{LookupError, LookupOptions};
+    use sqlx::Sqlite;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+    fn poison<T>(lock: &RwLock<T>) {
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.write().expect("fresh lock");
+            panic!("poison the SQL authority lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(lock.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_authority_lock_is_recovered() {
+        let path = std::env::temp_dir().join(format!(
+            "doggy-sql-poison-{}-{}.db",
+            std::process::id(),
+            NEXT_DB.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let views = Arc::new(ViewCatalog::empty());
+        let source = Arc::new(
+            GenericSource::<Sqlite>::connect(
+                &url,
+                1,
+                SqlSourceConfig {
+                    negative_ttl_cap: None,
+                    any: AnyPolicy::Minimal,
+                },
+                ViewPolicy::new(Arc::clone(&views)),
+            )
+            .expect("connect unreachable source"),
+        );
+        let origin = LowerName::from(Name::from_ascii("example.com.").expect("origin"));
+        let inner = Inner::<Sqlite>::build(
+            source,
+            vec![origin.clone()],
+            LazyZoneConfig::default(),
+            views,
+            Arc::new(SourceHealth::default()),
+            false,
+        )
+        .await
+        .expect("build with a provisional filter set");
+        poison(&inner.configured);
+        poison(&inner.blocked);
+        poison(&inner.zones);
+        poison(&inner.startup_unloaded);
+        poison(&inner.last_poll);
+
+        assert_eq!(inner.snapshot().configured, 1);
+        let query = LowerName::from(Name::from_ascii("www.example.com.").expect("query"));
+        assert!(matches!(
+            AuthorityHandler::lookup(
+                &inner,
+                &query,
+                RecordType::A,
+                None,
+                LookupOptions::default(),
+                DEFAULT_VIEW_ID
+            )
+            .await,
+            LookupControlFlow::Continue(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+        assert!(inner.take_startup_unloaded(&origin));
+        assert!(!inner.unloaded_authoritative(&origin));
+        assert!(!inner.is_authoritative_for(&query));
+        let _ = std::fs::remove_file(&path);
     }
 }

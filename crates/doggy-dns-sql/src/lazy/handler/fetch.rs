@@ -86,11 +86,19 @@ impl LazyZoneHandler {
         mut key: CacheKey,
         result: FlightResult,
     ) -> Result<AuthorityResponse, FetchError> {
-        let state = self.inner.state.read().expect("state lock poisoned");
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.epoch != key.owner.epoch {
             return Err(FetchError::Unavailable);
         }
-        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match result {
             Ok((value, serial)) if cache.still_current(&key.owner, serial) => {
                 Ok(value.to_response())
@@ -263,11 +271,19 @@ impl LazyZoneHandler {
         });
         // A late refresh must neither evict a retired answer nor overwrite a
         // newer generation. Commit both changes under the same epoch guard.
-        let state = self.inner.state.read().expect("state lock poisoned");
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if epoch != state.epoch {
             return Err(FetchError::Unavailable);
         }
-        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((key, value, entry)) = prepared else {
             return Err(FetchError::Unavailable);
         };

@@ -40,9 +40,14 @@ struct OwnerState {
 
 impl OwnerState {
     // Independent types at the same serial may arrive in either order.
-    // A shared negative conflicts with every type for that name.
+    // A shared negative conflicts with every type for that name. Two cold
+    // misses for different types both observe no entry and both return the
+    // same NXDOMAIN, so the second one may replace an existing shared negative.
     fn can_replace(&self, slot: Slot, observed: Option<u64>) -> bool {
         if slot == Slot::NxDomain {
+            if observed.is_none() && self.slots.keys().all(|slot| *slot == Slot::NxDomain) {
+                return true;
+            }
             return self
                 .slots
                 .values()
@@ -65,7 +70,10 @@ pub(super) struct PendingRead<'a> {
 
 impl Drop for PendingRead<'_> {
     fn drop(&mut self) {
-        let mut cache = self.cache.lock().expect("cache lock poisoned");
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(state) = cache.owners.get_mut(&self.owner) {
             state.readers -= 1;
             if state.readers == 0 && state.slots.is_empty() {
@@ -326,7 +334,9 @@ impl BoundedCache {
     }
 
     pub(super) fn begin_read(cache: &Mutex<Self>, owner: Owner) -> PendingRead<'_> {
-        let mut locked = cache.lock().expect("cache lock poisoned");
+        let mut locked = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = locked.owners.entry(owner.clone()).or_default();
         state.readers += 1;
         PendingRead {

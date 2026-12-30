@@ -91,6 +91,49 @@ fn newest_serial_wins_in_every_completion_order() {
 }
 
 #[test]
+fn cold_nxdomain_misses_for_two_types_replace_each_other() {
+    let mut cache = BoundedCache::new(4, usize::MAX);
+    assert_eq!(
+        cache.commit(key(NX), 1, None, Some(entry())),
+        Commit::Accepted
+    );
+    let first = cache.peek(&key(NX)).expect("first nxdomain").revision;
+    assert_eq!(
+        cache.commit(key(NX), 1, None, Some(entry())),
+        Commit::Accepted,
+        "two cold misses for different types both observe no entry"
+    );
+    let second = cache.peek(&key(NX)).expect("second nxdomain").revision;
+    assert_ne!(first, second);
+    assert_eq!(cache.len(), 1);
+    check_index(&cache);
+    assert_eq!(
+        cache.commit(key(NX), 1, Some(first), Some(entry())),
+        Commit::Superseded,
+        "a conflicting refresh still has to match the observed revision"
+    );
+    assert_eq!(
+        cache.commit(key(NX), 1, None, Some(entry())),
+        Commit::Accepted
+    );
+    check_index(&cache);
+}
+
+#[test]
+fn cold_nxdomain_still_conflicts_with_a_typed_entry() {
+    let mut cache = BoundedCache::new(4, usize::MAX);
+    assert_eq!(
+        cache.commit(key(A), 1, None, Some(entry())),
+        Commit::Accepted
+    );
+    assert_eq!(
+        cache.commit(key(NX), 1, None, Some(entry())),
+        Commit::Superseded
+    );
+    assert!(cache.peek(&key(NX)).is_none());
+}
+
+#[test]
 fn revision_conflicts_are_scoped_to_the_question() {
     let mut cache = BoundedCache::new(4, usize::MAX);
     cache.commit(key(A), 1, None, Some(entry()));
@@ -108,6 +151,26 @@ fn revision_conflicts_are_scoped_to_the_question() {
     cache.commit(key(AAAA), 1, None, Some(entry()));
     assert_eq!(cache.len(), 2);
     check_index(&cache);
+}
+
+#[test]
+fn a_poisoned_cache_lock_is_recovered() {
+    let cache = Mutex::new(BoundedCache::new(8, usize::MAX));
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = cache.lock().expect("fresh cache lock");
+        panic!("poison the cache lock");
+    }));
+    assert!(poisoned.is_err());
+    assert!(cache.is_poisoned());
+    let guard = BoundedCache::begin_read(&cache, key(A).owner);
+    drop(guard);
+    assert!(
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owners
+            .is_empty()
+    );
 }
 
 #[test]

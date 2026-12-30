@@ -28,10 +28,6 @@ const FULL_ANY: SqlSourceConfig = SqlSourceConfig {
     any: AnyPolicy::Full,
 };
 
-fn source(url: &str, config: SqlSourceConfig) -> SqlZoneSource {
-    SqlZoneSource::connect(url, 4, config, Arc::new(ViewCatalog::empty())).expect("connect")
-}
-
 fn unknown(record_type: RecordType) -> RData {
     RData::Unknown {
         code: record_type,

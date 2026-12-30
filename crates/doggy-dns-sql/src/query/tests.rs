@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
+use super::answer::additionals_for;
 use super::*;
 use crate::LoadMode;
 use crate::limits::MAX_ADDITIONAL_RECORDS;

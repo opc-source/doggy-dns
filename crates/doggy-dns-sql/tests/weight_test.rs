@@ -25,14 +25,6 @@ const FULL_ANY: SqlSourceConfig = SqlSourceConfig {
     any: AnyPolicy::Full,
 };
 
-fn source_with(url: &str, config: SqlSourceConfig) -> SqlZoneSource {
-    SqlZoneSource::connect(url, 4, config, Arc::new(ViewCatalog::empty())).expect("connect")
-}
-
-fn source(url: &str) -> SqlZoneSource {
-    source_with(url, SqlSourceConfig::default())
-}
-
 async fn snapshot_of(source: &SqlZoneSource) -> ZoneSnapshot {
     source
         .snapshot(&lower("example.com."))
@@ -115,7 +107,7 @@ async fn sql_keeps_all_candidates_and_original_ttl() {
     .await;
     conn.close().await.expect("close writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = snapshot_of(&source).await;
     let lazy = source
         .lookup(
@@ -219,7 +211,7 @@ async fn switch_off_returns_all_and_all_zero_answers_nodata() {
     .await;
     conn.close().await.expect("close writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = snapshot_of(&source).await;
     let plain = source
         .lookup(
@@ -319,7 +311,7 @@ async fn cname_chain_and_wildcard_carry_start_and_weights() {
     .await;
     conn.close().await.expect("close writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = snapshot_of(&source).await;
     let wildcard = source
         .lookup(
@@ -501,7 +493,7 @@ async fn aaaa_shares_the_owner_name_switch() {
     .await;
     conn.close().await.expect("close writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = snapshot_of(&source).await;
     let origin = lower("example.com.");
     let query = lower("dual.example.com.");
@@ -652,7 +644,7 @@ async fn switch_on_keeps_non_address_any_glue_and_referral_records() {
     .await;
     conn.close().await.expect("close writer");
 
-    let source = source_with(&db.url(), FULL_ANY);
+    let source = source(&db.url(), FULL_ANY);
     let snapshot = snapshot_of(&source).await;
     let origin = lower("example.com.");
     let query = lower("multi.example.com.");
@@ -777,7 +769,7 @@ async fn cname_chain_with_all_zero_weights_answers_chained_negative() {
     .await;
     conn.close().await.expect("close writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = snapshot_of(&source).await;
     let origin = lower("example.com.");
     let query = lower("alias.example.com.");
@@ -844,7 +836,7 @@ async fn corrupt_owner_record_weight_fails_closed_in_lazy_and_snapshot() {
     .expect("corrupt record weight");
     corrupt.close().await.expect("close corrupt writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let error = source
         .lookup(
             &lower("example.com."),
@@ -912,7 +904,7 @@ async fn corrupt_glue_record_weight_fails_closed_in_lazy_mx_lookup() {
     .expect("corrupt glue weight");
     corrupt.close().await.expect("close corrupt writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let error = source
         .lookup(
             &lower("example.com."),

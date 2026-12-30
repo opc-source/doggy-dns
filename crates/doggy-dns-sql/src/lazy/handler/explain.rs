@@ -40,7 +40,11 @@ impl LazyZoneHandler {
         let authoritative = route.authoritative;
         let now = Instant::now();
         let (cache, result, reason) = {
-            let cache = self.inner.cache.lock().expect("cache lock poisoned");
+            let cache = self
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // The live DS-at-cut branch peeks strictly (no NXDOMAIN fallback);
             // other questions mirror `question`'s slot fallback.
             let entry = if synthesized.is_some() {

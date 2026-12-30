@@ -140,7 +140,9 @@ slow read overwrite newer data.
 
 - A newer serial invalidates all older types at that name. At equal serials,
   positive answers and NODATA occupy one slot per type. NXDOMAIN occupies
-  the whole name. A conflicting refresh must match the observed revision.
+  the whole name. A conflicting refresh must match the observed revision;
+  concurrent cold misses that both return NXDOMAIN at that serial may replace
+  each other's shared NXDOMAIN slot.
 - A read checks the name's serial at admission and zone metadata at completion.
   A sibling that overtakes it can prevent publication even when the original
   caller can still use the result.

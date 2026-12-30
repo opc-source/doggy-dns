@@ -175,14 +175,18 @@ impl LazyZoneHandler {
     }
 
     pub fn epoch(&self) -> u64 {
-        self.inner.state.read().expect("state lock poisoned").epoch
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epoch
     }
 
     pub fn serial(&self) -> u32 {
         self.inner
             .state
             .read()
-            .expect("state lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .metadata
             .serial()
     }
@@ -254,7 +258,7 @@ impl LazyZoneHandler {
         self.inner
             .state
             .read()
-            .expect("state lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .metadata
             .authoritative
     }
@@ -274,7 +278,7 @@ impl LazyZoneHandler {
         self.inner
             .state
             .read()
-            .expect("state lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .metadata
             .load_mode
             == crate::LoadMode::Snapshot
@@ -286,7 +290,11 @@ impl LazyZoneHandler {
             return;
         }
         let removed: std::collections::HashSet<u32> = views.iter().copied().collect();
-        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.remove_views(&removed);
     }
 
@@ -310,8 +318,14 @@ impl LazyZoneHandler {
     /// a forward serial follows the normal epoch rules.
     pub fn apply_view_metadata(&self, metadata: ZoneMetadata) {
         let (order, old, new) = self.apply_metadata_inner(metadata, SameSerial::ReplaceCuts);
-        if order == SerialOrder::Newer {
-            warn!(old, new, "zone epoch advanced after view change");
+        match order {
+            SerialOrder::Newer => warn!(old, new, "zone epoch advanced after view change"),
+            SerialOrder::Older => warn!(old, new, "zone serial went backwards; keeping metadata"),
+            SerialOrder::Incomparable => warn!(
+                old,
+                new, "zone serial differs by 2^31; RFC 1982 undefined; keeping metadata"
+            ),
+            SerialOrder::Same => {}
         }
     }
 
@@ -349,7 +363,11 @@ impl LazyZoneHandler {
         metadata: ZoneMetadata,
         same_serial: SameSerial,
     ) -> (SerialOrder, u32, u32) {
-        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old = state.metadata.serial();
         let new = metadata.serial();
         let order = SerialOrder::compare(old, new);
@@ -358,7 +376,11 @@ impl LazyZoneHandler {
                 let (old, new, old_epoch) = Self::advance_epoch(&mut state, metadata);
                 // A reader of the new route must see the matching retired keys:
                 // take the cache lock before releasing the state guard.
-                let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+                let mut cache = self
+                    .inner
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 drop(state);
                 cache.retire(old_epoch);
                 return (SerialOrder::Newer, old, new);
@@ -384,7 +406,11 @@ impl LazyZoneHandler {
         let views = self.inner.views.load();
         let view_name = views.data_view_name(view);
         let view = views.id(view_name).unwrap_or(DEFAULT_VIEW_ID);
-        let state = self.inner.state.read().expect("state lock poisoned");
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let view_cuts = state.metadata.cuts.get(view_name);
         let default_cuts = state.metadata.cuts.get(DEFAULT_VIEW_NAME);
         let cut = crate::query::nearest_cut(view_cuts, default_cuts, &self.inner.origin, name);
@@ -417,7 +443,11 @@ impl LazyZoneHandler {
 
     /// The synthesized DS-at-cut NODATA when the route's epoch is still current.
     fn ds_cut_nodata(&self, route: Route) -> Option<AuthorityResponse> {
-        let state = self.inner.state.read().expect("state lock poisoned");
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.epoch == route.epoch).then(|| self.apex_nodata(&state.metadata))
     }
 
@@ -571,13 +601,17 @@ impl CachePurge for LazyZoneHandler {
         // Bumping the epoch makes a fetch that was already in flight store its
         // result under a dead epoch (`store_response` drops it), so a purge
         // cannot be undone by a lookup that started before it.
-        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.epoch += 1;
         state.retired_epoch = None;
         self.inner
             .cache
             .lock()
-            .expect("cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
@@ -589,7 +623,84 @@ impl CachePurge for LazyZoneHandler {
         self.inner
             .cache
             .lock()
-            .expect("cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_name(&lower, record_types);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LoadMode, LookupResult, ZoneSource};
+    use hickory_proto::rr::rdata::SOA;
+    use std::collections::HashMap;
+
+    struct UnusedSource;
+
+    #[async_trait]
+    impl ZoneSource for UnusedSource {
+        async fn lookup(
+            &self,
+            _origin: &LowerName,
+            _view: u32,
+            _name: &LowerName,
+            _record_type: RecordType,
+        ) -> anyhow::Result<LookupResult> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_state_lock_is_recovered() {
+        let origin_name = Name::from_ascii("example.com.").expect("origin name");
+        let origin = LowerName::from(origin_name.clone());
+        let soa = SOA::new(
+            Name::from_ascii("ns.example.com.").expect("mname"),
+            Name::from_ascii("admin.example.com.").expect("rname"),
+            7,
+            3600,
+            600,
+            86400,
+            60,
+        );
+        let metadata = ZoneMetadata::new(
+            origin_name,
+            60,
+            soa,
+            Arc::new(HashMap::new()),
+            true,
+            LoadMode::Lazy,
+        );
+        let handler = LazyZoneHandler::new(
+            origin.clone(),
+            Arc::new(UnusedSource),
+            metadata,
+            LazyZoneConfig::default(),
+            Arc::new(SourceHealth::default()),
+            Arc::new(doggy_dns_basic::view::ViewCatalog::empty()),
+        );
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = handler.inner.state.write().expect("fresh state lock");
+            panic!("poison the lazy state lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(handler.inner.state.is_poisoned());
+        assert_eq!(handler.serial(), 7);
+        assert_eq!(handler.epoch(), 0);
+        assert!(handler.authoritative());
+        assert_eq!(handler.stats().serial, 7);
+        let flow = handler
+            .lookup(
+                &origin,
+                RecordType::A,
+                None,
+                LookupOptions::default(),
+                DEFAULT_VIEW_ID,
+            )
+            .await;
+        assert!(matches!(
+            flow,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
     }
 }

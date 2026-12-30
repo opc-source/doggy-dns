@@ -37,26 +37,24 @@ impl BuildRetries {
             .any(|retry| retry.next_attempt <= now)
     }
 
-    /// Whether a build for exactly this origin and serial failed and has not
-    /// been cleared by a later success.
-    pub(super) fn build_retry_pending(&self, origin: &LowerName, serial: u32) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(origin)
-            .is_some_and(|retry| retry.serial == serial)
-    }
-
     /// Whether a build for this origin and serial is due. A newer serial is
     /// always due; the same serial waits out its backoff.
     pub(super) fn build_allowed(&self, origin: &LowerName, serial: u32) -> bool {
+        self.retry_state(origin, serial).1
+    }
+
+    /// Read `(pending, allowed)` for one origin and serial under a single lock.
+    pub(super) fn retry_state(&self, origin: &LowerName, serial: u32) -> (bool, bool) {
         let retries = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match retries.get(origin) {
-            Some(retry) => retry.serial != serial || Instant::now() >= retry.next_attempt,
-            None => true,
+            Some(retry) => (
+                retry.serial == serial,
+                retry.serial != serial || Instant::now() >= retry.next_attempt,
+            ),
+            None => (false, true),
         }
     }
 

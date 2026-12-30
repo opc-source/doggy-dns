@@ -10,7 +10,6 @@ use doggy_dns_plugin::explain::ExplainDetail;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::authority::SqlAuthority;
 use doggy_dns_sql::lazy::LazyZoneConfig;
-use doggy_dns_sql::rdata;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone};
 use doggy_dns_sql::{LazyZoneStats, LoadMode, SnapshotZoneStats, SourceHealth, ZoneStats};
 use hickory_proto::op::ResponseCode;
@@ -45,36 +44,6 @@ fn missing_db_url() -> String {
     url_of(&absent_path())
 }
 
-/// Insert one `A` record at `name`, the shape most tests serve.
-async fn insert_a(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
-    insert_name(conn, zone_id, name, false).await;
-    insert_a_record(conn, zone_id, name, ip).await;
-}
-
-/// Rewrite the single `A` record at `name` in place, as a zone writer would.
-async fn set_a(conn: &mut SqliteConnection, name: &str, ip: Ipv4Addr) {
-    let rdata = rdata::encode(&RData::A(A(ip))).expect("encode a");
-    sqlx::query(
-        "UPDATE records SET rdata = ?1 \
-         WHERE rrset_id IN (SELECT id FROM rrsets WHERE name = ?2 AND record_type = ?3)",
-    )
-    .bind(rdata)
-    .bind(name)
-    .bind(i64::from(u16::from(RecordType::A)))
-    .execute(&mut *conn)
-    .await
-    .expect("update a record");
-}
-
-async fn set_serial(conn: &mut SqliteConnection, zone: &str, serial: i64) {
-    sqlx::query("UPDATE zones SET soa_serial = ?1 WHERE name = ?2")
-        .bind(serial)
-        .bind(zone)
-        .execute(&mut *conn)
-        .await
-        .expect("update serial");
-}
-
 /// A REAL in the INTEGER serial column passes the schema CHECK and fails the
 /// row decode at read time: one zone's metadata error, not the source's.
 async fn corrupt_serial(conn: &mut SqliteConnection, zone: &str) {
@@ -98,18 +67,6 @@ async fn single_a_zone(db: &TempDb) -> (SqliteConnection, i64) {
     )
     .await;
     (conn, zone)
-}
-
-fn source(url: &str) -> Arc<SqlZoneSource> {
-    Arc::new(
-        SqlZoneSource::connect(
-            url,
-            2,
-            SqlSourceConfig::default(),
-            Arc::new(ViewCatalog::empty()),
-        )
-        .expect("connect source"),
-    )
 }
 
 async fn try_build(
@@ -138,7 +95,7 @@ async fn try_build_with_health(
     let origins = zones.iter().map(|zone| lower(zone)).collect();
     Ok(Arc::new(
         SqlAuthority::build(
-            source(url),
+            shared_source(url),
             origins,
             config,
             Arc::new(ViewCatalog::empty()),
@@ -260,10 +217,6 @@ fn snapshot_stats_of(authority: &SqlAuthority, zone: &str) -> SnapshotZoneStats 
         ZoneStats::Snapshot(stats) => stats,
         ZoneStats::Lazy(_) => panic!("zone is snapshot"),
     }
-}
-
-fn epoch(authority: &SqlAuthority, zone: &str) -> u64 {
-    zone_stats(authority, zone).epoch()
 }
 
 /// Wait (in real time) for `condition`, up to two seconds.

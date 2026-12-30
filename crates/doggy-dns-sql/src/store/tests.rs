@@ -1,4 +1,8 @@
-use super::SqlStore;
+use super::{
+    NAME_PRESENT_CUTS_SQL, NAME_PRESENT_CUTS_SQL_NUMBERED, NAME_PRESENT_SQL,
+    NAME_PRESENT_SQL_NUMBERED, SqlStore, render_names_in_sql,
+};
+use crate::backend::render_sql;
 use crate::query::ZoneStore;
 use crate::rdata;
 use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
@@ -208,4 +212,49 @@ async fn emptied_view_glue_falls_back_to_default() {
     assert_eq!(glue.len(), 1);
     assert_eq!(glue[0].len(), 1);
     assert_eq!(glue[0][0].data, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
+}
+
+/// The pre-rendered probe statements and the reusable buffer builder must stay
+/// byte-for-byte identical to `render_sql`'s output.
+#[test]
+fn probe_statements_match_render_sql() {
+    let cuts = [
+        "SELECT 1 FROM names WHERE zone_id = ",
+        " AND view IN (",
+        ", 'default') AND name = ",
+        " AND is_cut = 1 LIMIT 1",
+    ];
+    let plain = [
+        "SELECT 1 FROM names WHERE zone_id = ",
+        " AND view IN (",
+        ", 'default') AND name = ",
+        " LIMIT 1",
+    ];
+    assert_eq!(NAME_PRESENT_CUTS_SQL, render_sql::<sqlx::Sqlite>(&cuts));
+    assert_eq!(
+        NAME_PRESENT_CUTS_SQL_NUMBERED,
+        render_sql::<sqlx::Postgres>(&cuts)
+    );
+    assert_eq!(NAME_PRESENT_SQL, render_sql::<sqlx::Sqlite>(&plain));
+    assert_eq!(
+        NAME_PRESENT_SQL_NUMBERED,
+        render_sql::<sqlx::Postgres>(&plain)
+    );
+
+    for key_count in [1, 2, 5] {
+        for cuts_only in [false, true] {
+            let mut segments: Vec<&str> = vec![
+                "SELECT name FROM names WHERE zone_id = ",
+                " AND view IN (",
+                ", 'default') AND name IN (",
+            ];
+            segments.extend(std::iter::repeat_n(", ", key_count - 1));
+            segments.push(if cuts_only { ") AND is_cut = 1" } else { ")" });
+            let mut rendered = String::new();
+            render_names_in_sql::<sqlx::Sqlite>(key_count, cuts_only, &mut rendered);
+            assert_eq!(rendered, render_sql::<sqlx::Sqlite>(&segments));
+            render_names_in_sql::<sqlx::Postgres>(key_count, cuts_only, &mut rendered);
+            assert_eq!(rendered, render_sql::<sqlx::Postgres>(&segments));
+        }
+    }
 }

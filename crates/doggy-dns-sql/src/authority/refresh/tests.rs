@@ -1,4 +1,8 @@
-use super::{BuildOutcome, is_connection_error, superseded_view_build_outcome};
+use super::{
+    BuildOutcome, InstalledZone, RefreshPlan, is_connection_error, plan_refresh,
+    superseded_view_build_outcome,
+};
+use crate::LoadMode;
 use crate::error::InvalidZoneError;
 use hickory_proto::rr::{LowerName, Name};
 use std::io;
@@ -123,4 +127,122 @@ async fn lazy_budgets_are_redistributed_once_per_changed_phase() -> anyhow::Resu
     authority.refresh_metadata(&mut conn).await?;
     assert_eq!(count(), 0, "deletion alone");
     Ok(())
+}
+
+fn installed(mode: LoadMode, serial: u32) -> InstalledZone {
+    InstalledZone {
+        mode,
+        serial,
+        snapshot_pending: false,
+        flip_retry_pending: false,
+        flip_retry_allowed: false,
+    }
+}
+
+#[test]
+fn refresh_plan_covers_absent_handlers_and_same_mode_moves() {
+    assert_eq!(
+        plan_refresh(None, LoadMode::Lazy, 1),
+        RefreshPlan::QueueNewLazy
+    );
+    assert_eq!(
+        plan_refresh(None, LoadMode::Snapshot, 1),
+        RefreshPlan::QueueNewSnapshot
+    );
+
+    for serial in [7, 8, 7 + (1 << 31), 0] {
+        assert_eq!(
+            plan_refresh(Some(installed(LoadMode::Lazy, 7)), LoadMode::Lazy, serial),
+            RefreshPlan::ApplyLazy,
+            "lazy metadata is always handed to the lazy handler, serial {serial}"
+        );
+    }
+    assert_eq!(
+        plan_refresh(
+            Some(installed(LoadMode::Snapshot, 7)),
+            LoadMode::Snapshot,
+            8
+        ),
+        RefreshPlan::QueueSnapshotBuild,
+        "a forward serial rebuilds the snapshot"
+    );
+    for serial in [7, 6, 7 + (1 << 31)] {
+        assert_eq!(
+            plan_refresh(
+                Some(installed(LoadMode::Snapshot, 7)),
+                LoadMode::Snapshot,
+                serial
+            ),
+            RefreshPlan::KeepSnapshot,
+            "same, older and incomparable serials keep the snapshot, serial {serial}"
+        );
+    }
+}
+
+#[test]
+fn refresh_plan_covers_mode_flips_and_flip_retry_carryover() {
+    let mut pending = installed(LoadMode::Lazy, 7);
+    pending.snapshot_pending = true;
+    assert_eq!(
+        plan_refresh(Some(pending), LoadMode::Snapshot, 7),
+        RefreshPlan::QueueFlipBuild,
+        "an accepted lazy-to-snapshot switch retries at the same serial"
+    );
+    for serial in [6, 7 + (1 << 31)] {
+        assert_eq!(
+            plan_refresh(Some(pending), LoadMode::Snapshot, serial),
+            RefreshPlan::RejectModeChange,
+            "only the same serial carries a pending switch, serial {serial}"
+        );
+    }
+
+    let mut retry = installed(LoadMode::Lazy, 7);
+    retry.flip_retry_pending = true;
+    retry.flip_retry_allowed = true;
+    assert_eq!(
+        plan_refresh(Some(retry), LoadMode::Snapshot, 7),
+        RefreshPlan::KeepFlipRetry {
+            retry_allowed: true
+        }
+    );
+    retry.flip_retry_allowed = false;
+    assert_eq!(
+        plan_refresh(Some(retry), LoadMode::Snapshot, 7),
+        RefreshPlan::KeepFlipRetry {
+            retry_allowed: false
+        }
+    );
+    for serial in [6, 7 + (1 << 31)] {
+        assert_eq!(
+            plan_refresh(Some(retry), LoadMode::Snapshot, serial),
+            RefreshPlan::KeepFlipRetry {
+                retry_allowed: false
+            },
+            "a pending lazy flip retry survives a refused serial, serial {serial}"
+        );
+    }
+
+    let mut snapshot = installed(LoadMode::Snapshot, 7);
+    snapshot.flip_retry_pending = true;
+    snapshot.flip_retry_allowed = true;
+    assert_eq!(
+        plan_refresh(Some(snapshot), LoadMode::Lazy, 7),
+        RefreshPlan::RejectModeChange,
+        "only lazy handlers carry a flip retry"
+    );
+    assert_eq!(
+        plan_refresh(Some(installed(LoadMode::Lazy, 7)), LoadMode::Snapshot, 7),
+        RefreshPlan::RejectModeChange
+    );
+
+    assert_eq!(
+        plan_refresh(Some(retry), LoadMode::Snapshot, 8),
+        RefreshPlan::QueueFlipToSnapshot,
+        "a forward serial queues the snapshot build"
+    );
+    assert_eq!(
+        plan_refresh(Some(installed(LoadMode::Snapshot, 7)), LoadMode::Lazy, 8),
+        RefreshPlan::QueueFlipToLazy,
+        "a forward serial publishes the lazy switch"
+    );
 }

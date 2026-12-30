@@ -78,7 +78,7 @@ impl LazyZoneHandler {
             .inner
             .cache
             .lock()
-            .expect("cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .question_mut(&mut key);
         if let Some((slot, entry)) = hit {
             key.slot = slot;
@@ -109,7 +109,7 @@ impl LazyZoneHandler {
         self.inner
             .cache
             .lock()
-            .expect("cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
     }
 
@@ -120,12 +120,20 @@ impl LazyZoneHandler {
         if crate::refreshing() {
             return None;
         }
-        let state = self.inner.state.read().expect("state lock poisoned");
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.epoch != key.owner.epoch {
             return None;
         }
         let (entry, retired) = {
-            let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+            let mut cache = self
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current = cache.question(key).map(|(_, entry)| entry);
             if let Some(entry) = current {
                 (entry, false)
@@ -259,11 +267,19 @@ impl LazyZoneHandler {
     }
 
     pub(super) fn mark_failure(&self, key: &CacheKey, revision: u64, epoch: u64) {
-        let state = self.inner.state.read().expect("state lock poisoned");
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if epoch != state.epoch {
             return;
         }
-        let mut cache = self.inner.cache.lock().expect("cache lock poisoned");
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = cache.current_mut(key, revision) {
             entry.failures = entry.failures.saturating_add(1);
             entry.next_attempt_at = Instant::now() + backoff(entry.failures);

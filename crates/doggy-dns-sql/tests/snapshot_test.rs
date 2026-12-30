@@ -3,11 +3,10 @@
 //! Snapshot loading and its answer parity with the lazy source. Both modes run
 //! the same answer algorithm; these pin the data they hand it.
 
-use doggy_dns_basic::view::ViewCatalog;
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_sql::snapshot::SnapshotZoneHandler;
-use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone, is_signed_zone};
+use doggy_dns_sql::source::{SqlSourceConfig, is_invalid_zone, is_signed_zone};
 use doggy_dns_sql::{LoadMode, ZoneSource};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{MX, NS, SOA, TXT};
@@ -19,16 +18,6 @@ use std::str::FromStr;
 
 mod common;
 use common::*;
-
-fn source(url: &str) -> SqlZoneSource {
-    SqlZoneSource::connect(
-        url,
-        4,
-        SqlSourceConfig::default(),
-        std::sync::Arc::new(ViewCatalog::empty()),
-    )
-    .expect("connect")
-}
 
 async fn rich_zone(db: &TempDb, serial: i64) -> i64 {
     let mut conn = writer(&db.url()).await;
@@ -129,7 +118,7 @@ async fn rich_zone(db: &TempDb, serial: i64) -> i64 {
 async fn snapshot_and_lazy_answer_identically() {
     let db = TempDb::new().await;
     rich_zone(&db, 7).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
     let snapshot = source
         .snapshot(&origin)
@@ -203,7 +192,7 @@ async fn an_empty_rrset_is_absent_in_both_modes() {
     set_load_mode(&mut conn, zone, "snapshot").await;
     conn.close().await.expect("close writer");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
     let snapshot = source
         .snapshot(&origin)
@@ -274,7 +263,7 @@ async fn an_empty_rrset_is_absent_in_both_modes() {
 async fn a_snapshot_refers_names_at_or_below_a_cut() {
     let db = TempDb::new().await;
     rich_zone(&db, 7).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = source
         .snapshot(&lower("example.com."))
         .await
@@ -338,7 +327,7 @@ async fn a_snapshot_refers_names_at_or_below_a_cut() {
 async fn a_snapshot_handler_breaks_on_a_referral() {
     let db = TempDb::new().await;
     rich_zone(&db, 7).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = source
         .snapshot(&lower("example.com."))
         .await
@@ -399,7 +388,7 @@ async fn snapshot_synthesizes_wildcards_like_lazy() {
     .await;
     conn.close().await.expect("close");
 
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
     let snapshot = source
         .snapshot(&origin)
@@ -457,7 +446,10 @@ async fn a_corrupt_record_fails_the_snapshot_load() {
     .expect("insert record");
     conn.close().await.expect("close");
 
-    let error = match source(&db.url()).snapshot(&lower("example.com.")).await {
+    let error = match source(&db.url(), SqlSourceConfig::default())
+        .snapshot(&lower("example.com."))
+        .await
+    {
         Err(error) => error,
         Ok(_) => panic!("a corrupt A record cannot be decoded"),
     };
@@ -489,7 +481,10 @@ async fn an_out_of_range_record_type_is_an_invalid_zone() {
     .expect("insert record");
     conn.close().await.expect("close");
 
-    let error = match source(&db.url()).snapshot(&lower("example.com.")).await {
+    let error = match source(&db.url(), SqlSourceConfig::default())
+        .snapshot(&lower("example.com."))
+        .await
+    {
         Err(error) => error,
         Ok(_) => panic!("a record_type above u16 must be refused"),
     };
@@ -517,7 +512,10 @@ async fn a_signed_zone_is_refused_at_snapshot_load() {
     .expect("insert record");
     conn.close().await.expect("close");
 
-    let error = match source(&db.url()).snapshot(&lower("example.com.")).await {
+    let error = match source(&db.url(), SqlSourceConfig::default())
+        .snapshot(&lower("example.com."))
+        .await
+    {
         Err(error) => error,
         Ok(_) => panic!("DNSSEC RRsets are refused"),
     };
@@ -532,7 +530,7 @@ async fn a_snapshot_ignores_cache_purges() {
 
     let db = TempDb::new().await;
     rich_zone(&db, 7).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = source
         .snapshot(&lower("example.com."))
         .await
@@ -591,7 +589,7 @@ async fn a_snapshot_ignores_cache_purges() {
 async fn a_snapshot_clamps_a_negative_ttl() {
     let db = TempDb::new().await;
     rich_zone(&db, 7).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = source
         .snapshot(&lower("example.com."))
         .await
@@ -626,7 +624,7 @@ async fn metadata_defaults_to_lazy_and_reads_the_column() {
     let db = TempDb::new().await;
     let mut conn = writer(&db.url()).await;
     let zone_id = insert_zone(&mut conn, "example.com.", 1).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
     assert_eq!(
         source
@@ -657,7 +655,7 @@ async fn metadata_defaults_to_lazy_and_reads_the_column() {
 async fn a_snapshot_handler_skips_a_name_outside_the_zone() {
     let db = TempDb::new().await;
     rich_zone(&db, 7).await;
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let snapshot = source
         .snapshot(&lower("example.com."))
         .await
@@ -692,7 +690,7 @@ async fn cname_targets_preserve_soa_and_negative_results_in_both_modes() {
     }
     set_load_mode(&mut conn, zone, "snapshot").await;
     conn.close().await.expect("close writer");
-    let source = source(&db.url());
+    let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
     let snapshot = source
         .snapshot(&origin)

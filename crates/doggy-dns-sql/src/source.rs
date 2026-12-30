@@ -4,7 +4,7 @@
 //! answer come from one read transaction, so the serial returned with an answer
 //! is the snapshot that answer was derived from.
 
-use crate::backend::{Backend, SqlBackend};
+use crate::backend::{Backend, SqlBackend, sql_read_impl};
 use crate::query::{ZoneStore, answer, route_cut};
 use crate::store::SqlStore;
 use crate::zone::Reads;
@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use doggy_dns_basic::view::{ViewCatalog, ViewPolicy};
 use hickory_proto::rr::{LowerName, RecordType};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ColumnIndex, Connection, Decode, Encode, Executor, IntoArguments, Pool, Type};
+use sqlx::{Connection, Pool};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,238 +47,213 @@ pub(crate) struct GenericSource<DB: SqlBackend> {
     views: ViewPolicy,
 }
 
-impl<DB> GenericSource<DB>
-where
-    DB: SqlBackend,
-    DB::Arguments: IntoArguments<DB>,
-    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
-    for<'a> &'a str: Encode<'a, DB>,
-    for<'a> &'a str: ColumnIndex<DB::Row>,
-    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
-    for<'a> String: Decode<'a, DB>,
-    for<'a> Vec<u8>: Decode<'a, DB>,
-    i64: Type<DB>,
-    String: Type<DB>,
-    Vec<u8>: Type<DB>,
-    str: Type<DB>,
-{
-    pub(crate) fn connect(
-        url: &str,
-        max_connections: u32,
-        config: SqlSourceConfig,
-        views: impl Into<ViewPolicy>,
-    ) -> Result<Self> {
-        let options = DB::connect_options(url)?;
-        // Lazy pool: a temporarily unreachable database must not abort startup;
-        // the first metadata/lookup call reports the error and the refresh task
-        // installs the zones once the database returns.
-        let pool = DB::pool_options()
-            .max_connections(max_connections)
-            .connect_lazy_with(options.clone());
-        Ok(Self {
-            pool,
-            options,
-            config,
-            views: views.into(),
-        })
-    }
-
-    pub(crate) fn options(&self) -> &<DB::Connection as Connection>::Options {
-        &self.options
-    }
-
-    /// Whether the sessions this source hands out are read-only, measured on a
-    /// pooled connection and on a dedicated one opened through the same path
-    /// the poller uses. The connect options and the pool's `after_connect` are
-    /// the request; this is what the server reports back, so a pool setup step
-    /// that never ran — or a dedicated connection that skipped the setup —
-    /// shows up here.
-    pub(crate) async fn session_read_only(&self) -> Result<bool> {
-        let mut pooled = self.pool.acquire().await?;
-        if !DB::session_read_only(&mut pooled).await? {
-            return Ok(false);
+sql_read_impl!(
+    impl<DB> GenericSource<DB> {
+        pub(crate) fn connect(
+            url: &str,
+            max_connections: u32,
+            config: SqlSourceConfig,
+            views: impl Into<ViewPolicy>,
+        ) -> Result<Self> {
+            let options = DB::connect_options(url)?;
+            // Lazy pool: a temporarily unreachable database must not abort startup;
+            // the first metadata/lookup call reports the error and the refresh task
+            // installs the zones once the database returns.
+            let pool = DB::pool_options()
+                .max_connections(max_connections)
+                .connect_lazy_with(options.clone());
+            Ok(Self {
+                pool,
+                options,
+                config,
+                views: views.into(),
+            })
         }
-        drop(pooled);
-        let mut dedicated = DB::connect_dedicated(&self.options).await?;
-        DB::session_read_only(&mut dedicated).await
-    }
 
-    pub(crate) async fn metadata_on(
-        &self,
-        conn: &mut DB::Connection,
-        origin: &LowerName,
-    ) -> Result<Option<ZoneMetadata>> {
-        // The zone row supplies the SOA, the serial and the zone's mode
-        // (`authoritative`); the cuts come with it from the same snapshot.
-        let views = self.views.load();
-        Reads::new(conn).metadata(origin, &views).await
-    }
+        pub(crate) fn options(&self) -> &<DB::Connection as Connection>::Options {
+            &self.options
+        }
 
-    /// Every zone origin the database holds, read on the caller's connection so
-    /// a refresh round sees one snapshot of the zone list and its metadata.
-    pub(crate) async fn zone_names_on(&self, conn: &mut DB::Connection) -> Result<Vec<String>> {
-        Reads::new(conn).zone_names().await
-    }
+        /// Whether the sessions this source hands out are read-only, measured on a
+        /// pooled connection and on a dedicated one opened through the same path
+        /// the poller uses. The connect options and the pool's `after_connect` are
+        /// the request; this is what the server reports back, so a pool setup step
+        /// that never ran — or a dedicated connection that skipped the setup —
+        /// shows up here.
+        pub(crate) async fn session_read_only(&self) -> Result<bool> {
+            let mut pooled = self.pool.acquire().await?;
+            if !DB::session_read_only(&mut pooled).await? {
+                return Ok(false);
+            }
+            drop(pooled);
+            let mut dedicated = DB::connect_dedicated(&self.options).await?;
+            DB::session_read_only(&mut dedicated).await
+        }
 
-    /// Every zone origin the database holds, in its own read transaction.
-    pub(crate) async fn zone_names(&self) -> Result<Vec<String>> {
-        let mut conn = self.pool.acquire().await?;
-        Reads::new(&mut *conn).zone_names().await
-    }
+        pub(crate) async fn metadata_on(
+            &self,
+            conn: &mut DB::Connection,
+            origin: &LowerName,
+        ) -> Result<Option<ZoneMetadata>> {
+            // The zone row supplies the SOA, the serial and the zone's mode
+            // (`authoritative`); the cuts come with it from the same snapshot.
+            let views = self.views.load();
+            Reads::new(conn).metadata(origin, &views).await
+        }
 
-    /// Load one configured zone for startup in a single transaction. The row's
-    /// load mode decides whether only metadata or the whole snapshot is read, so
-    /// a snapshot zone does not load its cuts twice.
-    pub(crate) async fn load(
-        &self,
-        origin: &LowerName,
-        metadata_timeout: Duration,
-        build_timeout: Duration,
-    ) -> Result<Option<LoadedZone>> {
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = tokio::time::timeout(metadata_timeout, conn.begin()).await??;
-        let zone =
-            match tokio::time::timeout(metadata_timeout, Reads::new(&mut *tx).load_zone(origin))
-                .await
+        /// Every zone origin the database holds, read on the caller's connection so
+        /// a refresh round sees one snapshot of the zone list and its metadata.
+        pub(crate) async fn zone_names_on(&self, conn: &mut DB::Connection) -> Result<Vec<String>> {
+            Reads::new(conn).zone_names().await
+        }
+
+        /// Every zone origin the database holds, in its own read transaction.
+        pub(crate) async fn zone_names(&self) -> Result<Vec<String>> {
+            let mut conn = self.pool.acquire().await?;
+            Reads::new(&mut *conn).zone_names().await
+        }
+
+        /// Load one configured zone for startup in a single transaction. The row's
+        /// load mode decides whether only metadata or the whole snapshot is read, so
+        /// a snapshot zone does not load its cuts twice.
+        pub(crate) async fn load(
+            &self,
+            origin: &LowerName,
+            metadata_timeout: Duration,
+            build_timeout: Duration,
+        ) -> Result<Option<LoadedZone>> {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = tokio::time::timeout(metadata_timeout, conn.begin()).await??;
+            let zone = match tokio::time::timeout(
+                metadata_timeout,
+                Reads::new(&mut *tx).load_zone(origin),
+            )
+            .await
             {
                 Ok(zone) => zone?,
                 Err(_) => anyhow::bail!("zone row read timed out"),
             };
-        let Some(zone) = zone else {
-            return Ok(None);
-        };
-        let views = self.views.load();
-        let loaded = match zone.load_mode {
-            LoadMode::Lazy => {
-                let metadata = tokio::time::timeout(
-                    metadata_timeout,
-                    Reads::new(&mut *tx).metadata_for(origin, zone, &views),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("zone metadata read timed out"))??;
-                LoadedZone::Lazy(Box::new(metadata))
-            }
-            LoadMode::Snapshot => {
-                let snapshot = tokio::time::timeout(
-                    build_timeout,
-                    Reads::new(&mut *tx).build_snapshot(zone, &views),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
-                LoadedZone::Snapshot(Box::new(snapshot))
-            }
-        };
-        tokio::time::timeout(metadata_timeout, tx.commit()).await??;
-        Ok(Some(loaded))
-    }
+            let Some(zone) = zone else {
+                return Ok(None);
+            };
+            let views = self.views.load();
+            let loaded = match zone.load_mode {
+                LoadMode::Lazy => {
+                    let metadata = tokio::time::timeout(
+                        metadata_timeout,
+                        Reads::new(&mut *tx).metadata_for(origin, zone, &views),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("zone metadata read timed out"))??;
+                    LoadedZone::Lazy(Box::new(metadata))
+                }
+                LoadMode::Snapshot => {
+                    let snapshot = tokio::time::timeout(
+                        build_timeout,
+                        Reads::new(&mut *tx).build_snapshot(zone, &views),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("zone snapshot build timed out"))??;
+                    LoadedZone::Snapshot(Box::new(snapshot))
+                }
+            };
+            tokio::time::timeout(metadata_timeout, tx.commit()).await??;
+            Ok(Some(loaded))
+        }
 
-    /// One zone's metadata under a candidate view catalog, in its own read
-    /// transaction. Used by view reload preparation; startup and refresh read
-    /// through [`Self::load`] and [`Self::metadata_on`] instead, because a
-    /// snapshot zone needs its row and data from one transaction.
-    pub(crate) async fn metadata_for_views(
-        &self,
-        origin: &LowerName,
-        views: &ViewCatalog,
-    ) -> Result<Option<ZoneMetadata>> {
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
-        let metadata = Reads::new(&mut *tx).metadata(origin, views).await?;
-        tx.commit().await?;
-        Ok(metadata)
-    }
+        /// One zone's metadata under a candidate view catalog, in its own read
+        /// transaction. Used by view reload preparation; startup and refresh read
+        /// through [`Self::load`] and [`Self::metadata_on`] instead, because a
+        /// snapshot zone needs its row and data from one transaction.
+        pub(crate) async fn metadata_for_views(
+            &self,
+            origin: &LowerName,
+            views: &ViewCatalog,
+        ) -> Result<Option<ZoneMetadata>> {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = conn.begin().await?;
+            let metadata = Reads::new(&mut *tx).metadata(origin, views).await?;
+            tx.commit().await?;
+            Ok(metadata)
+        }
 
-    pub(crate) async fn snapshot_for_views(
-        &self,
-        origin: &LowerName,
-        views: &ViewCatalog,
-    ) -> Result<Option<ZoneSnapshot>> {
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
-        let snapshot = self.snapshot_on_with(&mut tx, origin, views).await?;
-        tx.commit().await?;
-        Ok(snapshot)
-    }
+        pub(crate) async fn snapshot_for_views(
+            &self,
+            origin: &LowerName,
+            views: &ViewCatalog,
+        ) -> Result<Option<ZoneSnapshot>> {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = conn.begin().await?;
+            let snapshot = self.snapshot_on_with(&mut tx, origin, views).await?;
+            tx.commit().await?;
+            Ok(snapshot)
+        }
 
-    pub(crate) async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
-        let mut conn = self.pool.acquire().await?;
-        // The zone row and its cuts must come from one snapshot: a cut list read
-        // after a concurrent commit could disagree with the SOA beside it.
-        let mut tx = conn.begin().await?;
-        let metadata = self.metadata_on(&mut tx, origin).await?;
-        tx.commit().await?;
-        Ok(metadata)
-    }
+        pub(crate) async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
+            let mut conn = self.pool.acquire().await?;
+            // The zone row and its cuts must come from one snapshot: a cut list read
+            // after a concurrent commit could disagree with the SOA beside it.
+            let mut tx = conn.begin().await?;
+            let metadata = self.metadata_on(&mut tx, origin).await?;
+            tx.commit().await?;
+            Ok(metadata)
+        }
 
-    /// Load one whole zone in its own read transaction. A test helper: startup
-    /// builds a configured zone through [`Self::load`], which reads the row and
-    /// the data it selects in one transaction.
-    pub(crate) async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
-        let mut conn = self.pool.acquire().await?;
-        let mut tx = conn.begin().await?;
-        let snapshot = self.snapshot_on(&mut tx, origin).await?;
-        tx.commit().await?;
-        Ok(snapshot)
-    }
+        /// Load one whole zone in its own read transaction. A test helper: startup
+        /// builds a configured zone through [`Self::load`], which reads the row and
+        /// the data it selects in one transaction.
+        pub(crate) async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = conn.begin().await?;
+            let snapshot = self.snapshot_on(&mut tx, origin).await?;
+            tx.commit().await?;
+            Ok(snapshot)
+        }
 
-    /// The same load on a caller's transaction, so a refresh round sees one
-    /// database snapshot across its zones.
-    pub(crate) async fn snapshot_on(
-        &self,
-        conn: &mut DB::Connection,
-        origin: &LowerName,
-    ) -> Result<Option<ZoneSnapshot>> {
-        let views = self.views.load();
-        self.snapshot_on_with(conn, origin, &views).await
-    }
+        /// The same load on a caller's transaction, so a refresh round sees one
+        /// database snapshot across its zones.
+        pub(crate) async fn snapshot_on(
+            &self,
+            conn: &mut DB::Connection,
+            origin: &LowerName,
+        ) -> Result<Option<ZoneSnapshot>> {
+            let views = self.views.load();
+            self.snapshot_on_with(conn, origin, &views).await
+        }
 
-    /// Load one snapshot together with the view data generation its rows were
-    /// filtered under, so a build can detect a declaration-changing reload
-    /// before it installs stale view data.
-    pub(crate) async fn snapshot_on_versioned(
-        &self,
-        conn: &mut DB::Connection,
-        origin: &LowerName,
-    ) -> Result<(Option<ZoneSnapshot>, u64)> {
-        let (views, generation) = self.views.load_versioned();
-        let snapshot = self.snapshot_on_with(conn, origin, &views).await?;
-        Ok((snapshot, generation))
-    }
+        /// Load one snapshot together with the view data generation its rows were
+        /// filtered under, so a build can detect a declaration-changing reload
+        /// before it installs stale view data.
+        pub(crate) async fn snapshot_on_versioned(
+            &self,
+            conn: &mut DB::Connection,
+            origin: &LowerName,
+        ) -> Result<(Option<ZoneSnapshot>, u64)> {
+            let (views, generation) = self.views.load_versioned();
+            let snapshot = self.snapshot_on_with(conn, origin, &views).await?;
+            Ok((snapshot, generation))
+        }
 
-    pub(crate) fn views_generation(&self) -> u64 {
-        self.views.data_generation()
-    }
+        pub(crate) fn views_generation(&self) -> u64 {
+            self.views.data_generation()
+        }
 
-    async fn snapshot_on_with(
-        &self,
-        conn: &mut DB::Connection,
-        origin: &LowerName,
-        views: &ViewCatalog,
-    ) -> Result<Option<ZoneSnapshot>> {
-        let mut reads = Reads::new(conn);
-        let Some(zone) = reads.load_zone(origin).await? else {
-            return Ok(None);
-        };
-        Ok(Some(reads.build_snapshot(zone, views).await?))
+        async fn snapshot_on_with(
+            &self,
+            conn: &mut DB::Connection,
+            origin: &LowerName,
+            views: &ViewCatalog,
+        ) -> Result<Option<ZoneSnapshot>> {
+            let mut reads = Reads::new(conn);
+            let Some(zone) = reads.load_zone(origin).await? else {
+                return Ok(None);
+            };
+            Ok(Some(reads.build_snapshot(zone, views).await?))
+        }
     }
-}
+);
 
-#[async_trait]
-impl<DB> ZoneSource for GenericSource<DB>
-where
-    DB: SqlBackend,
-    DB::Arguments: IntoArguments<DB>,
-    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
-    for<'a> &'a str: Encode<'a, DB>,
-    for<'a> &'a str: ColumnIndex<DB::Row>,
-    for<'a> i64: Encode<'a, DB> + Decode<'a, DB>,
-    for<'a> String: Decode<'a, DB>,
-    for<'a> Vec<u8>: Decode<'a, DB>,
-    i64: Type<DB>,
-    String: Type<DB>,
-    Vec<u8>: Type<DB>,
-    str: Type<DB>,
-{
+sql_read_impl!(#[async_trait::async_trait] trait ZoneSource, impl<DB> GenericSource<DB> {
     async fn lookup(
         &self,
         origin: &LowerName,
@@ -339,7 +314,7 @@ where
         tx.commit().await?;
         Ok(LookupResult { serial, response })
     }
-}
+});
 
 /// One configured SQL source, opaque over the backend it reads from. The
 /// backend is chosen from the URL once, at [`SqlZoneSource::connect`]; every

@@ -8,7 +8,9 @@
   routing rules without rebuilding SQL data; declaration changes (add, remove
   or rename) prepare affected SQL metadata and snapshot data before
   publication, including rows that already exist without a serial bump, then
-  replace the shared catalog and kernel view tries. A new view whose id would
+  replace the shared catalog and kernel view tries. A snapshot rebuild still
+  requires forward serial progress ([SQL zones](sql-zones.md)); a rollback or
+  an exact 2^31 difference keeps the served data. A new view whose id would
   reinterpret a historical id is rejected.
 - Selection is once per request, from the source address (IPv4-mapped
   normalized), before the ACL gate; longest prefix wins and no match is
