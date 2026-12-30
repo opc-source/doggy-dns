@@ -13,6 +13,16 @@ pub(crate) use backend::Remote;
 use doggy_dns_basic::{LoadedConfig, StartupFile};
 use std::sync::Arc;
 
+/// Why the reload driver woke up for a remote source.
+#[cfg_attr(not(feature = "nacos"), allow(dead_code))]
+pub(crate) enum Wake {
+    /// A listener notification arrived (or SIGHUP forced a read).
+    Notified(Option<Arc<str>>),
+    /// The no-listener fallback timer expired; the driver still reads the
+    /// configuration, but an unchanged read is not a reload event.
+    Poll,
+}
+
 pub(crate) struct Startup {
     pub loaded: LoadedConfig,
     pub remote: Option<Remote>,

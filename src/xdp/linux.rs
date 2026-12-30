@@ -8,6 +8,7 @@ use crate::kernel::{KernelPort, KernelUpdate};
 use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_basic::ViewCatalog;
 use doggy_dns_basic::acl::CompiledAcl;
+use doggy_dns_basic::rrl::CompiledRrl;
 use doggy_dns_core::security::{AclKernelSink, RrlKernelSink};
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
@@ -344,6 +345,8 @@ pub fn init(
     config: &DoggyDnsConfig,
     middlewares: &mut Vec<Arc<dyn Middleware>>,
     views: &ViewCatalog,
+    compiled_acl: &CompiledAcl,
+    compiled_rrl: &CompiledRrl,
 ) -> Xdp {
     if !config.xdp.enabled {
         return Xdp {
@@ -355,8 +358,8 @@ pub fn init(
     match XdpManager::new(
         &config.xdp,
         config.server.port,
-        &config.acl,
-        &config.rrl,
+        compiled_acl,
+        compiled_rrl,
         views,
     ) {
         Ok(mut mgr) => {
@@ -390,19 +393,12 @@ pub fn init(
             tracing::info!(
                 interface = %mgr.interface,
                 attach_mode = %config.xdp.attach_mode,
+                hook_mode = %config.xdp.hook_mode,
                 refresh_mode = %config.xdp.refresh_mode,
                 refresh_lease_secs = config.xdp.refresh_lease_secs,
                 acl_enabled = config.acl.enabled,
                 "XDP fast path enabled"
             );
-            let compiled_acl = config
-                .acl
-                .compile()
-                .expect("validated ACL policy compiles for XDP");
-            let compiled_rrl = config
-                .rrl
-                .compile()
-                .expect("validated RRL policy compiles for XDP");
             Xdp {
                 manager: Some(mgr),
                 purge,
@@ -416,8 +412,8 @@ pub fn init(
                         },
                         target: None,
                         retry_version: None,
-                        acl: compiled_acl,
-                        rrl: compiled_rrl,
+                        acl: compiled_acl.clone(),
+                        rrl: compiled_rrl.clone(),
                     }),
                     generation: AtomicU64::new(0),
                     pending: AtomicBool::new(false),

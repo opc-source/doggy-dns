@@ -63,13 +63,13 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 core_affinity = { workspace = true }
 hickory-server = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.11"
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-doggy-dns-nacos = { path = "crates/doggy-dns-nacos" }
 doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
@@ -99,6 +99,7 @@ arc-swap = "1"
 async-trait = "0.1"
 criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
 dashmap = "6"
+futures-util = "0.3"
 hickory-proto = "0.26"
 hickory-resolver = { version = "0.26", features = ["tokio", "system-config"] }
 hickory-server = { version = "0.26", features = ["tls-aws-lc-rs", "https-aws-lc-rs", "resolver"] }
@@ -109,6 +110,7 @@ rustls = "0.23"
 rustls-pemfile = "2"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false }
 tokio = { version = "1", features = ["full"] }
 toml = "1.2"

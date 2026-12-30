@@ -244,15 +244,6 @@ mod linux_tests {
         let pin = pin_path("max6", port);
         let _ = std::fs::remove_file(pinned_file(&pin));
 
-        /// Only the length matters here: the kernel copies the bytes without
-        /// parsing records, so the tail need not be a valid answer.
-        fn synthetic_reply(len: usize) -> Vec<u8> {
-            let mut reply = vec![0u8; len];
-            reply[..2].copy_from_slice(&CACHED_ID.to_be_bytes());
-            reply[2] = 0x81; // QR=1, RD=1
-            reply
-        }
-
         let mut attach = attach_lo(&config_for(&pin), port);
         let stats = attach.manager.take_stats();
         let mut cache = attach.manager.take_cache();
@@ -699,6 +690,16 @@ mod linux_tests {
         assert!(
             recv_datagram_with_timeout(&socket, Duration::from_millis(300)).is_none(),
             "an expired lease must elect a new IPv6 leader"
+        );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.expired >= 2);
+        assert!(
+            snapshot.expired >= 2,
+            "the expired IPv6 lease must count a second leader: {snapshot:?}"
+        );
+        let stored = cache.get(&key).expect("read entry").expect("entry");
+        assert!(
+            stored.refresh_until_secs > now_secs,
+            "the second IPv6 leader must move the lease forward: {stored:?}"
         );
 
         drop(cache);
@@ -1764,6 +1765,16 @@ mod linux_tests {
             recv_datagram_with_timeout(&socket, Duration::from_millis(300)).is_none(),
             "an expired lease must elect a new leader"
         );
+        let snapshot = wait_for_stats(&stats, |snapshot| snapshot.expired >= 2);
+        assert!(
+            snapshot.expired >= 2,
+            "the expired lease must count a second leader: {snapshot:?}"
+        );
+        let stored = cache.get(&key).expect("read entry").expect("entry");
+        assert!(
+            stored.refresh_until_secs > now_secs,
+            "the second leader must move the lease forward: {stored:?}"
+        );
 
         drop(cache);
         drop(attach);
@@ -1926,17 +1937,6 @@ mod linux_tests {
         let port: u16 = 5535;
         let pin = pin_path("edges", port);
         let _ = std::fs::remove_file(pinned_file(&pin));
-
-        /// The kernel copies the cached header words and the tail after the
-        /// question, keeping the query's transaction id and question bytes,
-        /// so the tail bytes below need not parse as DNS records; only the
-        /// length matters to the copy paths.
-        fn synthetic_reply(len: usize) -> Vec<u8> {
-            let mut reply = vec![0u8; len];
-            reply[..2].copy_from_slice(&CACHED_ID.to_be_bytes());
-            reply[2] = 0x81; // QR=1, RD=1
-            reply
-        }
 
         let mut attach = attach_lo(&config_for(&pin), port);
         let mut cache = attach.manager.take_cache();
@@ -2606,226 +2606,6 @@ mod linux_tests {
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
 
-    /// One's-complement checksum over an IPv4 header whose check field is zero.
-    fn ipv4_header_checksum(header: &[u8]) -> u16 {
-        let mut sum = 0u32;
-        for pair in header.as_chunks::<2>().0 {
-            sum += u16::from_be_bytes(*pair) as u32;
-        }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        !(sum as u16)
-    }
-
-    /// Hand-build an Ethernet + IPv4 + UDP frame carrying `payload`, with the
-    /// IPv4 fragment field set verbatim. The UDP checksum stays zero (optional
-    /// for IPv4); the IP header checksum is computed so the stack accepts the
-    /// frame when XDP passes it on.
-    fn fragmented_udp_frame(
-        src_port: u16,
-        dst_port: u16,
-        ip_id: u16,
-        frag_off: u16,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let udp_len = 8 + payload.len();
-        let mut frame = vec![0u8; 14 + 20 + udp_len];
-        // Ethernet: loopback ignores the addresses; only the type matters.
-        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        let ip = &mut frame[14..34];
-        ip[0] = 0x45; // IPv4, 20-byte header
-        ip[2..4].copy_from_slice(&((20 + udp_len) as u16).to_be_bytes());
-        ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
-        ip[6..8].copy_from_slice(&frag_off.to_be_bytes());
-        ip[8] = 64; // TTL
-        ip[9] = 17; // UDP
-        ip[12..16].copy_from_slice(&[127, 0, 0, 1]);
-        ip[16..20].copy_from_slice(&[127, 0, 0, 1]);
-        let check = ipv4_header_checksum(ip);
-        ip[10..12].copy_from_slice(&check.to_be_bytes());
-        let udp = &mut frame[34..];
-        udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-        udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-        udp[8..].copy_from_slice(payload);
-        frame
-    }
-
-    /// An Ethernet + IPv4 + UDP frame carrying `payload` whose UDP header
-    /// publishes `claimed_udp_len` instead of the truthful datagram length.
-    fn udp_frame_with_claimed_len(
-        src_port: u16,
-        dst_port: u16,
-        payload: &[u8],
-        claimed_udp_len: u16,
-    ) -> Vec<u8> {
-        let mut frame = fragmented_udp_frame(src_port, dst_port, 0, 0, payload);
-        frame[34 + 4..34 + 6].copy_from_slice(&claimed_udp_len.to_be_bytes());
-        frame
-    }
-
-    /// Inject one raw Ethernet frame on `lo` via AF_PACKET, so the IPv4
-    /// fragment field reaches XDP exactly as built (a UDP socket cannot set
-    /// it). The frame takes the same loopback receive path as ordinary
-    /// traffic, which is where the XDP program runs.
-    fn send_frame_on_lo(frame: &[u8], eth_proto: u16) {
-        // Safety: a zeroed sockaddr_ll is a valid initialised value, and the
-        // pointers below stay live for the duration of each call.
-        unsafe {
-            let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, eth_proto.to_be() as i32);
-            assert!(
-                fd >= 0,
-                "open AF_PACKET socket: {}",
-                std::io::Error::last_os_error()
-            );
-            let ifindex = libc::if_nametoindex(c"lo".as_ptr());
-            assert!(
-                ifindex != 0,
-                "look up lo: {}",
-                std::io::Error::last_os_error()
-            );
-            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
-            addr.sll_family = libc::AF_PACKET as u16;
-            addr.sll_protocol = eth_proto.to_be();
-            addr.sll_ifindex = ifindex as i32;
-            addr.sll_halen = 6;
-            let sent = libc::sendto(
-                fd,
-                frame.as_ptr() as *const libc::c_void,
-                frame.len(),
-                0,
-                &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            );
-            libc::close(fd);
-            assert_eq!(
-                sent,
-                frame.len() as isize,
-                "inject frame: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-
-    /// Open a non-blocking AF_PACKET tap on `lo` that sees every frame the
-    /// interface receives (injected queries and XDP_TX replies alike). It is
-    /// needed because loopback does not deliver an XDP_TX reply to an
-    /// AF_PACKET-injected query back to a UDP socket: the reply is on the wire
-    /// (and counted as a hit) but never reaches `recv_from`. Open the tap
-    /// before sending the query; the caller closes the fd with `libc::close`.
-    fn open_lo_sniffer() -> libc::c_int {
-        // Safety: a zeroed sockaddr_ll is a valid initialised value, and the
-        // pointers below stay live for the duration of each call.
-        unsafe {
-            let fd = libc::socket(
-                libc::AF_PACKET,
-                libc::SOCK_RAW,
-                (libc::ETH_P_ALL as u16).to_be() as i32,
-            );
-            assert!(
-                fd >= 0,
-                "open lo sniffer: {}",
-                std::io::Error::last_os_error()
-            );
-            let ifindex = libc::if_nametoindex(c"lo".as_ptr());
-            assert!(
-                ifindex != 0,
-                "look up lo: {}",
-                std::io::Error::last_os_error()
-            );
-            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
-            addr.sll_family = libc::AF_PACKET as u16;
-            addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
-            addr.sll_ifindex = ifindex as i32;
-            let bound = libc::bind(
-                fd,
-                &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            );
-            assert_eq!(
-                bound,
-                0,
-                "bind lo sniffer: {}",
-                std::io::Error::last_os_error()
-            );
-            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-            assert!(
-                flags >= 0,
-                "read sniffer flags: {}",
-                std::io::Error::last_os_error()
-            );
-            assert_eq!(
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK),
-                0,
-                "set sniffer nonblock: {}",
-                std::io::Error::last_os_error()
-            );
-            fd
-        }
-    }
-
-    /// Receive one tapped frame, or `None` when none is queued right now.
-    fn recv_tapped_frame(fd: libc::c_int) -> Option<Vec<u8>> {
-        let mut buf = [0u8; 2048];
-        // Safety: `buf` is live for the call and `fd` is a valid open socket.
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-        if n > 0 {
-            Some(buf[..n as usize].to_vec())
-        } else {
-            None
-        }
-    }
-
-    /// The DNS payload of a tapped Ethernet + IPv4 + UDP frame, if it is one.
-    fn tapped_dns_payload(frame: &[u8], source: u16, dest: u16) -> Option<&[u8]> {
-        if frame.len() < 14 + 20 + 8 {
-            return None;
-        }
-        if u16::from_be_bytes([frame[12], frame[13]]) != 0x0800 {
-            return None;
-        }
-        let ip = &frame[14..];
-        if ip[9] != 17 {
-            return None;
-        }
-        let ip_hdr_len = (ip[0] & 0x0f) as usize * 4;
-        // The XDP reply can carry a few padding bytes past the datagram (the
-        // kernel copies in `COPY_CHUNK` pieces), so trim by the IPv4 total
-        // length rather than by the end of the tapped frame.
-        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-        let limit = total_len.min(ip.len());
-        if limit < ip_hdr_len + 8 {
-            return None;
-        }
-        let udp = &ip[ip_hdr_len..limit];
-        if udp[..2] != source.to_be_bytes() || udp[2..4] != dest.to_be_bytes() {
-            return None;
-        }
-        Some(&udp[8..])
-    }
-
-    /// The same for an Ethernet + IPv6 + UDP frame: the trailing bytes past the
-    /// datagram are Ethernet padding, so trim by the IPv6 payload length.
-    fn tapped_dns_payload_v6(frame: &[u8]) -> Option<&[u8]> {
-        if frame.len() < 14 + 40 + 8 {
-            return None;
-        }
-        if u16::from_be_bytes([frame[12], frame[13]]) != ETH_P_IPV6 {
-            return None;
-        }
-        let ip = &frame[14..54];
-        if ip[6] != 17 {
-            return None;
-        }
-        let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
-        let limit = (54 + payload_len).min(frame.len());
-        if limit < 54 + 8 {
-            return None;
-        }
-        Some(&frame[62..limit])
-    }
-
     #[test]
     #[ignore] // Requires root, Linux, and XDP support on lo.
     fn fragmented_query_passes() {
@@ -3007,16 +2787,17 @@ mod linux_tests {
                 .expect("send query");
         }
 
-        let mut replies = 0usize;
-        while recv_datagram_with_timeout(&socket, Duration::from_millis(100)).is_some() {
-            replies += 1;
+        let mut replies = Vec::new();
+        while let Some(reply) = recv_datagram_with_timeout(&socket, Duration::from_millis(100)) {
+            replies.push(reply);
         }
         let snapshot = wait_for_stats(&stats, |snapshot| {
             snapshot.rrl_dropped + snapshot.rrl_truncated > 0
         });
         assert!(
-            replies < 1024,
-            "kernel RRL must suppress some of the 1024 hits, got {replies} replies"
+            replies.len() < 1024,
+            "kernel RRL must suppress some of the 1024 hits, got {} replies",
+            replies.len()
         );
         assert!(
             snapshot.rrl_dropped > 0,
@@ -3027,6 +2808,62 @@ mod linux_tests {
             "kernel RRL must truncate some hits: {snapshot:?}"
         );
         assert_eq!(snapshot.rrl_logged, 0, "log_only is off: {snapshot:?}");
+        // A slipped reply is a kernel-built empty `TC=1` answer: the query's
+        // question stays, every record section is cleared and the cached
+        // RCODE (NoError here) survives.
+        let question_only = query_for(&qname, 0);
+        let mut truncated = 0usize;
+        for reply in &replies {
+            if reply.len() < 12 {
+                continue;
+            }
+            let flags = u16::from_be_bytes([reply[2], reply[3]]);
+            if flags & 0x0200 == 0 {
+                continue;
+            }
+            truncated += 1;
+            assert_ne!(flags & 0x8000, 0, "TC=1 reply is a response: {flags:#06x}");
+            assert_eq!(
+                flags & 0x000F,
+                0,
+                "slip keeps the cached NoError RCODE: {flags:#06x}"
+            );
+            assert_eq!(
+                reply.len(),
+                question_only.len(),
+                "a plain TC=1 reply is header plus the live question"
+            );
+            assert_eq!(
+                &reply[12..],
+                &question_only[12..],
+                "the TC=1 reply keeps the query's question"
+            );
+            assert_eq!(
+                u16::from_be_bytes([reply[4], reply[5]]),
+                1,
+                "QDCOUNT stays 1"
+            );
+            assert_eq!(
+                u16::from_be_bytes([reply[6], reply[7]]),
+                0,
+                "ANCOUNT cleared"
+            );
+            assert_eq!(
+                u16::from_be_bytes([reply[8], reply[9]]),
+                0,
+                "NSCOUNT cleared"
+            );
+            assert_eq!(
+                u16::from_be_bytes([reply[10], reply[11]]),
+                0,
+                "ARCOUNT cleared for a plain entry"
+            );
+        }
+        assert!(
+            truncated > 0,
+            "a slipped hit must arrive as a TC=1 reply, got {} replies without TC",
+            replies.len()
+        );
         buckets
             .keys()
             .next()
@@ -3589,30 +3426,6 @@ mod linux_tests {
     // An Ethernet frame with an IPv4-mapped IPv6 source; a normal socket
     // cannot present one. Injection itself reuses `send_frame_on_lo`.
 
-    const ETH_P_IPV6: u16 = 0x86DD;
-
-    /// An Ethernet/IPv6/UDP frame carrying `dns`. The inbound UDP checksum is
-    /// left zero: the fast path never validates it, and the reply is the only
-    /// frame whose checksum this test would care about.
-    fn ipv6_frame(port: u16, src: [u8; 16], dst: [u8; 16], dns: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x02, 0, 0, 0, 0, 0x02, 0x02, 0, 0, 0, 0, 0x01];
-        out.extend_from_slice(&ETH_P_IPV6.to_be_bytes());
-
-        out.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // version, class, flow
-        out.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes()); // payload len
-        out.push(17); // next header: UDP
-        out.push(64); // hop limit
-        out.extend_from_slice(&src);
-        out.extend_from_slice(&dst);
-
-        out.extend_from_slice(&12345u16.to_be_bytes()); // source port
-        out.extend_from_slice(&port.to_be_bytes()); // destination port
-        out.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum
-        out.extend_from_slice(dns);
-        out
-    }
-
     /// An IPv4-mapped IPv6 source must be charged as IPv4, so an IPv4
     /// exemption still reaches it.
     ///
@@ -4025,6 +3838,78 @@ mod linux_tests {
         drop(attach);
         let _ = std::fs::remove_file(pinned_file(&pin));
     }
+    /// The runtime config's view switch flips view selection while the
+    /// program stays attached: enabled selects from `VIEW_V4`/`VIEW_V6`;
+    /// disabled skips the LPM lookup and keys every source under `default`;
+    /// enabling again restores per-source view keys.
+    #[test]
+    #[ignore] // Requires root, Linux, and XDP support on lo.
+    fn xdp_set_views_enabled_toggles_view_selection() {
+        let port: u16 = 5597;
+        let pin = pin_path("views-toggle", port);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+        let views = ViewCatalog::compile(&[ViewConfig {
+            name: "city".into(),
+            match_clients: vec!["127.0.1.2/32".into()],
+        }])
+        .expect("compile view catalog");
+        let city = views.id("city").expect("city view id");
+        let mut attach = attach_lo_with_views(&config_for(&pin), port, &views);
+        let mut cache = attach.manager.take_cache();
+        let mut runtime = attach.manager.take_runtime_config();
+
+        let name = Name::from_str("view-toggle.example.").expect("name");
+        let default_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 31));
+        let city_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 32));
+        let now = now_ktime_ns();
+        for (view, reply) in [(0, &default_reply), (city, &city_reply)] {
+            let (key, value) = fixture_entry_with_view(&name, 1, 1, view, reply, Some(60), 30, now);
+            cache.insert(&key, &value).expect("insert view entry");
+        }
+
+        let city_socket = UdpSocket::bind("127.0.1.2:0").expect("bind city source");
+        let ask = |id: u16| {
+            city_socket
+                .send_to(&query_for(&name, id), ("127.0.0.1", port))
+                .expect("send view query");
+            recv_datagram(&city_socket)
+        };
+        let mut expected = city_reply.clone();
+        expected[..2].copy_from_slice(&0x7001u16.to_be_bytes());
+        assert_eq!(
+            ask(0x7001).expect("viewed hit"),
+            expected,
+            "with views enabled the city source replays its own view"
+        );
+
+        runtime
+            .set_views_enabled(false)
+            .expect("disable view lookup");
+        let mut expected = default_reply.clone();
+        expected[..2].copy_from_slice(&0x7002u16.to_be_bytes());
+        assert_eq!(
+            ask(0x7002).expect("default hit with views disabled"),
+            expected,
+            "disabling views must key the city source as the default view"
+        );
+
+        runtime
+            .set_views_enabled(true)
+            .expect("re-enable view lookup");
+        let mut expected = city_reply;
+        expected[..2].copy_from_slice(&0x7003u16.to_be_bytes());
+        assert_eq!(
+            ask(0x7003).expect("viewed hit after re-enable"),
+            expected,
+            "re-enabling views must restore per-source view selection"
+        );
+
+        drop(runtime);
+        drop(cache);
+        drop(attach);
+        let _ = std::fs::remove_file(pinned_file(&pin));
+    }
+
     /// Differential check between the kernel parser/verdict and the host model
     /// (`doggy_dns_xdp_abi::admission`) over the boundary corpus: both must
     /// admit the same packets with the same key (hits), or bypass the same

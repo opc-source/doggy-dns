@@ -31,10 +31,11 @@
   regardless of completion order or LRU eviction during a read. Even the
   leader must reject a read behind or incomparable with the serial known
   for that name when the lookup began. A newer serial invalidates all older
-  types for that name. At equal serials, types
-  coexist and NXDOMAIN is exclusive. A conflicting refresh must match the
-  observed revision. A newly discovered delegation replaces the original
-  question until metadata routes by the cut. Retire referrals by their
+  types for that name. At equal serials, types coexist and NXDOMAIN is
+  exclusive. A conflicting refresh must match the observed revision;
+  concurrent cold misses that both return NXDOMAIN at that serial may replace
+  each other's shared NXDOMAIN slot. A newly discovered delegation replaces the
+  original question until metadata routes by the cut. Retire referrals by their
   actual cut in the same view without resetting their age. Followers of a
   superseded lookup use a fresh current answer or retry once within the
   original deadline. A failed retry cannot use retired data.
@@ -69,6 +70,8 @@
   CNAME chains test the stored RRset owner. Weighted answers bypass the XDP
   cache. The service keeps `rrsets.ttl`; operators/control planes lower it
   when enabling weight mode.
+- A poisoned SQL authority, lazy state, cache or singleflight lock is recovered
+  instead of panicking for every later lookup.
 - Include `view` in [names and RRset keys](../views.md#sql-storage).
   SQL commits leave XDP entries intact, including unbounded stale replay
   while refresh fails. See [lookup and refresh](../architecture.md#sql-zones),

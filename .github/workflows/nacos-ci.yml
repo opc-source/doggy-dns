@@ -15,38 +15,30 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - 'src/**'
       - 'tests/nacos_e2e_test.rs'
       - 'tests/runtime_smoke_test.rs'
       - 'tests/runtime/nacos_config.rs'
       - 'config/**'
       - 'crates/doggy-dns-nacos/**'
+      - 'crates/doggy-dns-testutil/**'
       - 'crates/doggy-dns-plugin/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
+      - 'crates/doggy-dns-control/**'
+      - 'crates/doggy-dns-observability/**'
+      - 'crates/doggy-dns-sql/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/e2e-images.env'
       - '.github/workflows/nacos-ci.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'src/**'
-      - 'tests/nacos_e2e_test.rs'
-      - 'tests/runtime_smoke_test.rs'
-      - 'tests/runtime/nacos_config.rs'
-      - 'config/**'
-      - 'crates/doggy-dns-nacos/**'
-      - 'crates/doggy-dns-plugin/**'
-      - 'crates/doggy-dns-basic/**'
-      - 'crates/doggy-dns-core/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/nacos-ci.yml'
+    paths: *paths
 
 env:
   CARGO_TERM_COLOR: always
-  NACOS_IMAGE: nacos/nacos-server:v2.5.4
 
 jobs:
   nacos-e2e:
@@ -58,6 +50,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Start Nacos (standalone, embedded Derby)
         run: |
+          set -a
+          . scripts/e2e-images.env
+          set +a
           docker run -d --name nacos \
             -e MODE=standalone \
             -e NACOS_AUTH_ENABLE=false \

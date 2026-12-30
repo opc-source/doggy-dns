@@ -117,7 +117,62 @@ where
     Ok(out)
 }
 
+/// Generate an inherent or trait impl whose sqlx bounds are the ones every SQL
+/// read shares. `SqlBackend` does not imply them: `&mut` of the backend's
+/// connection is an executor, its argument buffer is bindable, and the values
+/// bound and decoded here are encodable, decodable and indexable on that
+/// backend. They are written once here and injected at each reading impl.
+macro_rules! sql_read_impl {
+    ($(#[$attr:meta])* impl<$db:ident> $ty:ty { $($body:tt)* }) => {
+        $(#[$attr])*
+        impl<$db> $ty
+        where
+            $db: $crate::backend::SqlBackend,
+            <$db as sqlx::Database>::Arguments: sqlx::IntoArguments<$db>,
+            for<'c> &'c mut <$db as sqlx::Database>::Connection:
+                sqlx::Executor<'c, Database = $db>,
+            for<'a> &'a str: sqlx::Encode<'a, $db>,
+            for<'a> &'a str: sqlx::ColumnIndex<<$db as sqlx::Database>::Row>,
+            for<'a> i64: sqlx::Encode<'a, $db> + sqlx::Decode<'a, $db>,
+            for<'a> String: sqlx::Decode<'a, $db>,
+            for<'a> Vec<u8>: sqlx::Decode<'a, $db>,
+            i64: sqlx::Type<$db>,
+            String: sqlx::Type<$db>,
+            Vec<u8>: sqlx::Type<$db>,
+            str: sqlx::Type<$db>,
+        {
+            $($body)*
+        }
+    };
+    ($(#[$attr:meta])* trait $trait:path, impl<$db:ident> $ty:ty { $($body:tt)* }) => {
+        $(#[$attr])*
+        impl<$db> $trait for $ty
+        where
+            $db: $crate::backend::SqlBackend,
+            <$db as sqlx::Database>::Arguments: sqlx::IntoArguments<$db>,
+            for<'c> &'c mut <$db as sqlx::Database>::Connection:
+                sqlx::Executor<'c, Database = $db>,
+            for<'a> &'a str: sqlx::Encode<'a, $db>,
+            for<'a> &'a str: sqlx::ColumnIndex<<$db as sqlx::Database>::Row>,
+            for<'a> i64: sqlx::Encode<'a, $db> + sqlx::Decode<'a, $db>,
+            for<'a> String: sqlx::Decode<'a, $db>,
+            for<'a> Vec<u8>: sqlx::Decode<'a, $db>,
+            i64: sqlx::Type<$db>,
+            String: sqlx::Type<$db>,
+            Vec<u8>: sqlx::Type<$db>,
+            str: sqlx::Type<$db>,
+        {
+            $($body)*
+        }
+    };
+}
+pub(crate) use sql_read_impl;
+
 pub(crate) trait SqlBackend: Database {
+    /// Whether `push_placeholder` numbers placeholders (`$n`) instead of
+    /// emitting `?`. Static statements select their pre-rendered form by this.
+    const NUMBERED_PLACEHOLDERS: bool = false;
+
     /// Append the placeholder for bind `index` (1-based) to `out`. SQLite writes
     /// one `?` per bind and ignores the index; a backend with numbered
     /// placeholders writes `$index`.
@@ -263,6 +318,8 @@ fn warn_ignored_pg_ssl_env() {
 }
 
 impl SqlBackend for sqlx::Postgres {
+    const NUMBERED_PLACEHOLDERS: bool = true;
+
     fn push_placeholder(index: usize, out: &mut String) {
         use std::fmt::Write;
         write!(out, "${index}").expect("writing to a String cannot fail");

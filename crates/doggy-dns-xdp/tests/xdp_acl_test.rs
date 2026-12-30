@@ -6,36 +6,18 @@
 #[cfg(target_os = "linux")]
 mod linux_tests {
     use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
-    use doggy_dns_basic::view::ViewCatalog;
-    use doggy_dns_basic::{XdpAttachMode, XdpConfig, XdpRefreshMode};
-    use doggy_dns_xdp::XdpManager;
     use doggy_dns_xdp::cache::{DnsCacheMap, make_cache_key, now_ktime_ns};
-    use doggy_dns_xdp::pin::versioned_pin_path;
-    use doggy_dns_xdp::stats::XdpStatsReader;
-    use doggy_dns_xdp::types::{CacheValue, XdpStats};
+    use doggy_dns_xdp::types::CacheValue;
     use doggy_dns_xdp_abi::AclRuntimeConfig;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::Name;
     use std::net::UdpSocket;
     use std::str::FromStr;
-    use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
 
-    static LO_LOCK: Mutex<()> = Mutex::new(());
-
-    fn config_for(pin: &str) -> XdpConfig {
-        XdpConfig {
-            enabled: true,
-            interface: "lo".to_string(),
-            cache_size: 1024,
-            positive_ttl: 30,
-            negative_ttl: 30,
-            refresh_mode: XdpRefreshMode::Stale,
-            refresh_lease_secs: 2,
-            attach_mode: XdpAttachMode::Auto,
-            pin_path: pin.to_string(),
-        }
-    }
+    #[path = "helpers.rs"]
+    mod helpers;
+    use helpers::*;
 
     fn policy(default: AclDefault, allow: &[&str], deny: &[&str], action: AclAction) -> AclConfig {
         AclConfig {
@@ -47,53 +29,10 @@ mod linux_tests {
         }
     }
 
-    fn attach(
-        config: &XdpConfig,
-        port: u16,
-        acl: &AclConfig,
-        _lock: &MutexGuard<'static, ()>,
-    ) -> XdpManager {
-        XdpManager::new(
-            config,
-            port,
-            acl,
-            &doggy_dns_basic::rrl::RrlConfig::default(),
-            &ViewCatalog::empty(),
-        )
-        .expect("load and attach XDP")
-    }
-
-    fn query(name: &str, id: u16) -> Vec<u8> {
-        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
-        let mut question = Query::new();
-        question.set_name(Name::from_str(name).expect("name"));
-        message.add_query(question);
-        message.to_vec().expect("serialize query")
-    }
-
-    /// The same question under another opcode. The kernel ACL applies before
-    /// the opcode gate, so a denied client gets `REFUSED` with the opcode
-    /// echoed, exactly as userspace refuses it before its own opcode check.
-    fn query_with_opcode(name: &str, id: u16, opcode: OpCode) -> Vec<u8> {
-        let mut message = Message::new(id, MessageType::Query, opcode);
-        let mut question = Query::new();
-        question.set_name(Name::from_str(name).expect("name"));
-        message.add_query(question);
-        message.to_vec().expect("serialize query")
-    }
-
-    fn cached_reply(name: &str) -> Vec<u8> {
-        let mut message = Message::error_msg(0x1234, OpCode::Query, ResponseCode::NoError);
-        let mut question = Query::new();
-        question.set_name(Name::from_str(name).expect("name"));
-        message.add_query(question);
-        message.to_vec().expect("serialize reply")
-    }
-
     fn insert_cached(cache: &mut DnsCacheMap, name: &str) {
         let key = make_cache_key(&Name::from_str(name).expect("name"), 1, 1, 0, 0);
         let value = CacheValue::new_positive(
-            &cached_reply(name),
+            &response_bytes(name, ResponseCode::NoError),
             now_ktime_ns() + 30_000_000_000,
             0,
             false,
@@ -124,29 +63,14 @@ mod linux_tests {
         assert!(message.answers.is_empty());
     }
 
-    fn wait_for_stats(stats: &XdpStatsReader, done: impl Fn(&XdpStats) -> bool) -> XdpStats {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let snapshot = stats.snapshot().expect("read stats");
-            if done(&snapshot) || tokio::time::Instant::now() >= deadline {
-                return snapshot;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-
     #[test]
     #[ignore]
     fn acl_bypass_state_routes_to_userspace() {
         let port: u16 = 5707;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-bypass-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let open = policy(AclDefault::Allow, &[], &[], AclAction::Refuse);
-        let mut manager = attach(&config_for(&pin), port, &open, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &open);
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "bypass.example.");
 
@@ -154,7 +78,7 @@ mod linux_tests {
         let hit = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("bypass.example.", 0x5560),
+            &query_named("bypass.example.", 0x5560),
         )
         .expect("steady policy should hit");
         assert_eq!(
@@ -181,7 +105,7 @@ mod linux_tests {
         listener
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
-        let query_bytes = query("bypass.example.", 0x5561);
+        let query_bytes = query_named("bypass.example.", 0x5561);
         let passed = send_from("127.0.0.1:0", &format!("127.0.0.1:{port}"), &query_bytes);
         assert!(
             passed.is_none(),
@@ -200,7 +124,7 @@ mod linux_tests {
         v6_listener
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
-        let v6_query = query("bypass.example.", 0x5563);
+        let v6_query = query_named("bypass.example.", 0x5563);
         let v6_passed = send_from("[::1]:0", &format!("[::1]:{port}"), &v6_query);
         assert!(
             v6_passed.is_none(),
@@ -220,7 +144,7 @@ mod linux_tests {
         let again = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("bypass.example.", 0x5562),
+            &query_named("bypass.example.", 0x5562),
         )
         .expect("restored policy should hit");
         assert_eq!(
@@ -237,68 +161,9 @@ mod linux_tests {
         cleanup(&pin);
     }
 
-    fn cleanup(pin: &str) {
-        let _ = std::fs::remove_file(versioned_pin_path(pin));
-    }
-
     // ------------------------------------------------------------------------
     // Raw-frame helpers: a normal socket cannot lie about the UDP length.
     // ------------------------------------------------------------------------
-
-    const ETH_P_IP: u16 = 0x0800;
-    const ETH_P_ALL: u16 = 0x0003;
-
-    fn loopback_index() -> i32 {
-        let name = std::ffi::CString::new("lo").expect("interface name");
-        // Safety: `name` is a valid NUL-terminated string for the duration.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        assert!(index != 0, "lo must exist");
-        index as i32
-    }
-
-    fn raw_socket() -> i32 {
-        // Safety: a plain socket/bind pair with a fully initialised address.
-        unsafe {
-            let fd = libc::socket(
-                libc::AF_PACKET,
-                libc::SOCK_RAW,
-                i32::from(ETH_P_ALL.to_be()),
-            );
-            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
-            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
-            addr.sll_family = libc::AF_PACKET as u16;
-            addr.sll_protocol = ETH_P_ALL.to_be();
-            addr.sll_ifindex = loopback_index();
-            let rc = libc::bind(
-                fd,
-                (&addr as *const libc::sockaddr_ll).cast(),
-                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            );
-            assert!(rc == 0, "bind: {}", std::io::Error::last_os_error());
-            fd
-        }
-    }
-
-    fn send_frame(fd: i32, bytes: &[u8]) {
-        // Safety: `bytes` outlives the call and the address is fully initialised.
-        let rc = unsafe {
-            let mut addr: libc::sockaddr_ll = std::mem::zeroed();
-            addr.sll_family = libc::AF_PACKET as u16;
-            addr.sll_protocol = ETH_P_IP.to_be();
-            addr.sll_ifindex = loopback_index();
-            addr.sll_halen = 6;
-            addr.sll_addr[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
-            libc::sendto(
-                fd,
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                0,
-                (&addr as *const libc::sockaddr_ll).cast(),
-                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            )
-        };
-        assert!(rc >= 0, "sendto: {}", std::io::Error::last_os_error());
-    }
 
     /// Every frame seen in `millis` whose DNS header has the response bit set,
     /// with the lengths the IP and UDP headers publish.
@@ -312,27 +177,11 @@ mod linux_tests {
     fn collect_replies(fd: i32, millis: u64) -> Vec<Reply> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(millis);
         let mut replies = Vec::new();
-        let mut buf = [0u8; 4096];
         while tokio::time::Instant::now() < deadline {
-            let tv = libc::timeval {
-                tv_sec: 0,
-                tv_usec: 50_000,
-            };
-            // Safety: `tv` outlives the call and `buf` is sized by `buf.len()`.
-            let n = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVTIMEO,
-                    (&tv as *const libc::timeval).cast(),
-                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-                );
-                libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0)
-            };
-            if n < 0 {
+            let Some(frame) = recv_tapped_frame(fd) else {
+                std::thread::sleep(Duration::from_millis(5));
                 continue;
-            }
-            let frame = &buf[..n as usize];
+            };
             if frame.len() < 14 + 20 + 8 + 12
                 || u16::from_be_bytes([frame[12], frame[13]]) != ETH_P_IP
                 // IPv4 header protocol: only UDP frames carry a DNS reply. An
@@ -364,38 +213,6 @@ mod linux_tests {
         replies
     }
 
-    /// An IPv4/UDP frame carrying `dns`, with `claimed_udp_len` written into the
-    /// UDP header whatever the frame actually holds.
-    fn frame_with_udp_len(port: u16, claimed_udp_len: u16, dns: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x02, 0, 0, 0, 0, 0x02, 0x02, 0, 0, 0, 0, 0x01];
-        out.extend_from_slice(&ETH_P_IP.to_be_bytes());
-
-        let ip_total_len = (20 + 8 + dns.len()) as u16;
-        let mut ip = vec![0x45, 0];
-        ip.extend_from_slice(&ip_total_len.to_be_bytes());
-        ip.extend_from_slice(&0u16.to_be_bytes()); // id
-        ip.extend_from_slice(&0u16.to_be_bytes()); // frag
-        ip.extend_from_slice(&[64, 17]); // ttl, protocol
-        ip.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
-        ip.extend_from_slice(&[127, 0, 0, 1]); // saddr
-        ip.extend_from_slice(&[127, 0, 0, 1]); // daddr
-        let mut sum = 0u32;
-        for pair in ip.as_chunks::<2>().0 {
-            sum += u32::from(u16::from_be_bytes(*pair));
-        }
-        sum = (sum & 0xFFFF) + (sum >> 16);
-        sum = (sum & 0xFFFF) + (sum >> 16);
-        ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-        out.extend_from_slice(&ip);
-
-        out.extend_from_slice(&12345u16.to_be_bytes()); // source port
-        out.extend_from_slice(&port.to_be_bytes()); // destination port
-        out.extend_from_slice(&claimed_udp_len.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes()); // UDP checksum
-        out.extend_from_slice(dns);
-        out
-    }
-
     /// A header-only query: QR=0, QDCOUNT=1, AN=NS=AR=0, RD=1.
     fn bare_query_header() -> Vec<u8> {
         let mut dns = Vec::new();
@@ -414,10 +231,6 @@ mod linux_tests {
         let port: u16 = 5711;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-disabled-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = AclConfig {
             enabled: false,
             default: AclDefault::Allow,
@@ -425,7 +238,7 @@ mod linux_tests {
             deny: Vec::new(),
             action: AclAction::Refuse,
         };
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "disabled.example.");
 
@@ -434,10 +247,10 @@ mod linux_tests {
         let v4 = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("disabled.example.", 0x5580),
+            &query_named("disabled.example.", 0x5580),
         )
         .expect("ACL disabled must still hit the IPv4 cache");
-        let mut expected_v4 = cached_reply("disabled.example.");
+        let mut expected_v4 = response_bytes("disabled.example.", ResponseCode::NoError);
         expected_v4[..2].copy_from_slice(&0x5580u16.to_be_bytes());
         assert_eq!(
             v4, expected_v4,
@@ -447,10 +260,10 @@ mod linux_tests {
         let v6 = send_from(
             "[::1]:0",
             &format!("[::1]:{port}"),
-            &query("disabled.example.", 0x5581),
+            &query_named("disabled.example.", 0x5581),
         )
         .expect("ACL disabled must still hit the IPv6 cache");
-        let mut expected_v6 = cached_reply("disabled.example.");
+        let mut expected_v6 = response_bytes("disabled.example.", ResponseCode::NoError);
         expected_v6[..2].copy_from_slice(&0x5581u16.to_be_bytes());
         assert_eq!(
             v6, expected_v6,
@@ -468,12 +281,8 @@ mod linux_tests {
         let port: u16 = 5701;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-refuse-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let stats = manager.take_stats();
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "cached.example.");
@@ -481,7 +290,7 @@ mod linux_tests {
         let reply = send_from(
             "127.0.0.2:0",
             &format!("127.0.0.1:{port}"),
-            &query("cached.example.", 0x5555),
+            &query_named("cached.example.", 0x5555),
         )
         .expect("kernel should answer REFUSED");
         assert_refused(&reply);
@@ -503,7 +312,7 @@ mod linux_tests {
                 .expect("sync error policy");
             for id in 0..64 {
                 socket
-                    .send_to(&query("cached.example.", id), ("127.0.0.1", port))
+                    .send_to(&query_named("cached.example.", id), ("127.0.0.1", port))
                     .expect("send");
             }
             let limited = wait_for_stats(&stats, |s| {
@@ -533,12 +342,8 @@ mod linux_tests {
         let port: u16 = 5732;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-opcode-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let stats = manager.take_stats();
         let mut cache = manager.take_cache();
         // The name is cached so only the ACL gate can keep a non-QUERY opcode
@@ -574,18 +379,14 @@ mod linux_tests {
         let port: u16 = 5702;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-drop-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Drop);
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let stats = manager.take_stats();
 
         let reply = send_from(
             "127.0.0.2:0",
             &format!("127.0.0.1:{port}"),
-            &query("drop.example.", 0x5556),
+            &query_named("drop.example.", 0x5556),
         );
         assert!(reply.is_none(), "drop must not answer");
         let snapshot = wait_for_stats(&stats, |s| s.acl_dropped >= 1);
@@ -601,18 +402,14 @@ mod linux_tests {
         let port: u16 = 5710;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-drop6-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Drop);
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let stats = manager.take_stats();
 
         let reply = send_from(
             "[::1]:0",
             &format!("[::1]:{port}"),
-            &query("drop6.example.", 0x5561),
+            &query_named("drop6.example.", 0x5561),
         );
         assert!(reply.is_none(), "drop must not answer IPv6");
         let snapshot = wait_for_stats(&stats, |s| s.acl_dropped >= 1);
@@ -628,24 +425,20 @@ mod linux_tests {
         let port: u16 = 5703;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-allow-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(
             AclDefault::Allow,
             &["127.0.0.0/8"],
             &["127.0.0.2/32"],
             AclAction::Refuse,
         );
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "allow.example.");
 
         let denied = send_from(
             "127.0.0.2:0",
             &format!("127.0.0.1:{port}"),
-            &query("allow.example.", 0x5557),
+            &query_named("allow.example.", 0x5557),
         )
         .expect("deny must win over allow");
         assert_refused(&denied);
@@ -653,7 +446,7 @@ mod linux_tests {
         let allowed = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("allow.example.", 0x5558),
+            &query_named("allow.example.", 0x5558),
         )
         .expect("allowed client should hit the cache");
         let message = Message::from_vec(&allowed).expect("parse hit");
@@ -670,19 +463,15 @@ mod linux_tests {
         let port: u16 = 5704;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-dyn-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let open = policy(AclDefault::Allow, &[], &[], AclAction::Refuse);
-        let mut manager = attach(&config_for(&pin), port, &open, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &open);
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "flip.example.");
 
         let first = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("flip.example.", 0x5559),
+            &query_named("flip.example.", 0x5559),
         )
         .expect("open policy should hit");
         assert_eq!(
@@ -702,7 +491,7 @@ mod linux_tests {
         let second = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("flip.example.", 0x555A),
+            &query_named("flip.example.", 0x555A),
         )
         .expect("closed policy refuses even a cached name");
         assert_refused(&second);
@@ -713,7 +502,7 @@ mod linux_tests {
         let third = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("flip.example.", 0x555B),
+            &query_named("flip.example.", 0x555B),
         )
         .expect("open policy hits again");
         assert_eq!(
@@ -736,12 +525,8 @@ mod linux_tests {
         let port: u16 = 5705;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-edns-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
-        let _manager = attach(&config_for(&pin), port, &acl, &lock);
+        let _guard = attach_lo_with_acl(&config_for(&pin), port, &acl);
 
         let listener = UdpSocket::bind(("127.0.0.1", port)).expect("bind dns port");
         listener
@@ -776,12 +561,8 @@ mod linux_tests {
         let port: u16 = 5708;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-v6-hit-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Allow, &[], &[], AclAction::Refuse);
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let stats = manager.take_stats();
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "v6allow.example.");
@@ -789,10 +570,10 @@ mod linux_tests {
         let reply = send_from(
             "[::1]:0",
             &format!("[::1]:{port}"),
-            &query("v6allow.example.", 0x555E),
+            &query_named("v6allow.example.", 0x555E),
         )
         .expect("an allowed IPv6 query should hit the v6 cache");
-        let mut expected = cached_reply("v6allow.example.");
+        let mut expected = response_bytes("v6allow.example.", ResponseCode::NoError);
         expected[..2].copy_from_slice(&0x555Eu16.to_be_bytes());
         assert_eq!(
             reply, expected,
@@ -812,10 +593,6 @@ mod linux_tests {
         let port: u16 = 5709;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-v6-cidr-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         // Allow everything, then deny the only source address we can use:
         // deny must win, exactly as it does on the IPv4 tries.
         let deny = policy(
@@ -824,14 +601,14 @@ mod linux_tests {
             &["::1/128"],
             AclAction::Refuse,
         );
-        let mut manager = attach(&config_for(&pin), port, &deny, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &deny);
         let mut cache = manager.take_cache();
         insert_cached(&mut cache, "v6cidr.example.");
 
         let refused = send_from(
             "[::1]:0",
             &format!("[::1]:{port}"),
-            &query("v6cidr.example.", 0x555F),
+            &query_named("v6cidr.example.", 0x555F),
         )
         .expect("deny must win over allow for IPv6");
         assert_refused(&refused);
@@ -846,7 +623,7 @@ mod linux_tests {
         let hit = send_from(
             "[::1]:0",
             &format!("[::1]:{port}"),
-            &query("v6cidr.example.", 0x5560),
+            &query_named("v6cidr.example.", 0x5560),
         )
         .expect("the allowed IPv6 client should hit the cache");
         assert_eq!(
@@ -869,12 +646,8 @@ mod linux_tests {
         let port: u16 = 5706;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-v6-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
-        let mut manager = attach(&config_for(&pin), port, &acl, &lock);
+        let mut manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
         let mut cache = manager.take_cache();
         // The ACL runs before the cache: a v6 entry must not answer a denied
         // client.
@@ -883,7 +656,7 @@ mod linux_tests {
         let reply = send_from(
             "[::1]:0",
             &format!("[::1]:{port}"),
-            &query("v6acl.example.", 0x555D),
+            &query_named("v6acl.example.", 0x555D),
         )
         .expect("IPv6 refusal should be answered in kernel");
         assert_refused(&reply);
@@ -905,30 +678,26 @@ mod linux_tests {
         let port: u16 = 5731;
         let pin = format!("/sys/fs/bpf/doggy-dns-test/acl-overclaim-{port}");
         cleanup(&pin);
-        let lock = LO_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
         let acl = policy(AclDefault::Deny, &[], &[], AclAction::Refuse);
-        let manager = attach(&config_for(&pin), port, &acl, &lock);
+        let manager = attach_lo_with_acl(&config_for(&pin), port, &acl);
 
         // The control proves the kernel refusal path is live, so "no reply"
         // below cannot be a program that failed to load.
         let control = send_from(
             "127.0.0.1:0",
             &format!("127.0.0.1:{port}"),
-            &query("overclaim.example.", 0x5570),
+            &query_named("overclaim.example.", 0x5570),
         )
         .expect("a well-formed query from a denied client is refused in kernel");
         assert_refused(&control);
 
-        let fd = raw_socket();
+        let fd = open_lo_sniffer();
         // A truthful length is refused, which pins the shape the overclaimed
         // frames must not produce.
         let truthful = overclaim_query();
-        send_frame(
-            fd,
-            &frame_with_udp_len(port, (8 + truthful.len()) as u16, &truthful),
+        send_frame_on_lo(
+            &udp_frame_with_claimed_len(12345, port, &truthful, (8 + truthful.len()) as u16),
+            ETH_P_IP,
         );
         let honest = collect_replies(fd, 500);
         assert!(
@@ -940,14 +709,20 @@ mod linux_tests {
         // Below the plain-query cap but above what the frame carries: the cap
         // lets this through, so only the containment check stands between it
         // and a reply publishing 192 payload bytes over a 12-byte message.
-        send_frame(fd, &frame_with_udp_len(port, 8 + 192, &bare_query_header()));
+        send_frame_on_lo(
+            &udp_frame_with_claimed_len(12345, port, &bare_query_header(), 8 + 192),
+            ETH_P_IP,
+        );
         assert_lengths_fit(&collect_replies(fd, 500));
 
         // Above the plain-query cap entirely.
-        send_frame(fd, &frame_with_udp_len(port, 1500, &bare_query_header()));
+        send_frame_on_lo(
+            &udp_frame_with_claimed_len(12345, port, &bare_query_header(), 1500),
+            ETH_P_IP,
+        );
         assert_lengths_fit(&collect_replies(fd, 500));
 
-        // Safety: `fd` came from `raw_socket` and is not used again.
+        // Safety: `fd` came from `open_lo_sniffer` and is not used again.
         unsafe { libc::close(fd) };
         drop(manager);
         cleanup(&pin);

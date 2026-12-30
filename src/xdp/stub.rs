@@ -6,6 +6,8 @@
 
 use doggy_dns_basic::DoggyDnsConfig;
 use doggy_dns_basic::ViewCatalog;
+use doggy_dns_basic::acl::CompiledAcl;
+use doggy_dns_basic::rrl::CompiledRrl;
 use doggy_dns_observability::XdpMetrics;
 use doggy_dns_plugin::Middleware;
 use std::sync::Arc;
@@ -46,6 +48,8 @@ pub fn init(
     _config: &DoggyDnsConfig,
     _middlewares: &mut Vec<Arc<dyn Middleware>>,
     _views: &ViewCatalog,
+    _compiled_acl: &CompiledAcl,
+    _compiled_rrl: &CompiledRrl,
 ) -> Xdp {
     Xdp
 }

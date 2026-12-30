@@ -7,7 +7,10 @@
 pub mod backend;
 pub mod suite;
 
+use doggy_dns_basic::view::ViewCatalog;
+use doggy_dns_sql::authority::SqlAuthority;
 use doggy_dns_sql::rdata;
+use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource};
 use hickory_proto::rr::rdata::{A, CNAME};
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use sqlx::sqlite::SqliteConnectOptions;
@@ -15,6 +18,7 @@ use sqlx::{Connection, SqliteConnection};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -285,4 +289,67 @@ pub async fn insert_rrset_weighted(
         .await
         .expect("insert weighted record");
     }
+}
+
+/// A SQL source over the empty view catalog with one suite's connection count.
+pub fn source_with_connections(
+    url: &str,
+    max_connections: u32,
+    config: SqlSourceConfig,
+) -> SqlZoneSource {
+    SqlZoneSource::connect(url, max_connections, config, Arc::new(ViewCatalog::empty()))
+        .expect("connect source")
+}
+
+/// A SQL source over the empty view catalog with the four-connection pool the
+/// direct source tests use.
+pub fn source(url: &str, config: SqlSourceConfig) -> SqlZoneSource {
+    source_with_connections(url, 4, config)
+}
+
+/// The authority tests share one source behind an `Arc`.
+pub fn shared_source(url: &str) -> Arc<SqlZoneSource> {
+    Arc::new(source_with_connections(url, 2, SqlSourceConfig::default()))
+}
+
+/// Insert one `A` record at `name` with the `names` row it requires.
+pub async fn insert_a(conn: &mut SqliteConnection, zone_id: i64, name: &str, ip: Ipv4Addr) {
+    insert_name(conn, zone_id, name, false).await;
+    insert_a_record(conn, zone_id, name, ip).await;
+}
+
+/// Rewrite the single `A` record at `name` in place, as a zone writer would.
+pub async fn set_a(conn: &mut SqliteConnection, name: &str, ip: Ipv4Addr) {
+    let rdata = rdata::encode(&RData::A(A(ip))).expect("encode a");
+    sqlx::query(
+        "UPDATE records SET rdata = ?1 \
+         WHERE rrset_id IN (SELECT id FROM rrsets WHERE name = ?2 AND record_type = ?3)",
+    )
+    .bind(rdata)
+    .bind(name)
+    .bind(i64::from(u16::from(RecordType::A)))
+    .execute(&mut *conn)
+    .await
+    .expect("update a record");
+}
+
+pub async fn set_serial(conn: &mut SqliteConnection, zone: &str, serial: i64) {
+    sqlx::query("UPDATE zones SET soa_serial = ?1 WHERE name = ?2")
+        .bind(serial)
+        .bind(zone)
+        .execute(&mut *conn)
+        .await
+        .expect("update serial");
+}
+
+/// The current metadata epoch of one loaded zone.
+pub fn epoch(authority: &SqlAuthority, zone: &str) -> u64 {
+    authority
+        .snapshot()
+        .zones
+        .into_iter()
+        .find(|loaded| loaded.origin == lower(zone))
+        .expect("zone has stats")
+        .stats
+        .epoch()
 }

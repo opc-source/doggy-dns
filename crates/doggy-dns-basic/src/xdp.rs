@@ -21,6 +21,29 @@ impl fmt::Display for XdpAttachMode {
     }
 }
 
+/// Which XDP hook the loader requests when it attaches to an interface.
+///
+/// Distinct from [`XdpAttachMode`], which decides whether the process attaches
+/// at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XdpHookMode {
+    /// Let the kernel choose (generic or native when the driver supports it).
+    #[default]
+    Auto,
+    /// Require native driver XDP.
+    Native,
+}
+
+impl fmt::Display for XdpHookMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+        })
+    }
+}
+
 /// What an expired cache entry does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +75,7 @@ pub struct XdpConfig {
     pub refresh_mode: XdpRefreshMode,
     pub refresh_lease_secs: u64,
     pub attach_mode: XdpAttachMode,
+    pub hook_mode: XdpHookMode,
     pub pin_path: String,
 }
 
@@ -68,6 +92,7 @@ impl Default for XdpConfig {
             refresh_mode: XdpRefreshMode::Stale,
             refresh_lease_secs: 2,
             attach_mode: XdpAttachMode::Auto,
+            hook_mode: XdpHookMode::Auto,
             pin_path: "/sys/fs/bpf/doggy-dns/dns_cache".to_string(),
         }
     }

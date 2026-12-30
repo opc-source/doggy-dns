@@ -585,12 +585,12 @@ fn a_server_reply_is_credited_for_the_rest_of_the_process() {
 // The entry the query takes is the whole decision, so it is pinned as a table
 // rather than inferred from which network call a test happens to reach.
 
-/// A name already in the ledger reads the client cache whatever else is true, and
-/// an open window outranks everything a name that is not.
+/// A confirmed name reads the client cache whatever else is true, and an open
+/// window outranks everything an unconfirmed name has.
 #[test]
 fn the_entry_table_picks_the_source_from_three_inputs() {
     let table = [
-        // Subscribed: pushes keep the client cache current, so it is the freshest
+        // Confirmed: pushes keep the client cache current, so it is the freshest
         // source available and a down registry does not make it worth cutting off.
         (true, false, false, QueryEntry::ClientCache),
         (true, false, true, QueryEntry::ClientCache),
@@ -602,10 +602,10 @@ fn the_entry_table_picks_the_source_from_three_inputs() {
         // the ledger only fills from answers this process got. The cache is tried
         // first, not only used, so an empty list still falls through to the server.
         (false, false, false, QueryEntry::CacheFirst),
-        // Once the registry has proven it answers, an unledgered name is asked of it
-        // first: an entry loaded from disk is not evidence about a name this process
-        // has never confirmed, and serving it would hold the previous run's addresses
-        // behind a live server.
+        // Once the registry has proven it answers, an unconfirmed name is asked of
+        // it first: an entry loaded from disk is not evidence about a name this
+        // process has never confirmed, and serving it would hold the previous run's
+        // addresses behind a live server.
         (false, true, false, QueryEntry::ServerFirst),
         // Inside the window the cache is the only source, and a name it does not hold
         // is refused rather than paid for twice. A proven outage is not unproven by a
@@ -614,11 +614,11 @@ fn the_entry_table_picks_the_source_from_three_inputs() {
         (false, true, true, QueryEntry::CacheOnly),
     ];
 
-    for (ledgered, ever_confirmed, window_open, want) in table {
+    for (confirmed, ever_confirmed, window_open, want) in table {
         assert_eq!(
-            entry_of(ledgered, ever_confirmed, window_open),
+            entry_of(confirmed, ever_confirmed, window_open),
             want,
-            "ledgered={ledgered}, ever_confirmed={ever_confirmed}, window_open={window_open}"
+            "confirmed={confirmed}, ever_confirmed={ever_confirmed}, window_open={window_open}"
         );
     }
 }

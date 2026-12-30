@@ -66,17 +66,29 @@ pub enum ConfigSnapshot {
 
 impl ConfigSnapshot {
     /// Redact raw TOML content once. Never touches the filesystem: the
-    /// content comes from `doggy_dns_basic::load_config`.
+    /// content comes from `doggy_dns_basic::load_config`. Parser errors can
+    /// echo an offending line, so their message is sanitized before it is
+    /// exposed through `get_config`.
     pub fn capture(raw: &str) -> Self {
         match redact::redact_toml(raw) {
             Ok((content, redacted_keys)) => Self::Redacted {
                 content,
                 redacted_keys,
             },
-            Err(e) => Self::Error {
-                code: "config_parse_error",
-                message: format!("failed to parse config: {e}"),
-            },
+            Err(e) => {
+                // `message()` omits the echoed source line, which can contain
+                // values under arbitrary keys (for example custom headers).
+                let detail = match &e {
+                    redact::RedactError::ParseError(error) => error.message().to_string(),
+                    redact::RedactError::SerializeError(_) => "invalid configuration".to_string(),
+                };
+                Self::Error {
+                    code: "config_parse_error",
+                    message: redact::sanitize_error_message(&format!(
+                        "failed to parse config: {detail}"
+                    )),
+                }
+            }
         }
     }
 }

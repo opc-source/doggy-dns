@@ -1,7 +1,8 @@
 name: SQL backends
 
-# Live PostgreSQL/MySQL coverage. The multi-backend cases are #[ignore]d, so
-# `cargo test --workspace` in rust.yml never needs a service container.
+# Live PostgreSQL/MySQL coverage plus the SQL/views end-to-end suites. The
+# multi-backend cases are #[ignore]d, so `cargo test --workspace` in rust.yml
+# never needs a service container.
 
 concurrency:
   group: sql-backends-${{ github.ref }}
@@ -11,65 +12,61 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - 'crates/doggy-dns-sql/**'
       - 'crates/doggy-dns-core/**'
       - 'src/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-plugin/**'
+      - 'crates/doggy-dns-control/**'
+      - 'crates/doggy-dns-observability/**'
+      - 'crates/doggy-dns-nacos/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/e2e-local.sh'
+      - 'scripts/e2e-images.env'
+      - 'scripts/generate_sql_zone_fixture.py'
+      - 'scripts/sql_e2e_load.py'
+      - 'scripts/views_e2e.py'
+      - '.github/actions/dnsperf-run/**'
       - '.github/workflows/sql-backends-ci.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'crates/doggy-dns-sql/**'
-      - 'crates/doggy-dns-core/**'
-      - 'src/**'
-      - 'crates/doggy-dns-basic/**'
-      - 'crates/doggy-dns-plugin/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/sql-backends-ci.yml'
+    paths: *paths
 
 env:
   CARGO_TERM_COLOR: always
-  DOGGY_TEST_PG_URL: postgres://doggy:doggy@127.0.0.1:5432/doggy
-  DOGGY_TEST_MYSQL_URL: mysql://root:doggy@127.0.0.1:3306
 
 jobs:
   backends:
     name: PostgreSQL + MySQL
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: doggy
-          POSTGRES_PASSWORD: doggy
-          POSTGRES_DB: doggy
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U doggy"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: doggy
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pdoggy"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
+    env:
+      # e2e-local.sh picks the first of podman/docker on PATH; CI services are
+      # docker containers, so pin the runtime explicitly.
+      CONTAINER_RUNTIME: docker
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run backend suites
-        run: cargo test -p doggy-dns-sql --lib --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture
+        run: scripts/e2e-local.sh sql
+
+  sql-e2e:
+    name: SQL views + load e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install dnsperf
+        uses: ./.github/actions/dnsperf-run
+        with:
+          install: true
+          run: false
+      - name: Views e2e
+        run: scripts/e2e-local.sh views
+      - name: SQL load e2e
+        run: scripts/e2e-local.sh sql-load

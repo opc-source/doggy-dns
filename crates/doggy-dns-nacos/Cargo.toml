@@ -22,9 +22,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-dashmap = { workspace = true }
-hickory-proto = { workspace = true }
-tokio = { workspace = true }
 
 [[bench]]
 name = "nacos_bench"

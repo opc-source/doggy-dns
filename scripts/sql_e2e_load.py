@@ -172,9 +172,15 @@ def rcode_totals_match(rcodes, completed):
     return sum(rcodes.values()) == completed
 
 
-def mode_verdict(load_mode, server, bump_serial=False):
+def mode_verdict(load_mode, server, bump_serial=False, xdp_serving=False):
     """Whether the zones loaded in the mode the run asked for, and served from
-    it: a lazy run must have lazy counters, a snapshot run snapshot lookups."""
+    it: a lazy run must have lazy counters, a snapshot run snapshot lookups.
+
+    With XDP serving, warm-up populates the kernel cache and measured traffic
+    can be answered there without reaching SQL, so the userspace lookup
+    counters may legitimately stay put; loaded-mode counts, serial rebuilds and
+    failure counters still decide the verdict.
+    """
     zones = {
         "lazy": server.get("lazyZones", 0),
         "snapshot": server.get("snapshotZones", 0),
@@ -182,10 +188,12 @@ def mode_verdict(load_mode, server, bump_serial=False):
     ok = True
     if load_mode in ("lazy", "mixed"):
         ok = ok and zones["lazy"] > 0
-        ok = ok and server.get("lazyHits", 0) + server.get("lazyMisses", 0) > 0
+        if not xdp_serving:
+            ok = ok and server.get("lazyHits", 0) + server.get("lazyMisses", 0) > 0
     if load_mode in ("snapshot", "mixed"):
         ok = ok and zones["snapshot"] > 0
-        ok = ok and server.get("snapshotLookups", 0) > 0
+        if not xdp_serving:
+            ok = ok and server.get("snapshotLookups", 0) > 0
     if bump_serial and load_mode in ("snapshot", "mixed"):
         ok = ok and server.get("snapshotBuilds", 0) > 0
     if load_mode == "lazy":
@@ -197,11 +205,14 @@ def mode_verdict(load_mode, server, bump_serial=False):
         lazy_lookups = server.get("lazyHits", 0) + server.get("lazyMisses", 0)
         snapshot_lookups = server.get("snapshotLookups", 0)
         total = lazy_lookups + snapshot_lookups
-        share = lazy_lookups / total if total else 0.0
-        # A token amount of traffic on one mode would let a size-skewed
-        # fixture pass the "both modes" claim without really comparing them.
-        ok = ok and 0.2 <= share <= 0.8
-        result["lazy_lookup_share"] = round(share, 3)
+        if total or not xdp_serving:
+            share = lazy_lookups / total if total else 0.0
+            # A token amount of traffic on one mode would let a size-skewed
+            # fixture pass the "both modes" claim without really comparing them.
+            ok = ok and 0.2 <= share <= 0.8
+            result["lazy_lookup_share"] = round(share, 3)
+    if xdp_serving:
+        result["served_by_xdp"] = True
     result["ok"] = ok
     return result
 
@@ -210,7 +221,8 @@ def compute_verdict(answered, unexpected, server, lost, client_errors,
                     xdp_requested, xdp_attached, load_mode="lazy",
                     bump_serial=False, zone_issues=()):
     """The run's pass/fail report, separated from `main` so it is unit-tested."""
-    modes = mode_verdict(load_mode, server, bump_serial)
+    modes = mode_verdict(load_mode, server, bump_serial,
+                         xdp_requested and xdp_attached)
     verdict = {
         "unexpected_rcodes": {
             RCODE_NAMES.get(code, str(code)): count

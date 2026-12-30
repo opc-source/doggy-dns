@@ -46,7 +46,7 @@ pub fn service_name_from_name<'a>(name: &'a LowerName, zone: &LowerName) -> Opti
 /// dotted service cannot alias the canonical multi-label one, and rejects
 /// non-UTF-8 (RFC 1035 binary) labels.
 fn label_text(label: &[u8]) -> Option<&str> {
-    if label.iter().any(|byte| *byte < 0x20) || label.contains(&b'.') {
+    if label.iter().any(u8::is_ascii_control) || label.contains(&b'.') {
         return None;
     }
     std::str::from_utf8(label).ok()

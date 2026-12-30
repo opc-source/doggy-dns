@@ -1,3 +1,4 @@
+#![cfg(feature = "nacos")]
 #![allow(clippy::disallowed_methods)]
 
 //! End-to-end tests for the live Nacos path: `NacosServiceWatcher` -> the Nacos
@@ -6,14 +7,15 @@
 //! Every case needs a running Nacos server, so they are `#[ignore]`d and never
 //! join `cargo test --workspace`. CI runs them in `.github/workflows/nacos-ci.yml`.
 //!
-//! Locally (Podman; the image comes from a mirror because Docker Hub is not
-//! reachable from this network):
+//! Locally (Podman; the image comes from `scripts/e2e-images.env`, override it
+//! there when Docker Hub is not reachable):
 //!
 //! ```text
+//! set -a; . scripts/e2e-images.env; set +a
 //! podman run -d --name doggy-nacos \
-//!   -e MODE=standalone -e JVM_XMS=384m -e JVM_XMX=512m \
-//!   -p 8848:8848 -p 9848:9848 \
-//!   docker.m.daocloud.io/nacos/nacos-server:v2.5.4
+//!   -e MODE=standalone -e NACOS_AUTH_ENABLE=false \
+//!   -e JVM_XMS=512m -e JVM_XMX=512m \
+//!   -p 8848:8848 -p 9848:9848 "$NACOS_IMAGE"
 //! cargo test --test nacos_e2e_test -- --ignored --nocapture
 //! ```
 //!
@@ -649,7 +651,7 @@ async fn e2e_weighted_instance_metadata_returns_one_record_and_zero_weights_noda
         )
         .await;
 
-    let server = DoggyDns::start(15418).await;
+    let server = DoggyDns::start(15425).await;
     let qname = service_qname("e2e-weighted");
     let message = server.await_answers(&qname, RecordType::A, 1).await;
     for _ in 0..20 {

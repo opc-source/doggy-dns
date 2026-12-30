@@ -209,15 +209,6 @@ fn referral_glue(control: LookupControlFlow<AuthorityResponse, LookupError>) -> 
     }
 }
 
-async fn set_serial(conn: &mut SqliteConnection, zone: &str, serial: i64) {
-    sqlx::query("UPDATE zones SET soa_serial = ?1 WHERE name = ?2")
-        .bind(serial)
-        .bind(zone)
-        .execute(&mut *conn)
-        .await
-        .expect("update serial");
-}
-
 /// Rewrite the single `A` record of one view's RRset, as a zone writer would.
 async fn set_view_a(conn: &mut SqliteConnection, view: &str, name: &str, ip: Ipv4Addr) {
     let blob = rdata::encode(&RData::A(A(ip))).expect("encode a");
@@ -232,17 +223,6 @@ async fn set_view_a(conn: &mut SqliteConnection, view: &str, name: &str, ip: Ipv
     .execute(&mut *conn)
     .await
     .expect("update a view record");
-}
-
-fn epoch(authority: &SqlAuthority, zone: &str) -> u64 {
-    authority
-        .snapshot()
-        .zones
-        .into_iter()
-        .find(|loaded| loaded.origin == lower(zone))
-        .expect("zone has stats")
-        .stats
-        .epoch()
 }
 
 fn mode_of(authority: &SqlAuthority, zone: &str) -> LoadMode {
@@ -1677,6 +1657,94 @@ async fn prepare_views_loads_rows_for_a_new_view_without_a_serial_bump() {
         addresses_of(&answer_records(default)),
         vec![Ipv4Addr::new(192, 0, 2, 3)]
     );
+}
+
+#[tokio::test]
+async fn a_view_reload_keeps_a_snapshot_whose_serial_is_not_forward() {
+    for (rolled, label) in [
+        (8i64, "went backwards"),
+        (9 + 0x8000_0000, "differs by 2^31"),
+    ] {
+        let db = TempDb::new().await;
+        let mut conn = writer(&db.url()).await;
+        let snap_zone = insert_zone(&mut conn, "snap.example.com.", 9).await;
+        set_load_mode(&mut conn, snap_zone, "snapshot").await;
+        insert_name(&mut conn, snap_zone, "www.snap.example.com.", false).await;
+        insert_name_in(&mut conn, snap_zone, "town", "www.snap.example.com.", false).await;
+        insert_rrset(
+            &mut conn,
+            snap_zone,
+            "www.snap.example.com.",
+            RecordType::A,
+            60,
+            &[RData::A(A(Ipv4Addr::new(192, 0, 2, 3)))],
+        )
+        .await;
+        insert_rrset_in(
+            &mut conn,
+            snap_zone,
+            "town",
+            "www.snap.example.com.",
+            RecordType::A,
+            60,
+            &[RData::A(A(Ipv4Addr::new(192, 0, 2, 4)))],
+        )
+        .await;
+
+        let policy = ViewPolicy::empty();
+        let source = Arc::new(
+            SqlZoneSource::connect_with_policy(
+                &db.url(),
+                2,
+                source_config(AnyPolicy::Minimal),
+                policy.clone(),
+            )
+            .expect("connect source"),
+        );
+        let authority = Arc::new(
+            SqlAuthority::build_with_policy(
+                source,
+                vec![lower("snap.example.com.")],
+                LazyZoneConfig::default(),
+                policy.clone(),
+                Arc::new(SourceHealth::default()),
+                true,
+            )
+            .await
+            .expect("build authority"),
+        );
+        let before = lookup(&authority, 0, "www.snap.example.com.", RecordType::A).await;
+        assert_eq!(
+            addresses_of(&answer_records(before)),
+            vec![Ipv4Addr::new(192, 0, 2, 3)]
+        );
+
+        set_a(
+            &mut conn,
+            "www.snap.example.com.",
+            Ipv4Addr::new(192, 0, 2, 99),
+        )
+        .await;
+        set_serial(&mut conn, "snap.example.com.", rolled).await;
+
+        let next = Arc::new(
+            ViewCatalog::compile(&[ViewConfig {
+                name: "town".into(),
+                match_clients: vec!["10.20.0.0/16".into()],
+            }])
+            .unwrap(),
+        );
+        let prepared = authority.prepare_views(&next).await.expect("prepare views");
+        prepared.commit();
+        policy.replace_validated(Arc::clone(&next));
+
+        let kept = lookup(&authority, 0, "www.snap.example.com.", RecordType::A).await;
+        assert_eq!(
+            addresses_of(&answer_records(kept)),
+            vec![Ipv4Addr::new(192, 0, 2, 3)],
+            "a view reload whose snapshot serial {label} must keep the served snapshot"
+        );
+    }
 }
 
 #[tokio::test]

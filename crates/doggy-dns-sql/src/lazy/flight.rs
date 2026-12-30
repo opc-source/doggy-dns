@@ -37,12 +37,15 @@ impl<K: Eq + Hash + Clone> Flights<K> {
     pub(crate) fn in_flight(&self, key: &K) -> bool {
         self.map
             .lock()
-            .expect("flight map poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(key)
     }
 
     pub(crate) fn join(&self, key: K, queued: bool) -> Flight<K> {
-        let mut map = self.map.lock().expect("flight map poisoned");
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(sender) = map.get(&key) {
             Flight {
                 leader: false,
@@ -91,7 +94,10 @@ impl<K: Eq + Hash + Clone> Flight<K> {
     }
 
     pub(crate) fn admitted(&self) {
-        let map = self.map.lock().expect("flight map poisoned");
+        let map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(sender) = map.get(&self.key) {
             sender.send_replace(FlightState::Running);
         }
@@ -124,7 +130,7 @@ impl<K: Eq + Hash + Clone> Flight<K> {
         if let Some(sender) = self
             .map
             .lock()
-            .expect("flight map poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key)
         {
             let _ = sender.send(state);
@@ -139,8 +145,30 @@ impl<K: Eq + Hash> Drop for Flight<K> {
             // closed channel as a failure, and the next query starts a new flight.
             self.map
                 .lock()
-                .expect("flight map poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_flight_map_is_recovered() {
+        let flights = Flights::<u32>::new();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = flights.map.lock().expect("fresh flight map lock");
+            panic!("poison the flight map lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(flights.map.is_poisoned());
+        assert!(!flights.in_flight(&1));
+        let flight = flights.join(1, false);
+        assert!(flight.is_leader());
+        assert!(flights.in_flight(&1));
+        drop(flight);
+        assert!(!flights.in_flight(&1));
     }
 }

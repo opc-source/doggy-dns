@@ -13,16 +13,26 @@ name: Perf E2E
 # measurement put the gap near 13% (docs/benchmarks/allocator-ab.md). The arms
 # deliberately stay in one job: splitting them onto different runners would
 # make the side-by-side report a cross-runner comparison.
+#
+# Like the component benchmarks, this is informational and opt-in on PRs via
+# the `perf` label; nightly, workflow_dispatch and main pushes keep it covered.
 
 concurrency:
   group: perf-e2e-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event.action != 'labeled' }}
 
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 3 * * *'
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
     paths-ignore:
       - 'docs/**'
       - '**.md'
@@ -33,6 +43,10 @@ env:
 jobs:
   userspace-e2e:
     name: Perf E2E
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'perf') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'perf'))
     runs-on: ubuntu-latest
     # Two release LTO builds plus two 30 s dnsperf windows; without a bound a
     # stuck build would hold the concurrency slot until the default timeout.

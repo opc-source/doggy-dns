@@ -32,7 +32,9 @@ pub struct PrimeSnapshot {
 
 impl PrimeState {
     fn lock(&self) -> MutexGuard<'_, PrimeInner> {
-        self.inner.lock().expect("prime state lock poisoned")
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn primed(&self) -> bool {
@@ -183,5 +185,27 @@ impl RecursiveAuthority {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_prime_state_lock_is_recovered() {
+        let state = PrimeState::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock();
+            panic!("poison the prime state lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(state.inner.is_poisoned());
+
+        // `/readyz` and `get_runtime_status` read through this lock, so a
+        // poisoned guard must not turn every later probe into a panic.
+        assert!(!state.primed());
+        assert!(state.mark_success(state.generation()));
+        assert!(state.primed());
     }
 }

@@ -195,6 +195,43 @@ plain_setting = "keep-me"
     assert_eq!(redacted.len(), 3, "got: {redacted:?}");
 }
 
+/// A parse error from `ConfigSnapshot::capture` must not echo the offending
+/// TOML source line: credentials in URLs, sensitive assignments, or arbitrary
+/// header values never reach `get_config`.
+#[test]
+fn config_snapshot_parse_errors_are_sanitized() {
+    use doggy_dns_control::ConfigSnapshot;
+
+    let url = ConfigSnapshot::capture("endpoint = postgres://alice:hunter2@db.internal/zones\n");
+    let ConfigSnapshot::Error { code, message } = url else {
+        panic!("unquoted URL must be a TOML parse error");
+    };
+    assert_eq!(code, "config_parse_error");
+    assert!(message.starts_with("failed to parse config: "), "{message}");
+    assert!(!message.contains("alice"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(!message.contains("endpoint ="), "{message}");
+
+    let assignment = ConfigSnapshot::capture("password = letmein\n");
+    let ConfigSnapshot::Error { code, message } = assignment else {
+        panic!("unquoted value must be a TOML parse error");
+    };
+    assert_eq!(code, "config_parse_error");
+    assert!(message.starts_with("failed to parse config: "), "{message}");
+    assert!(!message.contains("letmein"), "{message}");
+    assert!(!message.contains("password ="), "{message}");
+
+    let headers = ConfigSnapshot::capture(
+        "[observability.headers]\nX-Custom = \"custom-header-secret\"\nnot valid\n",
+    );
+    let ConfigSnapshot::Error { code, message } = headers else {
+        panic!("invalid table must be a TOML parse error");
+    };
+    assert_eq!(code, "config_parse_error");
+    assert!(message.starts_with("failed to parse config: "), "{message}");
+    assert!(!message.contains("custom-header-secret"), "{message}");
+}
+
 #[test]
 fn sanitize_error_message_redacts_url_userinfo_and_sensitive_assignments() {
     let message = sanitize_error_message(

@@ -35,8 +35,10 @@ data. Adding, removing or renaming a declared view prepares affected SQL
 metadata and snapshot data before publication; rows for a newly declared view
 are read even when `zones.soa_serial` did not move. Lazy zones keep their
 caches for existing view ids, and snapshot zones replace their data at the same
-serial. With XDP enabled, the kernel view tries are rewritten behind the ACL
-bypass so the userspace and kernel selection tables switch together.
+serial; a serial that is not forward (rollback or an exact 2^31 difference) is
+rejected and keeps the served data, as in a refresh rebuild. With XDP enabled,
+the kernel view tries are rewritten behind the ACL bypass so the userspace and
+kernel selection tables switch together.
 
 ## Selection
 

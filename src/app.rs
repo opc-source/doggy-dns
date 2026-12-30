@@ -6,7 +6,7 @@ use crate::reload_driver::run_reloads;
 use crate::remote;
 use crate::{control_plane, dns, plugins, reload, sql_metrics, xdp};
 use anyhow::Result;
-use doggy_dns_basic::{ViewCatalog, ViewPolicy};
+use doggy_dns_basic::{ViewPolicy, validate::CompiledRuntime};
 use doggy_dns_control::reload_control::LoadedFrom;
 use doggy_dns_core::handler::AnswerRotation;
 use doggy_dns_observability::Observability;
@@ -110,15 +110,27 @@ pub(crate) async fn async_main(
         middlewares.push(metrics);
     }
 
-    // Compile the initial client-region policy before any listener exists; a
-    // reload publishes a replacement through the shared ViewPolicy.
-    let view_catalog = Arc::new(ViewCatalog::compile(&config.views)?);
+    // Reuse the policies validation already compiled: the view catalog, ACL
+    // and RRL are built once here and the same artifacts seed the kernel.
+    let CompiledRuntime {
+        acl: compiled_acl,
+        rrl: compiled_rrl,
+        views: compiled_views,
+    } = loaded.runtime.clone();
+    // A reload publishes a replacement through the shared ViewPolicy.
+    let view_catalog = Arc::new(compiled_views);
     let views = ViewPolicy::new(Arc::clone(&view_catalog));
 
     // Initialize the XDP fast path (Linux + `xdp` feature; a stub elsewhere).
     // The handle owns the manager, which must stay alive for the server
     // lifetime — dropping it detaches the XDP program from the interface.
-    let mut xdp = xdp::init(config, &mut middlewares, &view_catalog);
+    let mut xdp = xdp::init(
+        config,
+        &mut middlewares,
+        &view_catalog,
+        &compiled_acl,
+        &compiled_rrl,
+    );
 
     tasks.xdp_task = xdp::start_stats(
         &mut xdp,
@@ -166,8 +178,7 @@ pub(crate) async fn async_main(
     // The runtime ACL is built once and shared: the handler reads it on every
     // query, and the control plane's `set_acl` tool swaps the policy inside
     // this same instance, so a change affects the next query.
-    let acl = doggy_dns_core::security::Acl::new(config.acl.clone())
-        .map_err(|error| anyhow::anyhow!("invalid acl config: {error}"))?;
+    let acl = doggy_dns_core::security::Acl::from_compiled(config.acl.clone(), compiled_acl);
     // Mirror the policy into the XDP maps before any query can arrive. A missing
     // sink (no fast path) leaves userspace enforcing the policy alone.
     if let Some(sink) = xdp.take_acl_sink() {
@@ -177,8 +188,7 @@ pub(crate) async fn async_main(
     // RRL is process state: the config is validated once here, the handler reads
     // the shared limiter on every client UDP response, and the kernel
     // sync sink below covers XDP cache hits.
-    let rrl = doggy_dns_core::security::Rrl::new(config.rrl.clone())
-        .map_err(|error| anyhow::anyhow!("invalid rrl config: {error}"))?;
+    let rrl = doggy_dns_core::security::Rrl::from_compiled(config.rrl.clone(), compiled_rrl);
     // Mirror the RRL policy into the kernel maps. Without a sink (no fast
     // path) the userspace limiter alone covers every response.
     if let Some(sink) = xdp.take_rrl_sink() {

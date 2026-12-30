@@ -42,28 +42,29 @@ pub const NACOS_CACHE_READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// Which source a query reads first, and what it may fall back to.
 ///
 /// The three inputs are everything the watcher knows about the name and about
-/// Nacos: whether this process registered a subscription for the name, whether
-/// the registry has ever answered it, and whether the failure window is open.
-/// Keeping that as a table rather than as branches spread across the call sites
-/// is what lets the rules be read - and tested - as one statement.
+/// Nacos: whether the name is confirmed (subscribed with an answer behind it),
+/// whether the registry has ever answered anything, and whether the failure
+/// window is open. Keeping that as a table rather than as branches spread
+/// across the call sites is what lets the rules be read - and tested - as one
+/// statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryEntry {
-    /// The name is subscribed: read the client's cache. Pushes keep it current, so
+    /// The name is confirmed: read the client's cache. Pushes keep it current, so
     /// it is the freshest source there is, and it answers locally even while the
     /// registry is down. A name whose entry has not been written yet is the one
     /// case where this read reaches the server, and it keeps the full
     /// [`NACOS_LOOKUP_TIMEOUT`] for that.
     ClientCache,
-    /// Not subscribed, and the registry has never answered this process: the
+    /// Not confirmed, and the registry has never answered this process: the
     /// client's cache first. An entry it holds answers a start-up outage; an empty
     /// list is not served, so the name still gets its server confirmation.
     CacheFirst,
-    /// Not subscribed, and the registry does answer: ask it, and read the client's
+    /// Not confirmed, and the registry does answer: ask it, and read the client's
     /// cache only after that call failed. A disk-loaded entry is not evidence
     /// about a name this process has never confirmed, and serving it ahead of a
     /// live server would hold the previous run's addresses for a TTL.
     ServerFirst,
-    /// Not subscribed and the failure window is open: the client's cache is the
+    /// Not confirmed and the failure window is open: the client's cache is the
     /// only source, and a name it does not hold is refused without waiting on the
     /// registry.
     CacheOnly,
@@ -71,8 +72,8 @@ pub enum QueryEntry {
 
 /// The table behind [`QueryEntry`]. See the variants for what each state means
 /// and why it reads what it reads.
-pub fn entry_of(ledgered: bool, ever_confirmed: bool, window_open: bool) -> QueryEntry {
-    if ledgered {
+pub fn entry_of(confirmed: bool, ever_confirmed: bool, window_open: bool) -> QueryEntry {
+    if confirmed {
         QueryEntry::ClientCache
     } else if window_open {
         QueryEntry::CacheOnly
@@ -199,9 +200,9 @@ impl ServiceCatalog for NacosServiceWatcher {
         }
 
         let now = doggy_dns_basic::time::unix_now_secs();
-        self.subscriptions.touch(service, now);
+        // Touch the idle timestamp and read confirmation under one ledger lock.
         let entry = entry_of(
-            self.subscriptions.is_confirmed(service),
+            self.subscriptions.touch_and_is_confirmed(service, now),
             self.backoff.ever_confirmed(),
             self.backoff.is_open(now),
         );
@@ -323,9 +324,6 @@ impl NacosServiceWatcher {
     /// The subscribe itself runs in the background: a cache answer never waits
     /// for a registry round trip.
     async fn answer_from_cache(&self, service: &str) -> Option<CatalogAnswer> {
-        if self.subscriptions.is_retiring(service) {
-            return None;
-        }
         if !self
             .subscriptions
             .arm_cache_probe(service, || self.subscribe_name(service))

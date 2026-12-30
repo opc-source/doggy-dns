@@ -21,7 +21,7 @@ async-trait = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-resolver = { workspace = true }
 hickory-server = { workspace = true }
-tokio = { workspace = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -29,7 +29,15 @@ doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 criterion = { workspace = true }
 dashmap = { workspace = true }
-hickory-proto = { workspace = true }
+tokio = { version = "1", features = [
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "test-util",
+] }
 tracing-subscriber = { workspace = true }
 
 [[bench]]

@@ -144,14 +144,20 @@ impl Rrl {
     /// Build the runtime from the startup config. A bad prefix, window, table
     /// size or exempt CIDR fails here with the config field named.
     pub fn new(config: RrlConfig) -> Result<Arc<Self>, String> {
-        let compiled = Arc::new(config.compile()?);
+        let compiled = config.compile()?;
+        Ok(Self::from_compiled(config, compiled))
+    }
+
+    /// Build the runtime from a policy compiled during configuration
+    /// validation, avoiding a second compile at startup.
+    pub fn from_compiled(config: RrlConfig, compiled: CompiledRrl) -> Arc<Self> {
         if config.enabled {
             log_policy("rrl policy loaded at startup", &config, false);
         } else {
             tracing::debug!("rrl policy loaded at startup: disabled");
         }
-        Ok(Arc::new(Self {
-            policy: PolicyCell::new(compiled, config.enabled),
+        Arc::new(Self {
+            policy: PolicyCell::new(Arc::new(compiled), config.enabled),
             kernel: OnceLock::new(),
             buckets: DashMap::new(),
             admission: Mutex::new(VecDeque::new()),
@@ -161,7 +167,7 @@ impl Rrl {
             dropped: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
             logged: AtomicU64::new(0),
-        }))
+        })
     }
 
     /// A limiter that never charges a response, used by the constructors that
@@ -257,7 +263,10 @@ impl Rrl {
         } else {
             // Serialize misses with policy replacement. Use the live cap even
             // when this request started under an older policy.
-            let mut queue = self.admission.lock().expect("RRL admission lock");
+            let mut queue = self
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(row) = self.buckets.get_mut(&key) {
                 row
             } else {
@@ -418,7 +427,10 @@ impl Rrl {
     fn install_locked(&self, compiled: Arc<CompiledRrl>, sync_kernel: bool) {
         let enabled = compiled.config().enabled;
         {
-            let mut queue = self.admission.lock().expect("RRL admission lock");
+            let mut queue = self
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let old = self.policy.load();
             let starts = |a, b| a == 0 && b != 0;
             let total = starts(
@@ -513,5 +525,37 @@ impl RrlWriter<'_> {
 
     pub fn active_compiled(&self) -> CompiledRrl {
         self.policy.active().as_ref().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doggy_dns_basic::rrl::RrlConfig;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_poisoned_admission_lock_does_not_break_limiting_or_install() {
+        let rrl = Rrl::new(RrlConfig {
+            enabled: true,
+            ..RrlConfig::default()
+        })
+        .expect("default rrl");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = rrl.admission.lock().expect("fresh admission lock");
+            panic!("poison the admission lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(rrl.admission.is_poisoned());
+
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(rrl.limit(ip, RrlCategory::Positive).is_none());
+        rrl.set(RrlConfig {
+            enabled: true,
+            positive_per_second: 1,
+            ..RrlConfig::default()
+        })
+        .expect("policy replacement must survive a poisoned admission lock");
+        assert_eq!(rrl.status().config.positive_per_second, 1);
     }
 }

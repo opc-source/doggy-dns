@@ -148,7 +148,8 @@ The tool recursively masks `password`, `token`, `secret`, `authorization`,
 ```
 
 If the captured content cannot be parsed as TOML (defensive; startup
-validation normally prevents this):
+validation normally prevents this), the parser detail is sanitized like a
+reload error so URL credentials and sensitive assignments are not echoed:
 
 ```json
 {

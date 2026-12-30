@@ -16,12 +16,10 @@ pub(crate) const ETH_P_IPV6: u16 = 0x86DD;
 pub(crate) const IPPROTO_UDP: u8 = 17;
 pub(crate) const IPV6_HDR_LEN: usize = 40;
 
-/// Largest UDP/L4 length the fast path will touch. Only queries that carry a
-/// single question ever match the cache, so anything above this is passed on.
-pub(crate) const MAX_UDP_DNS_LEN: usize = 1500;
+pub(crate) use doggy_dns_xdp_abi::{MAX_UDP_DNS_LEN, UDP_HDR_LEN};
 
 pub(crate) const ETH_HDR_LEN: usize = core::mem::size_of::<EthHdr>();
-pub(crate) const UDP_HDR_LEN: usize = core::mem::size_of::<UdpHdr>();
+const _: () = assert!(UDP_HDR_LEN == core::mem::size_of::<UdpHdr>());
 
 /// Chunk size used when copying cached responses into the frame. See
 /// [`copy_chunk`] for why this shape matters to the verifier.

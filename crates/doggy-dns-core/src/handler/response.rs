@@ -4,8 +4,8 @@
 use super::rotation::rotated;
 use super::security::rrl_category;
 use super::xdp_payload::{
-    max_message_size, probe_for_xdp_with_shape, serialize_for_xdp_with_shape, xdp_error_payload,
-    xdp_error_probe,
+    XdpProbe, max_message_size, probe_for_xdp_with_shape, serialize_for_xdp_with_shape,
+    xdp_error_payload, xdp_error_probe,
 };
 use super::{DoggyDnsHandler, QueryContext, Records, ResponseClass, Sections};
 use doggy_dns_basic::CompiledRrl;
@@ -31,6 +31,14 @@ struct GatePlan {
     rrl_policy: Option<Arc<CompiledRrl>>,
     cheap_size: Option<u16>,
     probe_early: bool,
+}
+
+/// The shared probe → RRL gate result, or the enforcing verdict's reply.
+struct GatedResponse {
+    edns: Option<Edns>,
+    plan: GatePlan,
+    early_probe: Option<XdpProbe>,
+    limited: Option<RrlLimited>,
 }
 
 impl DoggyDnsHandler {
@@ -89,6 +97,50 @@ impl DoggyDnsHandler {
             plan.rrl_policy.as_deref(),
         )
         .await
+    }
+
+    /// Run the shared early-probe and RRL gate sequence for one response, over
+    /// either the normal or the lookup-error probe. Returns the enforcing
+    /// verdict's reply unchanged, or the gate state the caller finishes with.
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_response<R: ResponseHandler>(
+        &self,
+        request: &Request,
+        response_handle: &mut R,
+        sections: &Sections<'_>,
+        ctx: &QueryContext<'_>,
+        xdp_cacheable: bool,
+        bypass_xdp: bool,
+        probe: impl FnOnce(XdpCacheShape, Option<&Edns>) -> Option<XdpProbe>,
+    ) -> Result<GatedResponse, (ResponseInfo, RequestOutcome)> {
+        let edns = response_edns(request);
+        let plan = self.gate_plan(request, sections, xdp_cacheable, bypass_xdp);
+        let early_probe = if plan.probe_early {
+            plan.xdp_shape.and_then(|shape| probe(shape, edns.as_ref()))
+        } else {
+            None
+        };
+        let early_size = early_probe.as_ref().map(|probe| probe.size);
+        match self
+            .gate(
+                request,
+                response_handle,
+                sections,
+                ctx,
+                &plan,
+                early_size,
+                edns.as_ref(),
+            )
+            .await
+        {
+            Ok(limited) => Ok(GatedResponse {
+                edns,
+                plan,
+                early_probe,
+                limited,
+            }),
+            Err(response) => Err(response),
+        }
     }
 
     /// Send one plugin-level response: positive, negative, referral, overlay or an
@@ -253,7 +305,6 @@ impl DoggyDnsHandler {
         // The category is computed once and kept on the outcome even when no
         // verdict is returned: the XDP cache stamps it so a later `set_rrl` can
         // charge kernel hits written before it was enabled.
-        let edns = response_edns(request);
         let metadata = response_metadata(request, sections.response_code, sections.class);
         let xdp_cacheable = self.xdp_enabled
             && !bypass_xdp
@@ -261,39 +312,38 @@ impl DoggyDnsHandler {
                 sections.response_code,
                 ResponseCode::NoError | ResponseCode::NXDomain
             );
-        let plan = self.gate_plan(request, sections, xdp_cacheable, bypass_xdp);
         let (tail_start, offset) = self.rotation.turn(sections.answers);
-        let xdp_probe = |shape, tail_start, offset| {
-            serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
-                emit_built_response(request, metadata, sections, tail_start, offset, probe, edns)
-            })
-        };
-        let early_probe = if plan.probe_early {
-            plan.xdp_shape.and_then(|shape| {
-                probe_for_xdp_with_shape(request, shape, edns.as_ref(), true, |probe, edns| {
-                    emit_built_response(
-                        request, metadata, sections, tail_start, offset, probe, edns,
-                    )
-                })
-            })
-        } else {
-            None
-        };
-        let early_size = early_probe.as_ref().map(|probe| probe.size);
-        let limited = match self
-            .gate(
+        let gated = match self
+            .gate_response(
                 request,
                 response_handle,
                 sections,
                 ctx,
-                &plan,
-                early_size,
-                edns.as_ref(),
+                xdp_cacheable,
+                bypass_xdp,
+                |shape, edns| {
+                    probe_for_xdp_with_shape(request, shape, edns, true, |probe, edns| {
+                        emit_built_response(
+                            request, metadata, sections, tail_start, offset, probe, edns,
+                        )
+                    })
+                },
             )
             .await
         {
-            Ok(limited) => limited,
+            Ok(gated) => gated,
             Err(response) => return response,
+        };
+        let GatedResponse {
+            edns,
+            plan,
+            early_probe,
+            limited,
+        } = gated;
+        let xdp_probe = |shape, tail_start, offset| {
+            serialize_for_xdp_with_shape(request, shape, edns.as_ref(), |probe, edns| {
+                emit_built_response(request, metadata, sections, tail_start, offset, probe, edns)
+            })
         };
 
         let answer_count = sections.answers.len();
@@ -438,39 +488,29 @@ impl DoggyDnsHandler {
             soa: soa.as_ref(),
         };
         let xdp_cacheable = self.xdp_enabled && negative_cacheable;
-        let edns = response_edns(request);
-        let plan = self.gate_plan(request, &sections, xdp_cacheable, false);
-        let error_probe = |shape| {
-            xdp_error_probe(
-                request,
-                shape,
-                edns.as_ref(),
-                response_code,
-                class,
-                soa.as_ref(),
-            )
-        };
-        let early_probe = if plan.probe_early {
-            plan.xdp_shape.and_then(error_probe)
-        } else {
-            None
-        };
-        let early_size = early_probe.as_ref().map(|probe| probe.size);
-        let limited = match self
-            .gate(
+        let gated = match self
+            .gate_response(
                 request,
                 response_handle,
                 &sections,
                 ctx,
-                &plan,
-                early_size,
-                edns.as_ref(),
+                xdp_cacheable,
+                false,
+                |shape, edns| {
+                    xdp_error_probe(request, shape, edns, response_code, class, soa.as_ref())
+                },
             )
             .await
         {
-            Ok(limited) => limited,
+            Ok(gated) => gated,
             Err(response) => return response,
         };
+        let GatedResponse {
+            edns,
+            plan,
+            early_probe,
+            limited,
+        } = gated;
 
         if response_code == ResponseCode::ServFail {
             tracing::warn!(

@@ -8,10 +8,16 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
+    # This workflow's jobs install their toolchain through a local composite
+    # action and post through another: an edit there must rerun them, or a
+    # broken action can land green.
+    paths: &paths
       - 'src/**'
       - 'crates/doggy-dns-xdp/**'
       - 'xdp/**'
+      - 'crates/doggy-dns-sql/**'
+      - 'crates/doggy-dns-testutil/**'
+      - 'crates/doggy-dns-nacos/**'
       - 'crates/doggy-dns-plugin/**'
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
@@ -19,14 +25,13 @@ on:
       - 'crates/doggy-dns-control/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      # This workflow's jobs now install their toolchain through a local
-      # composite action and post through another: an edit there must rerun
-      # them, or a broken action can land green.
       - 'config/doggy-dns-stress*.toml'
       - 'scripts/ci_dnsperf.py'
+      - 'scripts/generate_sql_zone_fixture.py'
       - 'scripts/perf_ab.py'
       - 'scripts/perf_upstream.c'
       - 'scripts/sql_e2e_load.py'
+      - 'scripts/views_e2e.py'
       - 'scripts/xdp_stress_report.py'
       - 'scripts/xdp_program_sizes.py'
       - 'scripts/test_xdp_program_sizes.py'
@@ -34,27 +39,7 @@ on:
       - '.github/workflows/xdp-ci.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'src/**'
-      - 'crates/doggy-dns-xdp/**'
-      - 'xdp/**'
-      - 'crates/doggy-dns-plugin/**'
-      - 'crates/doggy-dns-basic/**'
-      - 'crates/doggy-dns-core/**'
-      - 'crates/doggy-dns-observability/**'
-      - 'crates/doggy-dns-control/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'config/doggy-dns-stress*.toml'
-      - 'scripts/ci_dnsperf.py'
-      - 'scripts/perf_ab.py'
-      - 'scripts/perf_upstream.c'
-      - 'scripts/sql_e2e_load.py'
-      - 'scripts/xdp_stress_report.py'
-      - 'scripts/xdp_program_sizes.py'
-      - 'scripts/test_xdp_program_sizes.py'
-      - '.github/actions/**'
-      - '.github/workflows/xdp-ci.yml'
+    paths: *paths
 
 env:
   CARGO_TERM_COLOR: always
@@ -84,6 +69,46 @@ jobs:
       - name: Cleanup
         if: always()
         run: sudo ip netns delete doggy-dns-test || true
+
+  xdp-e2e:
+    name: XDP Views + SQL E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install bpf-linker
+        uses: ./.github/actions/setup-bpf
+      - name: Install dnsperf
+        uses: ./.github/actions/dnsperf-run
+        with:
+          install: true
+          run: false
+      - name: Build eBPF program
+        run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
+      - name: Build doggy-dns (with XDP)
+        run: cargo build --features xdp --release
+      - name: Generate SQL fixture
+        run: python3 scripts/generate_sql_zone_fixture.py --out target/sql-fixture --zones 4 --names 5000 --max-zone-names 100
+      - name: Views e2e (XDP)
+        run: |
+          sudo env "PATH=$PATH" python3 scripts/views_e2e.py \
+            --binary target/release/doggy-dns --xdp \
+            --report target/views-e2e-xdp.json
+      - name: SQL load e2e (XDP snapshot)
+        run: |
+          sudo env "PATH=$PATH" python3 scripts/sql_e2e_load.py \
+            --binary target/release/doggy-dns --xdp --load-mode snapshot \
+            --duration 5 --warmup 1 --limit 1000 --observability-interval 1 \
+            --report target/sql-e2e-xdp-snapshot.json
+      - name: SQL load e2e (XDP mixed, bumped serial, weighted)
+        run: |
+          sudo env "PATH=$PATH" python3 scripts/sql_e2e_load.py \
+            --binary target/release/doggy-dns --xdp --load-mode mixed \
+            --bump-serial --weighted-names-percent 50 --record-weights 5,0,7 \
+            --duration 5 --warmup 1 --limit 1000 --observability-interval 1 \
+            --report target/sql-e2e-xdp-mixed.json
 
   xdp-component-bench:
     name: XDP Component Benchmarks

@@ -53,6 +53,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `refresh_mode` | `"stale"` | `stale`: an expired entry keeps answering while one query per lease is passed to userspace to refresh it. `off`: every expired query is passed, restoring the pre-refresh behaviour. |
 | `refresh_lease_secs` | `2` | How long one refresh leader owns an entry, in seconds (`1..=3600`, stale mode only). The lease is written when a leader is elected (at or after expiry) and stored in whole seconds, so it bounds retries — one leader per lease, not one per query. 2 s means a stale Nacos entry (6 s TTL) attempts a refresh every 2 s. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
+| `hook_mode` | `"auto"` | Which XDP hook the loader requests when it attaches itself. `auto`: let the kernel choose (generic when the driver has no native hook, matching the historical default). `native`: require driver XDP; an interface or kernel without it fails the attach with a startup warning naming the mode and leaves the fast path off (userspace serves). Rejected with `attach_mode = "manual"`, where the loader never attaches. |
 | `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Base path without dots. The loader pins the map at `<pin_path>_vN`, where `N` is the build's [`CACHE_FORMAT_VERSION`](../xdp/doggy-dns-xdp-abi/src/lib.rs). Restarts reuse the map when the format matches. An incompatible format starts with an empty map at a new path. |
 
 ## How it works
@@ -61,7 +62,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 
 ```
         +======================================================================+
-        | INGRESS on <iface>   (XDP_DEFAULT hook; UDP traffic only)            |
+        | INGRESS on <iface>   (hook per hook_mode; UDP traffic only)          |
         |                                                                      |
         | ACL PROGRAM `dns_xdp_acl` (attached)                                 |
         |  0  ACL enabled? 0 + bypass_cache -> XDP_PASS (userspace decides)    |
@@ -318,7 +319,8 @@ diagram leaves out:
   pin path to the loader (`EbpfLoader::map_pin_path`), wraps `XDP_STATS`, writes
   `XDP_CONFIG { dns_port, refresh_mode, refresh_lease_secs }`, then loads the
   program and (in `auto` mode)
-  attaches it to the interface. The loader opens the pin path before creating
+  attaches it to the interface using `hook_mode` (`default` for `auto`, driver
+  mode for `native`). The loader opens the pin path before creating
   anything: an existing map there is reused — that is how the cache survives a
   restart — and only a missing path is created and pinned. Startup logs which of
   the two happened, and a `warn` if the reused map's type, key size, value size
@@ -351,7 +353,8 @@ diagram leaves out:
   `positive_ttl`, and a hit near the deadline re-advertises the full recorded
   TTL; `positive_ttl` bounds only this cache's own entry lifetime. Expiry uses
   `CLOCK_MONOTONIC` so userspace timestamps share the kernel's `bpf_ktime_get_ns`
-  clock. A cache write failure is logged and the request still succeeds.
+  clock. A write that stays contested after bounded retries keeps the existing
+  value; other cache write failures are logged and the request still succeeds.
 - **Stats**: the program counts `hit` / `negative_hit` / `stale_hit` / `miss` /
   `expired` / `drop` / `acl_refused` / `acl_dropped` / `rrl_dropped` /
   `rrl_truncated` / `rrl_logged` in a per-CPU array. In stale mode a replay of an expired

@@ -11,7 +11,10 @@ use tokio::sync::mpsc;
 
 enum ReloadEvent {
     Local,
-    Remote(Option<Arc<str>>),
+    Remote {
+        notified: Option<Arc<str>>,
+        periodic: bool,
+    },
     Request(reload_admin::ReloadRequest),
 }
 
@@ -26,7 +29,7 @@ pub(crate) async fn run_reloads(
     if let Some(source) = remote.as_deref_mut() {
         state.record_started();
         let result = source.reload(None, None, coordinator, dns_handle).await;
-        finish_remote_reload(&state, result, source);
+        finish_remote_reload(&state, result, source, false);
     }
     loop {
         let event = if remote.is_some() {
@@ -38,7 +41,7 @@ pub(crate) async fn run_reloads(
                     }
                     hup_event(true)
                 }
-                notified = source.wait() => ReloadEvent::Remote(notified),
+                wake = source.wait() => remote_event(wake),
                 request = requests.recv() => match request {
                     Some(request) => ReloadEvent::Request(request),
                     None => anyhow::bail!("reload request channel closed"),
@@ -64,11 +67,15 @@ pub(crate) async fn run_reloads(
                 let result = coordinator.reload(dns_handle, None).await;
                 finish_local_reload(&state, result);
             }
-            ReloadEvent::Remote(notified) => {
+            ReloadEvent::Remote { notified, periodic } => {
                 let source = remote.as_deref_mut().expect("remote checked");
-                state.record_started();
+                if periodic {
+                    state.record_poll_started();
+                } else {
+                    state.record_started();
+                }
                 let result = source.reload(notified, None, coordinator, dns_handle).await;
-                finish_remote_reload(&state, result, source);
+                finish_remote_reload(&state, result, source, periodic);
             }
             ReloadEvent::Request(request) => {
                 handle_reload_request(
@@ -88,9 +95,25 @@ pub(crate) async fn run_reloads(
 /// a Nacos bootstrap, or the local file otherwise.
 fn hup_event(remote: bool) -> ReloadEvent {
     if remote {
-        ReloadEvent::Remote(None)
+        ReloadEvent::Remote {
+            notified: None,
+            periodic: false,
+        }
     } else {
         ReloadEvent::Local
+    }
+}
+
+fn remote_event(wake: remote::Wake) -> ReloadEvent {
+    match wake {
+        remote::Wake::Notified(notified) => ReloadEvent::Remote {
+            notified,
+            periodic: false,
+        },
+        remote::Wake::Poll => ReloadEvent::Remote {
+            notified: None,
+            periodic: true,
+        },
     }
 }
 
@@ -115,13 +138,18 @@ fn finish_remote_reload(
     state: &reload_admin::ReloadState,
     result: Result<bool, reload::ReloadError>,
     source: &remote::Remote,
+    periodic: bool,
 ) {
     match result {
         Ok(updated) => {
             state.record_remote_success();
             state.set_loaded_from(source.loaded_from());
             if !updated {
-                state.record_unchanged();
+                if periodic {
+                    state.record_poll_unchanged();
+                } else {
+                    state.record_unchanged();
+                }
             }
         }
         Err(error) => {
@@ -229,7 +257,42 @@ mod tests {
     #[test]
     fn sighup_targets_the_startup_configuration_source() {
         assert!(matches!(hup_event(false), ReloadEvent::Local));
-        assert!(matches!(hup_event(true), ReloadEvent::Remote(None)));
+        assert!(matches!(
+            hup_event(true),
+            ReloadEvent::Remote {
+                notified: None,
+                periodic: false
+            }
+        ));
+        assert!(matches!(
+            remote_event(remote::Wake::Notified(Some(Arc::from("x")))),
+            ReloadEvent::Remote {
+                notified: Some(_),
+                periodic: false
+            }
+        ));
+        assert!(matches!(
+            remote_event(remote::Wake::Poll),
+            ReloadEvent::Remote {
+                notified: None,
+                periodic: true
+            }
+        ));
+    }
+
+    #[test]
+    fn a_periodic_unchanged_poll_keeps_the_last_result() {
+        let state = reload_admin::ReloadState::new(
+            doggy_dns_basic::Source::Local,
+            doggy_dns_control::reload_control::LoadedFrom::File,
+            None,
+            None,
+        );
+        assert_eq!(state.snapshot().last_result.as_deref(), Some("applied"));
+        state.record_poll_unchanged();
+        let status = state.snapshot();
+        assert_eq!(status.last_result.as_deref(), Some("applied"));
+        assert!(!status.in_progress);
     }
 
     #[tokio::test]

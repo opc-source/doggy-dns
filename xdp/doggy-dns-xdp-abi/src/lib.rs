@@ -35,6 +35,120 @@ pub const OPT_RR_LEN: usize = 11;
 /// The OPT pseudo-RR's TYPE (RFC 6891).
 pub const OPT_TYPE: u16 = 41;
 
+/// Fixed DNS message header length (RFC 1035).
+pub const DNS_HDR_LEN: usize = 12;
+
+/// Maximum wire length of a QNAME, including length bytes and the root label.
+pub const MAX_QNAME_LEN: usize = 255;
+
+/// Maximum length of one DNS label.
+pub const MAX_QNAME_LABEL_LEN: usize = 63;
+
+/// Shortest possible cached reply: header, root QNAME and QTYPE/QCLASS.
+pub const MIN_CACHED_LEN: usize = DNS_HDR_LEN + 1 + 4;
+
+/// Longest possible plain query: header, maximum QNAME and QTYPE/QCLASS.
+pub const MAX_PLAIN_QUERY_LEN: usize = DNS_HDR_LEN + MAX_QNAME_LEN + 4;
+
+/// Largest UDP/L4 length the fast path will touch. Only queries that carry a
+/// single question ever match the cache, so anything above this is passed on.
+pub const MAX_UDP_DNS_LEN: usize = 1500;
+
+/// UDP header length in bytes.
+pub const UDP_HDR_LEN: usize = 8;
+
+/// Query/response bit in the DNS header flags.
+pub const DNS_FLAG_QR: u16 = 0x8000;
+/// Truncated response bit in the DNS header flags.
+pub const DNS_FLAG_TC: u16 = 0x0200;
+/// Recursion-desired bit in the DNS header flags.
+pub const DNS_FLAG_RD: u16 = 0x0100;
+/// Checking-disabled bit in the DNS header flags.
+pub const DNS_FLAG_CD: u16 = 0x0010;
+/// Position of the 4-bit opcode field in the DNS header flags.
+pub const DNS_OPCODE_SHIFT: u16 = 11;
+/// Mask of the 4-bit opcode field in the DNS header flags.
+pub const DNS_OPCODE_MASK: u16 = 0x7800;
+
+/// The only query class this server owns data for.
+pub const DNS_CLASS_IN: u16 = 1;
+/// Zone transfer query types, refused before the authority chain.
+pub const DNS_TYPE_IXFR: u16 = 251;
+/// Zone transfer query types, refused before the authority chain.
+pub const DNS_TYPE_AXFR: u16 = 252;
+
+/// Classify one OPT RR's [`OPT_RR_LEN`] wire bytes as clean and return its
+/// advertised UDP payload size (the CLASS field).
+///
+/// A clean OPT has a root owner name, TYPE [`OPT_TYPE`], zero extended RCODE,
+/// version and flags (DO and every Z bit clear) and zero RDLENGTH (no
+/// options). The kernel parser, the host admission model and the userspace
+/// reply guard all use this one predicate so their clean-OPT sets cannot
+/// drift.
+#[inline(always)]
+pub const fn clean_opt_payload(opt: &[u8; OPT_RR_LEN]) -> Option<u16> {
+    if opt[0] != 0 {
+        return None;
+    }
+    if u16::from_be_bytes([opt[1], opt[2]]) != OPT_TYPE {
+        return None;
+    }
+    if opt[5] != 0 || opt[6] != 0 || opt[7] != 0 || opt[8] != 0 || opt[9] != 0 || opt[10] != 0 {
+        return None;
+    }
+    Some(u16::from_be_bytes([opt[3], opt[4]]))
+}
+
+/// Whether `bytes` ends with a clean OPT RR (see [`clean_opt_payload`]).
+#[inline]
+pub fn payload_ends_with_clean_opt(bytes: &[u8]) -> bool {
+    let Some(start) = bytes.len().checked_sub(OPT_RR_LEN) else {
+        return false;
+    };
+    let Some(tail) = bytes.get(start..) else {
+        return false;
+    };
+    let Ok(opt) = <&[u8; OPT_RR_LEN]>::try_from(tail) else {
+        return false;
+    };
+    clean_opt_payload(opt).is_some()
+}
+
+/// Outcome of one RFC 1035 label step in a QNAME label walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QnameLabel {
+    /// The root label (zero length) was consumed; the value is the offset
+    /// past the root byte.
+    Root(usize),
+    /// A regular label was validated; the value is the offset past its body.
+    Label(usize),
+    /// A compression pointer/reserved label type (length above [`MAX_QNAME_LABEL_LEN`])
+    /// or a label that would carry the QNAME past the supplied limit.
+    Invalid,
+}
+
+/// Advance one label in a wire QNAME.
+///
+/// `label_len` is the length byte read at offset `consumed`, and `limit` is
+/// the maximum QNAME wire length allowed (255, or a previously parsed length).
+/// The kernel parser and the ACL refusal shape check walk labels with this
+/// predicate so they reject the same names.
+#[inline(always)]
+pub const fn qname_label_step(label_len: usize, consumed: usize, limit: usize) -> QnameLabel {
+    if label_len > MAX_QNAME_LABEL_LEN {
+        return QnameLabel::Invalid;
+    }
+    let next = consumed + 1 + label_len;
+    if next > limit {
+        return QnameLabel::Invalid;
+    }
+    if label_len == 0 {
+        QnameLabel::Root(next)
+    } else {
+        QnameLabel::Label(next)
+    }
+}
+
 /// The RRL bucket `CacheValue::flags` records for a kernel-served hit.
 /// Unclassified entries use the positive rate as a conservative fallback.
 pub const RRL_CATEGORY_NONE: u8 = 0;
@@ -555,10 +669,75 @@ extern crate std;
 #[cfg(test)]
 mod tests {
     use super::{
-        FLAG_NEGATIVE, RRL_CATEGORY_NODATA, RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN,
-        RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL, fold16, rrl_category_flag_bits,
-        rrl_category_from_cache_flags, rrl_refill,
+        FLAG_NEGATIVE, MAX_QNAME_LABEL_LEN, OPT_RR_LEN, OPT_TYPE, QnameLabel, RRL_CATEGORY_NODATA,
+        RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL,
+        clean_opt_payload, fold16, payload_ends_with_clean_opt, qname_label_step,
+        rrl_category_flag_bits, rrl_category_from_cache_flags, rrl_refill,
     };
+
+    fn clean_opt(payload: u16) -> [u8; OPT_RR_LEN] {
+        let mut opt = [0u8; OPT_RR_LEN];
+        opt[1..3].copy_from_slice(&OPT_TYPE.to_be_bytes());
+        opt[3..5].copy_from_slice(&payload.to_be_bytes());
+        opt
+    }
+
+    #[test]
+    fn clean_opt_predicate_extracts_payload_and_rejects_dirty_fields() {
+        let opt = clean_opt(1232);
+        assert_eq!(clean_opt_payload(&opt), Some(1232));
+
+        let dirty: [(usize, u8); 8] = [
+            (0, 1),    // non-root owner
+            (2, 42),   // not OPT
+            (5, 1),    // extended RCODE
+            (6, 1),    // version
+            (7, 0x80), // DO bit
+            (8, 1),    // Z bit
+            (9, 1),    // RDLEN high byte
+            (10, 1),   // RDLEN low byte
+        ];
+        for (offset, value) in dirty {
+            let mut candidate = opt;
+            candidate[offset] = value;
+            assert_eq!(
+                clean_opt_payload(&candidate),
+                None,
+                "dirty byte at offset {offset} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_opt_trailer_check_matches_the_byte_predicate() {
+        let mut bytes = [0xAAu8; 17];
+        let start = bytes.len() - OPT_RR_LEN;
+        bytes[start..].copy_from_slice(&clean_opt(512));
+        assert!(payload_ends_with_clean_opt(&bytes));
+        assert!(!payload_ends_with_clean_opt(&bytes[..OPT_RR_LEN - 1]));
+
+        let last = bytes.len() - 1;
+        bytes[last] = 1;
+        assert!(!payload_ends_with_clean_opt(&bytes));
+    }
+
+    #[test]
+    fn qname_label_step_walks_rfc1035_labels_and_rejects_overruns() {
+        // Root at the start, and a 3-byte label ending at offset 4.
+        assert_eq!(qname_label_step(0, 0, 255), QnameLabel::Root(1));
+        assert_eq!(qname_label_step(3, 0, 255), QnameLabel::Label(4));
+
+        // A length byte above 63 is a compression pointer or reserved type.
+        assert_eq!(
+            qname_label_step(MAX_QNAME_LABEL_LEN + 1, 0, 255),
+            QnameLabel::Invalid
+        );
+        // The precise 255-byte boundary is accepted; one more byte is not.
+        assert_eq!(qname_label_step(0, 254, 255), QnameLabel::Root(255));
+        assert_eq!(qname_label_step(2, 252, 255), QnameLabel::Label(255));
+        assert_eq!(qname_label_step(2, 253, 255), QnameLabel::Invalid);
+        assert_eq!(qname_label_step(0, 254, 254), QnameLabel::Invalid);
+    }
 
     #[test]
     fn category_bits_round_trip_and_keep_the_negative_flag() {

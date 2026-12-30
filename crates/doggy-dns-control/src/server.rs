@@ -10,9 +10,7 @@ use serde::Serialize;
 
 use crate::ConfigSnapshot;
 use crate::PluginSnapshot;
-use crate::cache_control::{
-    CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES, FlushStrategy, RefreshedName,
-};
+use crate::cache_control::{CacheAdminError, CacheFlushOutcome, FlushStrategy, RefreshedName};
 use crate::explain_control::{ExplainAdminError, ExplainRequest};
 use crate::live::LiveState;
 use crate::reload_control::{ReloadAdminError, ReloadOutcome, ReloadStatus};
@@ -454,52 +452,27 @@ impl DoggyMcpServer {
     ) -> Result<CallToolResult, ErrorData> {
         // `view` only means something to a refresh of explicit names: with
         // `all` there is nothing to resolve, and `clear` touches no view.
-        crate::cache_control::validate_flush_view(args.strategy, args.view.as_deref(), args.all)
-            .map_err(|message| ErrorData::invalid_params(message, None))?;
-        let outcome = match (args.names, args.all) {
-            (Some(_), true) => {
-                return Err(ErrorData::invalid_params(
-                    "pass either `names` or `all`, not both",
-                    None,
-                ));
-            }
-            (None, false) => {
-                return Err(ErrorData::invalid_params("pass `names` or `all`", None));
-            }
-            (None, true) => {
-                if args.strategy == FlushStrategy::Refresh {
-                    return Err(ErrorData::invalid_params(
-                        "`strategy = refresh` requires `names`",
-                        None,
-                    ));
-                }
-                if args.record_types.is_some() {
-                    return Err(ErrorData::invalid_params(
-                        "`record_types` cannot be combined with `all`",
-                        None,
-                    ));
-                }
+        let plan = crate::cache_control::plan_flush(
+            args.names.as_deref(),
+            args.record_types.as_deref(),
+            args.strategy,
+            args.view.as_deref(),
+            args.all,
+        )
+        .map_err(|message| ErrorData::invalid_params(message, None))?;
+        let outcome = match plan {
+            crate::cache_control::FlushPlan::All => {
                 (self.state.current)().cache_control.flush_all().await
             }
-            (Some(names), false) => {
-                if names.is_empty() {
-                    return Err(ErrorData::invalid_params("`names` must not be empty", None));
-                }
-                let record_types = args.record_types.unwrap_or_else(|| {
-                    DEFAULT_FLUSH_RECORD_TYPES
-                        .iter()
-                        .map(|t| t.to_string())
-                        .collect()
-                });
-                if record_types.is_empty() {
-                    return Err(ErrorData::invalid_params(
-                        "`record_types` must not be empty",
-                        None,
-                    ));
-                }
+            crate::cache_control::FlushPlan::Names {
+                names,
+                record_types,
+                strategy,
+                view,
+            } => {
                 (self.state.current)()
                     .cache_control
-                    .flush_names(&names, &record_types, args.strategy, args.view.as_deref())
+                    .flush_names(names, &record_types, strategy, view)
                     .await
             }
         };
@@ -544,7 +517,9 @@ impl DoggyMcpServer {
 }
 
 fn json_text<T: Serialize>(body: &T) -> Result<CallToolResult, ErrorData> {
-    let json = serde_json::to_string(body).expect("tool response is serializable");
+    let json = serde_json::to_string(body).map_err(|error| {
+        ErrorData::internal_error(format!("tool response is not serializable: {error}"), None)
+    })?;
     Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
 }
 
@@ -646,5 +621,35 @@ impl ServerHandler for DoggyMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions("Introspection and runtime controls of a doggy-dns instance.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Unserializable;
+
+    impl Serialize for Unserializable {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(<S::Error as serde::ser::Error>::custom("cannot serialize"))
+        }
+    }
+
+    #[test]
+    fn json_text_maps_serialization_failure_to_internal_error() {
+        let error = match json_text(&Unserializable) {
+            Ok(_) => panic!("an unserializable body must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            error.message.contains("tool response is not serializable"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("cannot serialize"), "{error:?}");
     }
 }

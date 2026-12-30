@@ -12,14 +12,14 @@ localhost certificate and check both encrypted listeners.
 
 ```bash
 cargo build                                    # Build all crates
-cargo test --workspace                         # Run all tests (some need network)
+cargo test --workspace                         # Run all tests (hermetic; network cases are #[ignore]d)
 cargo test -p doggy-dns-nacos                 # Test a single crate
 cargo test -p doggy-dns-plugin --test authority_chain_test  # Single test file
 cargo test -p doggy-dns-basic --test config_test -- parse_full_config  # Single test
 cargo clippy --all-features --all-targets -- -D warnings    # Lint (CI uses -D, not -W)
 cargo fmt --all -- --check                     # Format check
 cargo bench --no-run --workspace               # Verify benchmarks compile
-cargo check --no-default-features              # Minimal binary: no nacos/otlp deps
+cargo test --workspace --no-default-features   # Workspace tests with default features off (root nacos/otlp off)
 cargo bench --workspace                        # Run all benchmarks
 cargo bench -p doggy-dns-core                 # Handler pipeline benchmarks only
 cargo bench --bench nacos_bench                # Single benchmark file
@@ -41,15 +41,17 @@ cargo build --release
 python3 scripts/sql_e2e_load.py --duration 30 --workers 4   # release binary e2e load (dnsperf)
 python3 scripts/views_e2e.py                                # views e2e (real binary, per-source answers)
 
-# PostgreSQL + MySQL backend suites (Podman compose)
+# PostgreSQL + MySQL backend suites. Image tags live in scripts/e2e-images.env
+# (shared with CI and the compose file):
+set -a; . scripts/e2e-images.env; set +a
 podman compose -f scripts/sql-backends-compose.yml up -d
 # Without a compose provider, run the two images directly instead and wait
 # until they accept connections (`podman exec doggy-sql-pg pg_isready -U
 # doggy`, `podman exec doggy-sql-mysql mysqladmin ping -uroot -pdoggy`):
 #   podman run -d --name doggy-sql-pg -e POSTGRES_USER=doggy \
-#       -e POSTGRES_PASSWORD=doggy -e POSTGRES_DB=doggy -p 5432:5432 postgres:15
+#       -e POSTGRES_PASSWORD=doggy -e POSTGRES_DB=doggy -p 5432:5432 "$POSTGRES_IMAGE"
 #   podman run -d --name doggy-sql-mysql -e MYSQL_ROOT_PASSWORD=doggy \
-#       -p 3306:3306 mysql:8.4
+#       -p 3306:3306 "$MYSQL_IMAGE"
 DOGGY_TEST_PG_URL=postgres://doggy:doggy@127.0.0.1:5432/doggy \
 DOGGY_TEST_MYSQL_URL=mysql://root:doggy@127.0.0.1:3306 \
     cargo test -p doggy-dns-sql --lib --test sql_multi_backend_test --test sql_backend_lifecycle_test -- --ignored --nocapture
@@ -88,8 +90,11 @@ DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
 > **Note:** `cargo bench` prints "running 0 tests" before criterion's results;
 > benchmarks inherit `[profile.release]` (fat LTO, one codegen unit).
 > `perf-bench-ci.yml` runs the five criterion benches as parallel base-vs-PR
-> jobs; `perf-e2e-ci.yml` runs two 30-second dnsperf passes (system and
+> jobs, and `perf-e2e-ci.yml` runs two 30-second dnsperf passes (system and
 > jemalloc) on the same runner, so read the pair as a same-run comparison.
+> Both perf workflows are opt-in on PRs (label `perf`) and otherwise run on
+> pushes to `main`, nightly and `workflow_dispatch`; code coverage uses the
+> same pattern with the `coverage` label. Correctness stays in `rust.yml`.
 > Timing differences are informational. Build failures, allocator mismatches
 > and invalid measurements fail CI. Each dnsperf arm waits for TCP and UDP,
 > warms all 1,000 names against a local upstream and requires only NOERROR
@@ -159,19 +164,19 @@ at startup.
 | Job | What it does |
 |-----|-------------|
 | **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
-| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check and the `--no-default-features` check |
+| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check and `cargo test --workspace --no-default-features` |
 | **Build & Test (macOS arm64)** | `cargo build --workspace` + `cargo test --workspace` on `macos-latest` |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
-| **Perf bench (core/chain/nacos/rrl/sql)** | five parallel matrix criterion-bench jobs, base-vs-PR on the same runner |
-| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`) |
+| **Perf bench (core/chain/nacos/rrl/sql)** | five parallel matrix criterion-bench jobs, base-vs-PR on the same runner; `main`/nightly/`workflow_dispatch` or PRs labelled `perf` |
+| **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`); same gating as Perf bench |
 | **Perf bundle** | manual/`perf/**` runs that build and package the release binaries and `perf-upstream` that `scripts/perf_ab.py` consumes |
 | **Dependency audit** | `rustsec/audit-check` on lockfile changes and weekly for the root and `xdp/` workspaces |
 | **Script Unit Tests** | `python3 -m unittest discover -s scripts -p 'test_*.py'` across every harness script |
-| **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch) |
-| **XDP CI** | integration tests (`--ignored`, root), component benches vs. base, dnsperf stress on non-PR runs (xdp fmt runs in **Lint**) |
+| **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch); `main`/nightly/`workflow_dispatch` or PRs labelled `coverage` |
+| **XDP CI** | integration tests (`--ignored`, root), component benches vs. base, dnsperf stress on non-PR runs, and `--xdp` views + SQL load e2e (xdp fmt runs in **Lint**) |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
-| **SQL backends** | PostgreSQL 15 + MySQL 8.4 service containers + `--ignored` contract suites |
+| **SQL backends** | PostgreSQL 15 + MySQL 8.4 containers via `scripts/e2e-local.sh sql` plus the views and SQL load e2e suites (lazy, snapshot, mixed+bump, weighted) |
 | **Recursive Live Roots** | scheduled/non-blocking live-root e2e against IANA root hints |
 | **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io on `main` and creates a GitHub Release plus `:v*` images on tags |
 
@@ -204,21 +209,35 @@ The cases in `tests/nacos_e2e_test.rs` drive a real `doggy-dns` process against
 a live Nacos server, so they are `#[ignore]`d and only run when asked for.
 `scripts/e2e-local.sh` wraps the container lifecycle for the whole e2e set
 (SQL backends, Nacos, and the hermetic recursive case when run as root on
-Linux); it uses `CONTAINER_RUNTIME` or the first of `podman`/`docker` on PATH:
+Linux) and also drives the release-binary views and SQL load e2e scripts; it
+uses `CONTAINER_RUNTIME` or the first of `podman`/`docker` on PATH. Container
+image tags come from `scripts/e2e-images.env`, shared with the compose file and
+CI:
 
 ```bash
 scripts/e2e-local.sh sql
+scripts/e2e-local.sh sql-load   # small generated fixture, lazy/snapshot/mixed/weighted
+scripts/e2e-local.sh views
 scripts/e2e-local.sh nacos
 scripts/e2e-local.sh all
 ```
 
+`sql-load` defaults to a small 4-zone fixture (unequal zone sizes capped at 100
+host names each, two authoritative and two overlay) and short runs; override
+`SQL_E2E_ZONES`, `SQL_E2E_NAMES`, `SQL_E2E_MAX_ZONE_NAMES`, `SQL_E2E_DURATION`
+and `SQL_E2E_LIMIT` to match the full-scale commands below. On other systems
+`views` needs the
+loopback aliases described under [Views e2e](#views-e2e).
+
 The underlying command is still:
 
 ```bash
+set -a; . scripts/e2e-images.env; set +a
 podman run -d --name doggy-nacos \
-  -e MODE=standalone -e JVM_XMS=384m -e JVM_XMX=512m \
+  -e MODE=standalone -e NACOS_AUTH_ENABLE=false \
+  -e JVM_XMS=512m -e JVM_XMX=512m \
   -p 127.0.0.1:9848:9848 \
-  docker.m.daocloud.io/nacos/nacos-server:v2.5.4
+  "$NACOS_IMAGE"
 DOGGY_NACOS_ADDR=127.0.0.1:8848 \
   cargo test --test nacos_e2e_test -- --ignored --nocapture
 DOGGY_NACOS_ADDR=127.0.0.1:8848 \
@@ -282,11 +301,13 @@ Points worth knowing before reading a failure:
 Run `cargo test --workspace -- --list` for the current inventory; per-file test
 counts drift and are intentionally not maintained here.
 
-Forward tests run against a local mock upstream; the one public-network native
-test is `#[ignore]`d so the default suite stays hermetic, and the Nacos unit
-tests use a fake catalog or a `DashMap` as
-the catalog (no Nacos server needed); only
-`tests/nacos_e2e_test.rs` requires a running server, which
+Forward tests run against a local mock upstream (including the chain test in
+`tests/integration_test.rs`); the one public-network native test is
+`#[ignore]`d so the default suite stays hermetic, and the Nacos unit tests use
+a fake catalog or a `DashMap` as the catalog (no Nacos server needed); only
+`tests/nacos_e2e_test.rs` and the `#[ignore]`d
+`nacos_config::live_configuration_subscription` in
+`tests/runtime_smoke_test.rs` require a running server, which
 `.github/workflows/nacos-ci.yml` provides.
 
 The SQL tests build their own temp database from
@@ -315,8 +336,10 @@ checks alongside the per-zone counts.
 
 The [backend commands](#build-test-bench-coverage) run the ignored schema
 and lifecycle suites against PostgreSQL 15 and MySQL 8.4. Use
-[the local compose file](../scripts/sql-backends-compose.yml) or the service
-containers in [SQL CI](../.github/workflows/sql-backends-ci.yml).
+[the local compose file](../scripts/sql-backends-compose.yml) or
+`scripts/e2e-local.sh sql` as [SQL CI](../.github/workflows/sql-backends-ci.yml)
+does. Container image tags live in
+[scripts/e2e-images.env](../scripts/e2e-images.env).
 
 An unset `DOGGY_TEST_PG_URL` or `DOGGY_TEST_MYSQL_URL` skips that backend
 locally and fails in CI. The PostgreSQL lifecycle suite also holds table
@@ -374,7 +397,11 @@ the `sql.*` series (credentials from `OO_USER`/`OO_PASS`).
 a committed SQL change, so an entry keeps answering until its own deadline
 (`min(smallest answer TTL, positive_ttl)`, or `negative_ttl` for a negative) —
 eventual consistency, not immediate.
-A recorded run and the userspace-vs-XDP A/B are in
+CI runs the lazy, snapshot, mixed+bump and weighted variants in
+[sql-backends-ci.yml](../.github/workflows/sql-backends-ci.yml) against a small
+generated fixture, and [xdp-ci.yml](../.github/workflows/xdp-ci.yml) runs the
+`--xdp` snapshot and mixed+bump+weighted arms. A recorded run and the
+userspace-vs-XDP A/B are in
 [benchmarks/sql-load-report-2026-12-04.md](benchmarks/sql-load-report-2026-12-04.md).
 
 ### Views e2e
@@ -401,7 +428,8 @@ kernel-served hit never reaches userspace, so twelve first-pass queries with
 no counter movement between the passes is the e2e proof that the kernel really
 answered. A name the cache cannot hold is queried afterwards and must move the
 counter, so a frozen `/readyz` snapshot cannot fake that comparison. Its unit
-suite (`scripts/test_views_e2e.py`) runs in CI.
+suite (`scripts/test_views_e2e.py`) runs in CI, and the userspace and `--xdp`
+variants run in `sql-backends-ci.yml` and `xdp-ci.yml`.
 
 The view's source address must be local: Linux routes all of `127.0.0.0/8` to
 `lo`, other systems need aliases (macOS: `sudo ifconfig lo0 alias 127.0.1.2 up`,
@@ -434,7 +462,7 @@ and checks that timed lookups issue no upstream queries.
 | [nacos-sdk](https://crates.io/crates/nacos-sdk) | Nacos service discovery and config client |
 | [sqlx](https://crates.io/crates/sqlx) | Runtime-only SQL access (SQLite, PostgreSQL, MySQL) for the `sql` zone source (no macros, no compile-time database) |
 | [tokio](https://tokio.rs) | Async runtime |
-| [dashmap](https://crates.io/crates/dashmap) | Concurrent maps for the Nacos subscription ledger and RRL tables |
+| [dashmap](https://crates.io/crates/dashmap) | Concurrent maps for the RRL tables |
 | [rustls](https://crates.io/crates/rustls) | TLS implementation for DoT/DoH |
 | [tracing](https://crates.io/crates/tracing) | Structured logging |
 | [opentelemetry](https://crates.io/crates/opentelemetry) | OTLP logs, metrics, traces and profiling resource model |

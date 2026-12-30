@@ -89,6 +89,12 @@ impl Acl {
     /// message `config.compile()` produces when a CIDR does not parse.
     pub fn new(config: AclConfig) -> Result<Arc<Self>, String> {
         let compiled = config.compile()?;
+        Ok(Self::from_compiled(config, compiled))
+    }
+
+    /// Builds the runtime from a policy compiled during configuration
+    /// validation, avoiding a second compile at startup.
+    pub fn from_compiled(config: AclConfig, compiled: CompiledAcl) -> Arc<Self> {
         // The default constructor is disabled, which is the common case; a
         // disabled policy is not worth an INFO line on every start.
         if config.enabled {
@@ -98,12 +104,12 @@ impl Acl {
         }
         let effective = Arc::new(Effective { config, compiled });
         let enabled = effective.config.enabled;
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             policy: PolicyCell::new(effective, enabled),
             kernel: OnceLock::new(),
             denied: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
-        }))
+        })
     }
 
     /// Decides one client. A refusal or drop is counted; an allow is not.

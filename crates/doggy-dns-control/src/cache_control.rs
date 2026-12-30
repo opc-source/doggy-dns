@@ -74,19 +74,83 @@ pub enum CacheAdminError {
     Internal(String),
 }
 
-/// Shared `flush_cache` argument rule for `view`, enforced both by the MCP
-/// handler before dispatch and by [`CacheAdmin::flush_names`] for direct
-/// callers. `all` says whether the request clears every cache.
-pub fn validate_flush_view(
+/// One validated `flush_cache` request, normalized for dispatch.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FlushPlan<'a> {
+    /// Clear every cache layer; the request named no names and no record types.
+    All,
+    /// Flush or refresh explicit names with the defaulted record types.
+    Names {
+        names: &'a [String],
+        record_types: Vec<String>,
+        strategy: FlushStrategy,
+        view: Option<&'a str>,
+    },
+}
+
+/// Validate and normalize a full `flush_cache` request in one place, shared by
+/// the MCP handler before dispatch and by direct callers that need the same
+/// rules. Preserves the tool's exact error messages.
+pub fn plan_flush<'a>(
+    names: Option<&'a [String]>,
+    record_types: Option<&[String]>,
     strategy: FlushStrategy,
-    view: Option<&str>,
+    view: Option<&'a str>,
     all: bool,
-) -> Result<(), String> {
+) -> Result<FlushPlan<'a>, String> {
     if view.is_some() && all {
         return Err("`view` cannot be combined with `all`".into());
     }
     if view.is_some() && strategy != FlushStrategy::Refresh {
         return Err("`view` requires `strategy = refresh`".into());
+    }
+    match (names, all) {
+        (Some(_), true) => Err("pass either `names` or `all`, not both".into()),
+        (None, false) => Err("pass `names` or `all`".into()),
+        (None, true) => {
+            if strategy == FlushStrategy::Refresh {
+                return Err("`strategy = refresh` requires `names`".into());
+            }
+            if record_types.is_some() {
+                return Err("`record_types` cannot be combined with `all`".into());
+            }
+            Ok(FlushPlan::All)
+        }
+        (Some(names), false) => {
+            let record_types = match record_types {
+                Some(types) => types.to_vec(),
+                None => DEFAULT_FLUSH_RECORD_TYPES
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect(),
+            };
+            validate_names_flush(names, &record_types, strategy, view)?;
+            Ok(FlushPlan::Names {
+                names,
+                record_types,
+                strategy,
+                view,
+            })
+        }
+    }
+}
+
+/// Validate an explicit-name flush (`all = false`), shared by `plan_flush`
+/// and direct `CacheAdmin::flush_names` implementations.
+pub fn validate_names_flush(
+    names: &[String],
+    record_types: &[String],
+    strategy: FlushStrategy,
+    view: Option<&str>,
+) -> Result<(), String> {
+    if view.is_some() && strategy != FlushStrategy::Refresh {
+        return Err("`view` requires `strategy = refresh`".into());
+    }
+    if names.is_empty() {
+        return Err("`names` must not be empty".into());
+    }
+    if record_types.is_empty() {
+        return Err("`record_types` must not be empty".into());
     }
     Ok(())
 }
@@ -107,4 +171,94 @@ pub trait CacheAdmin: Send + Sync {
         strategy: FlushStrategy,
         view: Option<&str>,
     ) -> Result<CacheFlushOutcome, CacheAdminError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn error(
+        names_arg: Option<&[String]>,
+        record_types: Option<&[String]>,
+        strategy: FlushStrategy,
+        view: Option<&str>,
+        all: bool,
+    ) -> String {
+        match plan_flush(names_arg, record_types, strategy, view, all) {
+            Ok(_) => panic!("expected a validation error"),
+            Err(message) => message,
+        }
+    }
+
+    #[test]
+    fn plan_flush_preserves_every_rejection_message() {
+        let one = names(&["a.example.com"]);
+        let types = names(&["A"]);
+        assert_eq!(
+            error(Some(&one), None, FlushStrategy::Refresh, Some("city"), true),
+            "`view` cannot be combined with `all`"
+        );
+        assert_eq!(
+            error(Some(&one), None, FlushStrategy::Clear, Some("city"), false),
+            "`view` requires `strategy = refresh`"
+        );
+        assert_eq!(
+            error(Some(&one), None, FlushStrategy::Clear, None, true),
+            "pass either `names` or `all`, not both"
+        );
+        assert_eq!(
+            error(None, None, FlushStrategy::Clear, None, false),
+            "pass `names` or `all`"
+        );
+        assert_eq!(
+            error(None, None, FlushStrategy::Refresh, None, true),
+            "`strategy = refresh` requires `names`"
+        );
+        assert_eq!(
+            error(None, Some(&types), FlushStrategy::Clear, None, true),
+            "`record_types` cannot be combined with `all`"
+        );
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            error(Some(&empty), None, FlushStrategy::Clear, None, false),
+            "`names` must not be empty"
+        );
+        assert_eq!(
+            error(Some(&one), Some(&empty), FlushStrategy::Clear, None, false),
+            "`record_types` must not be empty"
+        );
+    }
+
+    #[test]
+    fn plan_flush_defaults_record_types_and_keeps_the_view() {
+        let one = names(&["a.example.com"]);
+        let plan = plan_flush(
+            Some(&one),
+            None,
+            FlushStrategy::Refresh,
+            Some("city"),
+            false,
+        )
+        .expect("valid refresh plan");
+        assert_eq!(
+            plan,
+            FlushPlan::Names {
+                names: &one,
+                record_types: DEFAULT_FLUSH_RECORD_TYPES
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect(),
+                strategy: FlushStrategy::Refresh,
+                view: Some("city"),
+            }
+        );
+        assert_eq!(
+            plan_flush(None, None, FlushStrategy::Clear, None, true).expect("valid all plan"),
+            FlushPlan::All
+        );
+    }
 }

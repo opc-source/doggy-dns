@@ -1,3 +1,4 @@
+#![cfg(feature = "nacos")]
 #![allow(clippy::disallowed_methods)]
 
 use dashmap::DashMap;
@@ -27,11 +28,13 @@ fn setup_nacos_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
     cache
 }
 
-/// The forward plugin behind the external adapter, the shape the runtime wires.
+/// The forward plugin behind the external adapter, the shape the runtime
+/// wires, pointed at a loopback mock upstream so the suite stays hermetic.
 async fn forward_authority() -> Arc<dyn AuthorityHandler> {
+    let upstream = doggy_dns_testutil::spawn_mock_upstream().await;
     let forward = Arc::new(
         ForwardAuthority::forward_new(
-            vec!["8.8.8.8:53".parse().expect("valid upstream")],
+            vec![upstream],
             256,
             Duration::from_secs(30),
             Duration::from_secs(600),
@@ -82,7 +85,17 @@ async fn chain_outside_nacos_zone_falls_to_forward() {
         .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
         .await;
 
-    assert!(matches!(result.outcome, LookupControlFlow::Break(Ok(_))));
+    let LookupControlFlow::Break(Ok(AuthorityResponse::External(lookup))) = result.outcome else {
+        panic!("expected an external forward lookup");
+    };
+    assert!(
+        lookup.iter().any(|record| matches!(
+            &record.data,
+            hickory_proto::rr::RData::A(address)
+                if address.0 == std::net::Ipv4Addr::new(192, 0, 2, 1)
+        )),
+        "mock upstream answer must be returned"
+    );
     assert_eq!(result.handler_name.as_deref(), Some("forward"));
 }
 

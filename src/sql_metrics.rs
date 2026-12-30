@@ -4,6 +4,8 @@ use doggy_dns_observability::{SqlCounters, SqlGauges, SqlMetrics, SqlZoneMode, S
 use doggy_dns_sql::{
     LazyZoneStats, SnapshotZoneStats, SqlAuthority, SqlSnapshot, SqlZoneSnapshot, ZoneStats,
 };
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -126,18 +128,18 @@ fn collect(
 }
 
 /// One zone's neutral projection, shared by OTLP metrics and `/readyz`.
-pub(crate) struct ProjectedZone {
-    pub(crate) origin: String,
-    pub(crate) serial: u32,
-    pub(crate) authoritative: bool,
-    pub(crate) mode: SqlZoneMode,
-    pub(crate) epoch: u64,
-    pub(crate) metadata_age_secs: u64,
-    pub(crate) counters: SqlCounters,
-    pub(crate) gauges: SqlGauges,
+struct ProjectedZone {
+    origin: String,
+    serial: u32,
+    authoritative: bool,
+    mode: SqlZoneMode,
+    epoch: u64,
+    metadata_age_secs: u64,
+    counters: SqlCounters,
+    gauges: SqlGauges,
 }
 
-pub(crate) fn project_zones(snapshot: &SqlSnapshot) -> Vec<ProjectedZone> {
+fn project_zones(snapshot: &SqlSnapshot) -> Vec<ProjectedZone> {
     snapshot.zones.iter().map(project_zone).collect()
 }
 
@@ -250,6 +252,165 @@ fn project_zone(zone: &SqlZoneSnapshot) -> ProjectedZone {
     }
 }
 
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SqlSignal {
+    configured: usize,
+    loaded: usize,
+    refresh_failures: u64,
+    poll_age_secs: Option<u64>,
+    source_down: bool,
+    zones: Vec<SqlZoneSignal>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SqlZoneSignal {
+    origin: String,
+    serial: u32,
+    authoritative: bool,
+    mode: &'static str,
+    epoch: u64,
+    metadata_age_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lazy: Option<LazyZoneSignal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<SnapshotZoneSignal>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LazyZoneSignal {
+    entries: u64,
+    bytes: u64,
+    retired_entries: u64,
+    retired_bytes: u64,
+    hits: u64,
+    misses: u64,
+    stale_hits: u64,
+    outage_stale_hits: u64,
+    retired_hits: u64,
+    refreshes: u64,
+    failures: u64,
+    rejected_stale: u64,
+    rejected_inflight: u64,
+    in_flight: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotZoneSignal {
+    records: u64,
+    bytes: u64,
+    builds: u64,
+    build_failures: u64,
+    lookups: u64,
+    lookup_failures: u64,
+}
+
+/// Render one plugin's live signal from the collector's last snapshot. `None`
+/// is a plugin before its first collection: no configured count, no loaded
+/// zones and a `null` poll age.
+pub(crate) fn sql_signal(snapshot: Option<&SqlSnapshot>) -> Value {
+    let signal = match snapshot {
+        Some(snapshot) => SqlSignal {
+            configured: snapshot.configured,
+            loaded: snapshot.zones.len(),
+            refresh_failures: snapshot.refresh_failures,
+            poll_age_secs: snapshot.poll_age.map(|age| age.as_secs()),
+            source_down: snapshot.source_down,
+            zones: project_zones(snapshot)
+                .into_iter()
+                .map(zone_signal)
+                .collect(),
+        },
+        None => SqlSignal::default(),
+    };
+    serde_json::to_value(signal).expect("sql signal is serializable")
+}
+
+fn zone_signal(zone: ProjectedZone) -> SqlZoneSignal {
+    let ProjectedZone {
+        origin,
+        serial,
+        authoritative,
+        mode,
+        epoch,
+        metadata_age_secs,
+        counters,
+        gauges,
+    } = zone;
+    // Destructured like `project_zone`, so a counter or gauge added there
+    // cannot be mapped and then silently dropped from this payload.
+    let SqlCounters {
+        lazy_hits,
+        lazy_misses,
+        lazy_stale_hits,
+        lazy_outage_stale_hits,
+        lazy_retired_hits,
+        lazy_refreshes,
+        lazy_failures,
+        lazy_rejected_stale,
+        lazy_rejected_inflight,
+        snapshot_builds,
+        snapshot_build_failures,
+        snapshot_lookups,
+        snapshot_lookup_failures,
+    } = counters;
+    let SqlGauges {
+        metadata_age_secs: _,
+        lazy_entries,
+        lazy_bytes,
+        lazy_retired_entries,
+        lazy_retired_bytes,
+        lazy_in_flight,
+        snapshot_records,
+        snapshot_bytes,
+    } = gauges;
+    let (lazy, snapshot) = match mode {
+        SqlZoneMode::Lazy => (
+            Some(LazyZoneSignal {
+                entries: lazy_entries,
+                bytes: lazy_bytes,
+                retired_entries: lazy_retired_entries,
+                retired_bytes: lazy_retired_bytes,
+                hits: lazy_hits,
+                misses: lazy_misses,
+                stale_hits: lazy_stale_hits,
+                outage_stale_hits: lazy_outage_stale_hits,
+                retired_hits: lazy_retired_hits,
+                refreshes: lazy_refreshes,
+                failures: lazy_failures,
+                rejected_stale: lazy_rejected_stale,
+                rejected_inflight: lazy_rejected_inflight,
+                in_flight: lazy_in_flight,
+            }),
+            None,
+        ),
+        SqlZoneMode::Snapshot => (
+            None,
+            Some(SnapshotZoneSignal {
+                records: snapshot_records,
+                bytes: snapshot_bytes,
+                builds: snapshot_builds,
+                build_failures: snapshot_build_failures,
+                lookups: snapshot_lookups,
+                lookup_failures: snapshot_lookup_failures,
+            }),
+        ),
+    };
+    SqlZoneSignal {
+        origin,
+        serial,
+        authoritative,
+        mode: mode.as_str(),
+        epoch,
+        metadata_age_secs,
+        lazy,
+        snapshot,
+    }
+}
+
 fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_zone: bool) {
     let zones: Vec<SqlZoneSample> = project_zones(snapshot)
         .into_iter()
@@ -267,4 +428,134 @@ fn record_plugin(metrics: &SqlMetrics, label: &str, snapshot: &SqlSnapshot, per_
     metrics.record_zones(label, snapshot.configured, snapshot.zones.len());
     metrics.record_source_down(label, snapshot.source_down);
     metrics.record_refresh_failures(label, snapshot.refresh_failures);
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::{LowerName, Name};
+    use std::str::FromStr;
+
+    fn origin(name: &str) -> LowerName {
+        LowerName::from(Name::from_str(name).expect("test origin"))
+    }
+
+    /// Every stat has a distinct value, so a swapped or dropped field fails the
+    /// whole-document comparison. This pins the `/readyz` and `get_runtime_status`
+    /// SQL shape while the projection and metrics share the same sample.
+    #[test]
+    fn sql_signal_renders_every_zone_field() {
+        let snapshot = SqlSnapshot {
+            configured: 3,
+            refresh_failures: 41,
+            poll_age: Some(Duration::from_secs(42)),
+            source_down: true,
+            zones: vec![
+                SqlZoneSnapshot {
+                    origin: origin("lazy.example."),
+                    stats: ZoneStats::Lazy(LazyZoneStats {
+                        serial: 7,
+                        authoritative: true,
+                        epoch: 2,
+                        entries: 11,
+                        bytes: 12,
+                        retired_entries: 13,
+                        retired_bytes: 14,
+                        hits: 15,
+                        misses: 16,
+                        stale_hits: 17,
+                        outage_stale_hits: 18,
+                        retired_hits: 19,
+                        refreshes: 20,
+                        failures: 21,
+                        rejected_stale: 22,
+                        rejected_inflight: 23,
+                        in_flight: 24,
+                    }),
+                    metadata_age: Duration::from_secs(4),
+                },
+                SqlZoneSnapshot {
+                    origin: origin("fast.example."),
+                    stats: ZoneStats::Snapshot(SnapshotZoneStats {
+                        serial: 8,
+                        authoritative: false,
+                        epoch: 3,
+                        records: 31,
+                        bytes: 32,
+                        builds: 33,
+                        build_failures: 34,
+                        lookups: 35,
+                        lookup_failures: 36,
+                    }),
+                    metadata_age: Duration::from_secs(5),
+                },
+            ],
+        };
+        let expected = serde_json::json!({
+            "configured": 3,
+            "loaded": 2,
+            "refreshFailures": 41,
+            "pollAgeSecs": 42,
+            "sourceDown": true,
+            "zones": [
+                {
+                    "origin": "lazy.example.",
+                    "serial": 7,
+                    "authoritative": true,
+                    "mode": "lazy",
+                    "epoch": 2,
+                    "metadataAgeSecs": 4,
+                    "lazy": {
+                        "entries": 11,
+                        "bytes": 12,
+                        "retiredEntries": 13,
+                        "retiredBytes": 14,
+                        "hits": 15,
+                        "misses": 16,
+                        "staleHits": 17,
+                        "outageStaleHits": 18,
+                        "retiredHits": 19,
+                        "refreshes": 20,
+                        "failures": 21,
+                        "rejectedStale": 22,
+                        "rejectedInflight": 23,
+                        "inFlight": 24
+                    }
+                },
+                {
+                    "origin": "fast.example.",
+                    "serial": 8,
+                    "authoritative": false,
+                    "mode": "snapshot",
+                    "epoch": 3,
+                    "metadataAgeSecs": 5,
+                    "snapshot": {
+                        "records": 31,
+                        "bytes": 32,
+                        "builds": 33,
+                        "buildFailures": 34,
+                        "lookups": 35,
+                        "lookupFailures": 36
+                    }
+                }
+            ]
+        });
+        assert_eq!(sql_signal(Some(&snapshot)), expected);
+    }
+
+    #[test]
+    fn sql_signal_before_the_first_snapshot_is_empty() {
+        assert_eq!(
+            sql_signal(None),
+            serde_json::json!({
+                "configured": 0,
+                "loaded": 0,
+                "refreshFailures": 0,
+                "pollAgeSecs": null,
+                "sourceDown": false,
+                "zones": []
+            })
+        );
+    }
 }

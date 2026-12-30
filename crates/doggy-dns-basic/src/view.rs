@@ -41,14 +41,14 @@ pub struct ViewConfig {
     pub match_clients: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ViewRule {
     cidr: Cidr,
     id: u32,
 }
 
 /// The compiled view policy: one catalog per process, shared behind an `Arc`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ViewCatalog {
     rules: Vec<ViewRule>,
     index: CidrIndex<u32>,

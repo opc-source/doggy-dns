@@ -173,6 +173,8 @@ refresh_mode = "stale"      # "stale" replays an expired entry while one query
                             # refreshes it; "off" passes every expired query
 refresh_lease_secs = 2      # one refresh leader per entry per lease, seconds
 attach_mode = "auto"        # "auto" attaches at startup, "manual" loads only
+hook_mode = "auto"          # "auto" lets the kernel choose the XDP hook,
+                            # "native" requires driver XDP and requires attach_mode = "auto"
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
                             # The loader adds _vN (cache format version).
                             # bpffs paths must not contain a dot.
@@ -245,10 +247,17 @@ The daemon initializes observability from the local bootstrap before the first
 Nacos request, so SDK connection and timeout logs reach the configured log
 outputs. It validates the first document returned by `get_config`. This can
 be an older disk snapshot even when Nacos is reachable. After binding DNS it
-registers a listener on the same SDK `ConfigService` and reads again.
+attempts to register one listener on the same SDK `ConfigService` and reads
+again. Registration is attempted at most once: a failed or timed-out
+`add_listener` is not retried because the SDK cannot remove a listener.
 Notifications, SIGHUP and the SDK's own periodic reconciliation update the
-running version with the latest document visible to that service. Once subscribed, reads
-can use the SDK's in-memory snapshot while the gRPC connection recovers.
+running version with the latest document visible to that service; without a
+registered listener (for example after a timeout), reads poll every 5 seconds
+while healthy and retry with jittered exponential backoff from 1 second up to
+60 seconds after failures, and SIGHUP still forces a read. Periodic polls
+that see no change refresh remote success without changing `lastResult` or
+counting a reload outcome. Once subscribed, reads can use the SDK's in-memory
+snapshot while the gRPC connection recovers.
 Changing the bootstrap requires restart. The [local reload](#local-reload)
 field matrix applies online, including restart-only ACL, RRL and view changes.
 Omitted runtime fields return to their defaults. Rejection preserves the

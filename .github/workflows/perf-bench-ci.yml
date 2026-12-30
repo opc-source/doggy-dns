@@ -5,16 +5,27 @@ name: Perf bench
 # need doggy-dns-core; lazy_bench needs doggy-dns-sql. Their dependency sets
 # overlap enough that separate path-filtered workflows saved little, so every
 # run does all five.
+#
+# Benchmarks are informational, so they do not run on every PR: a PR opts in
+# with the `perf` label, while main pushes, the nightly schedule and manual
+# dispatches keep a baseline. Correctness checks stay in rust.yml.
 
 concurrency:
   group: perf-bench-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event.action != 'labeled' }}
 
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * *'
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
     paths-ignore:
       - 'docs/**'
       - '**.md'
@@ -26,6 +37,10 @@ permissions:
 jobs:
   bench:
     name: Perf bench (${{ matrix.label }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'perf') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'perf'))
     strategy:
       fail-fast: false
       matrix:

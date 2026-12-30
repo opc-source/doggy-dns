@@ -1,3 +1,5 @@
+#![cfg(feature = "nacos")]
+
 use super::*;
 use doggy_dns_basic::remote::LKG_FILE_NAME;
 use doggy_dns_testutil::TempDir;

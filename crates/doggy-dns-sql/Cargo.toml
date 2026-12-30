@@ -14,7 +14,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 # Streams a snapshot's rows while the build assembles the zone, instead of
 # collecting the whole SQL row set first.
-futures-util = "0.3"
+futures-util = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 lru = { workspace = true }
@@ -36,7 +36,14 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time", "test-util"] }
+tokio = { version = "1", features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "test-util",
+] }
 
 [[bench]]
 name = "lazy_bench"
