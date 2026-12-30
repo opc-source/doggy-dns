@@ -52,6 +52,8 @@ fn hit_authority() -> Arc<dyn AuthorityHandler> {
         "my-svc".to_string(),
         vec![CachedInstance {
             ip: "10.0.0.1".parse().unwrap(),
+            weight: 1000,
+            weighted: false,
         }],
     );
     NacosAuthority::new(

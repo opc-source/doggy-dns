@@ -12,6 +12,14 @@
 - Unknown service or confirmed empty instance list gives `NXDOMAIN`. A known
   service lacking the type or family gives `NODATA`. Overlay negatives `Skip`.
   A cache miss alone proves neither. Failed or timed-out lookups give `SERVFAIL`.
+- Weighted A/AAAA answers are opt-in per service through instance metadata: when
+  any usable instance has `dns.weighted = "true"`, return every candidate of the
+  queried family with its Nacos instance weight. Convert weights to fixed 0.001
+  units (positive values round to at least 1; invalid or non-positive values are
+  0). Weight 0 never wins; an all-zero family answers `NODATA`. Evaluate the
+  flag only on the usable set (healthy enabled instances, or the parseable
+  fallback). Non-address queries stay `NODATA`. Weighted answers follow the
+  authoritative/overlay class rules, keep `max_ttl`, and bypass the XDP cache.
 - Subscribe in the background once a name is first answered or a cache probe
   reserves its ledger slot; never block the query path on subscription.
   Deduplicate pending and subscribed names. Record success only after

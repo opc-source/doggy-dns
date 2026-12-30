@@ -11,9 +11,9 @@
 - Preserve cached AA/RA, SOA, record TTLs and order. Replay the live ID,
   question, RD, CD and advertised OPT size. Isolate hits and refresh leases
   by [view](../views.md#xdp-fast-path).
-- Weighted A/AAAA answers (the SQL name weight switch) are never written to
-  the XDP cache and always go through userspace selection, so a cache hit
-  cannot freeze one selected record.
+- Weighted A/AAAA answers (the SQL name weight switch or Nacos `dns.weighted`
+  instance metadata) are never written to the XDP cache and always go through
+  userspace selection, so a cache hit cannot freeze one selected record.
 - Cap positives and referrals at `positive_ttl` when a TTL is available.
   Otherwise use `negative_ttl`, also used for NXDOMAIN and NODATA. Both
   negative cases count as `negative_hit` on replay.

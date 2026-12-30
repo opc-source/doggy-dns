@@ -36,12 +36,8 @@ fn make_test_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
     cache.insert(
         "user-service".to_string(),
         vec![
-            CachedInstance {
-                ip: "10.0.1.5".parse().unwrap(),
-            },
-            CachedInstance {
-                ip: "10.0.1.6".parse().unwrap(),
-            },
+            cached_instance("10.0.1.5", 1000, false),
+            cached_instance("10.0.1.6", 1000, false),
         ],
     );
     cache
@@ -79,9 +75,7 @@ async fn resolves_dotted_service_name() {
     let cache = Arc::new(DashMap::new());
     cache.insert(
         "com.example.api".to_string(),
-        vec![CachedInstance {
-            ip: "10.0.2.7".parse().unwrap(),
-        }],
+        vec![cached_instance("10.0.2.7", 1000, false)],
     );
     let authority = NacosAuthority::new(cache, zones(), 6).into_authority(true);
 
@@ -283,12 +277,8 @@ async fn a_query_returns_only_a_records() {
     cache.insert(
         "user-service".to_string(),
         vec![
-            CachedInstance {
-                ip: "10.0.1.5".parse().unwrap(),
-            },
-            CachedInstance {
-                ip: "2001:db8::1".parse().unwrap(),
-            },
+            cached_instance("10.0.1.5", 1000, false),
+            cached_instance("2001:db8::1", 1000, false),
         ],
     );
     let authority = NacosAuthority::new(cache, zones(), 6).into_authority(true);
@@ -311,12 +301,8 @@ async fn aaaa_query_returns_only_aaaa_records() {
     cache.insert(
         "user-service".to_string(),
         vec![
-            CachedInstance {
-                ip: "10.0.1.5".parse().unwrap(),
-            },
-            CachedInstance {
-                ip: "2001:db8::1".parse().unwrap(),
-            },
+            cached_instance("10.0.1.5", 1000, false),
+            cached_instance("2001:db8::1", 1000, false),
         ],
     );
     let authority = NacosAuthority::new(cache, zones(), 6).into_authority(true);
@@ -891,4 +877,142 @@ async fn a_wildcard_query_is_not_read_as_the_zone_apex() {
         ),
         "a wildcard label is a service name, not the apex: {result}"
     );
+}
+
+fn cached_instance(ip: &str, weight: u32, weighted: bool) -> CachedInstance {
+    CachedInstance {
+        ip: ip.parse().expect("test address"),
+        weight,
+        weighted,
+    }
+}
+
+fn weighted_catalog_authority(
+    entries: &[(&str, u32, bool)],
+    authoritative: bool,
+) -> Arc<dyn AuthorityHandler> {
+    let cache = Arc::new(DashMap::new());
+    cache.insert(
+        "weighted-service".to_string(),
+        entries
+            .iter()
+            .map(|(ip, weight, weighted)| cached_instance(ip, *weight, *weighted))
+            .collect(),
+    );
+    NacosAuthority::new(cache, zones(), 6).into_authority(authoritative)
+}
+
+#[tokio::test]
+async fn any_usable_instance_metadata_enables_weighted_response() {
+    let authority = weighted_catalog_authority(
+        &[
+            ("10.0.1.5", 500, false),
+            ("10.0.1.6", 1500, true),
+            ("10.0.1.7", 0, false),
+        ],
+        true,
+    );
+
+    let result = lookup(
+        authority.as_ref(),
+        &qname("weighted-service.nacos.local."),
+        RecordType::A,
+    )
+    .await;
+
+    match result {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Weighted {
+            answers,
+            additionals,
+            start,
+            weights,
+            overlay,
+        })) => {
+            assert_eq!(start, 0);
+            assert!(!overlay);
+            assert!(additionals.is_empty());
+            assert_eq!(
+                answers
+                    .iter()
+                    .map(|record| record.data.to_string())
+                    .collect::<Vec<_>>(),
+                ["10.0.1.5", "10.0.1.6", "10.0.1.7"]
+            );
+            assert_eq!(weights.as_ref(), &[500, 1500, 0]);
+        }
+        other => panic!("expected a weighted answer, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn weighted_nacos_overlay_sets_the_overlay_flag() {
+    let authority = weighted_catalog_authority(&[("10.0.1.5", 1000, true)], false);
+
+    let result = lookup(
+        authority.as_ref(),
+        &qname("weighted-service.nacos.local."),
+        RecordType::A,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            LookupControlFlow::Break(Ok(AuthorityResponse::Weighted { overlay: true, .. }))
+        ),
+        "a non-authoritative weighted answer must be a weighted overlay, got {result}"
+    );
+}
+
+#[tokio::test]
+async fn weighted_family_with_all_zero_weights_returns_nodata() {
+    let authority = weighted_catalog_authority(
+        &[
+            ("10.0.1.5", 0, true),
+            ("10.0.1.6", 0, false),
+            ("2001:db8::1", 700, false),
+        ],
+        true,
+    );
+    let name = qname("weighted-service.nacos.local.");
+
+    let v4 = lookup(authority.as_ref(), &name, RecordType::A).await;
+    match v4 {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, soa })) => {
+            assert_eq!(response_code, ResponseCode::NoError);
+            assert_eq!(soa.name, Name::from_str("nacos.local.").expect("zone name"));
+        }
+        other => panic!("an all-zero A RRset must be NODATA, got {other}"),
+    }
+
+    let v6 = lookup(authority.as_ref(), &name, RecordType::AAAA).await;
+    match v6 {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Weighted {
+            answers, weights, ..
+        })) => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(weights.as_ref(), &[700]);
+        }
+        other => panic!("a positive AAAA weight must stay answerable, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn weighted_metadata_does_not_change_non_address_queries() {
+    let authority = weighted_catalog_authority(&[("10.0.1.5", 1000, true)], true);
+
+    let result = lookup(
+        authority.as_ref(),
+        &qname("weighted-service.nacos.local."),
+        RecordType::MX,
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
+            response_code: ResponseCode::NoError,
+            ..
+        }))
+    ));
 }

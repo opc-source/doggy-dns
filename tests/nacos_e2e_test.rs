@@ -246,6 +246,10 @@ impl NacosClient {
             .iter()
             .map(|(ip, port)| test_instance(ip, *port))
             .collect();
+        self.register_instances(service, instances).await;
+    }
+
+    async fn register_instances(&self, service: &str, instances: Vec<ServiceInstance>) {
         self.naming
             .batch_register_instance(service, Some(GROUP.to_string()), instances)
             .await
@@ -304,6 +308,17 @@ fn test_instance(ip: &str, port: i32) -> ServiceInstance {
         ephemeral: true,
         ..Default::default()
     }
+}
+
+fn weighted_instance(ip: &str, port: i32, weight: f64, weighted: bool) -> ServiceInstance {
+    let mut instance = test_instance(ip, port);
+    instance.weight = weight;
+    if weighted {
+        instance
+            .metadata
+            .insert("dns.weighted".to_string(), "true".to_string());
+    }
+    instance
 }
 
 /// A `doggy-dns` process running the e2e configuration on `port`.
@@ -608,6 +623,58 @@ async fn e2e_push_after_boot_adds_record() {
         answer_ips(&message),
         HashSet::from(["10.0.0.21".to_string(), "10.0.0.22".to_string()]),
         "the pushed instance must appear without a restart"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_weighted_instance_metadata_returns_one_record_and_zero_weights_nodata() {
+    let nacos = NacosClient::connect().await;
+    nacos
+        .register_instances(
+            "e2e-weighted",
+            vec![
+                weighted_instance("10.0.0.71", 8080, 0.0, true),
+                weighted_instance("10.0.0.72", 8080, 2.5, false),
+            ],
+        )
+        .await;
+    nacos
+        .register_instances(
+            "e2e-weighted-zero",
+            vec![
+                weighted_instance("10.0.0.73", 8080, 0.0, true),
+                weighted_instance("10.0.0.74", 8080, 0.0, false),
+            ],
+        )
+        .await;
+
+    let server = DoggyDns::start(15418).await;
+    let qname = service_qname("e2e-weighted");
+    let message = server.await_answers(&qname, RecordType::A, 1).await;
+    for _ in 0..20 {
+        let reply = server.send(&qname, RecordType::A).await.expect("DNS reply");
+        assert_eq!(
+            answer_ips(&reply),
+            HashSet::from(["10.0.0.72".to_string()]),
+            "only the positive-weight instance may be selected"
+        );
+    }
+    assert_eq!(
+        answer_ips(&message),
+        HashSet::from(["10.0.0.72".to_string()])
+    );
+
+    let zero = server
+        .await_code(
+            &service_qname("e2e-weighted-zero"),
+            RecordType::A,
+            ResponseCode::NoError,
+        )
+        .await;
+    assert!(
+        zero.answers.is_empty(),
+        "an all-zero weighted family must answer NODATA"
     );
 }
 

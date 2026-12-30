@@ -39,6 +39,8 @@ pub fn instances(ips: &[&str]) -> Arc<[CachedInstance]> {
     ips.iter()
         .map(|ip| CachedInstance {
             ip: ip.parse().expect("test address"),
+            weight: 1000,
+            weighted: false,
         })
         .collect::<Vec<_>>()
         .into()
