@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::RData;
-use hickory_proto::rr::rdata::SOA;
+use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{DNSClass, LowerName, Name, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::xfer::Protocol;
@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::net::UdpSocket;
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -369,6 +370,42 @@ pub fn hosts_a_entry() -> Option<(String, Ipv4Addr)> {
         }
     }
     None
+}
+
+/// Spawn a loopback UDP upstream that answers every query with a NOERROR
+/// reply carrying one A record (`192.0.2.1`), so forward-path tests stay
+/// hermetic and never reach a public resolver.
+pub async fn spawn_mock_upstream() -> SocketAddr {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind mock upstream");
+    let addr = socket.local_addr().expect("mock upstream addr");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, src)) = socket.recv_from(&mut buf).await {
+            let Ok(request) = Message::from_vec(&buf[..n]) else {
+                continue;
+            };
+            let Some(query) = request.queries.first().cloned() else {
+                continue;
+            };
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.metadata.recursion_desired = request.metadata.recursion_desired;
+            response.metadata.recursion_available = true;
+            response.metadata.response_code = ResponseCode::NoError;
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(
+                query.name().clone(),
+                30,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+            ));
+            if let Ok(bytes) = response.to_vec() {
+                let _ = socket.send_to(&bytes, src).await;
+            }
+        }
+    });
+    addr
 }
 
 /// Pick distinct ports for parallel fixtures, below the usual ephemeral range

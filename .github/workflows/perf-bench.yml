@@ -1,8 +1,8 @@
 name: Perf bench (reusable)
 
 # One component benchmark, compared base (main) vs PR on the same runner.
-# perf-bench-ci.yml calls this once per matrix entry, and deliberately
-# runs unfiltered on every PR to main and every push to main.
+# perf-bench-ci.yml calls this once per matrix entry: opt-in PRs labelled
+# `perf`, nightly, workflow_dispatch and pushes to main.
 #
 # Comparison design mirrors xdp-ci.yml: the base run is a plain --save-baseline,
 # which fully overwrites target/criterion/<id>/base/ in THIS worktree, so the PR

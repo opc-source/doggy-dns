@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: docker.io/library/postgres:15
+    image: "${POSTGRES_IMAGE:?source scripts/e2e-images.env first}"
     environment:
       POSTGRES_USER: doggy
       POSTGRES_PASSWORD: doggy
@@ -13,7 +13,7 @@ services:
       timeout: 5s
       retries: 10
   mysql:
-    image: docker.io/library/mysql:8.4
+    image: "${MYSQL_IMAGE:?source scripts/e2e-images.env first}"
     environment:
       MYSQL_ROOT_PASSWORD: doggy
     ports:

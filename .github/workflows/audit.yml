@@ -3,16 +3,13 @@ name: Dependency audit
 on:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - 'Cargo.lock'
       - 'xdp/Cargo.lock'
       - '.github/workflows/audit.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'Cargo.lock'
-      - 'xdp/Cargo.lock'
-      - '.github/workflows/audit.yml'
+    paths: *paths
   schedule:
     - cron: "17 4 * * 1"
 

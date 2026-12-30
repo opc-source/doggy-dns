@@ -53,8 +53,8 @@ jobs:
           cargo test --features recursor --test recursive_binary_test
       - name: Check recursor and jemalloc feature combination
         run: cargo check --workspace --features recursor,jemalloc
-      - name: Check without default features
-        run: cargo check --workspace --no-default-features
+      - name: Test without default features
+        run: cargo test --workspace --no-default-features
 
   macos:
     name: Build & Test (macOS arm64)
