@@ -72,7 +72,10 @@ fn invalid_set_leaves_the_current_policy() {
     let error = acl
         .set(policy(AclDefault::Deny, &["not-a-cidr"], &[]))
         .expect_err("invalid policy must fail");
-    assert!(error.contains("invalid ACL address"));
+    assert!(
+        error.contains("acl.allow[0]: invalid address: not-a-cidr"),
+        "{error}"
+    );
     assert_eq!(acl.status().config, policy(AclDefault::Deny, &[], &[]));
 }
 

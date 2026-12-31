@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn attributes_contain_low_cardinality_dns_dimensions() {
         let request = make_request();
-        let outcome = RequestOutcome::success("native".into(), 2, None, None);
+        let outcome = RequestOutcome::success(Some("native".into()), 2, None, None);
 
         let attributes = outcome_attributes(&request, &outcome);
         assert_eq!(attribute(&attributes, "dns.question.type"), Some("AAAA"));
@@ -347,7 +347,7 @@ mod tests {
         ) in cases
         {
             let request = make_request_with(query_type, protocol);
-            let mut outcome = RequestOutcome::success("native".into(), 1, None, None);
+            let mut outcome = RequestOutcome::success(Some("native".into()), 1, None, None);
             outcome.response_code = response_code;
 
             let attributes = outcome_attributes(&request, &outcome);
@@ -381,7 +381,7 @@ mod tests {
 
         for (query_type, expected) in cases {
             let request = make_request_with(query_type, Protocol::Udp);
-            let outcome = RequestOutcome::success("native".into(), 0, None, None);
+            let outcome = RequestOutcome::success(Some("native".into()), 0, None, None);
             let attributes = outcome_attributes(&request, &outcome);
             assert_eq!(attribute(&attributes, "dns.question.type"), Some(expected));
         }

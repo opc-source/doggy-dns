@@ -4229,7 +4229,7 @@ mod linux_tests {
         cache.insert(&other, &value).expect("other view");
         writer.after_request(&request, 0, &RequestOutcome::error(ResponseCode::ServFail));
         assert!(cache.get(&key).expect("read").is_some());
-        let mut outcome = RequestOutcome::success("test".into(), 100, None, Some(30));
+        let mut outcome = RequestOutcome::success(Some("test".into()), 100, None, Some(30));
         outcome.xdp_rrl_category = Some(RrlCategory::Positive);
         writer.after_request(&request, 0, &outcome);
         assert!(cache.get(&key).expect("read").is_none());
@@ -4277,7 +4277,7 @@ mod linux_tests {
 
         // A weighted answer bypasses insertion (Rejected, no payload), but a
         // stale-mode reply still retires the expired entry for the request.
-        let mut outcome = RequestOutcome::success("sql".into(), 1, None, Some(30));
+        let mut outcome = RequestOutcome::success(Some("sql".into()), 1, None, Some(30));
         outcome.xdp_rrl_category = Some(RrlCategory::Positive);
         outcome.xdp_admission = Some(XdpAdmission::Rejected);
         writer.after_request(&request, 0, &outcome);

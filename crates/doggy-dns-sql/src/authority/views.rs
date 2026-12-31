@@ -18,9 +18,10 @@ sql_read_impl!(
             views: &ViewCatalog,
         ) -> anyhow::Result<PreparedViews> {
             let handlers: Vec<(LowerName, Arc<ZoneHandler>)> = self
-                .zones
+                .routing
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .zones
                 .iter()
                 .map(|(origin, handler)| (origin.clone(), Arc::clone(handler)))
                 .collect();

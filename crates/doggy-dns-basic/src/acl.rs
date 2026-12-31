@@ -82,13 +82,13 @@ impl Cidr {
         };
         let ip: IpAddr = address
             .parse()
-            .map_err(|_| format!("invalid ACL address: {value}"))?;
+            .map_err(|_| format!("invalid address: {value}"))?;
         if matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
             // Query sources are normalized to IPv4 before matching, so an
             // IPv4-mapped block would silently match nothing. Rejecting it turns
             // that fail-open into a startup error.
             return Err(format!(
-                "invalid ACL address: {value} is an IPv4-mapped IPv6 block, which can never \
+                "invalid address: {value} is an IPv4-mapped IPv6 block, which can never \
                  match a query source; write the plain IPv4 form instead"
             ));
         }
@@ -99,11 +99,11 @@ impl Cidr {
         let prefix = match prefix {
             Some(prefix) => prefix
                 .parse::<u8>()
-                .map_err(|_| format!("invalid ACL prefix: {value}"))?,
+                .map_err(|_| format!("invalid prefix: {value}"))?,
             None => max,
         };
         if prefix > max {
-            return Err(format!("ACL prefix out of range: {value}"));
+            return Err(format!("prefix out of range: {value}"));
         }
         Ok(Self {
             network: mask_ip(ip, prefix),
@@ -256,12 +256,18 @@ impl AclConfig {
         let allow = self
             .allow
             .iter()
-            .map(|value| Cidr::parse(value))
+            .enumerate()
+            .map(|(index, value)| {
+                Cidr::parse(value).map_err(|error| format!("acl.allow[{index}]: {error}"))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let deny = self
             .deny
             .iter()
-            .map(|value| Cidr::parse(value))
+            .enumerate()
+            .map(|(index, value)| {
+                Cidr::parse(value).map_err(|error| format!("acl.deny[{index}]: {error}"))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let allow_index = CidrIndex::from_rules(allow.iter().map(|cidr| (*cidr, ())));
         let deny_index = CidrIndex::from_rules(deny.iter().map(|cidr| (*cidr, ())));

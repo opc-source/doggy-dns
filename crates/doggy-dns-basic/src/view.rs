@@ -104,10 +104,7 @@ impl ViewCatalog {
             by_name.insert(name.to_string(), id);
             for (index, raw) in view.match_clients.iter().enumerate() {
                 let cidr = Cidr::parse(raw).map_err(|error| {
-                    anyhow::anyhow!(
-                        "view `{name}` match_clients[{index}]: {}",
-                        view_cidr_error(&error)
-                    )
+                    anyhow::anyhow!("view `{name}` match_clients[{index}]: {error}")
                 })?;
                 rules.push(ViewRule { cidr, id });
                 if rules.len() > MAX_VIEW_RULES {
@@ -286,23 +283,6 @@ impl ViewPolicy {
     pub fn is_empty(&self) -> bool {
         self.load().is_empty()
     }
-}
-
-/// `Cidr::parse` reports in the words of the `[acl]` table; a `[[views]]` entry
-/// must not, or the operator edits the wrong section. Only the lead-in differs:
-/// the rest of the message is the shared CIDR diagnosis.
-fn view_cidr_error(error: &str) -> String {
-    const LEAD_INS: [(&str, &str); 3] = [
-        ("invalid ACL address: ", "invalid address: "),
-        ("invalid ACL prefix: ", "invalid prefix: "),
-        ("ACL prefix out of range: ", "prefix out of range: "),
-    ];
-    for (from, to) in LEAD_INS {
-        if let Some(rest) = error.strip_prefix(from) {
-            return format!("{to}{rest}");
-        }
-    }
-    error.to_owned()
 }
 
 fn fnv1a_32(bytes: &[u8]) -> u32 {

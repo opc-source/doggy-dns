@@ -1,10 +1,11 @@
 #![allow(clippy::disallowed_methods)]
 
 use doggy_dns_plugin::RequestOutcome;
+use hickory_proto::op::ResponseCode;
 
 #[test]
 fn default_outcome_has_no_response_bytes() {
-    let outcome = RequestOutcome::success("test".into(), 1, None, None);
+    let outcome = RequestOutcome::success(None, 1, None, None);
     assert!(outcome.response_bytes.is_none());
     assert!(outcome.min_answer_ttl.is_none());
     assert!(!outcome.negative);
@@ -13,10 +14,21 @@ fn default_outcome_has_no_response_bytes() {
 #[test]
 fn outcome_carries_response_bytes() {
     let bytes = vec![0u8; 64];
-    let outcome = RequestOutcome::success("forward".into(), 2, Some(bytes.clone()), Some(300));
+    let outcome =
+        RequestOutcome::success(Some("forward".into()), 2, Some(bytes.clone()), Some(300));
     assert_eq!(outcome.response_bytes.as_deref(), Some(bytes.as_slice()));
     assert_eq!(outcome.min_answer_ttl, Some(300));
     assert!(!outcome.negative);
+}
+
+#[test]
+fn outcome_keeps_an_absent_authority_absent() {
+    let outcome = RequestOutcome::authority_error(ResponseCode::ServFail, None);
+    assert!(outcome.authority.is_none());
+    assert_eq!(outcome.response_code, ResponseCode::ServFail);
+
+    let success = RequestOutcome::success(None, 1, None, None);
+    assert!(success.authority.is_none());
 }
 
 #[test]
@@ -30,7 +42,7 @@ fn recorded_xdp_admission_is_not_reclassified() {
         qtype: 1,
         qclass: 1,
     };
-    let mut outcome = RequestOutcome::success("test".into(), 1, None, None);
+    let mut outcome = RequestOutcome::success(Some("test".into()), 1, None, None);
 
     outcome.xdp_admission = Some(XdpAdmission::Admitted(admission));
     assert_eq!(
@@ -62,7 +74,7 @@ fn retire_admission_reclassifies_a_rejected_request_only() {
         qtype: 1,
         qclass: 1,
     };
-    let mut outcome = RequestOutcome::success("test".into(), 1, None, None);
+    let mut outcome = RequestOutcome::success(Some("test".into()), 1, None, None);
 
     outcome.xdp_admission = Some(XdpAdmission::Admitted(admission));
     assert_eq!(

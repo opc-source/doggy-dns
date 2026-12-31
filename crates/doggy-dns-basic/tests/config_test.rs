@@ -2713,6 +2713,10 @@ fn rrl_rejects_an_invalid_exempt_cidr() {
     .compile()
     .expect_err("a bad CIDR must fail");
     assert!(error.contains("exempt_clients"), "{error}");
+    assert!(
+        !error.contains("ACL"),
+        "an RRL error must not speak in ACL terms: {error}"
+    );
 }
 
 #[test]

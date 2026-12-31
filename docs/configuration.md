@@ -581,11 +581,6 @@ parent zone; doggy-dns does not synthesize address records for nameserver
 targets. With the field omitted, the apex `NS` query stays `NODATA`, which is
 fine for a privately addressed service zone but not for a delegated one.
 
-## Endpoint formats
-
-The base endpoint is `<host>/api/<org>` for OpenObserve and `http://host:4318`
-for Collector/Vector; doggy-dns appends `/v1/<signal>`.
-
 ## Environment expansion
 
 Every string value may reference the environment as `${NAME}`. References are
