@@ -200,11 +200,11 @@ fn limited_outcome(
     );
     let mut outcome = if negative || limited.category == RrlCategory::Error {
         let mut outcome =
-            RequestOutcome::authority_error(sections.response_code, ctx.authority_owned());
+            RequestOutcome::authority_error(sections.response_code, ctx.authority.cloned());
         outcome.negative = negative;
         outcome
     } else {
-        RequestOutcome::success(ctx.authority_owned(), 0, None, None)
+        RequestOutcome::success(ctx.authority.cloned(), 0, None, None)
     };
     outcome.rrl = Some(limited);
     outcome

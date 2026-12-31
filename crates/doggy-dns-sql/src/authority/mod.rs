@@ -33,7 +33,8 @@ use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
 use retry::BuildRetries;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use route::{RouteTarget, Routing};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -56,12 +57,11 @@ pub(super) const SNAPSHOT_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 /// these, picked from the source at build time.
 pub(crate) struct Inner<DB: SqlBackend> {
     source: Arc<GenericSource<DB>>,
-    /// The served origins: the database's `zones` rows, narrowed by the
-    /// configured filter. A zone whose row was deleted stays here as a
-    /// tombstone (its handler is removed) so its names keep answering SERVFAIL
-    /// instead of leaking to a later plugin. Guarded because the database can
-    /// add zones at runtime.
-    configured: RwLock<BTreeSet<LowerName>>,
+    /// The served origins and their handlers. Every configured origin is
+    /// indexed, including a tombstone (configured with its handler removed) so
+    /// its names keep answering SERVFAIL instead of leaking to a later plugin.
+    /// Guarded because the database can add zones at runtime.
+    routing: RwLock<Routing>,
     // Deleted and signed zones must never fall through to a resolver.
     blocked: RwLock<HashSet<LowerName>>,
     /// The configured `zones` pre-filter: `None` means every database zone.
@@ -71,12 +71,11 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// the database has an unknown set and answers SERVFAIL for every name
     /// rather than silently skipping (which could leak internal names).
     set_known: AtomicBool,
-    /// Whether `configured` still holds the startup filter as a provisional set
-    /// because the database was unreachable. The first successful enumeration
-    /// replaces it with the database's actual zones and warns about filter
-    /// entries that no row backs.
+    /// Whether the routing configured set still holds the startup filter as a
+    /// provisional set because the database was unreachable. The first
+    /// successful enumeration replaces it with the database's actual zones and
+    /// warns about filter entries that no row backs.
     provisional: AtomicBool,
-    zones: RwLock<HashMap<LowerName, Arc<ZoneHandler>>>,
     #[cfg(test)]
     lazy_redistributions: AtomicU64,
     /// The plugin-level budgets divided across the zones served lazily at
@@ -283,12 +282,11 @@ sql_read_impl!(
             let views = views.into();
             let authority = Self {
                 source,
-                configured: RwLock::new(configured),
+                routing: RwLock::new(Routing::new(configured)),
                 blocked: RwLock::new(blocked),
                 filter,
                 set_known: AtomicBool::new(set_known),
                 provisional: AtomicBool::new(provisional),
-                zones: RwLock::new(HashMap::with_capacity(origins.len())),
                 #[cfg(test)]
                 lazy_redistributions: AtomicU64::new(0),
                 zone_config: config.split(lazy_zones),
@@ -313,10 +311,10 @@ sql_read_impl!(
                             authority.zone_config.clone(),
                         );
                         authority
-                            .zones
+                            .routing
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(origin, handler);
+                            .insert_handler(&origin, handler);
                     }
                     LoadedZone::Snapshot(snapshot) => {
                         let (serial, records, bytes) =
@@ -334,9 +332,10 @@ sql_read_impl!(
             }
             info!(
                 zones = authority
-                    .configured
+                    .routing
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .configured
                     .len(),
                 filtered = authority.filter.is_some(),
                 "SQL zone set loaded"
@@ -381,9 +380,10 @@ sql_read_impl!(
             // Prepare replacements off the routing write lock. Drop the old
             // caches after publication so readers never wait for LRU cleanup.
             let mut next = self
-                .zones
+                .routing
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .zones
                 .clone();
             let lazy_count = next.values().filter(|handler| handler.is_lazy()).count();
             let share = self.base_config.split(lazy_count + extra.len());
@@ -399,13 +399,12 @@ sql_read_impl!(
                 added.push(origin.clone());
                 next.insert(origin, handler);
             }
-            std::mem::swap(
-                &mut *self
-                    .zones
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                &mut next,
-            );
+            let old = self
+                .routing
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace_zones(next);
+            drop(old);
             if !added.is_empty() {
                 let mut unloaded = self
                     .startup_unloaded
@@ -428,14 +427,14 @@ sql_read_impl!(
 /// loaded zone map.
 impl<DB: SqlBackend> Inner<DB> {
     fn install_snapshot(&self, origin: &LowerName, snapshot: ZoneSnapshot) {
-        let handler = SnapshotZoneHandler::new(snapshot, self.source.source_config());
-        self.zones
+        let handler = Arc::new(ZoneHandler::Snapshot(Arc::new(SnapshotZoneHandler::new(
+            snapshot,
+            self.source.source_config(),
+        ))));
+        self.routing
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                origin.clone(),
-                Arc::new(ZoneHandler::Snapshot(Arc::new(handler))),
-            );
+            .insert_handler(origin, handler);
         self.blocked
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -446,12 +445,13 @@ impl<DB: SqlBackend> Inner<DB> {
     /// `/readyz`. Both consumers therefore render the same instant, and the
     /// unauthenticated probe never walks the zone map itself.
     pub fn snapshot(&self) -> SqlSnapshot {
-        let zones = {
-            let zones = self
-                .zones
+        let (configured, zones) = {
+            let routing = self
+                .routing
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut zones: Vec<SqlZoneSnapshot> = zones
+            let mut zones: Vec<SqlZoneSnapshot> = routing
+                .zones
                 .iter()
                 .map(|(origin, handler)| {
                     let (stats, metadata_age) = handler.stats_with_age();
@@ -463,14 +463,10 @@ impl<DB: SqlBackend> Inner<DB> {
                 })
                 .collect();
             zones.sort_unstable_by(|left, right| left.origin.cmp(&right.origin));
-            zones
+            (routing.configured.len(), zones)
         };
         SqlSnapshot {
-            configured: self
-                .configured
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+            configured,
             refresh_failures: self.refresh_failures.load(Ordering::Relaxed),
             poll_age: self
                 .last_poll
@@ -504,11 +500,8 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
                 Err(LookupError::ResponseCode(ResponseCode::ServFail)),
             );
         }
-        let Some(origin) = self.owner(name) else {
-            return LookupControlFlow::Skip;
-        };
-        match self.handler(&origin) {
-            Some(handler) => {
+        match self.target(name) {
+            Some(RouteTarget::Loaded(handler)) => {
                 handler
                     .lookup(name, record_type, request_info, options, view)
                     .await
@@ -517,10 +510,11 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
             // neither an answer nor NXDOMAIN would be truthful. The zone's own
             // mode is not known either, so the plugin-level default classifies
             // the failure.
-            None => enter_chain(
+            Some(RouteTarget::Tombstone(origin)) => enter_chain(
                 self.unloaded_authoritative(&origin),
                 Err(LookupError::ResponseCode(ResponseCode::ServFail)),
             ),
+            None => LookupControlFlow::Skip,
         }
     }
 
@@ -538,22 +532,21 @@ impl<DB: SqlBackend> AuthorityHandler for Inner<DB> {
         if !self.set_known.load(Ordering::Relaxed) {
             return self.default_authoritative;
         }
-        let Some(origin) = self.owner(name) else {
-            return self.default_authoritative;
-        };
-        self.handler(&origin)
-            .map(|handler| handler.authoritative())
-            .unwrap_or_else(|| self.unloaded_authoritative(&origin))
+        match self.target(name) {
+            Some(RouteTarget::Loaded(handler)) => handler.authoritative(),
+            Some(RouteTarget::Tombstone(origin)) => self.unloaded_authoritative(&origin),
+            None => self.default_authoritative,
+        }
     }
 }
 
 impl<DB: SqlBackend> CachePurge for Inner<DB> {
     fn clear_all(&self) {
-        let zones = self
-            .zones
+        let routing = self
+            .routing
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for handler in zones.values() {
+        for handler in routing.zones.values() {
             CachePurge::clear_all(handler.as_ref());
         }
     }
@@ -623,9 +616,8 @@ mod tests {
         )
         .await
         .expect("build with a provisional filter set");
-        poison(&inner.configured);
+        poison(&inner.routing);
         poison(&inner.blocked);
-        poison(&inner.zones);
         poison(&inner.startup_unloaded);
         poison(&inner.last_poll);
 

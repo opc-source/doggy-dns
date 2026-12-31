@@ -74,7 +74,7 @@ async fn exports_logs_metrics_and_traces_with_openobserve_headers() {
     metrics.after_request(
         &request,
         3,
-        &RequestOutcome::success("native".into(), 1, None, None),
+        &RequestOutcome::success(Some("native".into()), 1, None, None),
     );
 
     telemetry.force_flush().expect("flush should succeed");

@@ -399,7 +399,7 @@ impl DoggyDnsHandler {
                 let mut outcome = if negative {
                     let mut outcome = RequestOutcome::authority_error(
                         sections.response_code,
-                        ctx.authority_owned(),
+                        ctx.authority.cloned(),
                     );
                     outcome.answers = answer_count;
                     outcome.negative = true;
@@ -408,7 +408,7 @@ impl DoggyDnsHandler {
                     outcome
                 } else {
                     let mut outcome = RequestOutcome::success(
-                        ctx.authority_owned(),
+                        ctx.authority.cloned(),
                         answer_count,
                         resp_bytes,
                         min_ttl,
@@ -456,7 +456,7 @@ impl DoggyDnsHandler {
                 .await
                 .unwrap_or_else(|| local_info(request, code, class))
         };
-        let mut outcome = RequestOutcome::authority_error(code, ctx.authority_owned());
+        let mut outcome = RequestOutcome::authority_error(code, ctx.authority.cloned());
         outcome.rrl = limited;
         (info, outcome)
     }
@@ -538,7 +538,7 @@ impl DoggyDnsHandler {
             send_error(request, response_handle, response_code, class, soa.as_ref()).await
         else {
             let mut outcome =
-                RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority_owned());
+                RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority.cloned());
             outcome.rrl = limited;
             return (local_info(request, ResponseCode::ServFail, class), outcome);
         };
@@ -562,7 +562,7 @@ impl DoggyDnsHandler {
             })
         };
 
-        let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority_owned());
+        let mut outcome = RequestOutcome::authority_error(response_code, ctx.authority.cloned());
         outcome.negative = negative_cacheable;
         outcome.response_bytes = resp_bytes;
         outcome.xdp_admission = plan.xdp_admission;

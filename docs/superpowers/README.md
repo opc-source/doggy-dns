@@ -1,7 +1,8 @@
 # Design records
 
-Historical specs and implementation plans kept as design evidence.
-Current behavior contracts live under [docs/contracts/](../contracts/)
+Historical specs and implementation plans kept in place under this directory
+on purpose as design evidence; do not move or archive them. Current behavior
+contracts live under [docs/contracts/](../contracts/)
 (indexed by [AGENTS.md](../../AGENTS.md)) and mechanism docs in
 [docs/](../../docs/architecture.md); when they disagree, those win.
 
@@ -22,6 +23,7 @@ Current behavior contracts live under [docs/contracts/](../contracts/)
 | `specs/2026-12-14-recursive-resolver-design.md` |
 | `specs/2026-12-18-config-hot-reload-design.md` |
 | `specs/2026-12-18-explain-query-design.md` |
+| `specs/2026-12-29-dns-weight-design.md` |
 | `plans/2026-03-14-doggy-dns-phase1.md` |
 | `plans/2026-10-25-otlp-observability.md` |
 | `plans/2026-10-26-xdp-fast-path.md` |
@@ -40,3 +42,4 @@ Current behavior contracts live under [docs/contracts/](../contracts/)
 | `plans/2026-12-11-views.md` |
 | `plans/2026-12-14-recursive-resolver.md` |
 | `plans/2026-12-18-explain-query.md` |
+| `plans/2026-12-29-dns-weight.md` |

@@ -82,7 +82,8 @@ pub struct RequestOutcome {
     /// Response code sent to the client.
     pub response_code: ResponseCode,
     /// Authority that handled the query, e.g. `native[system]` or
-    /// `forward[fallback]`.
+    /// `forward[fallback]`. `None` when no authority handled it, such as an
+    /// all-skip `REFUSED`.
     ///
     /// Shared with the authority chain so recording it costs a refcount bump,
     /// not an allocation per query.
@@ -172,10 +173,10 @@ impl RequestOutcome {
     }
 
     /// Error outcome attributed to a specific authority (e.g. ServFail from upstream).
-    pub fn authority_error(response_code: ResponseCode, authority: Arc<str>) -> Self {
+    pub fn authority_error(response_code: ResponseCode, authority: Option<Arc<str>>) -> Self {
         Self {
             response_code,
-            authority: Some(authority),
+            authority,
             answers: 0,
             response_bytes: None,
             min_answer_ttl: None,
@@ -189,14 +190,14 @@ impl RequestOutcome {
 
     /// Successful resolution outcome.
     pub fn success(
-        authority: Arc<str>,
+        authority: Option<Arc<str>>,
         answers: usize,
         response_bytes: Option<Vec<u8>>,
         min_answer_ttl: Option<u32>,
     ) -> Self {
         Self {
             response_code: ResponseCode::NoError,
-            authority: Some(authority),
+            authority,
             answers,
             response_bytes,
             min_answer_ttl,

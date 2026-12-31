@@ -766,6 +766,10 @@ async fn all_skip_refused_is_not_cached_for_xdp() {
     assert_eq!(mock.response_code(), Some(ResponseCode::Refused));
     let outcome = capture.outcome().expect("outcome not captured");
     assert_eq!(outcome.response_code, ResponseCode::Refused);
+    assert!(
+        outcome.authority.is_none(),
+        "an all-skip chain must not invent a `none` authority"
+    );
     assert!(!outcome.negative, "REFUSED is not a negative verdict");
     assert!(
         outcome.response_bytes.is_none(),

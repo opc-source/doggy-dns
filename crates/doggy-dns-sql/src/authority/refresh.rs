@@ -372,12 +372,13 @@ sql_read_impl!(
             let mut discovered = 0usize;
             let mut pruned = Vec::new();
             {
-                let mut configured = self
-                    .configured
+                let mut routing = self
+                    .routing
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if self.provisional.swap(false, AtomicOrdering::Relaxed) {
-                    let missing: Vec<LowerName> = configured
+                    let missing: Vec<LowerName> = routing
+                        .configured
                         .iter()
                         .filter(|origin| !db_lower.contains(*origin))
                         .cloned()
@@ -387,7 +388,7 @@ sql_read_impl!(
                             zone = %origin,
                             "configured zones filter entry is not in the database; ignored"
                         );
-                        configured.remove(&origin);
+                        routing.remove_configured(&origin);
                         pruned.push(origin);
                     }
                 }
@@ -402,16 +403,15 @@ sql_read_impl!(
                         warn!(zone = %name, "skipping an invalid zone row");
                         continue;
                     };
-                    if configured.insert(LowerName::from(name)) {
+                    if routing.insert_configured(LowerName::from(name)) {
                         discovered += 1;
                     }
                 }
             }
-            // A provisional claim normally has no handler (its metadata read
-            // failed), but a transient set-read error with a successful metadata
-            // read can leave one; drop it so the unclaimed origin is not listed.
+            // `remove_configured` already dropped any handler and index entry;
+            // clear the build retry state for the unclaimed origin as well.
             for origin in pruned {
-                self.remove(&origin);
+                self.build_retries.clear_build_retry(&origin);
             }
             self.set_known.store(true, AtomicOrdering::Relaxed);
             if discovered > 0 {
@@ -419,9 +419,10 @@ sql_read_impl!(
             }
 
             let origins: Vec<LowerName> = self
-                .configured
+                .routing
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .configured
                 .iter()
                 .cloned()
                 .collect();
@@ -812,10 +813,10 @@ sql_read_impl!(
         }
 
         fn remove(&self, origin: &LowerName) {
-            self.zones
+            self.routing
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(origin);
+                .remove_handler(origin);
             self.build_retries.clear_build_retry(origin);
         }
     }

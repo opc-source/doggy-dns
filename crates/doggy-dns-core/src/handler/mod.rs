@@ -68,11 +68,6 @@ impl QueryContext<'_> {
     fn authority_name(&self) -> &str {
         self.authority.map_or("none", |name| &**name)
     }
-
-    /// The same name for [`RequestOutcome`], which keeps its own handle.
-    fn authority_owned(&self) -> Arc<str> {
-        self.authority.cloned().unwrap_or_else(|| Arc::from("none"))
-    }
 }
 
 /// AA/RA class of one emitted response.

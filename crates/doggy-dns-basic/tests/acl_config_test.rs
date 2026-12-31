@@ -71,7 +71,12 @@ allow = ["not-a-cidr"]
     );
     let config: DoggyDnsConfig = toml::from_str(&raw).expect("parse config");
     let error = validate_config(&config).expect_err("invalid CIDR must fail");
-    assert!(error.to_string().contains("invalid ACL address"));
+    assert!(
+        error
+            .to_string()
+            .contains("acl.allow[0]: invalid address: not-a-cidr"),
+        "{error}"
+    );
 }
 
 /// A dormant `[acl]` table is still validated, like `[rrl]`: a bad CIDR must
@@ -87,7 +92,12 @@ allow = ["not-a-cidr"]
     );
     let config: DoggyDnsConfig = toml::from_str(&raw).expect("parse config");
     let error = validate_config(&config).expect_err("a dormant bad CIDR still fails");
-    assert!(error.to_string().contains("invalid ACL address"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("acl.allow[0]: invalid address: not-a-cidr"),
+        "{error}"
+    );
 }
 
 /// A misspelled key must be a parse error: silently ignoring `denny` would
