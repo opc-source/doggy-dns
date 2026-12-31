@@ -46,17 +46,22 @@ import argparse
 import json
 import os
 import random
-import re
 import shutil
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
+
+from dns_harness import (
+    free_port,
+    histogram_percentiles,
+    parse_dnsperf,
+    read_readyz,
+    wait_health,
+)
 
 QTYPES = [(1, 60), (28, 20), (5, 5), (15, 5), (16, 5), (2, 5)]
 QTYPE_NAMES = {1: "A", 28: "AAAA", 5: "CNAME", 15: "MX", 16: "TXT", 2: "NS"}
@@ -78,72 +83,6 @@ OWNER_MISS_RCODES = frozenset({3})
 
 
 # --- pure helpers (unit-tested) ---------------------------------------------
-
-
-def histogram_percentiles(buckets):
-    """Nearest-rank percentiles from `(upper_bound_seconds, count)` buckets."""
-    total = sum(count for _, count in buckets)
-    if total <= 0:
-        return {}
-    out = {}
-    for label, fraction in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99), ("p999", 0.999)):
-        target = fraction * total
-        seen = 0
-        out[label] = 0.0
-        for upper, count in buckets:
-            seen += count
-            if seen >= target:
-                out[label] = round(upper * 1000.0, 3)
-                break
-    return out
-
-
-def parse_dnsperf(text):
-    """The fields the load test needs from one dnsperf stdout/stderr capture."""
-    if "Queries per second:" not in text:
-        return None
-
-    def number(pattern):
-        match = re.search(pattern, text)
-        return float(match.group(1)) if match else 0.0
-
-    def integer(pattern):
-        match = re.search(pattern, text)
-        return int(match.group(1)) if match else 0
-
-    latency = re.search(
-        r"Average Latency \(s\):\s+([\d.]+)\s+\(min ([\d.]+), max ([\d.]+)\)",
-        text,
-    )
-    # dnsperf labels the codes past its table `rcode11`..`rcode15`, lowercase,
-    # so an `[A-Z]+` label would drop them from the verdict entirely.
-    rcodes = {
-        name: int(count)
-        for name, count in re.findall(r"([A-Za-z0-9]+) (\d+) \(\d+\.\d+%\)", text)
-    }
-    buckets = [
-        (float(upper), int(count))
-        for upper, count in re.findall(
-            r"^\s*[\d.]+ - ([\d.]+):\s+(\d+)$", text, re.MULTILINE
-        )
-    ]
-    percentiles = histogram_percentiles(buckets)
-    version = re.search(r"Version ([\d.]+)", text)
-    return {
-        "version": version.group(1) if version else "",
-        "qps": number(r"Queries per second:\s+([\d.]+)"),
-        "sent": integer(r"Queries sent:\s+(\d+)"),
-        "completed": integer(r"Queries completed:\s+(\d+)"),
-        "lost": integer(r"Queries lost:\s+(\d+)"),
-        "run_time": number(r"Run time \(s\):\s+([\d.]+)"),
-        "latency_ms": {
-            "min": round(float(latency.group(2)) * 1000.0, 3) if latency else 0.0,
-            "avg": round(float(latency.group(1)) * 1000.0, 3) if latency else 0.0,
-            **percentiles,
-            "max": round(float(latency.group(3)) * 1000.0, 3) if latency else 0.0,
-        },
-        "rcodes": rcodes,
-    }
 
 
 def dnsperf_query_lines(queries):
@@ -601,19 +540,6 @@ def sample_queries(fixture, manifest, limit, seed):
     return queries
 
 
-def free_port(used=()):
-    """A port free for TCP and UDP: DNS binds both, and it must be unused."""
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
-            tcp.bind(("127.0.0.1", 0))
-            port = tcp.getsockname()[1]
-        if port in used:
-            continue
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.bind(("127.0.0.1", port))
-        return port
-
-
 def parse_record_weights(raw):
     """Parse a comma-separated ordinal weight list (each in 0..=100)."""
     parts = [part.strip() for part in raw.split(",")]
@@ -867,27 +793,6 @@ def prepare_fixture(fixture, workdir, load_mode, seed,
     finally:
         conn.close()
     return target
-
-
-def wait_health(control_port, process, timeout=60.0):
-    deadline = time.monotonic() + timeout
-    url = f"http://127.0.0.1:{control_port}/healthz"
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise SystemExit(f"server exited during startup with {process.returncode}")
-        try:
-            with urllib.request.urlopen(url, timeout=0.5) as response:
-                if response.status == 200:
-                    return
-        except OSError:
-            time.sleep(0.05)
-    raise SystemExit("server did not become healthy in time")
-
-
-def read_readyz(control_port):
-    url = f"http://127.0.0.1:{control_port}/readyz"
-    with urllib.request.urlopen(url, timeout=2.0) as response:
-        return json.loads(response.read().decode())
 
 
 def run_dnsperf(binary, port, queries_path, duration, workers, window, output_path):

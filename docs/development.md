@@ -16,7 +16,7 @@ cargo test --workspace                         # Run all tests (hermetic; networ
 cargo test -p doggy-dns-nacos                 # Test a single crate
 cargo test -p doggy-dns-plugin --test authority_chain_test  # Single test file
 cargo test -p doggy-dns-basic --test config_test -- parse_full_config  # Single test
-cargo clippy --all-features --all-targets -- -D warnings    # Lint (CI uses -D, not -W)
+cargo clippy --workspace --all-features --all-targets -- -D warnings    # Lint (CI uses -D, not -W)
 cargo fmt --all -- --check                     # Format check
 cargo bench --no-run --workspace               # Verify benchmarks compile
 cargo test --workspace --no-default-features   # Workspace tests with default features off (root nacos/otlp off)
@@ -80,12 +80,25 @@ cargo test -p doggy-dns-plugin --features recursor          # Recursor unit/chai
 cargo test --features recursor --test recursive_binary_test  # Binary wiring + /readyz
 DOGGY_ROOT_HINTS=/usr/share/dns/root.hints \
     cargo test --features recursor --test recursive_e2e_test -- --ignored  # Live roots
+
+# OTLP CPU profiles (optional `profiles` feature; `otlp` is on by default and
+# no longer links pprof; see observability.md). Configuring
+# observability.profiles.enabled without the feature fails startup.
+cargo build --release --features profiles      # OTLP profiles export
+cargo test -p doggy-dns-observability --features profiles
+
+# SQL backend drivers (`sql-postgres` and `sql-mysql` are default features;
+# SQLite is always compiled). Drop one to trim the binary and dependencies.
+cargo build --no-default-features --features nacos,otlp,sql-postgres
 ```
 
 > The `cd xdp && cargo build …` line builds the eBPF crate on its own, for
 > inspecting or iterating on it; `doggy-dns-xdp` does not embed that output —
 > its `build.rs` runs a nested build into `$OUT_DIR/ebpf` and embeds the ELF
-> from there.
+> from there. Set `DOGGY_DNS_XDP_ELF` to a non-empty prebuilt ELF path newer
+> than the eBPF inputs to skip the nested build (XDP CI shares one build across
+> its jobs this way); a missing, empty or stale path falls back to the normal
+> build with a warning.
 
 > **Note:** `cargo bench` prints "running 0 tests" before criterion's results;
 > benchmarks inherit `[profile.release]` (fat LTO, one codegen unit).
@@ -163,8 +176,8 @@ at startup.
 
 | Job | What it does |
 |-----|-------------|
-| **Lint** | `cargo fmt --all -- --check` + `cargo clippy --all-features --all-targets -- -D warnings` |
-| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check and `cargo test --workspace --no-default-features` |
+| **Lint** | `cargo fmt --all -- --check` + `cargo clippy --workspace --all-features --all-targets -- -D warnings` |
+| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check, `cargo test -p doggy-dns-observability --features profiles` and `cargo test --workspace --no-default-features` |
 | **Build & Test (macOS arm64)** | `cargo build --workspace` + `cargo test --workspace` on `macos-latest` |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
@@ -178,7 +191,7 @@ at startup.
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
 | **SQL backends** | PostgreSQL 15 + MySQL 8.4 containers via `scripts/e2e-local.sh sql` plus the views and SQL load e2e suites (lazy, snapshot, mixed+bump, weighted) |
 | **Recursive Live Roots** | scheduled/non-blocking live-root e2e against IANA root hints |
-| **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor` feature) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io on `main` and creates a GitHub Release plus `:v*` images on tags |
+| **Image** | builds all four container variants (userspace/xdp × system/jemalloc, each with the `recursor,profiles` features) on native amd64/arm64 runners, smoke-tests each with the expected user and allocator, then publishes multi-arch manifests to ghcr.io on `main` and creates a GitHub Release plus `:v*` images on tags |
 
 Every job that compiles Rust caches the dependency build
 (`Swatinem/rust-cache@v2`); the format-only checks do not need it. The Image
@@ -296,7 +309,7 @@ Points worth knowing before reading a failure:
 | Plugin | `doggy-dns-plugin`: `authority_chain_test`, `zone_authority_test`, `forward_test`, `system_dns_test` |
 | SQL | `doggy-dns-sql`: `lazy_zone_test`, `sql_source_test`, `sql_authority_test`, `snapshot_test`, `sqlite_contract_test`, `backend_test`; live backends in `sql_multi_backend_test` / `sql_backend_lifecycle_test` |
 | XDP / control | `crates/doggy-dns-xdp/tests/*` (incl. `cache_matrix_test` and the host differential fuzzer `admission_diff_test`), `crates/doggy-dns-control/tests/*` |
-| Binary / e2e | `tests/integration_test.rs`, `tests/runtime_smoke_test.rs`, `tests/nacos_e2e_test.rs` |
+| Binary / e2e | `tests/integration_test.rs`, `tests/runtime_smoke_test/`, `tests/nacos_e2e_test.rs` |
 
 Run `cargo test --workspace -- --list` for the current inventory; per-file test
 counts drift and are intentionally not maintained here.
@@ -307,7 +320,7 @@ Forward tests run against a local mock upstream (including the chain test in
 a fake catalog or a `DashMap` as the catalog (no Nacos server needed); only
 `tests/nacos_e2e_test.rs` and the `#[ignore]`d
 `nacos_config::live_configuration_subscription` in
-`tests/runtime_smoke_test.rs` require a running server, which
+`tests/runtime_smoke_test/` require a running server, which
 `.github/workflows/nacos-ci.yml` provides.
 
 The SQL tests build their own temp database from

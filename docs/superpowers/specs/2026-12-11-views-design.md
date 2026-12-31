@@ -1,7 +1,7 @@
 # DNS View（就近视图）设计
 
 日期：2026-12-11
-状态：设计已确认，待实现
+状态：已实现（2026-12-31 代码已合入；以 docs/contracts 为准）
 关联：`docs/configuration.md`、`docs/sql-zones.md`、`docs/xdp.md`、`AGENTS.md`
 
 ## 1. 目标

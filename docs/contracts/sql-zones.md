@@ -11,6 +11,11 @@
 - PostgreSQL and MySQL use read-only REPEATABLE READ transactions on
   pooled and dedicated refresh connections. Read the SOA serial and zone
   data from one snapshot even if the server defaults to READ COMMITTED.
+  TLS follows the DSN (`sslmode`/`ssl-mode` and root/client certificate
+  parameters); validation rejects invalid or unsupported `ssl*` parameters
+  instead of downgrading, including uppercase or malformed parameter names,
+  malformed escapes and repeated TLS settings. The same read-only session
+  settings apply on TLS connections.
 - Bump serial on every change. PostgreSQL/MySQL depend on serial movement.
   Snapshot rebuilds require forward progress. Reject rollback and exact 2^31
   differences, retaining old metadata. Lazy-to-snapshot builds must not trail
@@ -44,7 +49,9 @@
 - Batch lazy additions and switches to lazy at metadata commit. Reclaim
   shares together after snapshot builds. Each redistribution resets lazy
   caches, epochs and counters and divides cache and in-flight budgets.
-  Tombstones take no share. Deletion alone does not redistribute budgets.
+  Tombstones take no share. Deleting a database zone row alone does not
+  redistribute budgets, while pruning a provisional configured filter origin
+  reclaims its startup share.
 - Names must be canonical (lowercase, dot-terminated). DNSSEC rows fail closed.
   A metadata round checks DNSSEC for every zone it refreshes and drops a signed
   zone's handler even when its serial did not move; a snapshot build refuses

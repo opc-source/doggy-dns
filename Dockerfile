@@ -1,23 +1,12 @@
 # syntax=docker/dockerfile:1
-# Build the doggy-dns image, in four variants that share every stage below and
-# differ only in the cargo features and the user the container runs as:
+# Four variants share every stage below and differ only in the cargo features
+# (`recursor,profiles`, plus optional `jemalloc`/`xdp`) and the user the
+# container runs as. See docs/deployment.md#the-four-images for the variant
+# matrix, feature semantics, build commands and host requirements.
 #
-#   # userspace resolver, runs as a non-root user. `--target runtime` is not
-#   # optional: an untargeted build produces the LAST stage, i.e. the root XDP
-#   # image, under whatever tag you passed.
+# `--target` is required: an untargeted build produces the LAST stage, i.e. the
+# root XDP image, under whatever tag you passed. For example:
 #   docker build --target runtime -t ghcr.io/<org>/doggy-dns:main .
-#
-#   # userspace with the opt-in jemalloc allocator
-#   docker build --build-arg FEATURES=jemalloc,recursor --target runtime \
-#          -t ghcr.io/<org>/doggy-dns:main-jemalloc .
-#
-#   # same binary plus the XDP fast path (feature `xdp`, eBPF program embedded)
-#   docker build --build-arg FEATURES=xdp,recursor --target runtime-xdp \
-#          -t ghcr.io/<org>/doggy-dns:main-xdp .
-#
-#   # XDP plus the opt-in jemalloc allocator
-#   docker build --build-arg FEATURES=xdp,jemalloc,recursor --target runtime-xdp \
-#          -t ghcr.io/<org>/doggy-dns:main-xdp-jemalloc .
 #
 # The eBPF stage needs nightly + rust-src + bpf-linker, so it only runs for the
 # `xdp` feature; the userspace and jemalloc-only images then cost nothing for it.
@@ -43,11 +32,12 @@ ARG RUNTIME_IMAGE=docker.io/library/debian:12-slim
 FROM ${BUILDER_IMAGE} AS builder
 
 # `FEATURES` is the cargo feature list. The default includes the built-in
-# recursive resolver, so a local `docker build` matches the published images
-# (CI passes the list explicitly); a plain `cargo build` still excludes it.
-# `BPF_LINKER_VERSION` is pinned to what .github/workflows/xdp-ci.yml installs,
-# so the image and CI load the same linker into the same verifier.
-ARG FEATURES=recursor
+# recursive resolver and CPU profiles, so a local `docker build` matches the
+# published images (CI passes the list explicitly); a plain `cargo build` still
+# excludes both.
+# `BPF_LINKER_VERSION` is pinned to what .github/actions/setup-bpf/action.yml
+# installs, so the image and CI load the same linker into the same verifier.
+ARG FEATURES=recursor,profiles
 ARG BPF_LINKER_VERSION=v0.12.0
 ARG CARGO_MIRROR_INDEX=
 ARG GHPROXY=
@@ -133,9 +123,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         # through a file rather than a pipe so a failed curl fails this layer
         # instead of feeding a truncated body to `tar`, and the version check is
         # the backstop that the binary actually extracted and runs.
-        curl -sSL --retry 5 --retry-all-errors --retry-delay 3 --max-time 900 \
+        linker_sha256=; \
+        case "${BPF_LINKER_VERSION}:${linker_arch}" in \
+            v0.12.0:x86_64) linker_sha256=6789717c8cb6a2a5d920f3b6bfac2bd7efc00f6228ecd149108a99699a75c679 ;; \
+            v0.12.0:aarch64) linker_sha256=5e201e69dafac7af98f9788f1c68edd5ccc8fa0805093f899bf02bd2947b3935 ;; \
+            *) echo "warning: no pinned sha256 for bpf-linker ${BPF_LINKER_VERSION} (${linker_arch})" >&2 ;; \
+        esac; \
+        curl --fail -sSL --retry 5 --retry-all-errors --retry-delay 3 --max-time 900 \
             -o /tmp/bpf-linker.tar.zst \
             "${GHPROXY}https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-${linker_arch}-unknown-linux-musl.tar.zst"; \
+        test -s /tmp/bpf-linker.tar.zst; \
+        if [ -n "${linker_sha256}" ]; then \
+            echo "${linker_sha256}  /tmp/bpf-linker.tar.zst" | sha256sum -c -; \
+        fi; \
         tar -xI zstd -C /usr/local/bin -f /tmp/bpf-linker.tar.zst; \
         rm -f /tmp/bpf-linker.tar.zst; \
         bpf-linker --version; \

@@ -7,6 +7,7 @@ members = [
     "crates/doggy-dns-nacos",
     "crates/doggy-dns-observability",
     "crates/doggy-dns-plugin",
+    "crates/doggy-dns-runtime",
     "crates/doggy-dns-sql",
     "crates/doggy-dns-testutil",
     "crates/doggy-dns-xdp",
@@ -38,54 +39,43 @@ description = "A Rust-based service discovery DNS server built on hickory-dns"
 workspace = true
 
 [features]
-default = ["nacos", "otlp"]
-nacos = ["dep:doggy-dns-nacos"]
-otlp = ["doggy-dns-observability/otlp"]
-xdp = ["dep:doggy-dns-xdp"]
+default = ["nacos", "otlp", "sql-postgres", "sql-mysql"]
+nacos = ["doggy-dns-runtime/nacos"]
+otlp = ["doggy-dns-runtime/otlp"]
+# Opt-in CPU profiles (requires OTLP). Profiles stay off by default so the
+# default build does not link the pprof sampling machinery.
+profiles = ["otlp", "doggy-dns-runtime/profiles"]
+xdp = ["doggy-dns-runtime/xdp"]
 # Opt-in built-in recursive resolver. The plugin-side module lives behind the
 # same name in doggy-dns-plugin, so the default build stays free of it.
-recursor = ["doggy-dns-plugin/recursor"]
+recursor = ["doggy-dns-runtime/recursor"]
 # Opt-in global allocator. The dependency and `src/main.rs`'s
 # `#[global_allocator]` share one cfg: non-musl, non-MSVC. Enabling the feature
 # on musl/MSVC is a no-op and the binary keeps the system allocator.
-jemalloc = ["dep:tikv-jemallocator"]
+jemalloc = ["doggy-dns-runtime/jemalloc", "dep:tikv-jemallocator"]
+sql-postgres = ["doggy-dns-runtime/sql-postgres"]
+sql-mysql = ["doggy-dns-runtime/sql-mysql"]
 
 [dependencies]
-doggy-dns-basic = { path = "crates/doggy-dns-basic" }
-doggy-dns-control = { path = "crates/doggy-dns-control" }
-doggy-dns-core = { path = "crates/doggy-dns-core" }
-doggy-dns-nacos = { path = "crates/doggy-dns-nacos", optional = true }
-doggy-dns-observability = { path = "crates/doggy-dns-observability", default-features = false }
-doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
-doggy-dns-sql = { path = "crates/doggy-dns-sql" }
+doggy-dns-runtime = { path = "crates/doggy-dns-runtime", default-features = false }
 anyhow = { workspace = true }
-arc-swap = { workspace = true }
-async-trait = { workspace = true }
-core_affinity = { workspace = true }
-hickory-server = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
+doggy-dns-basic = { path = "crates/doggy-dns-basic" }
+doggy-dns-nacos = { path = "crates/doggy-dns-nacos" }
+doggy-dns-plugin = { path = "crates/doggy-dns-plugin" }
 doggy-dns-testutil = { path = "crates/doggy-dns-testutil" }
 dashmap = { workspace = true }
 hickory-proto = { workspace = true }
+hickory-server = { workspace = true }
+serde_json = { workspace = true }
 # tests/nacos_e2e_test.rs registers instances with a live Nacos server.
 nacos-sdk = { workspace = true }
 reqwest = { workspace = true }
 # Reload tests exercise a real SQLite-backed SQL plugin through the config path.
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+tokio = { workspace = true }
 toml = { workspace = true }
-
-# The `xdp` feature only has an implementation on Linux (`src/xdp/linux.rs`);
-# elsewhere `src/xdp/stub.rs` is used and does not touch this crate. Gating the
-# dependency on the same target keeps `--all-features` from pulling in an
-# unused optional dependency on non-Linux builds.
-[target.'cfg(target_os = "linux")'.dependencies]
-doggy-dns-xdp = { path = "crates/doggy-dns-xdp", optional = true }
 
 # musl is excluded conservatively: it is not among the crate's tested targets
 # and jemalloc's background-thread support is disabled there. MSVC is upstream's
@@ -131,7 +121,7 @@ base64 = "0.23"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
 opentelemetry-appender-tracing = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "logs", "internal-logs"] }
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "profiles", "trace", "logs", "metrics"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs", "metrics"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
 pprof = "0.15"
 prost = "0.14"

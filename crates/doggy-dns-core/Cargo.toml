@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
-doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
@@ -24,6 +23,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+doggy-dns-xdp-abi = { path = "../../xdp/doggy-dns-xdp-abi" }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 criterion = { workspace = true }

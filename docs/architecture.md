@@ -5,10 +5,12 @@ Part of [README](../README.md).
 ## Crate dependency graph
 
 Arrows show direct workspace dependencies. Names below the binary omit
-the `doggy-dns-` prefix. The binary also uses `xdp` on Linux with feature `xdp`.
+the `doggy-dns-` prefix. The runtime crate also uses `xdp` on Linux with feature
+`xdp`.
 
 ```text
-doggy-dns → core, plugin, nacos, sql, observability, control
+doggy-dns → runtime
+runtime → basic, plugin, nacos, sql, observability, control, core
 core, nacos, sql, observability → basic, plugin
 plugin → xdp-abi
 control → basic
@@ -17,6 +19,8 @@ testutil (dev only) → plugin
 ```
 
 `basic` owns configuration and `plugin` owns the chain and built-in resolvers.
+`runtime` holds the management loop, reload coordinator and control adapters, so
+the binary crate keeps only allocator wiring and the entry point.
 `testutil` supplies wire builders, capturing handlers and mock zones.
 The separate `xdp/` workspace builds `doggy-dns-xdp-ebpf` for
 `bpfel-unknown-none` and shares the `no_std` map layouts in `doggy-dns-xdp-abi`
@@ -233,7 +237,8 @@ trigger a fetch during backoff until the first push or periodic SDK refresh.
 | TLS (DoT) | 853 | DNS over TLS, requires `[server.tls]` |
 | HTTPS (DoH) | 443 | DNS over HTTPS at `/dns-query`, requires `[server.https]` |
 
-The management and DNS runtimes start in `main`. Recursive plugins can add a
+The management and DNS runtimes start in `doggy-dns-runtime::run`, called from
+the thunk `main`. Recursive plugins can add a
 [dedicated pool](resolvers.md#concurrency-and-execution).
 
 ```text

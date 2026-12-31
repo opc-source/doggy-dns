@@ -1,0 +1,48 @@
+[package]
+name = "doggy-dns-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runtime wiring, reload coordination and control adapters for doggy-dns"
+
+[lints]
+workspace = true
+
+[features]
+default = ["nacos", "otlp", "sql-postgres", "sql-mysql"]
+nacos = ["dep:doggy-dns-nacos"]
+otlp = ["doggy-dns-observability/otlp"]
+profiles = ["otlp", "doggy-dns-observability/profiles"]
+xdp = ["dep:doggy-dns-xdp"]
+recursor = ["doggy-dns-plugin/recursor"]
+jemalloc = []
+sql-postgres = ["doggy-dns-sql/postgres"]
+sql-mysql = ["doggy-dns-sql/mysql"]
+
+[dependencies]
+doggy-dns-basic = { path = "../doggy-dns-basic" }
+doggy-dns-control = { path = "../doggy-dns-control" }
+doggy-dns-core = { path = "../doggy-dns-core" }
+doggy-dns-nacos = { path = "../doggy-dns-nacos", optional = true }
+doggy-dns-observability = { path = "../doggy-dns-observability", default-features = false }
+doggy-dns-plugin = { path = "../doggy-dns-plugin" }
+doggy-dns-sql = { path = "../doggy-dns-sql", default-features = false }
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+core_affinity = { workspace = true }
+hickory-server = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+doggy-dns-testutil = { path = "../doggy-dns-testutil" }
+hickory-proto = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
+toml = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+doggy-dns-xdp = { path = "../doggy-dns-xdp", optional = true }

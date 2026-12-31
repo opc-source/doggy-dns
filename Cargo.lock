@@ -807,31 +807,21 @@ name = "doggy-dns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arc-swap",
- "async-trait",
- "core_affinity",
  "dashmap",
  "doggy-dns-basic",
- "doggy-dns-control",
- "doggy-dns-core",
  "doggy-dns-nacos",
- "doggy-dns-observability",
  "doggy-dns-plugin",
- "doggy-dns-sql",
+ "doggy-dns-runtime",
  "doggy-dns-testutil",
- "doggy-dns-xdp",
  "hickory-proto",
  "hickory-server",
  "nacos-sdk",
  "reqwest",
- "serde",
  "serde_json",
- "sha2",
  "sqlx",
  "tikv-jemallocator",
  "tokio",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -952,6 +942,34 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "doggy-dns-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "core_affinity",
+ "doggy-dns-basic",
+ "doggy-dns-control",
+ "doggy-dns-core",
+ "doggy-dns-nacos",
+ "doggy-dns-observability",
+ "doggy-dns-plugin",
+ "doggy-dns-sql",
+ "doggy-dns-testutil",
+ "doggy-dns-xdp",
+ "hickory-proto",
+ "hickory-server",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -3427,6 +3445,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -3436,6 +3455,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4307,6 +4327,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

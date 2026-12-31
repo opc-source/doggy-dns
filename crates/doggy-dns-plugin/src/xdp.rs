@@ -10,6 +10,7 @@
 //! answers may carry DNSSEC records a plain upstream lookup did not fetch.
 
 use doggy_dns_xdp_abi::CACHE_SHAPE_EDNS;
+pub use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
 use doggy_dns_xdp_abi::admission::classify;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::server::Request;

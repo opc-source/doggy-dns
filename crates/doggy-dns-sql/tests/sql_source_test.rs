@@ -1618,3 +1618,37 @@ async fn a_dnssec_rrset_committed_after_load_fails_closed() {
     // An ordinary query is unaffected until the refresh task refuses the zone.
     lookup(&source, "www.example.com.", RecordType::A).await;
 }
+
+#[cfg(not(feature = "postgres"))]
+#[test]
+fn postgres_url_reports_the_missing_driver_feature() {
+    let error = SqlZoneSource::connect(
+        "postgres://doggy:doggy@127.0.0.1:5432/doggy",
+        1,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .err()
+    .expect("a build without the postgres feature must reject a PostgreSQL URL");
+    assert!(
+        error.to_string().contains("`postgres` cargo feature"),
+        "{error}"
+    );
+}
+
+#[cfg(not(feature = "mysql"))]
+#[test]
+fn mysql_url_reports_the_missing_driver_feature() {
+    let error = SqlZoneSource::connect(
+        "mysql://doggy:doggy@127.0.0.1:3306/doggy",
+        1,
+        SqlSourceConfig::default(),
+        Arc::new(ViewCatalog::empty()),
+    )
+    .err()
+    .expect("a build without the mysql feature must reject a MySQL URL");
+    assert!(
+        error.to_string().contains("`mysql` cargo feature"),
+        "{error}"
+    );
+}

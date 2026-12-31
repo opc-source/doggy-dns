@@ -4,7 +4,7 @@ use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID, ZoneAuthori
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_testutil::{MockZoneHandler, test_soa};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::{A, NS};
+use hickory_proto::rr::rdata::{A, CNAME, NS};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
 use hickory_server::zone_handler::{
     AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords, ZoneType,
@@ -197,6 +197,54 @@ async fn non_authoritative_external_hands_negatives_on() {
     });
     let authority = ZoneAuthority::external_with_authoritative(Arc::new(provisional), false);
     assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+}
+
+#[tokio::test]
+async fn non_authoritative_external_hands_on_ok_negatives() {
+    let response_nxdomain = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        let mut message = response_message();
+        message.metadata.response_code = ResponseCode::NXDomain;
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(response_nxdomain), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let cname_nxdomain = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        let mut message = response_message();
+        message.metadata.response_code = ResponseCode::NXDomain;
+        message.answers.push(Record::from_rdata(
+            Name::from_str("www.example.com.").expect("valid owner"),
+            60,
+            RData::CNAME(CNAME(
+                Name::from_str("target.example.com.").expect("valid target"),
+            )),
+        ));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(cname_nxdomain), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let empty_records = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::answers(
+            LookupRecords::Section(Vec::new()),
+            None,
+        )))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(empty_records), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let referral = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        let mut message = response_message();
+        message
+            .authorities
+            .push(ns_record("example.com.", "ns.example.com."));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(referral), false);
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::External(_)))
+    ));
 }
 
 #[tokio::test]

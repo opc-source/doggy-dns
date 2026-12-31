@@ -129,6 +129,72 @@ async fn lazy_budgets_are_redistributed_once_per_changed_phase() -> anyhow::Resu
     Ok(())
 }
 
+#[tokio::test]
+async fn pruning_provisional_filter_origins_reclaims_their_lazy_share() -> anyhow::Result<()> {
+    use super::Inner;
+    use crate::source::GenericSource;
+    use doggy_dns_basic::view::ViewCatalog;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{Connection, Executor, Sqlite, SqliteConnection};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "doggy-sql-prune-{}-{}.db",
+        std::process::id(),
+        NEXT_DB.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let url = format!("sqlite://{}", path.display());
+    let views = Arc::new(ViewCatalog::empty());
+    let source = GenericSource::<Sqlite>::connect(&url, 1, Default::default(), views.clone())?;
+    let origins = vec![
+        LowerName::from(Name::from_str("a.test.").expect("origin")),
+        LowerName::from(Name::from_str("b.test.").expect("origin")),
+    ];
+    let authority = Inner::build(
+        Arc::new(source),
+        origins,
+        Default::default(),
+        views,
+        Default::default(),
+        true,
+    )
+    .await?;
+    assert_eq!(
+        authority
+            .startup_unloaded
+            .read()
+            .expect("startup_unloaded lock")
+            .len(),
+        2
+    );
+
+    let options = SqliteConnectOptions::from_str(&url)?.create_if_missing(true);
+    let mut conn = SqliteConnection::connect_with(&options).await?;
+    conn.execute(include_str!("../../../schema.sql")).await?;
+    authority.refresh_metadata(&mut conn).await?;
+
+    assert_eq!(
+        authority.lazy_redistributions.load(Ordering::Relaxed),
+        1,
+        "pruning the provisional claims reclaims their share"
+    );
+    assert!(
+        authority
+            .startup_unloaded
+            .read()
+            .expect("startup_unloaded lock")
+            .is_empty(),
+        "pruned origins no longer dilute future splits"
+    );
+    drop(conn);
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
 fn installed(mode: LoadMode, serial: u32) -> InstalledZone {
     InstalledZone {
         mode,

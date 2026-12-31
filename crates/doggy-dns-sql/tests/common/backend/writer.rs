@@ -4,6 +4,8 @@
 //! for a type declared in the parent, so the read-only surface (`url`,
 //! `writer`) stays in `backend/mod.rs`.
 
+#![cfg(all(feature = "postgres", feature = "mysql"))]
+
 use super::{BackendDb, TestKind};
 use doggy_dns_sql::authority::SqlAuthority;
 use hickory_proto::rr::Name;

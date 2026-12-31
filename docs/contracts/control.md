@@ -21,8 +21,8 @@
   separate `resolution`. Output is nested snake_case; see
   [control README](../../crates/doggy-dns-control/README.md#explain_query).
 - `set_log_level` replaces or resets both log filters, affects events only, and
-  is not persisted. Outputs that started disabled stay disabled, and an
-  `opentelemetry*` target directive is refused.
+  is not persisted. Unknown fields are rejected. Outputs that started disabled
+  stay disabled, and an `opentelemetry*` target directive is refused.
 - `reload_config(dry_run, expected_generation?)` reads only the current source,
   accepts no path/URL/TOML, and returns field-plan/cache/restart details. A dry
   run validates without constructing connections, changing kernel maps or
@@ -49,6 +49,10 @@
   the response.
 - Metric/span names and labels (`dns.*`, `dns.xdp.*`, `dns.rrl.*`, `dns.config.*`,
   `sql.*`, `tokio.runtime.*`) are contracts: see [observability.md](../observability.md).
+- A binary without the `otlp` feature refuses `observability.enabled`; with
+  observability enabled, a binary without `profiles` refuses
+  `observability.profiles.enabled`. Startup fails instead of silently dropping
+  the configured output, and the `profiles` feature implies `otlp`.
 - A poisoned internal lock never latches a control-plane failure: policy
   writers, RRL admission, the admin resolution sink/observer locks and the
   recursive prime state behind `/readyz` recover the guard, and a `json_text`

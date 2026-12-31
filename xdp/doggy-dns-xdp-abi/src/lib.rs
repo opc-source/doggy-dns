@@ -654,6 +654,55 @@ const _: () = {
     assert!(core::mem::align_of::<RrlBucket>() == 8);
 };
 
+/// Fingerprint of everything besides struct layout that changes how pinned
+/// bytes are interpreted: flag bits, RRL categories, shape and refresh enums
+/// and the fixed payload width. Update this literal together with
+/// `CACHE_FORMAT_VERSION` when any of these values change.
+const fn pin_fnv1a(values: &[u64]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut index = 0;
+    while index < values.len() {
+        let bytes = values[index].to_le_bytes();
+        let mut byte = 0;
+        while byte < 8 {
+            hash ^= bytes[byte] as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3u64);
+            byte += 1;
+        }
+        index += 1;
+    }
+    hash
+}
+
+const PINNED_SEMANTICS: [u64; 22] = [
+    FLAG_NEGATIVE as u64,
+    FLAG_HAS_OPT as u64,
+    CACHE_SHAPE_EDNS as u64,
+    OPT_RR_LEN as u64,
+    RRL_CATEGORY_NONE as u64,
+    RRL_CATEGORY_POSITIVE as u64,
+    RRL_CATEGORY_NODATA as u64,
+    RRL_CATEGORY_NXDOMAIN as u64,
+    RRL_CATEGORY_REFERRAL as u64,
+    RRL_CATEGORY_ERROR as u64,
+    RRL_BYPASS as u64,
+    RRL_CATEGORY_SHIFT as u64,
+    RRL_CATEGORY_MASK as u64,
+    MAX_RESPONSE_SIZE as u64,
+    REFRESH_MODE_OFF as u64,
+    REFRESH_MODE_STALE as u64,
+    ACL_DENY_ACTION_REFUSE as u64,
+    ACL_DENY_ACTION_DROP as u64,
+    RRL_ROW_LEN as u64,
+    core::mem::size_of::<CacheKey>() as u64,
+    core::mem::size_of::<CacheValue>() as u64,
+    core::mem::size_of::<RrlRuntimeConfig>() as u64,
+];
+const _: () = assert!(
+    pin_fnv1a(&PINNED_SEMANTICS) == 0xf1d7_6939_8eef_ef88,
+    "pinned cache semantics changed: bump CACHE_FORMAT_VERSION and this literal"
+);
+
 /// Fold a 32-bit one's-complement sum to 16 bits and complement it.
 #[inline]
 pub fn fold16(mut sum: u32) -> u16 {

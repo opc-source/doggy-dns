@@ -34,6 +34,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from dns_harness import parse_dnsperf_file as parse_dnsperf
+
 # The bundle can use a different cache format than this checkout.
 PIN_DIR = Path("/sys/fs/bpf") / f"doggy-dns-perf-{secrets.token_hex(8)}"
 BPFFS = Path("/sys/fs/bpf")
@@ -116,34 +118,6 @@ def dns_probe(port: int, name: str, timeout: float = 0.4) -> bool:
         return False
     finally:
         sock.close()
-
-
-def parse_dnsperf(path: Path) -> dict | None:
-    text = path.read_text(errors="replace")
-    if "Queries per second:" not in text:
-        return None
-
-    def number(pattern: str) -> float:
-        match = re.search(pattern, text)
-        return float(match.group(1)) if match else 0.0
-
-    def integer(pattern: str) -> int:
-        match = re.search(pattern, text)
-        return int(match.group(1)) if match else 0
-
-    latency = re.search(
-        r"Average Latency \(s\):\s+([\d.]+)\s+\(min ([\d.]+), max ([\d.]+)\)",
-        text,
-    )
-    return {
-        "qps": number(r"Queries per second:\s+([\d.]+)"),
-        "sent": integer(r"Queries sent:\s+(\d+)"),
-        "completed": integer(r"Queries completed:\s+(\d+)"),
-        "lost": integer(r"Queries lost:\s+(\d+)"),
-        "latency_avg": float(latency.group(1)) if latency else 0.0,
-        "latency_min": float(latency.group(2)) if latency else 0.0,
-        "latency_max": float(latency.group(3)) if latency else 0.0,
-    }
 
 
 def dump_upstream_count(process: subprocess.Popen, count_file: Path) -> int:

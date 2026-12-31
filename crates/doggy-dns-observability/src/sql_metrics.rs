@@ -6,7 +6,9 @@
 //! both shapes.
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Gauge, Meter};
+#[cfg(feature = "otlp")]
+use opentelemetry::metrics::Meter;
+use opentelemetry::metrics::{Counter, Gauge};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -188,6 +190,7 @@ fn add_snapshot_gauges(total: &mut SqlGauges, gauges: &SqlGauges) {
 }
 
 impl SqlMetrics {
+    #[cfg(feature = "otlp")]
     pub(crate) fn new(meter: &Meter) -> Self {
         let gauge = |name: &'static str, description: &'static str, unit: &'static str| {
             meter
@@ -540,5 +543,5 @@ impl SqlMetrics {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "otlp"))]
 mod tests;

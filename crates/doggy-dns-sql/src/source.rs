@@ -330,7 +330,9 @@ pub struct SqlZoneSource {
 
 pub(crate) enum SourceInner {
     Sqlite(Arc<GenericSource<sqlx::Sqlite>>),
+    #[cfg(feature = "postgres")]
     Postgres(Arc<GenericSource<sqlx::Postgres>>),
+    #[cfg(feature = "mysql")]
     MySql(Arc<GenericSource<sqlx::MySql>>),
 }
 
@@ -344,7 +346,9 @@ macro_rules! on_source {
     ($self:expr, $inner:ident => $body:expr) => {
         match &$self.inner {
             SourceInner::Sqlite($inner) => $body,
+            #[cfg(feature = "postgres")]
             SourceInner::Postgres($inner) => $body,
+            #[cfg(feature = "mysql")]
             SourceInner::MySql($inner) => $body,
         }
     };
@@ -386,6 +390,7 @@ impl SqlZoneSource {
             Backend::Sqlite => {
                 connect_inner!(url, max_connections, config, views, Sqlite, sqlx::Sqlite)
             }
+            #[cfg(feature = "postgres")]
             Backend::Postgres => connect_inner!(
                 url,
                 max_connections,
@@ -394,8 +399,17 @@ impl SqlZoneSource {
                 Postgres,
                 sqlx::Postgres
             ),
+            #[cfg(not(feature = "postgres"))]
+            Backend::Postgres => {
+                anyhow::bail!("the postgres backend requires the `postgres` cargo feature")
+            }
+            #[cfg(feature = "mysql")]
             Backend::MySql => {
                 connect_inner!(url, max_connections, config, views, MySql, sqlx::MySql)
+            }
+            #[cfg(not(feature = "mysql"))]
+            Backend::MySql => {
+                anyhow::bail!("the mysql backend requires the `mysql` cargo feature")
             }
         }
     }
@@ -403,7 +417,9 @@ impl SqlZoneSource {
     pub fn backend(&self) -> Backend {
         match &self.inner {
             SourceInner::Sqlite(_) => Backend::Sqlite,
+            #[cfg(feature = "postgres")]
             SourceInner::Postgres(_) => Backend::Postgres,
+            #[cfg(feature = "mysql")]
             SourceInner::MySql(_) => Backend::MySql,
         }
     }
@@ -427,6 +443,7 @@ impl SqlZoneSource {
     pub fn sqlite_options(&self) -> Option<&SqliteConnectOptions> {
         match &self.inner {
             SourceInner::Sqlite(inner) => Some(inner.options()),
+            #[allow(unreachable_patterns)]
             _ => None,
         }
     }

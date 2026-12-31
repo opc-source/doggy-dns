@@ -1,3 +1,4 @@
+use crate::plugin::validate_nacos_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -36,7 +37,7 @@ pub struct SourceConfig {
     pub nacos: Option<NacosConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NacosConfig {
     pub server_addr: String,
@@ -44,6 +45,23 @@ pub struct NacosConfig {
     pub group: String,
     pub data_id: String,
     pub cache_dir: PathBuf,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for NacosConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NacosConfig")
+            .field("server_addr", &self.server_addr)
+            .field("namespace", &self.namespace)
+            .field("group", &self.group)
+            .field("data_id", &self.data_id)
+            .field("cache_dir", &self.cache_dir)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 impl SourceConfig {
@@ -75,6 +93,11 @@ impl SourceConfig {
                     n.cache_dir.is_absolute(),
                     "config.nacos.cache_dir must be absolute"
                 );
+                let _ = validate_nacos_credentials(
+                    "config.nacos",
+                    n.username.as_deref(),
+                    n.password.as_deref(),
+                )?;
                 Ok(())
             }
         }

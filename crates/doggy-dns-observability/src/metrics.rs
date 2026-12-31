@@ -3,7 +3,9 @@ use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
 use hickory_server::server::Request;
-use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
+#[cfg(feature = "otlp")]
+use opentelemetry::metrics::Meter;
+use opentelemetry::metrics::{Counter, Histogram, UpDownCounter};
 use opentelemetry::{KeyValue, Value};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -17,6 +19,7 @@ pub struct DnsMetrics {
 }
 
 impl DnsMetrics {
+    #[cfg(feature = "otlp")]
     pub(crate) fn new(meter: &Meter) -> Self {
         let queries = meter
             .u64_counter("dns.queries")
@@ -91,6 +94,7 @@ pub struct XdpMetrics {
 }
 
 impl XdpMetrics {
+    #[cfg(feature = "otlp")]
     pub(crate) fn new(meter: &Meter) -> Self {
         let queries = meter
             .u64_counter("dns.xdp.queries")
@@ -112,6 +116,7 @@ impl XdpMetrics {
 }
 
 /// Register the three stable Tokio runtime metrics; each export reads a fresh snapshot.
+#[cfg(feature = "otlp")]
 pub(crate) fn register_tokio_runtimes(
     meter: &Meter,
     runtimes: &[(&tokio::runtime::Handle, &'static str)],
@@ -145,6 +150,7 @@ pub(crate) fn register_tokio_runtimes(
 }
 
 /// One instrument with one data point per runtime; a new runtime adds a series, not a name.
+#[cfg(feature = "otlp")]
 fn runtime_gauge(
     meter: &Meter,
     name: &'static str,
@@ -229,7 +235,7 @@ fn metric_response_code_name(code: ResponseCode) -> Cow<'static, str> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "otlp"))]
 mod tests {
     #![allow(clippy::disallowed_methods)]
 

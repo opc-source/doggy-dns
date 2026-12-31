@@ -206,6 +206,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
         );
         if let PluginConfig::Nacos(nacos) = plugin {
             nacos.connection(index)?;
+            nacos.credentials(index)?;
         }
         if !plugin.enabled() {
             continue;

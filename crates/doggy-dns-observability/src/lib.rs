@@ -1,5 +1,3 @@
-#![cfg_attr(not(feature = "otlp"), allow(dead_code))]
-
 #[cfg(feature = "otlp")]
 #[path = "otlp/mod.rs"]
 mod backend;
@@ -37,6 +35,14 @@ impl Observability {
     /// the guard. `log_format` comes from `observability.log_format`
     /// (`json` or anything else for plain text).
     pub fn init(config: &DoggyDnsConfig) -> Result<Self> {
+        if config.observability.enabled
+            && config.observability.profiles.enabled
+            && !cfg!(feature = "profiles")
+        {
+            anyhow::bail!(
+                "observability.profiles.enabled requires a binary built with the `profiles` cargo feature"
+            );
+        }
         let (backend, log_level) = backend::Backend::init(config)?;
         Ok(Self { backend, log_level })
     }

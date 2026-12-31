@@ -2,6 +2,8 @@
 //! schema, or its own MySQL database; both service containers are disposable,
 //! so what a test creates is left for the container to discard.
 
+#![cfg(all(feature = "postgres", feature = "mysql"))]
+
 mod writer;
 pub use writer::Writer;
 

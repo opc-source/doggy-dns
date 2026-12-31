@@ -336,26 +336,23 @@ impl SnapshotZoneHandler {
 
     /// Publish a rebuilt snapshot. The caller has already compared serials.
     pub fn replace(&self, snapshot: ZoneSnapshot) {
-        // This runs on the refresh task, so a poisoned lock must not panic it.
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.generation += 1;
-        state.snapshot = Arc::new(snapshot);
-        state.built_at = Instant::now();
-        self.builds.fetch_add(1, Ordering::Relaxed);
+        self.install(snapshot, None);
     }
 
     /// Publish a rebuilt snapshot only if no view reload replaced it since
     /// `expected`. The generation check and swap share one write lock, so a
     /// concurrent reload cannot slip between them.
     pub fn replace_if_generation(&self, expected: u64, snapshot: ZoneSnapshot) -> bool {
+        self.install(snapshot, Some(expected))
+    }
+
+    fn install(&self, snapshot: ZoneSnapshot, expected: Option<u64>) -> bool {
+        // This runs on the refresh task, so a poisoned lock must not panic it.
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.generation != expected {
+        if expected.is_some_and(|generation| state.generation != generation) {
             return false;
         }
         state.generation += 1;

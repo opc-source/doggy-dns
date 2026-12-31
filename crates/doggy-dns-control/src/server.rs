@@ -112,6 +112,7 @@ mod args {
 
     /// Arguments of `set_log_level`; exactly one of `directives` and `reset` is required.
     #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
     pub struct LogLevelArgs {
         /// EnvFilter-style directives applied to every enabled log output, e.g.
         /// `"doggy_dns_nacos=debug,hickory_proto=info"`. Directives naming an

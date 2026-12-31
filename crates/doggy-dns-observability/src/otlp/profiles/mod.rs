@@ -64,6 +64,35 @@ impl ProfileStopper {
     }
 }
 
+/// Log preview of a rejected profile export: enough for diagnosis without
+/// letting an oversized or hostile error body be buffered in full.
+const PROFILE_ERROR_BODY_CHARS: usize = 512;
+const PROFILE_ERROR_BODY_MAX_BYTES: usize = PROFILE_ERROR_BODY_CHARS * 4;
+
+fn error_body_preview(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .take(PROFILE_ERROR_BODY_CHARS)
+        .collect()
+}
+
+async fn read_error_body(mut response: reqwest::Response) -> String {
+    let mut bytes = Vec::new();
+    while bytes.len() < PROFILE_ERROR_BODY_MAX_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    break;
+                }
+                let keep = (PROFILE_ERROR_BODY_MAX_BYTES - bytes.len()).min(chunk.len());
+                bytes.extend_from_slice(&chunk[..keep]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    error_body_preview(&bytes)
+}
+
 /// HTTP exporter for OTLP CPU profiles (`/v1/profiles`).
 pub(crate) struct ProfileExporter {
     url: String,
@@ -173,8 +202,7 @@ impl ProfileExporter {
                     }
                     Ok(response) => {
                         let status = response.status();
-                        let body = response.text().await.unwrap_or_default();
-                        let body = body.chars().take(512).collect::<String>();
+                        let body = read_error_body(response).await;
                         tracing::warn!(
                             %status,
                             body = %body,
@@ -378,5 +406,43 @@ mod tests {
     #[test]
     fn invalid_signal_endpoint_is_rejected() {
         assert!(build_exporter(&config("not-a-url")).is_err());
+    }
+
+    #[test]
+    fn error_body_preview_caps_chars_and_bytes() {
+        let ascii = "a".repeat(10_000);
+        assert_eq!(error_body_preview(ascii.as_bytes()).chars().count(), 512);
+        let wide: String = "界".repeat(10_000);
+        let preview = error_body_preview(wide.as_bytes());
+        assert_eq!(preview.chars().count(), 512);
+        assert!(preview.chars().all(|ch| ch == '界'));
+    }
+
+    #[tokio::test]
+    async fn error_body_reader_stops_at_the_byte_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 512];
+            let _ = socket.read(&mut request).await;
+            let body = vec![b'x'; 64 * 1024];
+            let header = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            let _ = socket.write_all(&body).await;
+        });
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let preview = read_error_body(response).await;
+        assert_eq!(preview.chars().count(), 512);
+        assert!(preview.bytes().all(|byte| byte == b'x'));
+        server.await.unwrap();
     }
 }

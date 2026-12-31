@@ -865,6 +865,22 @@ fn set_acl_args_rejects_an_unknown_field() {
     );
 }
 
+/// A typo'd argument to `set_log_level` must not silently become a reset.
+#[test]
+fn set_log_level_args_rejects_an_unknown_field() {
+    let error = serde_json::from_value::<LogLevelArgs>(serde_json::json!({
+        "directive": "debug",
+        "reset": true,
+    }))
+    .expect_err("a typo'd `directives` must not deserialise");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown field `directive`"),
+        "error should name the unknown field, got: {message}"
+    );
+}
+
 fn server_with_rrl(rrl: Arc<dyn RrlAdmin>) -> DoggyMcpServer {
     let state = test_state_with_rrl(forward_plugins(), CONFIG_TEXT, rrl);
     DoggyMcpServer::new(Arc::new(state), test_live())

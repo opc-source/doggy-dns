@@ -1,7 +1,7 @@
 # SQL 多后端（SQLite / PostgreSQL / MySQL）设计
 
 日期：2026-12-05
-状态：待评审
+状态：已实现（2026-12-31 代码已合入；以 docs/contracts 为准）
 前置：`docs/superpowers/specs/2026-12-03-general-authoritative-dns-platform-design.md`、PR #81（快照模式）
 
 ## 1. 目标

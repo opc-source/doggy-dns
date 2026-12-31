@@ -4,7 +4,9 @@
 //! state are gauges so their values never become label values.
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Histogram, Meter};
+#[cfg(feature = "otlp")]
+use opentelemetry::metrics::Meter;
+use opentelemetry::metrics::{Counter, Histogram};
 use std::sync::{Arc, Mutex};
 
 /// Live configuration gauge values read at scrape time.
@@ -26,6 +28,7 @@ pub struct ConfigMetrics {
     source: Arc<Mutex<Option<ConfigStateSource>>>,
 }
 
+#[cfg(feature = "otlp")]
 fn current_state(
     state: &Arc<Mutex<ConfigState>>,
     source: &Arc<Mutex<Option<ConfigStateSource>>>,
@@ -43,6 +46,7 @@ fn current_state(
 }
 
 impl ConfigMetrics {
+    #[cfg(feature = "otlp")]
     pub(crate) fn new(meter: &Meter) -> Self {
         let reload = meter
             .u64_counter("dns.config.reload")
@@ -163,7 +167,7 @@ impl ConfigMetrics {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "otlp"))]
 mod tests {
     #![allow(clippy::disallowed_methods)]
 

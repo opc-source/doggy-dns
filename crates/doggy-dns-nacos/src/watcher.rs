@@ -142,12 +142,32 @@ impl NacosServiceWatcher {
         filter: ServiceFilter,
         max_subscriptions: usize,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_auth(
+            server_addr,
+            namespace,
+            group,
+            filter,
+            max_subscriptions,
+            None,
+        )
+        .await
+    }
+
+    pub async fn new_with_auth(
+        server_addr: &str,
+        namespace: &str,
+        group: &str,
+        filter: ServiceFilter,
+        max_subscriptions: usize,
+        auth: Option<(&str, &str)>,
+    ) -> anyhow::Result<Arc<Self>> {
         Self::with_cache_dir(
             server_addr,
             namespace,
             group,
             filter,
             max_subscriptions,
+            auth,
             None,
         )
         .await
@@ -159,6 +179,7 @@ impl NacosServiceWatcher {
         group: &str,
         filter: ServiceFilter,
         max_subscriptions: usize,
+        auth: Option<(&str, &str)>,
         cache_dir: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
@@ -179,12 +200,21 @@ impl NacosServiceWatcher {
             // live server gives afterwards. It also keeps a Nacos outage at boot
             // from failing the build (the client retries in the background).
             .naming_load_cache_at_start(true);
+        let props = match auth {
+            Some((username, password)) => props.auth_username(username).auth_password(password),
+            None => props,
+        };
         let props = match cache_dir {
             Some(cache_dir) => props.cache_dir(cache_dir),
             None => props,
         };
 
-        let naming_service = NamingServiceBuilder::new(props).build().await?;
+        let builder = NamingServiceBuilder::new(props);
+        let builder = match auth {
+            Some(_) => builder.enable_auth_plugin_http(),
+            None => builder,
+        };
+        let naming_service = builder.build().await?;
 
         let watcher = Arc::new(Self {
             naming_service: Arc::new(naming_service),
@@ -359,6 +389,18 @@ impl NacosServiceWatcher {
         {
             return None;
         }
+        let hit = self.read_cache_bounded(service).await;
+        if hit.is_some() {
+            self.subscriptions.confirm(service);
+            self.subscribe_name(service);
+        }
+        hit
+    }
+
+    /// One bounded client-cache read shared by the two cache answer paths:
+    /// timeout and error policy stay in one place, and callers add their own
+    /// ledger rules around it.
+    async fn read_cache_bounded(&self, service: &str) -> Option<CatalogAnswer> {
         let instances = match bounded_call(
             NACOS_CACHE_READ_TIMEOUT,
             self.query_naming_service(service, true),
@@ -376,13 +418,7 @@ impl NacosServiceWatcher {
             }
             Err(CallFailure::Timeout) => return None,
         };
-
-        let hit = self.parsed_answer(service, &instances);
-        if hit.is_some() {
-            self.subscriptions.confirm(service);
-            self.subscribe_name(service);
-        }
-        hit
+        self.parsed_answer(service, &instances)
     }
 
     /// Cache-only read during the backoff window.
@@ -396,14 +432,7 @@ impl NacosServiceWatcher {
         if !self.subscriptions.contains(service) {
             return None;
         }
-        let instances = bounded_call(
-            NACOS_CACHE_READ_TIMEOUT,
-            self.query_naming_service(service, true),
-        )
-        .await
-        .ok()?;
-
-        let hit = self.parsed_answer(service, &instances);
+        let hit = self.read_cache_bounded(service).await;
         if hit.is_some() {
             self.subscriptions.confirm(service);
         }
@@ -535,6 +564,7 @@ mod tests {
             "group",
             ServiceFilter::from_config(None).expect("default filter"),
             8,
+            None,
             Some(cache_dir.clone()),
         )
         .await

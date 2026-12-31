@@ -25,7 +25,9 @@ pub struct SqlAuthority {
 
 enum AuthorityInner {
     Sqlite(Arc<Inner<sqlx::Sqlite>>),
+    #[cfg(feature = "postgres")]
     Postgres(Arc<Inner<sqlx::Postgres>>),
+    #[cfg(feature = "mysql")]
     MySql(Arc<Inner<sqlx::MySql>>),
 }
 
@@ -38,7 +40,9 @@ macro_rules! on_inner {
     ($self:expr, $inner:ident => $body:expr) => {
         match &$self.inner {
             AuthorityInner::Sqlite($inner) => $body,
+            #[cfg(feature = "postgres")]
             AuthorityInner::Postgres($inner) => $body,
+            #[cfg(feature = "mysql")]
             AuthorityInner::MySql($inner) => $body,
         }
     };
@@ -54,6 +58,7 @@ macro_rules! build_inner {
     ($source:expr, $backend:ident, $driver:ty, $origins:expr, $config:expr, $views:expr, $health:expr, $default:expr) => {{
         let backend_source = match &$source.inner {
             SourceInner::$backend(generic) => Arc::clone(generic),
+            #[allow(unreachable_patterns)]
             _ => anyhow::bail!(concat!(
                 "the source is not a ",
                 stringify!($backend),
@@ -111,6 +116,7 @@ impl SqlAuthority {
                 source_health,
                 default_authoritative
             ),
+            #[cfg(feature = "postgres")]
             Backend::Postgres => build_inner!(
                 source,
                 Postgres,
@@ -121,6 +127,11 @@ impl SqlAuthority {
                 source_health,
                 default_authoritative
             ),
+            #[cfg(not(feature = "postgres"))]
+            Backend::Postgres => {
+                anyhow::bail!("the postgres backend requires the `postgres` cargo feature")
+            }
+            #[cfg(feature = "mysql")]
             Backend::MySql => build_inner!(
                 source,
                 MySql,
@@ -131,6 +142,10 @@ impl SqlAuthority {
                 source_health,
                 default_authoritative
             ),
+            #[cfg(not(feature = "mysql"))]
+            Backend::MySql => {
+                anyhow::bail!("the mysql backend requires the `mysql` cargo feature")
+            }
         }
     }
 
@@ -149,7 +164,9 @@ impl SqlAuthority {
     pub async fn prepare_views(&self, views: &ViewCatalog) -> anyhow::Result<PreparedViews> {
         match &self.inner {
             AuthorityInner::Sqlite(inner) => inner.prepare_views(views).await,
+            #[cfg(feature = "postgres")]
             AuthorityInner::Postgres(inner) => inner.prepare_views(views).await,
+            #[cfg(feature = "mysql")]
             AuthorityInner::MySql(inner) => inner.prepare_views(views).await,
         }
     }
@@ -176,17 +193,20 @@ impl SqlAuthority {
     ) -> anyhow::Result<()> {
         match &self.inner {
             AuthorityInner::Sqlite(inner) => inner.refresh_metadata(conn).await,
+            #[allow(unreachable_patterns)]
             _ => anyhow::bail!("not a sqlite authority"),
         }
     }
 
     /// The PostgreSQL equivalent of [`Self::refresh_metadata_sqlite`]: one
     /// metadata round on the caller's connection, without the poller's budgets.
+    #[cfg(feature = "postgres")]
     pub async fn refresh_metadata_postgres(
         &self,
         conn: &mut sqlx::postgres::PgConnection,
     ) -> anyhow::Result<()> {
         match &self.inner {
+            #[cfg(feature = "postgres")]
             AuthorityInner::Postgres(inner) => inner.refresh_metadata(conn).await,
             _ => anyhow::bail!("not a postgres authority"),
         }
@@ -194,11 +214,13 @@ impl SqlAuthority {
 
     /// The MySQL equivalent of [`Self::refresh_metadata_sqlite`]: one metadata
     /// round on the caller's connection, without the poller's budgets.
+    #[cfg(feature = "mysql")]
     pub async fn refresh_metadata_mysql(
         &self,
         conn: &mut sqlx::MySqlConnection,
     ) -> anyhow::Result<()> {
         match &self.inner {
+            #[cfg(feature = "mysql")]
             AuthorityInner::MySql(inner) => inner.refresh_metadata(conn).await,
             _ => anyhow::bail!("not a mysql authority"),
         }

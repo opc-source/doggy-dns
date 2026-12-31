@@ -14,7 +14,7 @@ authentication) changes.
 | Logs | `/v1/logs` | enabled, level `info` | stdout uses the same level |
 | Metrics | `/v1/metrics` | enabled, 15s interval | DNS-aware histogram buckets |
 | Traces | `/v1/traces` | enabled, 5% sampling | `dns.request` / `dns.resolve` / `dns.native` / `dns.forward` / `dns.recursive` spans |
-| Profiles | `/v1/profiles` | disabled | CPU only, Linux/macOS, OTLP Profiles Alpha |
+| Profiles | `/v1/profiles` | disabled | CPU only, Linux/macOS, needs the `profiles` cargo feature, OTLP Profiles Alpha |
 
 ## Runtime log level
 
@@ -113,7 +113,7 @@ scheduled_delay_ms = 2000
 endpoint = ""
 
 [observability.profiles]
-enabled = false
+enabled = false                # requires a binary built with `--features profiles`
 interval_secs = 60
 duration_secs = 10
 frequency_hz = 99
@@ -418,6 +418,14 @@ Profiles are CPU-only, collected with `pprof` on Linux/macOS, and exported to
 `/v1/profiles` using the OTLP `profiles.v1development` dictionary layout.
 `sample_type` is `cpu/nanoseconds`; values are `sample_count * period`.
 
+Profiles are compiled behind the `profiles` cargo feature: build with
+`cargo build --release --features profiles` (the default `otlp` feature no
+longer links `pprof`; published container images include `profiles`). With
+`observability.enabled = true`, enabling `observability.profiles.enabled = true`
+in a binary without the feature fails startup with
+``observability.profiles.enabled requires a binary built with the `profiles`
+cargo feature``.
+
 Requirements and caveats:
 
 - OpenObserve profiles support is **Alpha**. Verified on the OpenObserve
@@ -451,7 +459,7 @@ Requirements and caveats:
 |---------|-----|
 | `401 Unauthorized` | Check `basic_auth` / `Authorization` header; OpenObserve needs Basic auth |
 | `404` on all signals | Endpoint must be the base (`.../api/default`), not a full `/v1/...` URL |
-| No profiles in OpenObserve | Generate CPU load (empty collection windows are skipped), enable `profiles.enabled`, then check `GET /api/<org>/streams?type=profiles&offset=0&limit=10` |
+| No profiles in OpenObserve | Build with `--features profiles` (or use a published image), generate CPU load (empty collection windows are skipped), enable `profiles.enabled`, then check `GET /api/<org>/streams?type=profiles&offset=0&limit=10` |
 | Traces missing under load | Lower `sample_ratio` or increase `max_queue_size`; `tracing::error!` spans are force-sampled and should still appear |
 | Logs missing | Log level defaults to `info` for both outputs; set `observability.logs.level` or `RUST_LOG` |
 | Collector rejects profiles | Start with `--feature-gates=+service.profilesSupport` and add a profiles pipeline |

@@ -33,7 +33,23 @@ pub(super) fn validate_database_url(label: &str, url: &str) -> anyhow::Result<()
                 !rest.trim().is_empty(),
                 "{label}.database_url has no connection string after the postgres scheme"
             );
-            validate_sql_remote(label, rest, "disable")?;
+            // sqlx maps `allow` to plaintext rather than trying TLS after a
+            // refused plaintext connection, so accepting it would silently drop
+            // the fallback an operator selected.
+            validate_sql_remote(
+                label,
+                rest,
+                &["disable", "prefer", "require", "verify-ca", "verify-full"],
+                &[
+                    "sslrootcert",
+                    "ssl-root-cert",
+                    "ssl-ca",
+                    "sslcert",
+                    "ssl-cert",
+                    "sslkey",
+                    "ssl-key",
+                ],
+            )?;
         }
         crate::SqlBackendKind::MySql => {
             let rest = url.strip_prefix("mysql://").unwrap_or_default();
@@ -41,7 +57,20 @@ pub(super) fn validate_database_url(label: &str, url: &str) -> anyhow::Result<()
                 !rest.trim().is_empty(),
                 "{label}.database_url has no connection string after the mysql scheme"
             );
-            validate_sql_remote(label, rest, "disabled")?;
+            validate_sql_remote(
+                label,
+                rest,
+                &[
+                    "disabled",
+                    "preferred",
+                    "required",
+                    "verify_ca",
+                    "verify_identity",
+                ],
+                &[
+                    "sslca", "ssl-ca", "sslcert", "ssl-cert", "sslkey", "ssl-key",
+                ],
+            )?;
         }
     }
     Ok(())
@@ -49,38 +78,93 @@ pub(super) fn validate_database_url(label: &str, url: &str) -> anyhow::Result<()
 
 /// Validate the part of a PostgreSQL or MySQL `database_url` after its scheme.
 ///
-/// Two failures are silent at runtime, so both are rejected here instead:
-/// this build compiles no TLS backend and forces TLS off, so a DSN that asks
-/// for it — a `ssl-mode`/`sslmode` other than the backend's off spelling, or
-/// any certificate, root or key parameter — would connect in cleartext while
-/// the operator believes otherwise; and a DSN with no database path leaves
-/// every configured zone unloaded while startup and `/readyz` still look
-/// healthy. `disabled` is the spelling each backend accepts for "off".
-fn validate_sql_remote(label: &str, rest: &str, disabled: &str) -> anyhow::Result<()> {
+/// TLS is negotiated by sqlx's rustls backend, so the mode must use the
+/// spelling that backend accepts and any certificate/root parameter must be
+/// one it understands. A typo in an SSL parameter would otherwise be ignored
+/// and the connection could fall back to cleartext while the operator believes
+/// TLS is active; a DSN with no database path leaves every configured zone
+/// unloaded while startup and `/readyz` still look healthy.
+fn validate_sql_remote(
+    label: &str,
+    rest: &str,
+    modes: &[&str],
+    cert_keys: &[&str],
+) -> anyhow::Result<()> {
     // Only the query string carries parameters: `key=value` pairs after the
     // first `?` and before any `#` fragment, separated by `&` — the same split
     // `url::query_pairs` gives sqlx. Keys and values are percent-decoded first,
-    // because an encoded `ssl` key would otherwise slip past. sqlx accepts more
-    // than the mode: `sslrootcert`/`ssl-ca`/`sslca`, `sslcert`/`ssl-cert` and
-    // `sslkey`/`ssl-key` also ask for TLS, and the forced `ssl_mode(Disable)`
-    // drops them just as silently as it drops the mode.
+    // because an encoded `ssl` key would otherwise slip past.
     let query = rest.split_once('?').map_or("", |(_, query)| query);
     let query = query.split('#').next().unwrap_or_default();
+    let mut seen_slots = Vec::new();
     for parameter in query.split('&') {
         // A parameter without `=` is a key with an empty value, as
         // `url::query_pairs` reports it, and sqlx would still set it.
-        let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
-        let key = percent_decode(key).to_ascii_lowercase();
-        if !key.starts_with("ssl") {
+        let (raw_key, raw_value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if !percent_decode(raw_key)
+            .to_ascii_lowercase()
+            .starts_with("ssl")
+        {
             continue;
         }
-        let value = percent_decode(value).to_ascii_lowercase();
+        let key = percent_decode_strict(raw_key).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{label}.database_url has a TLS parameter with malformed percent-encoding: \
+                 {raw_key}"
+            )
+        })?;
+        // sqlx matches query keys case-sensitively against lowercase names and
+        // logs-and-ignores anything else, so an uppercase SSL key would fall
+        // back to the backend's default TLS mode instead of applying.
         anyhow::ensure!(
-            matches!(key.as_str(), "sslmode" | "ssl-mode") && value == disabled,
-            "{label}.database_url requests TLS ({key}={value}), but this build has no TLS \
-             backend and would silently connect in cleartext; remove the parameter or set \
-             it to {disabled}"
+            key == key.to_ascii_lowercase(),
+            "{label}.database_url has unsupported TLS parameter {key}; sqlx parameter names are \
+             lowercase"
         );
+        let value = percent_decode_strict(raw_value).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{label}.database_url TLS parameter {key} has malformed percent-encoding"
+            )
+        })?;
+        let slot = match key.as_str() {
+            "sslmode" | "ssl-mode" => "TLS mode",
+            "sslrootcert" | "ssl-root-cert" | "ssl-ca" | "sslca" => "TLS root certificate",
+            "sslcert" | "ssl-cert" => "TLS client certificate",
+            "sslkey" | "ssl-key" => "TLS client key",
+            _ => anyhow::bail!(
+                "{label}.database_url has unsupported TLS parameter {key}; allowed: sslmode, \
+                 ssl-mode, {}",
+                cert_keys.join(", ")
+            ),
+        };
+        anyhow::ensure!(
+            !seen_slots.contains(&slot),
+            "{label}.database_url has duplicate {slot} parameter"
+        );
+        seen_slots.push(slot);
+        if slot == "TLS mode" {
+            anyhow::ensure!(
+                !value.trim().is_empty(),
+                "{label}.database_url TLS mode {key} must not be empty"
+            );
+            let lower = value.to_ascii_lowercase();
+            anyhow::ensure!(
+                modes.contains(&lower.as_str()),
+                "{label}.database_url has unsupported TLS mode {key}={value}; allowed: {}",
+                modes.join(", ")
+            );
+        } else {
+            anyhow::ensure!(
+                cert_keys.contains(&key.as_str()),
+                "{label}.database_url has unsupported TLS parameter {key}; allowed: sslmode, \
+                 ssl-mode, {}",
+                cert_keys.join(", ")
+            );
+            anyhow::ensure!(
+                !value.trim().is_empty(),
+                "{label}.database_url TLS parameter {key} must not be empty"
+            );
+        }
     }
     // Everything before the query string is `<userinfo@host[:port]>/<database>`;
     // require the separator and a non-empty database after it.
@@ -103,20 +187,49 @@ fn validate_sql_remote(label: &str, rest: &str, disabled: &str) -> anyhow::Resul
 /// be dropped here, because skipping one would let a TLS parameter reach sqlx
 /// unchecked.
 fn percent_decode(component: &str) -> String {
+    let (decoded, _) = decode_percent(component);
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Percent-decode a TLS parameter component, refusing malformed escapes and
+/// invalid UTF-8 instead of passing a path sqlx would read literally.
+fn percent_decode_strict(component: &str) -> Option<String> {
+    let (decoded, malformed) = decode_percent(component);
+    if malformed {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn decode_percent(component: &str) -> (Vec<u8>, bool) {
     let bytes = component.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
+    let mut malformed = false;
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(hex) = component.get(index + 1..index + 3)
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            decoded.push(byte);
-            index += 3;
-            continue;
+        if bytes[index] == b'%' {
+            if let Some(byte) = bytes
+                .get(index + 1..index + 3)
+                .and_then(|pair| hex_value(pair[0]).zip(hex_value(pair[1])))
+                .map(|(high, low)| (high << 4) | low)
+            {
+                decoded.push(byte);
+                index += 3;
+                continue;
+            }
+            malformed = true;
         }
         decoded.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&decoded).into_owned()
+    (decoded, malformed)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }

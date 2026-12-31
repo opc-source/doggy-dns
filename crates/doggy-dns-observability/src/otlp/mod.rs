@@ -1,6 +1,7 @@
 mod auth;
 mod endpoint;
 mod error_events;
+#[cfg(feature = "profiles")]
 mod profiles;
 mod resource;
 mod sampler;
@@ -27,6 +28,7 @@ use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracer
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(feature = "profiles")]
 use tokio::task::JoinHandle;
 use tracing::{Level, metadata::Metadata};
 use tracing_subscriber::Layer;
@@ -44,8 +46,11 @@ pub(super) struct Backend {
     xdp: Option<Arc<XdpMetrics>>,
     sql: Option<Arc<SqlMetrics>>,
     config_metrics: Option<Arc<ConfigMetrics>>,
+    #[cfg(feature = "profiles")]
     profile_exporter: Option<profiles::ProfileExporter>,
+    #[cfg(feature = "profiles")]
     profile_task: Option<JoinHandle<()>>,
+    #[cfg(feature = "profiles")]
     profile_stopper: Option<Arc<profiles::ProfileStopper>>,
 }
 
@@ -62,8 +67,11 @@ impl Backend {
             xdp: None,
             sql: None,
             config_metrics: None,
+            #[cfg(feature = "profiles")]
             profile_exporter: None,
+            #[cfg(feature = "profiles")]
             profile_task: None,
+            #[cfg(feature = "profiles")]
             profile_stopper: None,
         };
         let mut resource = None;
@@ -106,6 +114,7 @@ impl Backend {
                     headers.clone(),
                 )?);
             }
+            #[cfg(feature = "profiles")]
             if config.profiles.enabled {
                 backend.profile_exporter = Some(profiles::ProfileExporter::new(
                     config,
@@ -152,6 +161,7 @@ impl Backend {
     }
 
     pub(super) fn spawn_profiles(&mut self) {
+        #[cfg(feature = "profiles")]
         if self.profile_task.is_none()
             && let Some(exporter) = self.profile_exporter.take()
         {
@@ -181,9 +191,11 @@ impl Backend {
     }
 
     pub(super) fn shutdown(&mut self) {
+        #[cfg(feature = "profiles")]
         if let Some(stopper) = self.profile_stopper.take() {
             stopper.stop();
         }
+        #[cfg(feature = "profiles")]
         if let Some(task) = self.profile_task.take() {
             task.abort();
         }

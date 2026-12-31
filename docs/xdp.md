@@ -316,7 +316,7 @@ diagram leaves out:
   currently has no call sites. The hot path — hits, misses, TTL expiry and
   non-DNS traffic — stays log-free; per-packet outcomes are counters, not logs.
 
-### Userspace side (`crates/doggy-dns-xdp` + `src/xdp/`)
+### Userspace side (`crates/doggy-dns-xdp` + `crates/doggy-dns-runtime/src/xdp/`)
 
 - **`XdpManager`** loads the embedded ELF, hands `DNS_CACHE` and its versioned
   pin path to the loader (`EbpfLoader::map_pin_path`), wraps `XDP_STATS`, writes
@@ -478,8 +478,9 @@ built by `crates/doggy-dns-xdp/build.rs` under `$OUT_DIR/ebpf`.
 The BPF map layout (`CacheKey`, `CacheValue`, `XdpStats`, `XdpRuntimeConfig`)
 lives in `xdp/doggy-dns-xdp-abi`, which both the eBPF program and
 `crates/doggy-dns-xdp` depend on, so the two sides cannot drift apart; the
-compile-time size assertions live there too. Bump `CACHE_FORMAT_VERSION` when the
-pinned cache layout or the meaning of a key or flag changes. The QNAME hash constants and word helpers
+compile-time size assertions live there too. Bump `CACHE_FORMAT_VERSION` and
+update the `PINNED_SEMANTICS` literal when the pinned cache layout or the
+meaning of a key or flag changes. The QNAME hash constants and word helpers
 (`FNV_OFFSET_BASIS`, `fnv1a_word`, `lower_word`, the SWAR masks) live there as
 well. The parse loops stay separate — the userspace key builder assembles the
 wire name from a `Name`, the kernel parser hashes packet words in place — but

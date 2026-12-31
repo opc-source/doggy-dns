@@ -1,7 +1,7 @@
 # XDP 内核 ACL 与 IPv6 缓存
 
 日期：2026-12-08
-状态：设计已确认，待实现
+状态：已实现（2026-12-31 代码已合入；以 docs/contracts 为准）
 关联：`2026-12-06-acl-runtime-control-design.md`（用户态 ACL）、`docs/xdp.md`
 
 ## 1. 目标

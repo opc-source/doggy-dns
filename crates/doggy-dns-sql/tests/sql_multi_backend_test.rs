@@ -6,6 +6,7 @@
 //! URL set (`DOGGY_TEST_PG_URL` / `DOGGY_TEST_MYSQL_URL`) and a service
 //! container reachable at it. The cases themselves live in `common::suite`.
 
+#![cfg(all(feature = "postgres", feature = "mysql"))]
 mod common;
 use common::backend::BackendDb;
 use common::suite::{backend_db, contract_tests};

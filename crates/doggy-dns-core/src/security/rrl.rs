@@ -449,9 +449,16 @@ impl Rrl {
                 RrlCategory::Error,
             ]
             .map(|c| starts(rate_for(old.config(), c), rate_for(compiled.config(), c)));
-            // A re-enabled budget starts full, without resetting the debt of
-            // any continuously active budget. Keep this off the packet path.
-            if total || bytes || categories.contains(&true) {
+            // A re-enable or window change starts every budget fresh, matching
+            // the kernel's row reset. Keep this off the packet path.
+            let reset_all = old.config().enabled != compiled.config().enabled
+                || old.config().window_secs != compiled.config().window_secs;
+            if reset_all {
+                self.buckets.clear();
+                queue.clear();
+            } else if total || bytes || categories.contains(&true) {
+                // A re-enabled budget starts full, without resetting the debt of
+                // any continuously active budget. Keep this off the packet path.
                 for mut row in self.buckets.iter_mut() {
                     if total {
                         row.total = None;
