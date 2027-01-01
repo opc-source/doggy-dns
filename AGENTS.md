@@ -12,6 +12,7 @@ every area you touch; this is the index.
 | Area | Contract | Guides |
 |------|----------|--------|
 | Admission, response flags, RRL | [admission.md](docs/contracts/admission.md) | [configuration.md](docs/configuration.md#acl), [configuration.md](docs/configuration.md#response-rate-limiting-rrl) |
+| Config source, LKG, local reload | [config-source.md](docs/contracts/config-source.md) | [configuration.md](docs/configuration.md#nacos-runtime-configuration), [configuration.md](docs/configuration.md#local-reload) |
 | XDP cache | [xdp-cache.md](docs/contracts/xdp-cache.md) | [xdp.md](docs/xdp.md#how-it-works) |
 | Chain, response model, shaping | [chain-response.md](docs/contracts/chain-response.md), [response-shaping.md](docs/contracts/response-shaping.md) | [architecture.md](docs/architecture.md#request-flow) |
 | Nacos zone owner | [nacos.md](docs/contracts/nacos.md) | [architecture.md](docs/architecture.md#nacos-integration), [configuration.md](docs/configuration.md#nacos-subscription) |
@@ -64,33 +65,10 @@ targeted tests, fixtures, coverage, feature builds and platform requirements.
 
 ## Configuration
 
-`doggy-dns-basic` loads and validates `config/doggy-dns.toml`. Core re-exports
-`config`. Follow the [field and validation rules](docs/configuration.md#validation).
-Reject unknown fields at every configuration level. Each plugin kind deserializes
-into its own field set, so a field belonging to another kind is unknown.
-Require an enabled plugin and validate ACL/RRL even when disabled. Expand
-`${ENV_VAR}` before deserialization everywhere. Missing variables are fatal.
-MCP `get_config` returns normalized, redacted TOML from the unexpanded source.
-
-[Nacos Config](docs/configuration.md#nacos-runtime-configuration) owns only
-the complete runtime document. Use only SDK `ConfigService` for Nacos Config.
-Read before subscribing and share one service for both operations. Use SDK
-environment precedence and load its disk cache by default. Let the SDK
-parse server addresses and resolve its own overrides. Key the LKG by the exact
-expanded bootstrap `server_addr`, namespace, group and data ID. Recheck the SDK
-snapshot after registration, on notification and before publication.
-SIGHUP reads the startup source. Never modify the bootstrap. At cold start,
-validate the SDK document even on a disk hit. On any read failure, timeout or
-invalid content, revalidate a same-source LKG of any age; fail startup only
-when no valid LKG exists. Persist unexpanded documents after DNS bind or
-successful publication. A live failure preserves memory.
-
-[SIGHUP reload](docs/configuration.md#local-reload) publishes one snapshot
-for new requests and query-facing MCP calls. Reject the whole candidate on
-validation, construction or unsupported changes. Preserve unaffected plugin
-resources, ACL/RRL overrides, rotation cursor and XDP cache. ACL/RRL/Views
-changes publish through a coordinated kernel bypass. Reschedule SQL polls from
-the last completion without interrupting the current round.
+`doggy-dns-basic` owns the configuration model, loading and validation. Follow
+the [field and validation rules](docs/configuration.md#validation) and the
+[source, LKG and reload contract](docs/contracts/config-source.md); operational
+details and the reload field matrix are in [configuration.md](docs/configuration.md).
 
 ## Test Conventions
 

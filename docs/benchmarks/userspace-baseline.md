@@ -122,7 +122,7 @@ The tables above are the PR's own snapshot, so their labels and counts are froze
 Two things have moved since: the guard's budgets are now 5 / 1, and the
 `service_key_from_name_*` IDs were renamed to `service_name_from_name_*` when the
 composite key was dropped in favour of the borrowed service name. Read the current
-budget from `alloc_guard_test` and the current IDs from `cargo bench --bench
+budget from `alloc_guard_test` and the current IDs from `cargo bench -p doggy-dns-nacos --bench
 nacos_bench --no-run`.
 
 All four component rows are single-run medians from one machine; the component

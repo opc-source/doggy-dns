@@ -84,13 +84,14 @@ with a warning.
 ```toml
 [observability]
 enabled = false
+log_format = "text"            # stdout log format: text (default) or json
 backend = "openobserve"        # openobserve | otel-collector | vector | custom
 endpoint = ""                  # empty: env var, then backend default
-service_name = ""              # default doggy-dns / OTEL_SERVICE_NAME
+#service_name = "dns-edge"     # omit for OTEL_SERVICE_NAME / resource attributes / doggy-dns
 environment = ""               # deployment.environment.name
 timeout_secs = 10
 headers = {}                   # values support ${ENV_VAR}
-basic_auth = { username = "", password = "" }
+#basic_auth = { username = "root@example.com", password = "${OPENOBSERVE_PASSWORD}" }
 resource_attributes = {}
 
 [observability.logs]
@@ -247,7 +248,7 @@ instruments without version, path, digest, error or service labels:
 | `dns.config.generation` | gauge | Current accepted generation, including runtime override changes |
 | `dns.config.remote.available` | gauge | Whether the last Nacos remote read succeeded (Nacos source only) |
 | `dns.config.lkg.active` | gauge | Whether the running configuration came from LKG |
-| `dns.config.lkg.age` | gauge (s) | Seconds since the active LKG configuration's persisted `applied_at`, sampled live at scrape time |
+| `dns.config.lkg.age` | gauge (s) | Seconds since the active LKG configuration's persisted `applied_at`, sampled live at scrape time; exported only while an LKG is active |
 | `dns.config.lkg.persist_failures` | counter | Failed LKG writes |
 
 | Metric | Type | Unit | Attributes |
@@ -447,8 +448,10 @@ Requirements and caveats:
 
 - Export never blocks DNS serving; OTel batch processors drop on queue
   overflow. Increase `max_queue_size` or lower `sample_ratio` under high QPS.
-- Both outputs default to `info`, so the per-query `info` logs are on by default
-  and very chatty at DNS QPS. Set `level = "warn"` in production, and consider
+- Both outputs default to `info`, so the per-query `query resolved` (handler)
+  line is on by default. With `middleware.logging = true`, the logging
+  middleware adds `dns query received` and `dns query completed`; all three are
+  very chatty at DNS QPS. Set `level = "warn"` in production, and consider
   `middleware.logging = false`.
 - On shutdown, providers are flushed with `timeout_secs`; the profile task is
   aborted.

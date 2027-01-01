@@ -176,8 +176,8 @@ attach_mode = "auto"        # "auto" attaches at startup, "manual" loads only
 hook_mode = "auto"          # "auto" lets the kernel choose the XDP hook,
                             # "native" requires driver XDP and requires attach_mode = "auto"
 pin_path = "/sys/fs/bpf/doggy-dns/dns_cache"
+                            # Must be under /sys/fs/bpf/ without a dot.
                             # The loader adds _vN (cache format version).
-                            # bpffs paths must not contain a dot.
 ```
 
 `listen_addr` (`[server]` and `[control]`) takes an IPv4 or IPv6 literal. IPv6 may
@@ -209,6 +209,9 @@ label is letters, digits and `-` (no `_`, `*`, or edge hyphens).
 Use `[config] source = "nacos"` for a locally managed bootstrap and one
 complete runtime document from Nacos Config. The default source is `"local"`.
 This setting is independent of `kind = "nacos"`, which uses Nacos Naming for DNS data.
+Source, LKG and reload guarantees are in the
+[config-source contract](contracts/config-source.md); this section covers
+setup and operation.
 
 1. Publish [runtime.toml](../examples/deploy/nacos-config/runtime.toml) as
    `doggy-runtime.toml` in group `DNS` and namespace `public`.
@@ -224,15 +227,15 @@ This setting is independent of `kind = "nacos"`, which uses Nacos Naming for DNS
 | Local bootstrap | `config`, `server`, `control`, `observability`, `xdp` |
 | Nacos runtime | `response`, `middleware`, `acl`, `rrl`, `views`, `plugins` |
 
-Cross-boundary fields fail even when set to defaults. The example's five
-`[config.nacos]` fields (`server_addr`, `namespace`, `group`, `data_id`,
-`cache_dir`) are required. The SDK parses `server_addr`. For example, use
+The example's five `[config.nacos]` fields (`server_addr`, `namespace`,
+`group`, `data_id`, `cache_dir`) are required. Server address parsing and
+SDK-only `ConfigService` access are specified in the
+[config-source contract](contracts/config-source.md). For example, use
 `nacos-a:8848,nacos-b:8848` for two servers. Specify the Nacos base port
 (usually 8848). Allow the SDK to reach its gRPC port (base + 1000, usually
 9848). With HTTP login auth, the SDK also posts to plaintext
 `http://<server_addr>/nacos/v1/auth/login` on the base HTTP port, so that port
-must be reachable too. Configuration access uses only the Nacos SDK
-`ConfigService`.
+must be reachable too.
 When the server requires HTTP login auth, set optional `username` and
 `password` under `[config.nacos]` (both or neither, neither blank; both also
 accept `${ENV}` references). Use `${NACOS_CLIENT_USERNAME}` and
@@ -267,57 +270,44 @@ while healthy and retry with jittered exponential backoff from 1 second up to
 60 seconds after failures, and SIGHUP still forces a read. Periodic polls
 that see no change refresh remote success without changing `lastResult` or
 counting a reload outcome. Once subscribed, reads can use the SDK's in-memory
-snapshot while the gRPC connection recovers.
-Changing the bootstrap requires restart. The [local reload](#local-reload)
-field matrix applies online, including restart-only ACL, RRL and view changes.
-Omitted runtime fields return to their defaults. Rejection preserves the
-running version and the last-known-good file.
+snapshot while the gRPC connection recovers. The [local reload](#local-reload)
+field matrix applies online, including ACL, RRL and view changes.
 
 ### Restart and recovery
 
-A valid SDK document takes precedence, including a rollback. At cold start,
-any read failure, timeout, empty or oversized document, TOML parse error,
-failed environment expansion or configuration validation error triggers a
-second attempt with the same source's last-known-good document (LKG), with
-**no age limit**. It must pass validation against the current bootstrap.
-Startup stops when no valid LKG exists or plugin construction fails. Online
-failures preserve the running version and bootstrap.
-
-The LKG directory under `cache_dir` is keyed by the exact bootstrap values
-of `server_addr`, namespace, group and data ID after `${ENV_VAR}` expansion.
-Reordering addresses or changing case or spacing selects a different LKG.
-The SDK resolves its own environment overrides independently.
-Changing only `NACOS_CLIENT_SERVER_ADDRESS`, `NACOS_CLIENT_ENDPOINT` or
-`NACOS_CLIENT_NAMESPACE` leaves the LKG key unchanged. If an override
+Startup validation, same-source LKG fallback, persistence timing and LKG
+keying are specified in the
+[config-source contract](contracts/config-source.md). A valid SDK document
+takes precedence, including a rollback. If an SDK environment override
 switches clusters or tenants, update the bootstrap or use a separate
 `cache_dir` to avoid loading the previous source's configuration.
 
-The 0600 file `last-known-good.toml` starts with `format_version`, `source_id`,
-`applied_at` and `content_hash` lines, a `---` marker line, then the accepted
-unexpanded runtime TOML, which may include literal credentials. Environment
-references resolve again at startup. A missing or corrupt LKG cannot be used.
-Integrity hashes detect damage and provide no authentication.
+The 0600 file `last-known-good.toml` lives in the source-specific directory
+under `cache_dir` and starts with `format_version`, `source_id`, `applied_at`
+and `content_hash` lines, a `---` marker line, then the accepted unexpanded
+runtime TOML, which may include literal credentials. Environment references
+resolve again at startup. A missing or corrupt LKG cannot be used. Integrity
+hashes detect damage and provide no authentication.
 
-An asynchronous writer saves only accepted versions. A crash before the
-atomic replacement can leave an older LKG. Keep the volume private and check
-`/readyz` under `signals.config` for `available`, `rejected`, `lkgActive`
-and `persisted`. `rejected` is set only when the candidate is invalid,
-unbuildable or requires restart; a read or validation timeout is reported as
-`failed`. The `available` flag reports whether the last SDK read
-succeeded. It can remain true during a disconnect when the SDK serves a
-snapshot. Offline nodes cannot observe revocations. During emergency
-revocation also secure their state volumes and network access.
+An asynchronous writer saves only accepted versions. A crash before the atomic
+replacement can leave an older LKG. Keep the volume private and check
+`/readyz` under `signals.config` for `available`, `rejected`, `lkgActive` and
+`persisted`. `rejected` is set only when the candidate is invalid, unbuildable
+or requires restart; a read or validation timeout is reported as `failed`. The
+`available` flag reports whether the last SDK read succeeded. It can remain
+true during a disconnect when the SDK serves a snapshot. Offline nodes cannot
+observe revocations. During emergency revocation also secure their state
+volumes and network access.
 
 ## Local reload
 
-Replace the local TOML file atomically and send `kill -HUP <pid>`. The daemon
-reads the path supplied at startup, expands environment references and
-validates the entire file. Check the log for `configuration reload applied`,
-`unchanged`, `rejected` (invalid, unbuildable or unsupported candidate) or
-`failed` (a source read, validation timeout or subscription error). An invalid,
-unbuildable or unsupported change leaves the previous configuration active,
-including its MCP representation.
-Fix the file before restarting. There is no automatic file watcher.
+Replace the local TOML file atomically and send `kill -HUP <pid>`. Check the
+log for `configuration reload applied`, `unchanged`, `rejected` (invalid,
+unbuildable or unsupported candidate) or `failed` (a source read, validation
+timeout or subscription error). Fix the file before restarting. The online
+field matrix and rejection/preservation rules are in the
+[config-source contract](contracts/config-source.md); there is no automatic
+file watcher.
 
 | Change | Effect |
 |---|---|
@@ -336,11 +326,9 @@ backends, listeners, logging format, observability, control and XDP settings
 require restart. Runtime overrides survive reload and `reset` restores the
 latest configured baseline.
 
-Publication is coordinated with kernel policy writes: an ACL, RRL or view
-change installs the XDP bypass before userspace publication and retries a
-failed map rebuild in the background. The normative field-update, override,
-bypass and time-bound rules are in the
-[behavior contract](contracts/control.md#control-and-observability).
+Kernel-bypass publication and override rules are in the
+[config-source contract](contracts/config-source.md) and the
+[control contract](contracts/control.md#control-and-observability).
 
 The authenticated MCP `reload_config` tool supports `dry_run` and
 `expected_generation`; `get_reload_status` and `/readyz` `signals.reload`
@@ -627,7 +615,7 @@ ordering are not preserved.
 ## Validation
 
 Startup validates the field tables above and [XDP settings](xdp.md#xdp-configuration).
-Invalid ACL and RRL entries fail validation even in disabled sections.
+Invalid ACL, RRL and XDP entries fail validation even in disabled sections.
 
 - `server.worker_threads` must be positive. Each enabled TLS or HTTPS
   listener needs existing certificate and key paths.
@@ -641,6 +629,9 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
   and recursive `max_inflight_lookups` must also be positive.
 - `rrl.max_table_size` must be between 1 and 1,000,000; RRL rates are capped
   at 1,000,000 per second.
+- `observability.log_format` is only checked when set: `text` or `json`,
+  case-insensitive, even when OTLP export is disabled. With export enabled,
+  `service_name` and `basic_auth` username/password must not be empty.
 
 Startup and reload reject unknown fields in all configuration sections.
 A typo such as `server.rotate_answer` rejects the entire candidate and leaves

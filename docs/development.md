@@ -20,14 +20,18 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings    # Lint (
 cargo fmt --all -- --check                     # Format check
 cargo bench --no-run --workspace               # Verify benchmarks compile
 cargo test --workspace --no-default-features   # Workspace tests with default features off (root nacos/otlp/sql drivers off)
+cargo check --workspace --no-default-features --all-targets  # Same feature set, compile every target
+cargo check --no-default-features --features xdp --all-targets  # Single optional feature (CI matrix)
 cargo bench --workspace                        # Run all benchmarks
 cargo bench -p doggy-dns-core                 # Handler pipeline benchmarks only
-cargo bench --bench nacos_bench                # Single benchmark file
-cargo bench --bench handler_bench -- handler_pipeline_nacos_hit  # Filter by name
+cargo bench -p doggy-dns-nacos --bench nacos_bench  # Single benchmark file
+cargo bench -p doggy-dns-core --bench handler_bench -- handler_pipeline_nacos_hit  # Filter by name
 cargo bench -p doggy-dns-core --bench rrl_bench  # Shared, spread, over-limit, eviction and budget throughput
 cargo bench -p doggy-dns-sql --bench lazy_bench  # Lazy cache hit, NXDOMAIN fallback and miss/insert
 cargo tarpaulin --config tarpaulin.toml        # Coverage (XML + HTML reports)
 cargo tarpaulin --workspace --out Stdout       # Coverage quick summary
+python3 scripts/check_docs_links.py            # Live docs relative Markdown links
+python3 -m unittest discover -s scripts -p 'test_*.py'  # Harness/doc script unit tests
 
 # Nacos end-to-end (requires a standalone Nacos server; see "CI pipeline")
 DOGGY_NACOS_ADDR=127.0.0.1:8848 cargo test --test nacos_e2e_test -- --ignored --nocapture
@@ -70,6 +74,7 @@ cargo build --features xdp                     # Root binary with XDP support
 cargo check --workspace --features xdp
 (cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none)  # eBPF only
 cargo test -p doggy-dns-xdp                    # XDP userspace crate tests
+(cd xdp && cargo test -p doggy-dns-xdp-abi)    # Shared ABI unit tests
 cargo bench -p doggy-dns-xdp                   # XDP components
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored  # Integration (root)
 sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignored  # Kernel ACL (root)
@@ -96,9 +101,9 @@ cargo build --no-default-features --features nacos,otlp,sql-postgres
 > inspecting or iterating on it; `doggy-dns-xdp` does not embed that output —
 > its `build.rs` runs a nested build into `$OUT_DIR/ebpf` and embeds the ELF
 > from there. Set `DOGGY_DNS_XDP_ELF` to a non-empty prebuilt ELF path newer
-> than the eBPF inputs to skip the nested build (XDP CI shares one build across
-> its jobs this way); a missing, empty or stale path falls back to the normal
-> build with a warning.
+> than the eBPF inputs to skip the nested build (the XDP, image and perf-bundle
+> workflows share one build this way); a missing, empty or stale path falls back
+> to the normal build with a warning.
 
 > **Note:** `cargo bench` prints "running 0 tests" before criterion's results;
 > benchmarks inherit `[profile.release]` (fat LTO, one codegen unit).
@@ -177,17 +182,18 @@ at startup.
 | Job | What it does |
 |-----|-------------|
 | **Lint** | `cargo fmt --all -- --check` + `cargo clippy --workspace --all-features --all-targets -- -D warnings` |
-| **Build & Test** | `cargo build` + `cargo test`, plus the `recursor` feature tests, the `recursor,jemalloc` check, `cargo test -p doggy-dns-observability --features profiles` and `cargo test --workspace --no-default-features` |
-| **Build & Test (macOS arm64)** | `cargo build --workspace` + `cargo test --workspace` on `macos-latest` |
+| **Build & Test** | `cargo test --workspace`, plus the `recursor` feature tests, the `recursor,jemalloc` check, `cargo test -p doggy-dns-observability --features profiles` and `cargo test --workspace --no-default-features` (including the feature gate tests) |
+| **Feature matrix** | workspace check with `--no-default-features`, plus the root binary checked once per single optional feature (`nacos`, `otlp`, `sql-postgres`, `sql-mysql`, `xdp`, `profiles`, `recursor`, `jemalloc`) with `--all-targets` |
+| **Build & Test (macOS arm64)** | `cargo build --workspace`, `cargo check --workspace --features xdp` (non-Linux XDP stub), then `cargo test --workspace` on `macos-latest` |
 | **Recursive Hermetic E2E** | loopback mock root hierarchy on port 53 (`--ignored`, root); no egress |
 | **Benchmarks** | `cargo bench --no-run` (compile check) |
 | **Perf bench (core/chain/nacos/rrl/sql)** | five parallel matrix criterion-bench jobs, base-vs-PR on the same runner; `main`/nightly/`workflow_dispatch` or PRs labelled `perf` |
 | **Perf E2E** | two end-to-end dnsperf runs (system and `--features jemalloc`); same gating as Perf bench |
 | **Perf bundle** | manual/`perf/**` runs that build and package the release binaries and `perf-upstream` that `scripts/perf_ab.py` consumes |
 | **Dependency audit** | `rustsec/audit-check` on lockfile changes and weekly for the root and `xdp/` workspaces |
-| **Script Unit Tests** | `python3 -m unittest discover -s scripts -p 'test_*.py'` across every harness script |
+| **Script Unit Tests** | `python3 scripts/check_docs_links.py` for live docs, then `python3 -m unittest discover -s scripts -p 'test_*.py'` across every harness script |
 | **Coverage** | `cargo-tarpaulin` -> Codecov (target: 60% project, 70% patch); `main`/nightly/`workflow_dispatch` or PRs labelled `coverage` |
-| **XDP CI** | integration tests (`--ignored`, root), component benches vs. base, dnsperf stress on non-PR runs, and `--xdp` views + SQL load e2e (xdp fmt runs in **Lint**) |
+| **XDP CI** | shared ABI unit tests, integration tests (`--ignored`, root), component benches vs. base, dnsperf stress on non-PR runs, and `--xdp` views + SQL load e2e (xdp fmt runs in **Lint**) |
 | **Nacos CI** | standalone Nacos server + `--ignored` end-to-end tests (subscribe → push → DNS answer) |
 | **SQL backends** | PostgreSQL 15 + MySQL 8.4 containers via `scripts/e2e-local.sh sql` plus the views and SQL load e2e suites (lazy, snapshot, mixed+bump, weighted) |
 | **Recursive Live Roots** | scheduled/non-blocking live-root e2e against IANA root hints |
@@ -309,7 +315,7 @@ Points worth knowing before reading a failure:
 | Plugin | `doggy-dns-plugin`: `authority_chain_test`, `zone_authority_test`, `forward_test`, `system_dns_test` |
 | SQL | `doggy-dns-sql`: `lazy_zone_test`, `sql_source_test`, `sql_authority_test`, `snapshot_test`, `sqlite_contract_test`, `backend_test`; live backends in `sql_multi_backend_test` / `sql_backend_lifecycle_test` |
 | XDP / control | `crates/doggy-dns-xdp/tests/*` (incl. `cache_matrix_test` and the host differential fuzzer `admission_diff_test`), `crates/doggy-dns-control/tests/*` |
-| Binary / e2e | `tests/integration_test.rs`, `tests/runtime_smoke_test/`, `tests/nacos_e2e_test.rs` |
+| Binary / e2e | `tests/integration_test.rs`, `tests/runtime_smoke_test/`, `tests/nacos_e2e_test.rs`, `tests/*_feature_gate_test.rs` (run under `--no-default-features` as applicable) |
 
 Run `cargo test --workspace -- --list` for the current inventory; per-file test
 counts drift and are intentionally not maintained here.

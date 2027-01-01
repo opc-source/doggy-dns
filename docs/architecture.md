@@ -36,9 +36,10 @@ The startup `get_config` precedes `add_listener` and may return a disk snapshot.
 documents before application validation. Failed reads and invalid documents
 trigger a separate, validated LKG lookup during startup. The coordinator reads
 again after registration to cover changes since startup. Callbacks coalesce
-into a wakeup so delayed payloads cannot roll back an update. Before commit,
-the coordinator compares the candidate with the current SDK snapshot and
-discards it if it has changed. Updates still in transit trigger another pass.
+into a wakeup so delayed payloads cannot roll back an update. Before expensive
+preparation and again before commit, the coordinator compares the candidate
+with the current SDK snapshot and discards it if it has changed. Updates still
+in transit trigger another pass.
 
 A separate single writer coalesces accepted documents, syncs the temporary
 file, replaces the source-specific LKG atomically and syncs its directory.
@@ -220,7 +221,9 @@ keeps its address, scaled weight and `dns.weighted` metadata flag. Healthy
 enabled instances are preferred; an all-unhealthy or all-disabled snapshot
 falls back to every parseable instance. Any usable instance flagged
 `dns.weighted = "true"` makes A/AAAA answers weighted; see the
-[Nacos contract](contracts/nacos.md).
+[Nacos contract](contracts/nacos.md). Read-only query explanation probes that
+memo and ledger state without mutation, so it never arms a subscription or
+contacts Nacos.
 
 The following deadlines and backoff settings are fixed in code.
 SDK client construction has a ten-second timeout. Registry calls and
@@ -261,12 +264,15 @@ Structured logging via `tracing`. Key log events:
 | Event | Level | Fields |
 |-------|-------|--------|
 | Query resolved | `INFO` | `query`, `qtype`, `authority`, `answers`, `duration_ms`, `response_code` |
+| Query received (logging middleware) | `INFO` | `request_id`, `src`, `query_name`, `query_type`, `protocol` |
+| Query completed (logging middleware) | `INFO` | `request_id`, `query_name`, `duration_ms`, `response_code`, `authority`, `answers` |
 | No authority handled query | `INFO` | `query`, `qtype`, `response_code=Refused` |
 | Authority returned negative response | `DEBUG` | `query`, `qtype`, `authority`, `response_code=NXDomain/NoError` |
 | Authority returned error | `WARN` | `query`, `qtype`, `authority`, `error`, `response_code=ServFail` |
 | Middleware short-circuit | `WARN` | `duration_ms`, `response_code=Refused` |
-| Request refused before resolution | `WARN` | `request_id`, `reason`, `op_code`, `edns_version`, `client`, `protocol` |
-| Unsupported query class | `WARN` | `request_id`, `query`, `qtype`, `qclass`, `client`, `protocol` |
+| Request refused before resolution | `DEBUG` | `request_id`, `reason`, `op_code`, `edns_version`, `client`, `protocol` |
+| Request refused after middleware | `DEBUG` | `request_id`, `reason`, `query`, `qtype`, `qclass`, `client`, `protocol` |
+| Failed to parse request info | `DEBUG` | `request_id`, `error` |
 | Configuration loaded | `INFO` | `listen_addr`, `port`, `worker_threads`, `plugin_count`, ... |
 
 Control log level at startup via `RUST_LOG` or `observability.logs.level`, or at

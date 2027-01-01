@@ -25,10 +25,13 @@ and the CPU profile exporter (the `profiles` cargo feature) are compiled into
 all published images. Profiles stay disabled in configuration until
 `observability.profiles.enabled = true`.
 
-The `xdp` tags embed the eBPF program and are the only ones that read `[xdp]`;
-the others ignore it. The `-jemalloc` tags use jemalloc as the global allocator.
-The allocator A/B is aarch64-only; the amd64 jemalloc images are built and
-smoked but were not benchmarked.
+The `xdp` tags embed the eBPF program and are the only ones that enable the
+fast path; the others still validate `[xdp]` fields but never enable it, and log
+a startup warning naming the missing feature or platform when
+`xdp.enabled = true`. The `-jemalloc` tags use jemalloc as the global allocator. The
+recorded allocator A/B measurements are aarch64 (Linux and macOS); there is no
+recorded x86_64 A/B. The amd64 jemalloc images are built and smoked, and the
+Perf E2E job runs both allocator arms on its amd64 runner (informational).
 
 The runtime image uses Debian with glibc. DoT and DoH share the rustls
 AWS-LC provider. The build stage needs CMake and a C toolchain for `aws-lc-sys`.
@@ -93,7 +96,8 @@ hosts; a non-image arm64 build needs the same variable when the build host's
 page size is smaller than the runtime host's. Runtime tuning uses jemalloc's
 prefixed `_RJEM_MALLOC_CONF` (plain `MALLOC_CONF` is silently ignored), and the
 startup event reports `allocator=system|jemalloc` at info level. macOS support
-is built and tested on `macos-latest` in CI; its local A/B is in
+is locally verified, not built in CI (the CI image matrix is Linux and the
+`macos-latest` job runs without the `jemalloc` feature); its local A/B is in
 [docs/benchmarks/allocator-ab.md](benchmarks/allocator-ab.md).
 
 The XDP stage installs a pinned `bpf-linker` and the nightly toolchain inside the
@@ -105,8 +109,8 @@ or unreachable can be redirected without editing the file:
 
 | ARG | Default | Example for a mirrored build |
 |-----|---------|------------------------------|
-| `BUILDER_IMAGE` | `docker.io/library/rust:1-slim-bookworm` | `docker.m.daocloud.io/library/rust:1-slim-bookworm` |
-| `RUNTIME_IMAGE` | `docker.io/library/debian:12-slim` | `docker.m.daocloud.io/library/debian:12-slim` |
+| `BUILDER_IMAGE` | `docker.io/library/rust:1-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de` | `docker.m.daocloud.io/library/rust:1-slim-bookworm` |
+| `RUNTIME_IMAGE` | `docker.io/library/debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c` | `docker.m.daocloud.io/library/debian:12-slim` |
 | `APT_MIRROR` | empty (the base image's own mirror) | `mirrors.ustc.edu.cn` |
 | `CARGO_MIRROR_INDEX` | empty (crates.io) | `sparse+https://rsproxy.cn/index/` |
 | `GHPROXY` | empty | `https://gh-proxy.com/` |
