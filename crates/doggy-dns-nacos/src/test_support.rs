@@ -6,7 +6,7 @@
 //! targets can import `qname`/`instances`/`TestCatalog` through the library
 //! path; `doc(hidden)` keeps them out of the documented API.
 
-use crate::authority::{CatalogAnswer, ServiceCatalog};
+use crate::authority::{CatalogAnswer, CatalogPeek, ServiceCatalog};
 use crate::watcher::{CachedInstance, SubscriptionLedger};
 use hickory_proto::rr::{LowerName, Name};
 use std::collections::HashMap;
@@ -48,6 +48,10 @@ impl ServiceCatalog for TestCatalog {
             Some(instances) => CatalogAnswer::Instances(Arc::from(instances.as_slice())),
             None => CatalogAnswer::Unknown,
         }
+    }
+
+    async fn peek(&self, service: &str) -> CatalogPeek {
+        CatalogPeek::Cached(self.instances(service).await)
     }
 }
 

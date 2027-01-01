@@ -18,7 +18,9 @@ use hickory_server::net::xfer::Protocol;
 use hickory_server::net::{DnsError, NetError};
 use hickory_server::resolver::lookup::Lookup;
 use hickory_server::server::{Request, ResponseHandler, ResponseInfo};
-use hickory_server::zone_handler::{AuthLookup, LookupError, MessageResponseBuilder};
+use hickory_server::zone_handler::{
+    AuthLookup, LookupError, LookupRecords, MessageResponseBuilder,
+};
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -421,7 +423,12 @@ impl DoggyDnsHandler {
                 // enforcing verdict returned above. Keep it for metrics so the
                 // operator can tune the rates before switching to enforcement.
                 outcome.rrl = limited;
-                outcome.xdp_rrl_category = Some(plan.category);
+                // Only UDP replies can enter the XDP cache and need a replay
+                // category; stamping TCP/DoT/DoH would make the cache
+                // middleware reclassify a request it can never admit.
+                if request.protocol() == Protocol::Udp {
+                    outcome.xdp_rrl_category = Some(plan.category);
+                }
                 (info, outcome)
             }
             Err(e) => {
@@ -433,8 +440,15 @@ impl DoggyDnsHandler {
                     error = %e,
                     "failed to send response"
                 );
-                self.send_failed(request, response_handle, ctx, limited)
-                    .await
+                self.send_failed(
+                    request,
+                    response_handle,
+                    ctx,
+                    limited,
+                    sections.class,
+                    edns.as_ref(),
+                )
+                .await
             }
         }
     }
@@ -445,14 +459,15 @@ impl DoggyDnsHandler {
         handle: &mut R,
         ctx: &QueryContext<'_>,
         limited: Option<RrlLimited>,
+        class: ResponseClass,
+        edns: Option<&Edns>,
     ) -> (ResponseInfo, RequestOutcome) {
         let code = ResponseCode::ServFail;
-        let class = self.error_class();
         // The original datagram may already have left. Never retry client UDP.
         let info = if ctx.client_traffic && request.protocol() == Protocol::Udp {
             local_info(request, code, class)
         } else {
-            send_error(request, handle, code, class, None)
+            send_error(request, handle, code, class, None, edns)
                 .await
                 .unwrap_or_else(|| local_info(request, code, class))
         };
@@ -534,8 +549,15 @@ impl DoggyDnsHandler {
                 "authority returned error"
             );
         }
-        let Some(info) =
-            send_error(request, response_handle, response_code, class, soa.as_ref()).await
+        let Some(info) = send_error(
+            request,
+            response_handle,
+            response_code,
+            class,
+            soa.as_ref(),
+            edns.as_ref(),
+        )
+        .await
         else {
             let mut outcome =
                 RequestOutcome::authority_error(ResponseCode::ServFail, ctx.authority.cloned());
@@ -567,7 +589,9 @@ impl DoggyDnsHandler {
         outcome.response_bytes = resp_bytes;
         outcome.xdp_admission = plan.xdp_admission;
         outcome.rrl = limited;
-        outcome.xdp_rrl_category = Some(plan.category);
+        if request.protocol() == Protocol::Udp {
+            outcome.xdp_rrl_category = Some(plan.category);
+        }
         (info, outcome)
     }
 
@@ -598,7 +622,7 @@ impl DoggyDnsHandler {
         match limited.filter(|limited| !limited.log_only) {
             Some(limited) => Err(match limited.action {
                 RrlAction::Truncate => {
-                    self.emit_truncated(request, response_handle, sections, ctx, limited)
+                    self.emit_truncated(request, response_handle, sections, ctx, limited, edns)
                         .await
                 }
                 RrlAction::Drop => self.emit_dropped(request, sections, ctx, limited),
@@ -647,7 +671,8 @@ impl DoggyDnsHandler {
         let info = if limited.is_some_and(|limit| !limit.log_only) {
             local_info(request, response_code, class)
         } else {
-            send_error(request, handle, response_code, class, None)
+            let edns = response_edns(request);
+            send_error(request, handle, response_code, class, None, edns.as_ref())
                 .await
                 .unwrap_or_else(|| local_info(request, ResponseCode::ServFail, class))
         };
@@ -727,14 +752,14 @@ fn log_negative(ctx: &QueryContext<'_>, view: &str, response_code: ResponseCode)
     );
 }
 
-/// Borrowed view of a native/forward lookup. `Resolved` and `Response` stay
-/// borrowed; the record-set shapes materialize because they are not contiguous.
+/// Borrowed view of a native/forward lookup. `Resolved`, `Response` and the
+/// lookup-record shapes stay borrowed so the emit path never copies records.
 enum ExternalView<'a> {
     Lookup(&'a Lookup),
     Message(&'a Message),
     Records {
-        answers: Vec<&'a Record>,
-        additionals: Vec<&'a Record>,
+        answers: &'a LookupRecords,
+        additionals: Option<&'a LookupRecords>,
     },
     Empty,
 }
@@ -748,11 +773,8 @@ impl<'a> ExternalView<'a> {
                 answers,
                 additionals,
             } => Self::Records {
-                answers: answers.iter().collect(),
-                additionals: additionals
-                    .as_ref()
-                    .map(|records| records.iter().collect())
-                    .unwrap_or_default(),
+                answers,
+                additionals: additionals.as_ref(),
             },
             _ => Self::Empty,
         }
@@ -781,12 +803,31 @@ impl<'a> ExternalView<'a> {
                 answers,
                 additionals,
             } => (
-                Records::refs(answers),
+                records_from_lookup(answers),
                 Records::empty(),
-                Records::refs(additionals),
+                additionals.map_or(Records::empty(), records_from_lookup),
             ),
             Self::Empty => (Records::empty(), Records::empty(), Records::empty()),
         }
+    }
+}
+
+/// Borrow a `LookupRecords` section: the owned `Section` shape becomes a plain
+/// slice, and every other shape iterates its borrowed record sets in place.
+fn records_from_lookup(lookup: &LookupRecords) -> Records<'_> {
+    match lookup {
+        LookupRecords::Section(records) => Records::borrowed(records),
+        LookupRecords::Empty => Records::empty(),
+        LookupRecords::Records {
+            lookup_options,
+            records,
+        } => Records::lookup(lookup, lookup_options.rrset_with_rrigs(records).count()),
+        LookupRecords::ManyRecords(lookup_options, sets) => Records::lookup(
+            lookup,
+            sets.iter()
+                .map(|set| lookup_options.rrset_with_rrigs(set).count())
+                .sum(),
+        ),
     }
 }
 
@@ -875,9 +916,9 @@ async fn send_error<R: ResponseHandler>(
     response_code: ResponseCode,
     class: ResponseClass,
     soa: Option<&Record>,
+    edns: Option<&Edns>,
 ) -> Option<ResponseInfo> {
-    let edns = response_edns(request);
-    let builder = response_builder(request, edns.as_ref());
+    let builder = response_builder(request, edns);
     let response = builder.build(
         response_metadata(request, response_code, class),
         std::iter::empty::<&Record>(),

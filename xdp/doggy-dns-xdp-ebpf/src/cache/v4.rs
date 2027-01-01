@@ -8,6 +8,7 @@ use crate::protocol::{
 
 use crate::{Outcome, XDP_CONFIG};
 use aya_ebpf::{bindings::xdp_action, programs::XdpContext};
+use doggy_dns_xdp_abi::fold16;
 
 pub(crate) fn run_v4(ctx: &XdpContext) -> Result<(u32, Option<Outcome>), ()> {
     let data = ctx.data();
@@ -155,15 +156,14 @@ pub(crate) fn finalize_headers_v4(
     write_u16_be(ip, 6, new_frag_off);
 
     // HC' = ~(~HC + ~m + m') over the two words that changed (RFC 1624 §3).
-    let mut sum = (!old_check) as u32
+    // The shared fold also applies the computed-zero rule: a computed-zero
+    // checksum is written as 0xFFFF.
+    let sum = (!old_check) as u32
         + (!old_tot_len) as u32
         + new_tot_len as u32
         + (!old_frag_off) as u32
         + new_frag_off as u32;
-    // Five addends of at most 16 bits each, so two folds are enough.
-    sum = (sum & 0xFFFF) + (sum >> 16);
-    sum = (sum & 0xFFFF) + (sum >> 16);
-    write_u16_be(ip, 10, !(sum as u16));
+    write_u16_be(ip, 10, fold16(sum));
 
     // UDP: swap ports, fix the datagram length, zero the checksum (optional
     // for IPv4, see RFC 768).

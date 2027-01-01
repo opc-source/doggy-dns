@@ -106,8 +106,10 @@ pub struct RequestOutcome {
     pub rrl: Option<RrlLimited>,
     /// The bucket an XDP cache hit charges if the kernel RRL is enabled later.
     /// Stamped even when userspace RRL is off, so a runtime `set_rrl` covers
-    /// entries written before it was switched on. `None` means no replay
-    /// category was recorded. The original UDP reply may still incur a charge.
+    /// entries written before it was switched on, and only for UDP responses
+    /// because the XDP cache never stores a TCP, DoT or DoH reply. `None` means
+    /// no replay category was recorded. The original UDP reply may still incur
+    /// a charge.
     pub xdp_rrl_category: Option<RrlCategory>,
     /// The view the client selected, part of the XDP cache key (`0` for
     /// `default`). Two clients in different views must never share an entry, so

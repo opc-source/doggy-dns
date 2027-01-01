@@ -54,7 +54,7 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
 | `refresh_lease_secs` | `2` | How long one refresh leader owns an entry, in seconds (`1..=3600`, stale mode only). The lease is written when a leader is elected (at or after expiry) and stored in whole seconds, so it bounds retries — one leader per lease, not one per query. 2 s means a stale Nacos entry (6 s TTL) attempts a refresh every 2 s. |
 | `attach_mode` | `"auto"` | `auto`: attach to the interface at startup. `manual`: load only, leaving attachment to an external tool. |
 | `hook_mode` | `"auto"` | Which XDP hook the loader requests when it attaches itself. `auto`: let the kernel choose (generic when the driver has no native hook, matching the historical default). `native`: require driver XDP; an interface or kernel without it fails the attach with a startup warning naming the mode and leaves the fast path off (userspace serves). Rejected with `attach_mode = "manual"`, where the loader never attaches. |
-| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Base path without dots. The loader pins the map at `<pin_path>_vN`, where `N` is the build's [`CACHE_FORMAT_VERSION`](../xdp/doggy-dns-xdp-abi/src/lib.rs). Restarts reuse the map when the format matches. An incompatible format starts with an empty map at a new path. |
+| `pin_path` | `/sys/fs/bpf/doggy-dns/dns_cache` | Base path under `/sys/fs/bpf/` without dots. The loader pins the map at `<pin_path>_vN`, where `N` is the build's [`CACHE_FORMAT_VERSION`](../xdp/doggy-dns-xdp-abi/src/lib.rs). Restarts reuse the map when the format matches. An incompatible format starts with an empty map at a new path. |
 
 ## How it works
 
@@ -93,12 +93,13 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |  5  bpf_xdp_adjust_tail, then:                                       |
         |       hit : cached header words + tail after the live question       |
         |             (<= 512 B; a negative tail carries the SOA); TXID,       |
-        |             QNAME, RD and CD kept from the query                     |
+        |             QNAME, RD and CD kept from the query; any chunk          |
+        |             padding added by the copy is trimmed; inbound stays      |
         |       pre-resize failure  -> XDP_PASS                                |
         |       post-resize failure -> XDP_DROP (query already rewritten)      |
         |  6  swap MAC/IP/ports, fix lengths; IPv4 rewrites its header         |
-        |     checksum incrementally (RFC 1624) and zeroes the UDP checksum    |
-        |     (optional for IPv4), then returns XDP_TX                         |
+        |     checksum incrementally (RFC 1624, zero written as 0xFFFF) and    |
+        |     zeroes the UDP checksum (optional for IPv4), then returns XDP_TX |
         |  7  IPv6: bpf_tail_call(PROGS, 2); a failed call drops the frame     |
         +----------------------------------------------------------------------+
         | CHECKSUM PROGRAM `dns_xdp_v6_finish` (IPv6 tail-call target)         |
@@ -201,7 +202,11 @@ diagram leaves out:
   address and valued by the view id, seeded from `[[views]]` before attach.
   Selection and normalization: [views.md](views.md#xdp-fast-path). These maps
   are not pinned either: a restart reseeds them. A reload replaces them behind
-  the ACL bypass when `[[views]]` changes.
+  the ACL bypass when `[[views]]` changes. The replacement inserts or updates
+  every new rule before deleting stale keys: a client keeps matching an old or
+  new rule instead of a momentarily missing key that would select `default`,
+  while stale more-specific old rules can shadow a new rule until old keys are
+  deleted.
 - **Kernel refusal.** A query with `QR=0`, `QDCOUNT=1`, `ANCOUNT=NSCOUNT=0`,
   `ARCOUNT=0`, a structurally valid question (valid label lengths and a root
   terminator) and a claimed length of `17`–`271` bytes (a plain query's maximum)
@@ -284,9 +289,12 @@ diagram leaves out:
   question (case included) are untouched, the cached header words at offsets
   2..12 are copied, and the tail is copied from the cached reply at
   `12 + question_len` through `resp_len` in 16-byte chunks (two `u64` moves)
-  with a length and bounds check per chunk, capped at 512 bytes. RD and CD always
-  come from the live query: neither is part of the cache key, so the cached
-  reply's bits may belong to a different client. For an EDNS entry the trailing
+  with a length and bounds check per chunk, capped at 512 bytes; the frame is
+  then trimmed by the copy-chunk padding it added, while pre-existing inbound
+  link-layer padding is not removed. RD and CD
+  always come from the live query: neither is part of the cache key, so the
+  cached reply's bits may belong to a different client. For an EDNS entry the
+  trailing
   OPT's CLASS is rewritten from the live query before the checksum stage; the
   cache write admitted the entry only when the stored OPT is clean (version 0,
   extended RCODE and flags zero, no options), so every other OPT byte already
@@ -303,9 +311,10 @@ diagram leaves out:
   warning and the query is passed, as is any length outside [17, 512].
 - Header rewrite swaps the MAC, IP addresses and ports with `u32`/`u16` moves
   (the 6-byte MAC takes one `u32` and one `u16`), fixes IP total length and UDP
-  length, and updates the IPv4 header checksum incrementally (RFC 1624). The
-  IPv4 UDP checksum is zeroed (optional per RFC 768); IPv6 computes a full UDP
-  checksum in its finish tail call.
+  length, and updates the IPv4 header checksum incrementally (RFC 1624; a
+  computed zero is written as `0xFFFF`). The IPv4 UDP checksum is zeroed
+  (optional per RFC 768); IPv6 computes a full UDP checksum in its finish tail
+  call.
 - After `bpf_xdp_adjust_tail` the original query no longer exists, so any later
   failure drops the packet rather than passing a truncated frame upward.
 - Failure paths log through `aya-log-ebpf` into the `AYA_LOGS` ring buffer.
@@ -338,9 +347,13 @@ diagram leaves out:
   selects with, before the program is attached, so the kernel id and the
   userspace verdict for one client cannot disagree. A failed write aborts
   initialization, which — like any other init failure — logs and leaves the fast
-  path off. The view handle stays owned by the manager; a reload rewrites both
-  tries while the ACL bypass routes traffic to userspace. See
-  [views.md](views.md#xdp-fast-path).
+  path off. The view handle stays owned by the manager; a reload rebuilds both
+  tries insert-before-delete while the ACL bypass routes new packets to
+  userspace: a client keeps matching an old or new rule instead of an early
+  missing key, while stale more-specific old rules can shadow a new rule until
+  old keys are deleted. A failed
+  rebuild keeps the bypass active and is retried like the ACL and RRL tables.
+  See [views.md](views.md#xdp-fast-path).
 - **`XdpCacheMiddleware`** is appended to the middleware chain on success. In
   `after_request` it caches only `NoError` and `NXDomain` responses that carry
   the serialized reply: a positive entry expires at the smaller of the minimum

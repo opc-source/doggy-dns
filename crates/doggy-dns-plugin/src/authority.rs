@@ -164,8 +164,8 @@ impl ZoneAuthority {
                     return Ok(negative(soa, ResponseCode::NoError));
                 }
                 Ok(AuthorityResponse::Answer {
-                    answers: answers.into(),
-                    additionals: additionals.into(),
+                    answers,
+                    additionals,
                 })
             }
             // Only the narrow zone-owner verdict is a negative here. Any other
@@ -224,15 +224,15 @@ impl ZoneAuthority {
                 if is_negative_message(&message, record_type) {
                     return LookupControlFlow::Skip;
                 }
-                if is_referral(&message) {
-                    return LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
-                        authorities: message.authorities.into(),
-                        additionals: message.additionals.into(),
-                    }));
-                }
                 if !message.answers.is_empty() {
                     return LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
                         answers: message.answers.into(),
+                        additionals: message.additionals.into(),
+                    }));
+                }
+                if is_referral(&message) {
+                    return LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
+                        authorities: message.authorities.into(),
                         additionals: message.additionals.into(),
                     }));
                 }
@@ -250,11 +250,11 @@ impl ZoneAuthority {
                     return LookupControlFlow::Skip;
                 }
                 LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
-                    answers: answers.into(),
-                    additionals: additionals.into(),
+                    answers,
+                    additionals,
                 }))
             }
-            Err(error) if zone_negative(&error).is_some() => LookupControlFlow::Skip,
+            Err(error) if is_negative_error(&error) => LookupControlFlow::Skip,
             Err(error) => LookupControlFlow::Continue(Err(error)),
         }
     }
@@ -414,29 +414,45 @@ fn clamp_soa(soa: &Record, negative_ttl: u32) -> Record {
     clamped
 }
 
-/// Split an authoritative lookup into answers and additionals, moving each
-/// `Section` vector when the handler produced one.
+/// Split an authoritative lookup into answers and additionals, moving every
+/// section the handler produced instead of cloning its records.
 ///
 /// An external handler never reaches this: it is wrapped by
 /// [`ZoneAuthority::external`] and returns before the split. An
 /// `AuthLookup::Response` is classified before this split, because its
 /// authority section and RCODE have no slot here.
-fn split_lookup(mut lookup: AuthLookup) -> (Vec<Record>, Vec<Record>) {
-    let additionals = lookup
-        .take_additionals()
-        .map(|records| match records {
-            LookupRecords::Section(records) => records,
-            other => other.iter().cloned().collect(),
-        })
-        .unwrap_or_default();
-    let answers = match lookup {
+fn split_lookup(lookup: AuthLookup) -> (Arc<[Record]>, Arc<[Record]>) {
+    match lookup {
         AuthLookup::Records {
-            answers: LookupRecords::Section(records),
-            ..
-        } => records,
+            answers,
+            additionals,
+        } => (
+            lookup_records_into_arc(answers),
+            additionals.map(lookup_records_into_arc).unwrap_or_default(),
+        ),
+        // The resolver `Lookup` owns its answers as a message section; moving
+        // it keeps the record set without cloning each record. Additionals
+        // were never split out of a `Resolved` lookup here, which stays true.
+        AuthLookup::Resolved(lookup) => {
+            let message = Message::from(lookup);
+            (message.answers.into(), Arc::from([]))
+        }
+        AuthLookup::Response(_) => {
+            unreachable!("callers classify AuthLookup::Response before split_lookup")
+        }
+        AuthLookup::Empty => (Arc::from([]), Arc::from([])),
+        // RecordSet-backed shapes expose only borrowed iteration; owning an
+        // Arc<[Record]> still requires cloning these custom-handler records.
+        other => (other.iter().cloned().collect(), Arc::from([])),
+    }
+}
+
+fn lookup_records_into_arc(records: LookupRecords) -> Arc<[Record]> {
+    match records {
+        LookupRecords::Section(records) => records.into(),
+        LookupRecords::Empty => Arc::from([]),
         other => other.iter().cloned().collect(),
-    };
-    (answers, additionals)
+    }
 }
 
 #[async_trait]

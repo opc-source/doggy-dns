@@ -3,8 +3,9 @@
 
 use crate::ZoneMetadata;
 use crate::backend::{SqlBackend, render_sql, sql_read_impl};
-use crate::error::{SignedZoneError, invalid_zone, validate_record_weight};
+use crate::error::{SignedZoneError, invalid_zone, validate_name_weighted, validate_record_weight};
 use crate::limits::{MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
+use crate::query::is_weighted_type;
 use crate::rdata;
 use crate::snapshot::{SnapshotRrset, SnapshotRrsetBuilder, ViewData, ZoneSnapshot};
 use anyhow::Result;
@@ -356,7 +357,7 @@ sql_read_impl!(
                 let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
                     .map_err(|_| invalid_zone(&origin, "rrset ttl"))?;
                 let blob: Vec<u8> = row.try_get("rdata")?;
-                let collect_weight = matches!(record_type, RecordType::A | RecordType::AAAA);
+                let collect_weight = is_weighted_type(record_type);
                 bytes = bytes.saturating_add(
                     stored.len() + blob.len() + 64 + if collect_weight { 4 } else { 0 },
                 );
@@ -452,11 +453,7 @@ sql_read_impl!(
                 if row.try_get::<i64, _>("is_cut")? != 0 {
                     data.cuts.insert(name.clone());
                 }
-                let weighted = match row.try_get::<i64, _>("weighted")? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(invalid_zone(origin, "name weighted")),
-                };
+                let weighted = validate_name_weighted(origin, row.try_get::<i64, _>("weighted")?)?;
                 if weighted {
                     data.weighted_names.insert(name.clone());
                 }

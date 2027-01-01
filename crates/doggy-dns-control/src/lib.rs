@@ -17,16 +17,17 @@ pub mod state;
 pub mod transport;
 
 pub use acl_control::{AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState};
+pub use admin::OverrideCancel;
 pub use cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, DEFAULT_FLUSH_RECORD_TYPES,
     FlushStrategy, RefreshedName,
 };
 pub use explain_control::{
     AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,
-    QueryOutcome, ResolutionOutcome, ResultOutcome, RouteDetailOutcome, RouteOutcome, SqlOutcome,
-    UnsupportedExplain, UnsupportedOutcome, XdpOutcome,
+    NacosOutcome, QueryOutcome, ResolutionOutcome, ResultOutcome, RouteDetailOutcome, RouteOutcome,
+    SqlOutcome, UnsupportedExplain, UnsupportedOutcome, XdpOutcome,
 };
-pub use log_control::{LogLevelAdmin, LogLevelState};
+pub use log_control::{LogLevelAdmin, LogLevelAdminError, LogLevelState};
 pub use reload_control::{
     LoadedFrom, PlannedChange, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
     UnsupportedReload,

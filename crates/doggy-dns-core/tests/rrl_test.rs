@@ -918,6 +918,51 @@ async fn an_answered_response_carries_its_xdp_rrl_category() {
     );
 }
 
+#[tokio::test]
+async fn only_udp_responses_carry_the_xdp_rrl_category() {
+    // The category is the replay bucket for cached UDP replies. TCP, DoT and
+    // DoH never enter the UDP-only XDP cache, so stamping them would only make
+    // the cache middleware reparse a request it can never admit.
+    for (chain, protocol, expected) in [
+        (positive_chain(), Protocol::Udp, Some(RrlCategory::Positive)),
+        (positive_chain(), Protocol::Tcp, None),
+        (positive_chain(), Protocol::Tls, None),
+        (positive_chain(), Protocol::Https, None),
+        (
+            error_negative_chain(),
+            Protocol::Udp,
+            Some(RrlCategory::NxDomain),
+        ),
+        (error_negative_chain(), Protocol::Tcp, None),
+        (error_negative_chain(), Protocol::Tls, None),
+        (error_negative_chain(), Protocol::Https, None),
+    ] {
+        let capture = Arc::new(OutcomeCapture::default());
+        let handler = DoggyDnsHandler::new(
+            vec![capture.clone()],
+            chain,
+            true,
+            AnswerRotation::new(false),
+        );
+
+        handler
+            .handle_request::<_, TokioTime>(
+                &request_from(NAME, client([10, 0, 0, 1]), protocol),
+                CapturingHandler::new(),
+            )
+            .await;
+
+        assert_eq!(
+            capture
+                .take()
+                .expect("the middleware saw the response")
+                .xdp_rrl_category,
+            expected,
+            "{protocol:?} category"
+        );
+    }
+}
+
 #[test]
 fn runtime_set_and_reset_replace_the_policy() {
     let rrl = limiter(1, 0);

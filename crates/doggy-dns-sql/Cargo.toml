@@ -33,9 +33,9 @@ sqlx = { workspace = true, features = [
     "sqlite",
     "tls-rustls-aws-lc-rs",
 ] }
-# The lazy handler needs a runtime (spawn), timers and sync primitives. The
-# workspace tokio enables `full`; this crate deliberately asks only for what it
-# uses so a downstream consumer of the SQL source does not inherit net/fs/proc.
+# The lazy handler needs a runtime (spawn), timers and sync primitives. This
+# crate deliberately asks only for what it uses so a downstream consumer of the
+# SQL source does not inherit the workspace's net/fs/signal set.
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = { workspace = true }
 

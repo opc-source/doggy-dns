@@ -107,6 +107,11 @@ impl From<RecordSet> for Arc<[Record]> {
 pub(crate) trait ZoneStore: Send {
     async fn is_cut(&mut self, name: &LowerName) -> Result<bool>;
     async fn names_has(&mut self, name: &LowerName) -> Result<bool>;
+    /// Reject a corrupt `names.weighted` switch for a stored owner. A snapshot
+    /// build validates every declared-view row up front, so its store no-ops.
+    async fn check_weighted_switch(&mut self, _name: &LowerName) -> Result<()> {
+        Ok(())
+    }
     /// Whether any label strictly below `origin` on `name`'s path is a cut.
     async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {
         if !origin.zone_of(name) {
@@ -188,6 +193,19 @@ pub(crate) trait ZoneStore: Send {
     async fn has_dnssec(&mut self) -> Result<bool>;
 }
 
+/// Whether a query type consumes the owner name's weight switch. Only A/AAAA
+/// answers are weighted; full `ANY`, glue and referrals keep every stored
+/// record regardless of the switch or its weights.
+pub(crate) fn is_weighted_type(record_type: RecordType) -> bool {
+    matches!(record_type, RecordType::A | RecordType::AAAA)
+}
+
+/// Whether an answer of `record_type` is returned as weighted candidates: the
+/// type must consume the switch and the stored owner's switch must be on.
+pub(crate) fn weighted_for(record_type: RecordType, switch_on: bool) -> bool {
+    is_weighted_type(record_type) && switch_on
+}
+
 enum AnswerChoice {
     Plain(RecordSet),
     Weighted(RecordSet),
@@ -195,7 +213,7 @@ enum AnswerChoice {
 }
 
 fn answer_choice(record_type: RecordType, set: RecordSet) -> AnswerChoice {
-    if !matches!(record_type, RecordType::A | RecordType::AAAA) || !set.weighted() {
+    if !weighted_for(record_type, set.weighted()) {
         return AnswerChoice::Plain(set);
     }
     if set.weights().iter().all(|&weight| weight == 0) {

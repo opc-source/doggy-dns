@@ -353,24 +353,22 @@ impl<'a, 'b, DB: SqlBackend> ReusableSqlBuilder<'a, 'b, DB> {
         self
     }
 
-    fn bind(&mut self, bind: SqlBind<'a>) {
-        assert!(
-            self.len < self.binds.len(),
-            "statement bind capacity exceeded"
-        );
-        DB::push_placeholder(self.len + 1, self.sql);
-        self.binds[self.len] = bind;
+    fn bind(&mut self, bind: SqlBind<'a>) -> Result<&mut Self> {
+        let Some(slot) = self.binds.get_mut(self.len) else {
+            anyhow::bail!("SQL statement bind capacity exceeded");
+        };
+        *slot = bind;
         self.len += 1;
+        DB::push_placeholder(self.len, self.sql);
+        Ok(self)
     }
 
-    pub(crate) fn bind_int(&mut self, value: i64) -> &mut Self {
-        self.bind(SqlBind::Int(value));
-        self
+    pub(crate) fn bind_int(&mut self, value: i64) -> Result<&mut Self> {
+        self.bind(SqlBind::Int(value))
     }
 
-    pub(crate) fn bind_text(&mut self, value: &'a str) -> &mut Self {
-        self.bind(SqlBind::Text(value));
-        self
+    pub(crate) fn bind_text(&mut self, value: &'a str) -> Result<&mut Self> {
+        self.bind(SqlBind::Text(value))
     }
 
     pub(crate) fn binds(&self) -> &[SqlBind<'a>] {
@@ -564,6 +562,26 @@ mod tests {
             builder.binds(),
             [SqlBind::Int(7), SqlBind::Text("name")]
         ));
+    }
+
+    #[test]
+    fn reusable_sql_builder_reports_slot_exhaustion_without_panicking() -> Result<()> {
+        let mut sql = String::new();
+        let mut builder = ReusableSqlBuilder::<sqlx::Sqlite>::new(&mut sql);
+        for index in 0..16 {
+            builder.bind_int(index)?;
+        }
+        let error = builder
+            .bind_text("overflow")
+            .err()
+            .expect("the 17th bind must fail, not panic");
+        assert!(
+            error.to_string().contains("bind capacity exceeded"),
+            "{error}"
+        );
+        assert_eq!(builder.binds().len(), 16);
+        assert_eq!(builder.sql().matches('?').count(), 16);
+        Ok(())
     }
 
     #[cfg(feature = "postgres")]

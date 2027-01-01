@@ -145,6 +145,7 @@ async fn explain_route_reports_view_acl_sql_route_and_xdp_flag() {
             assert!(result.aa);
             assert!(!result.ra);
         }
+        ExplainRouteDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainRouteDetail::Unsupported => panic!("expected sql detail"),
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1);

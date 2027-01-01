@@ -401,3 +401,135 @@ enabled = true
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn observability_log_format_accepts_text_and_json_case_insensitively() {
+    for (enabled, format) in [
+        (false, None),
+        (true, None),
+        (true, Some("text")),
+        (true, Some("json")),
+        (true, Some("TEXT")),
+        (true, Some("Json")),
+        (false, Some("JSON")),
+    ] {
+        let format_line = format
+            .map(|value| format!("log_format = \"{value}\"\n"))
+            .unwrap_or_default();
+        let toml_str = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[observability]
+enabled = {enabled}
+endpoint = "http://127.0.0.1:4318"
+{format_line}
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
+        validate_config(&config)
+            .unwrap_or_else(|error| panic!("format {format:?} enabled={enabled}: {error}"));
+    }
+}
+
+#[test]
+fn observability_invalid_log_format_fails_validation() {
+    for (enabled, format) in [
+        (true, "yaml"),
+        (true, ""),
+        (true, " json "),
+        (false, "jsonl"),
+    ] {
+        let toml_str = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[observability]
+enabled = {enabled}
+endpoint = "http://127.0.0.1:4318"
+log_format = "{format}"
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
+        let error = validate_config(&config)
+            .expect_err("invalid log_format must fail validation")
+            .to_string();
+        assert!(
+            error.contains("log_format"),
+            "format {format:?} enabled={enabled}: {error}"
+        );
+    }
+}
+
+/// The reference block in `docs/observability.md` is what operators copy.
+/// Keep it free of fields that validation rejects (blank `service_name` or
+/// `basic_auth`) and parseable with export enabled.
+#[test]
+fn observability_docs_reference_sample_validates_with_export_enabled() {
+    let docs = include_str!("../../../../docs/observability.md");
+    let reference = docs
+        .split_once("## Configuration reference")
+        .expect("observability docs have a Configuration reference")
+        .1;
+    let sample = reference
+        .split_once("```toml")
+        .expect("reference has a toml block")
+        .1
+        .split_once("```")
+        .expect("toml block closes")
+        .0;
+    let toml_str = format!(
+        "[server]\nlisten_addr = \"127.0.0.1\"\nport = 53\n{sample}\n\
+         [[plugins]]\nname = \"system\"\nkind = \"native\"\nenabled = true\n"
+    );
+    let mut config: DoggyDnsConfig = toml::from_str(&toml_str).expect("docs sample parses");
+    config.observability.enabled = true;
+    validate_config(&config).expect("docs observability sample must pass validation when enabled");
+}
+
+#[test]
+fn observability_blank_service_name_and_basic_auth_fail_validation() {
+    for (field, line) in [
+        ("service_name", "service_name = \"\""),
+        (
+            "basic_auth",
+            "basic_auth = { username = \"\", password = \"\" }",
+        ),
+    ] {
+        let toml_str = format!(
+            r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[observability]
+enabled = true
+endpoint = "http://127.0.0.1:4318"
+{line}
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml_str).expect("parse failed");
+        let error = validate_config(&config)
+            .expect_err("blank observability values must fail validation")
+            .to_string();
+        assert!(error.contains(field), "expected {field} error: {error}");
+    }
+}

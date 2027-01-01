@@ -67,12 +67,113 @@ fn redact_url_userinfo(message: &str) -> String {
     output
 }
 
-/// Mask values after `key=`, `key:` or `key = "..."` for sensitive words.
+fn skip_blanks(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    index
+}
+
+/// Index of the closing quote for a quoted string starting at `start`.
+fn quoted_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let quote = bytes[start];
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 1 < bytes.len() {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Mask the value starting at `index`, keeping only its quote delimiters, and
+/// return the index past it. Triple-quoted values scan to their matching
+/// delimiter so an embedded quote cannot expose the rest of the secret.
+fn redact_value(bytes: &[u8], mut index: usize, output: &mut String) -> usize {
+    if index < bytes.len() && matches!(bytes[index], b'"' | b'\'') {
+        let quote = bytes[index];
+        let triple =
+            index + 2 < bytes.len() && bytes[index + 1] == quote && bytes[index + 2] == quote;
+        if triple {
+            output.push(quote as char);
+            output.push(quote as char);
+            output.push(quote as char);
+            index += 3;
+            while index < bytes.len() {
+                if quote == b'"' && bytes[index] == b'\\' && index + 1 < bytes.len() {
+                    index += 2;
+                    continue;
+                }
+                if index + 2 < bytes.len()
+                    && bytes[index] == quote
+                    && bytes[index + 1] == quote
+                    && bytes[index + 2] == quote
+                {
+                    break;
+                }
+                index += 1;
+            }
+            output.push_str("***");
+            if index + 2 < bytes.len() {
+                output.push(quote as char);
+                output.push(quote as char);
+                output.push(quote as char);
+                index += 3;
+            }
+        } else {
+            output.push(quote as char);
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' && index + 1 < bytes.len() {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote {
+                    break;
+                }
+                index += 1;
+            }
+            output.push_str("***");
+            if index < bytes.len() {
+                output.push(quote as char);
+                index += 1;
+            }
+        }
+    } else {
+        while index < bytes.len()
+            && !matches!(bytes[index], b',' | b';' | b'\n' | b'\r' | b')' | b'}')
+        {
+            index += 1;
+        }
+        output.push_str("***");
+    }
+    index
+}
+
+/// Mask values after `key=`, `key:` or `key = "..."` for sensitive words;
+/// quoted keys such as `"password": "..."` keep their quotes.
 fn redact_assignments(message: &str) -> String {
     let bytes = message.as_bytes();
     let mut output = String::with_capacity(message.len());
     let mut i = 0usize;
     while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'')
+            && let Some(close) = quoted_end(bytes, i)
+            && is_sensitive(&message[i + 1..close])
+        {
+            let separator = skip_blanks(bytes, close + 1);
+            if separator < bytes.len() && matches!(bytes[separator], b'=' | b':') {
+                let value_start = skip_blanks(bytes, separator + 1);
+                output.push_str(&message[i..value_start]);
+                i = redact_value(bytes, value_start, &mut output);
+                continue;
+            }
+        }
         let start = i;
         while i < bytes.len() && is_word_byte(bytes[i]) {
             i += 1;
@@ -81,44 +182,11 @@ fn redact_assignments(message: &str) -> String {
             let word = &message[start..i];
             output.push_str(word);
             if is_sensitive(word) {
-                let mut j = i;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
-                    output.push_str(&message[i..=j]);
-                    j += 1;
-                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
-                    }
-                    if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                        let quote = bytes[j];
-                        output.push(quote as char);
-                        j += 1;
-                        while j < bytes.len() {
-                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                                j += 2;
-                                continue;
-                            }
-                            if bytes[j] == quote {
-                                break;
-                            }
-                            j += 1;
-                        }
-                        output.push_str("***");
-                        if j < bytes.len() {
-                            output.push(quote as char);
-                            j += 1;
-                        }
-                    } else {
-                        while j < bytes.len()
-                            && !matches!(bytes[j], b',' | b';' | b'\n' | b'\r' | b')' | b'}')
-                        {
-                            j += 1;
-                        }
-                        output.push_str("***");
-                    }
-                    i = j;
+                let separator = skip_blanks(bytes, i);
+                if separator < bytes.len() && matches!(bytes[separator], b'=' | b':') {
+                    let value_start = skip_blanks(bytes, separator + 1);
+                    output.push_str(&message[i..value_start]);
+                    i = redact_value(bytes, value_start, &mut output);
                     continue;
                 }
             }

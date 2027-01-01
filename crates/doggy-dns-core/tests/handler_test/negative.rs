@@ -157,6 +157,26 @@ async fn handler_authoritative_nxdomain_sets_aa_and_carries_soa() {
     assert_eq!(soa[0].ttl, 60);
 }
 
+/// A negative verdict on the error channel echoes the request's OPT.
+#[tokio::test]
+async fn handler_error_channel_negative_echoes_opt() {
+    let chain = AuthorityChain::new(vec![("nacos".to_string(), nxdomain_authority())]);
+    let handler = DoggyDnsHandler::new(vec![], Arc::new(chain), false, AnswerRotation::new(false));
+
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    let request = dns_request(1234, "missing.nacos.local.", RecordType::A, Some(edns));
+    let mock = CapturingHandler::new();
+    let _info = handler
+        .handle_request::<_, TokioTime>(&request, mock.clone())
+        .await;
+
+    let message = mock.message().expect("response not captured");
+    assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    let response_edns = message.edns.expect("the negative response echoes OPT");
+    assert_eq!(response_edns.max_payload(), 1232);
+}
+
 #[tokio::test]
 async fn handler_authoritative_nodata_sets_aa_and_carries_soa() {
     let authority = make_nacos_authority_with_ips(&["10.0.0.1"]);

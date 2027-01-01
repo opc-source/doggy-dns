@@ -1,10 +1,13 @@
 //! Metadata rounds and snapshot rebuilds for [`Inner`], run by the poller.
 
+mod plan;
+
 use super::{Inner, ZoneHandler};
 use crate::backend::sql_read_impl;
 use crate::source::{is_invalid_zone, is_permanent_zone_error, is_signed_zone};
 use crate::{LoadMode, ZoneMetadata};
 use hickory_proto::rr::{LowerName, Name, SerialNumber};
+use plan::{InstalledZone, RefreshPlan, plan_refresh};
 use sqlx::Connection;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
@@ -25,11 +28,11 @@ struct PendingBuild {
 }
 
 /// What one build left to do. `Settled` installed the snapshot, removed the
-/// handler, or had nothing to do; `Permanent` hit zone data this source cannot
-/// represent, so the old handler stays and the serial's backoff applies;
-/// `Retry` could not install because of a publish race and needs the next poll
-/// without a failure backoff; `Failed` could not finish for this zone, or for
-/// the connection the remaining builds would use.
+/// handler, or had nothing to do; `Permanent` keeps the old handler and the
+/// serial's backoff applies (unrepresentable data, or a rejected same-serial
+/// retry); `Retry` could not install because of a publish race and needs the
+/// next poll without a failure backoff; `Failed` could not finish for this
+/// zone, or for the connection the remaining builds would use.
 enum BuildOutcome {
     Settled,
     Permanent,
@@ -68,78 +71,6 @@ struct MetadataRound {
     failure: Option<anyhow::Error>,
     /// A pruned startup-unloaded origin no longer dilutes the lazy budgets.
     reclaim_shares: bool,
-}
-
-/// The state of the handler currently installed for one refreshed zone.
-#[derive(Clone, Copy, Debug)]
-struct InstalledZone {
-    mode: LoadMode,
-    serial: u32,
-    snapshot_pending: bool,
-    flip_retry_pending: bool,
-    flip_retry_allowed: bool,
-}
-
-/// What one refreshed zone's metadata asks the authority to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RefreshPlan {
-    QueueNewLazy,
-    QueueNewSnapshot,
-    ApplyLazy,
-    QueueSnapshotBuild,
-    KeepSnapshot,
-    QueueFlipBuild,
-    KeepFlipRetry { retry_allowed: bool },
-    RejectModeChange,
-    QueueFlipToLazy,
-    QueueFlipToSnapshot,
-}
-
-/// Decide how a refreshed zone's metadata is applied, without touching the
-/// handler or the retry table. The serial guard is the same RFC 1982 rule the
-/// lazy handler applies: only a forward move is a change.
-fn plan_refresh(
-    installed: Option<InstalledZone>,
-    metadata_mode: LoadMode,
-    metadata_serial: u32,
-) -> RefreshPlan {
-    use crate::lazy::SerialOrder;
-
-    let Some(installed) = installed else {
-        return match metadata_mode {
-            LoadMode::Lazy => RefreshPlan::QueueNewLazy,
-            LoadMode::Snapshot => RefreshPlan::QueueNewSnapshot,
-        };
-    };
-    let order = SerialOrder::compare(installed.serial, metadata_serial);
-    let advanced = order == SerialOrder::Newer;
-    if installed.mode == metadata_mode {
-        return match installed.mode {
-            LoadMode::Lazy => RefreshPlan::ApplyLazy,
-            LoadMode::Snapshot if advanced => RefreshPlan::QueueSnapshotBuild,
-            LoadMode::Snapshot => RefreshPlan::KeepSnapshot,
-        };
-    }
-    if !advanced {
-        // The accepted target survives cancellation of the metadata
-        // transaction, even before the build has a retry entry.
-        if order == SerialOrder::Same
-            && installed.mode == LoadMode::Lazy
-            && installed.snapshot_pending
-        {
-            return RefreshPlan::QueueFlipBuild;
-        }
-        if installed.mode == LoadMode::Lazy && installed.flip_retry_pending {
-            return RefreshPlan::KeepFlipRetry {
-                retry_allowed: installed.flip_retry_allowed,
-            };
-        }
-        return RefreshPlan::RejectModeChange;
-    }
-    match metadata_mode {
-        LoadMode::Lazy => RefreshPlan::QueueFlipToLazy,
-        LoadMode::Snapshot => RefreshPlan::QueueFlipToSnapshot,
-    }
 }
 
 sql_read_impl!(
@@ -497,9 +428,10 @@ sql_read_impl!(
         }
 
         /// Apply one zone's refreshed metadata. A loaded lazy zone keeps its cache
-        /// path; a snapshot zone queues a build only when its serial moved; a mode
-        /// flip replaces the handler. The serial guard is the same RFC 1982 rule
-        /// the lazy handler applies: only a forward move is a change.
+        /// path; a snapshot zone queues a build when its serial moved or its
+        /// failed build is due for a retry; a mode flip replaces the handler. The
+        /// serial guard is the same RFC 1982 rule the lazy handler applies: only
+        /// a forward move is a change.
         fn refresh_zone(
             &self,
             origin: &LowerName,
@@ -510,19 +442,15 @@ sql_read_impl!(
             let installed = handler.as_ref().map(|handler| {
                 let mode = handler.mode();
                 let serial = handler.serial();
-                let (flip_retry_pending, flip_retry_allowed) = if mode == LoadMode::Lazy {
-                    self.build_retries.retry_state(origin, serial)
-                } else {
-                    (false, true)
-                };
+                let (retry_pending, retry_allowed) = self.build_retries.retry_state(origin, serial);
                 InstalledZone {
                     mode,
                     serial,
                     snapshot_pending: handler
                         .as_lazy()
                         .is_some_and(|lazy| lazy.snapshot_pending()),
-                    flip_retry_pending,
-                    flip_retry_allowed,
+                    retry_pending,
+                    retry_allowed,
                 }
             });
             let plan = plan_refresh(installed, metadata.load_mode, metadata.serial());
@@ -558,12 +486,16 @@ sql_read_impl!(
                     let serial = metadata.serial();
                     self.queue_build(round, origin, Some(handler), serial);
                 }
-                RefreshPlan::KeepSnapshot => {
+                RefreshPlan::KeepSnapshot {
+                    retry_pending,
+                    retry_allowed,
+                } => {
                     let Some(handler) = handler else {
                         return;
                     };
-                    self.build_retries.clear_build_retry(origin);
-                    match crate::lazy::SerialOrder::compare(handler.serial(), metadata.serial()) {
+                    let order =
+                        crate::lazy::SerialOrder::compare(handler.serial(), metadata.serial());
+                    match order {
                         crate::lazy::SerialOrder::Older => warn!(
                             zone = %origin,
                             old = handler.serial(),
@@ -577,6 +509,31 @@ sql_read_impl!(
                             "zone serial differs by 2^31; keeping the snapshot"
                         ),
                         crate::lazy::SerialOrder::Same | crate::lazy::SerialOrder::Newer => {}
+                    }
+                    if retry_pending {
+                        // The data cannot clear by waiting, but the writer may fix it
+                        // without a serial bump. Keep the entry while the backoff holds
+                        // the retry, and rebuild at the installed serial once it is due.
+                        // A rollback or 2^31 mismatch would read a serial the install
+                        // guard rejects; leave the entry pending until the row returns
+                        // to the served serial instead of clearing it on that rejection.
+                        if order == crate::lazy::SerialOrder::Same {
+                            if retry_allowed {
+                                let serial = handler.serial();
+                                self.queue_build(round, origin, Some(handler), serial);
+                            }
+                        } else if retry_allowed {
+                            // The metadata serial is rolled back or incomparable,
+                            // so this round cannot build; re-arm the backoff or
+                            // `retry_due` would run a round every poll until it
+                            // returns to the served serial.
+                            self.build_retries
+                                .record_build_retry(origin, handler.serial());
+                        }
+                    } else {
+                        // No failed build at this serial: an entry left by an earlier
+                        // attempt is stale and would keep `retry_due` true forever.
+                        self.build_retries.clear_build_retry(origin);
                     }
                 }
                 RefreshPlan::QueueFlipBuild => {
@@ -693,7 +650,7 @@ sql_read_impl!(
                     }
                     if let Some(previous) = pending.previous.as_deref()
                         && previous.as_snapshot().is_some()
-                        && !serial_advanced(previous.serial(), serial)
+                        && !snapshot_serial_allowed(pending.serial, previous.serial(), serial)
                     {
                         warn!(
                             zone = %origin,
@@ -701,7 +658,14 @@ sql_read_impl!(
                             new = serial,
                             "snapshot serial did not advance; keeping the previous snapshot"
                         );
-                        return BuildOutcome::Settled;
+                        // Only a same-serial retry has pending state to keep; a
+                        // normal rebuild at an advanced serial was not queued
+                        // from a retry entry, so it settles without re-arming.
+                        return if pending.serial == previous.serial() {
+                            BuildOutcome::Permanent
+                        } else {
+                            BuildOutcome::Settled
+                        };
                     }
                     // Installing a snapshot is serialized with a view reload, and
                     // a declaration change since the build started makes its rows
@@ -840,6 +804,19 @@ sql_read_impl!(
 
 fn flip_serial_allowed(accepted: u32, built: u32) -> bool {
     built == accepted || serial_advanced(accepted, built)
+}
+
+/// Whether a rebuild may replace a served snapshot. The built serial may equal
+/// the served one only when the build was queued at that same serial, which is
+/// the retry of a repaired row without a serial bump; an advanced metadata
+/// serial still requires forward progress. A rollback or an exact 2^31
+/// difference is always rejected.
+fn snapshot_serial_allowed(queued: u32, served: u32, built: u32) -> bool {
+    match SerialNumber::new(built).partial_cmp(&SerialNumber::new(served)) {
+        Some(CmpOrdering::Equal) => queued == served,
+        Some(CmpOrdering::Greater) => true,
+        _ => false,
+    }
 }
 
 /// RFC 1982 forward move. A rollback or an exact 2^31 difference is not one.

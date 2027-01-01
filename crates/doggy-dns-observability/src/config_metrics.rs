@@ -111,10 +111,9 @@ impl ConfigMetrics {
             .with_description("Age of the active last-known-good configuration in seconds")
             .with_unit("s")
             .with_callback(move |observer| {
-                let age = current_state(&age_state, &age_source)
-                    .lkg_age_secs
-                    .unwrap_or(0.0);
-                observer.observe(age, &[]);
+                if let Some(age) = current_state(&age_state, &age_source).lkg_age_secs {
+                    observer.observe(age, &[]);
+                }
             })
             .build();
 
@@ -275,5 +274,52 @@ mod tests {
             panic!("lkg age must be a f64 gauge");
         };
         assert_eq!(gauge.data_points().next().expect("point").value(), 12.5);
+    }
+
+    #[test]
+    fn lkg_age_is_observed_only_while_lkg_is_active() {
+        let (exporter, provider) = metric_provider();
+        let meter = provider.meter("test");
+        let metrics = ConfigMetrics::new(&meter);
+        metrics.update_state(3, Some(true), false, None);
+        provider.force_flush().expect("flush metrics");
+
+        let exported = exported_metrics(&exporter);
+        let points: Vec<f64> = exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .filter(|metric| metric.name() == "dns.config.lkg.age")
+            .flat_map(|metric| match metric.data() {
+                AggregatedMetrics::F64(MetricData::Gauge(gauge)) => gauge
+                    .data_points()
+                    .map(|point| point.value())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(
+            points.is_empty(),
+            "an inactive LKG must not export an age point: {points:?}"
+        );
+
+        metrics.set_state_source(Arc::new(|| ConfigState {
+            generation: 4,
+            remote_available: Some(true),
+            lkg_active: true,
+            lkg_age_secs: Some(30.0),
+        }));
+        provider.force_flush().expect("flush metrics");
+        let exported = exported_metrics(&exporter);
+        let point = exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == "dns.config.lkg.age")
+            .expect("active LKG exports an age gauge");
+        let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = point.data() else {
+            panic!("lkg age must be a f64 gauge");
+        };
+        assert_eq!(gauge.data_points().next().expect("point").value(), 30.0);
     }
 }

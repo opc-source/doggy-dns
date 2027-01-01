@@ -5,6 +5,9 @@ pub struct LoggingMiddleware;
 
 impl Middleware for LoggingMiddleware {
     fn before_request(&self, request: &Request) -> MiddlewareAction {
+        if !tracing::enabled!(tracing::Level::INFO) {
+            return MiddlewareAction::Continue;
+        }
         let request_id = request.metadata.id;
         if let Ok(info) = request.request_info() {
             tracing::info!(
@@ -20,6 +23,9 @@ impl Middleware for LoggingMiddleware {
     }
 
     fn after_request(&self, request: &Request, duration_ms: u64, outcome: &RequestOutcome) {
+        if !tracing::enabled!(tracing::Level::INFO) {
+            return;
+        }
         let request_id = request.metadata.id;
         if let Ok(info) = request.request_info() {
             tracing::info!(

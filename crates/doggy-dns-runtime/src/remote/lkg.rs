@@ -169,16 +169,16 @@ struct Pending {
 pub(super) struct Writer {
     sender: watch::Sender<Option<Pending>>,
     pub(super) persisted: Arc<AtomicU64>,
-    pub(super) failures: Arc<AtomicU64>,
 }
 
 impl Writer {
-    pub(super) fn start(store: Store) -> (Self, JoinHandle<()>) {
+    pub(super) fn start(
+        store: Store,
+        on_failure: Option<super::PersistFailureRecorder>,
+    ) -> (Self, JoinHandle<()>) {
         let (sender, mut rx) = watch::channel::<Option<Pending>>(None);
         let persisted = Arc::new(AtomicU64::new(0));
-        let failures = Arc::new(AtomicU64::new(0));
         let done = persisted.clone();
-        let failed = failures.clone();
         let task = tokio::spawn(async move {
             let mut delay = 1;
             while rx.changed().await.is_ok() {
@@ -193,7 +193,9 @@ impl Writer {
                             break;
                         }
                         Err(error) => {
-                            failed.fetch_add(1, Ordering::Relaxed);
+                            if let Some(record) = &on_failure {
+                                record(1);
+                            }
                             tracing::warn!(%error, "failed to persist Nacos configuration");
                             tokio::select! {
                                 changed = rx.changed() => {
@@ -211,14 +213,7 @@ impl Writer {
                 }
             }
         });
-        (
-            Self {
-                sender,
-                persisted,
-                failures,
-            },
-            task,
-        )
+        (Self { sender, persisted }, task)
     }
 
     pub(super) fn submit(&self, revision: u64, content: Arc<str>) {
@@ -352,7 +347,7 @@ mod tests {
         let root = temp.path().join("cache");
         let store = Store::new(&root, "id".into());
         fs::write(&root, "not a directory")?;
-        let (writer, task) = Writer::start(store.clone());
+        let (writer, task) = Writer::start(store.clone(), None);
         writer.submit(1, "old".into());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(writer.persisted.load(Ordering::Acquire), 0);
@@ -361,6 +356,31 @@ mod tests {
         drop(writer);
         tokio::time::timeout(Duration::from_secs(3), task).await??;
         assert_eq!(store.read().await?, "new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_write_calls_the_failure_recorder() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = temp.path().join("cache");
+        let store = Store::new(&root, "id".into());
+        fs::write(&root, "not a directory")?;
+        let failures = Arc::new(AtomicU64::new(0));
+        let recorded = failures.clone();
+        let (writer, task) = Writer::start(
+            store.clone(),
+            Some(Arc::new(move |delta| {
+                recorded.fetch_add(delta, Ordering::Relaxed);
+            })),
+        );
+        writer.submit(1, "old".into());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(writer);
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        assert!(
+            failures.load(Ordering::Relaxed) >= 1,
+            "each failed persist must reach the recorder"
+        );
         Ok(())
     }
 }

@@ -35,6 +35,11 @@ const SWEEP_UNSUBSCRIBE_CONCURRENCY: usize = 8;
 /// queries would be refused for hours; a bounded batch frees slots steadily.
 const SWEEP_UNSUBSCRIBE_BATCH: usize = 64;
 
+/// Read-only candidate scan headroom over the retire batch: a concurrent touch
+/// can reject a candidate under the write lock, so a slightly larger scan still
+/// fills the batch without cloning a large idle ledger under the read lock.
+const SWEEP_CANDIDATE_MULTIPLE: usize = 2;
+
 struct ParsedSnapshot {
     source: Arc<Vec<ServiceInstance>>,
     usable: Arc<[CachedInstance]>,
@@ -94,6 +99,15 @@ impl LedgerState {
     /// Whether the derived memo may be populated for this name.
     fn is_tracked(&self, service: &str) -> bool {
         self.subscribed.contains_key(service) || self.in_flight.contains_key(service)
+    }
+
+    /// Whether a cache or server answer confirmed this name while it is
+    /// subscribed or still registering.
+    fn is_confirmed(&self, service: &str) -> bool {
+        self.subscribed
+            .get(service)
+            .is_some_and(|entry| entry.confirmed)
+            || self.in_flight.get(service).copied().unwrap_or(false)
     }
 
     /// Whether a new attempt for this name is already accounted for.
@@ -284,6 +298,22 @@ impl SubscriptionLedger {
         answer
     }
 
+    /// Read-only cache peek for `explain`: never mutates the ledger, unlike
+    /// [`Self::parsed_answer`] which may populate the memo.
+    pub(crate) fn peek_parsed_answer(&self, service: &str) -> Option<CatalogAnswer> {
+        let state = self.read();
+        if !state.is_confirmed(service) {
+            return None;
+        }
+        state.parsed.get(service).map(|entry| {
+            if entry.usable.is_empty() {
+                CatalogAnswer::Unknown
+            } else {
+                CatalogAnswer::Instances(Arc::clone(&entry.usable))
+            }
+        })
+    }
+
     /// Mark a subscription as backed by a confirmed answer. A pre-armed cache
     /// probe stays unconfirmed until this is called.
     pub(crate) fn confirm(&self, service: &str) {
@@ -339,17 +369,23 @@ impl SubscriptionLedger {
     /// call so a large idle ledger cannot monopolize every slot at once.
     pub(crate) fn take_idle(&self, now: i64, idle_ttl_secs: i64, max_batch: usize) -> Vec<String> {
         let idle = |last_used: i64| now.saturating_sub(last_used) >= idle_ttl_secs;
+        let candidate_limit = max_batch.saturating_mul(SWEEP_CANDIDATE_MULTIPLE);
         // Scan under the shared read lock so a large ledger does not block
-        // query lookups; the exclusive lock only removes candidates that are
-        // still idle, rechecking timestamps a concurrent query may have moved.
+        // query lookups, but clone at most a constant multiple of the retire
+        // batch; the exclusive lock only removes candidates that are still
+        // idle, rechecking timestamps a concurrent query may have moved.
         let candidates: Vec<String> = {
             let state = self.read();
-            state
-                .subscribed
-                .iter()
-                .filter(|(_, entry)| idle(entry.last_used))
-                .map(|(name, _)| name.clone())
-                .collect()
+            let mut candidates = Vec::with_capacity(state.subscribed.len().min(candidate_limit));
+            for (name, entry) in &state.subscribed {
+                if candidates.len() >= candidate_limit {
+                    break;
+                }
+                if idle(entry.last_used) {
+                    candidates.push(name.clone());
+                }
+            }
+            candidates
         };
         if candidates.is_empty() {
             return Vec::new();

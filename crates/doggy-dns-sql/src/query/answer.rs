@@ -4,7 +4,7 @@ use super::chase::chase_chain;
 use super::wildcard::{WildcardMatch, wildcard_synthesis};
 use super::{
     AnswerChoice, SqlSourceConfig, ZoneStore, answer_choice, apex_soa, cname_target_of,
-    is_dnssec_type, minimal_any_record, negative,
+    is_dnssec_type, is_weighted_type, minimal_any_record, negative,
 };
 use crate::error::SignedZoneError;
 use crate::limits::{MAX_ADDITIONAL_RECORDS, MAX_ADDITIONAL_TARGETS};
@@ -90,6 +90,12 @@ pub(crate) async fn answer<S: ZoneStore>(
     // makes it. Falling through to wildcard synthesis there would walk above
     // the zone and answer NXDOMAIN for every non-SOA type.
     if at_apex || store.names_has(name).await? {
+        // A corrupt weight switch fails closed even when the name has no
+        // address RRset to carry it through the record read above. Names that
+        // do not exist cannot hold a switch row, so NXDOMAIN pays no extra read.
+        if is_weighted_type(record_type) {
+            store.check_weighted_switch(name).await?;
+        }
         if record_type == RecordType::ANY {
             return any_answer(config, store, zone, name).await;
         }

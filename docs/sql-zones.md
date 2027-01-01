@@ -66,8 +66,9 @@ Commit each change with a forward serial increment, including changes to
 smaller than 2^31 (RFC 1982). A rollback or a step of exactly 2^31 leaves the
 previous metadata in service. PostgreSQL and MySQL poll the `zones` manifest.
 SQLite detects commits via `PRAGMA data_version`, but a SQL-triggered snapshot
-replacement still requires a serial advance. A view-declaration reload may
-replace data at the same serial; see [views.md](views.md).
+replacement still requires a serial advance, except retrying a failed build at
+the served serial (see [Snapshot zones](#snapshot-zones)). A view-declaration
+reload may replace data at the same serial; see [views.md](views.md).
 
 - *Record weights are opt-in per owner name.* `names.weighted` (0/1, default
   0) turns weighted A/AAAA selection on for that `(zone, view, name)`; a view
@@ -77,6 +78,10 @@ replace data at the same serial; see [views.md](views.md).
   an all-zero RRset answers NODATA. Apex needs its own `names` row to carry
   the switch. Invalid values fail closed like other corrupt records: a lazy
   A/AAAA lookup for that name fails, and a snapshot build refuses the zone.
+  Lazy reads validate `records.weight` only where a weighted A/AAAA answer
+  consumes it; lazy full `ANY`, glue and referral reads ignore the column,
+  while a snapshot build still validates every row in a declared view
+  (stored SOA RRsets are still ignored).
   Lower `rrsets.ttl` when enabling weight mode so clients re-query quickly; the
   service does not clamp TTL. Lazy caches keep all candidates and selection
   happens on every userspace response, while XDP caching is bypassed for
@@ -137,11 +142,13 @@ If the metadata round stops before the build starts, the next round can
 retry the accepted switch without another serial bump.
 The snapshot must match or advance that serial. A rollback or an ambiguous
 step leaves the lazy handler in service. Replacing an existing snapshot
-requires a forward move.
+requires a forward move, except retrying a failed build at that serial when a
+writer repairs the row without a bump.
 
 Failed rebuilds retain the last snapshot and increment `sql.snapshot.build_failures`.
-Retries back off per serial from 30 s to 300 s. Other zones proceed unless a
-build times out or loses its connection. A failed begin or commit marks the
+Retries back off per serial from 30 s to 300 s; a retry at the served serial
+installs the repaired data once its backoff elapses. Other zones proceed unless
+a build times out or loses its connection. A failed begin or commit marks the
 source down.
 
 The MCP [`explain_query`](../crates/doggy-dns-control/README.md#explain_query)

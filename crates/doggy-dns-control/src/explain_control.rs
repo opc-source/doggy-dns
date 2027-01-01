@@ -22,8 +22,8 @@ pub struct ExplainRequest {
 pub use crate::admin::AdminError as ExplainAdminError;
 
 /// Top-level `explain_query` body. `reason` is a top-level classification for
-/// a `null` route or SQL detail; it stays `null` for an ACL denial and never
-/// carries the nested `plugin_not_inspectable`.
+/// a `null` route or SQL/Nacos detail; it stays `null` for an ACL denial and
+/// never carries the nested `plugin_not_inspectable`.
 #[derive(Debug, Serialize)]
 pub struct ExplainOutcome {
     pub query: QueryOutcome,
@@ -35,7 +35,8 @@ pub struct ExplainOutcome {
     pub route: Option<RouteOutcome>,
     /// `resolve = true` resolution result; `null` for a read-only call.
     pub resolution: Option<ResolutionOutcome>,
-    /// Top-level reason for a missing route or SQL detail, `null` otherwise.
+    /// Top-level reason for a missing route or SQL/Nacos detail, `null`
+    /// otherwise.
     pub reason: Option<&'static str>,
 }
 
@@ -92,7 +93,7 @@ pub enum RouteDetailOutcome {
         recursive: UnsupportedOutcome,
     },
     Nacos {
-        nacos: UnsupportedOutcome,
+        nacos: NacosOutcome,
     },
     /// Fallback for a kind without a dedicated variant; `unknown` matches the
     /// core's `kind = "unknown"` rather than mislabelling the payload as
@@ -112,18 +113,29 @@ pub struct SqlOutcome {
     pub result: Option<ResultOutcome>,
 }
 
-/// SQL lazy cache state. `remaining_ttl_secs` is whole seconds until expiry
-/// rounded down, present only for `state = "hit"`; `stale` and `miss` carry
-/// `null`, and snapshot zones emit no `cache` object at all.
+/// Nacos authority payload; fields stay `null` when read-only evidence cannot
+/// determine them.
+#[derive(Debug, Serialize)]
+pub struct NacosOutcome {
+    pub cache: Option<CacheOutcome>,
+    pub result: Option<ResultOutcome>,
+    pub weighted: Option<bool>,
+}
+
+/// SQL lazy and Nacos cache state. `remaining_ttl_secs` is whole seconds until
+/// expiry rounded down, present only for SQL lazy `state = "hit"`; `stale`,
+/// `miss` and Nacos entries carry `null`, and snapshot zones emit no `cache`
+/// object at all.
 #[derive(Debug, Serialize)]
 pub struct CacheOutcome {
     pub state: &'static str,
     pub remaining_ttl_secs: Option<u64>,
 }
 
-/// Read-only status determined from SQL state. `aa` and `ra` are 0/1 flags
-/// following `AuthorityResponse`: an authoritative owner answers
-/// `aa = 1, ra = 0`; an overlay positive `aa = 0, ra = 1`; a referral both 0.
+/// Read-only status determined from SQL or Nacos authority state. `aa` and
+/// `ra` are 0/1 flags following `AuthorityResponse`: an authoritative owner
+/// answers `aa = 1, ra = 0`; an overlay positive `aa = 0, ra = 1`; a referral
+/// both 0.
 #[derive(Debug, Serialize)]
 pub struct ResultOutcome {
     pub status: String,

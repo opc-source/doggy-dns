@@ -2,13 +2,75 @@ use doggy_dns_plugin::naming::{protocol_name, record_type_name, response_code_na
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
+use hickory_server::net::xfer::Protocol;
 use hickory_server::server::Request;
 #[cfg(feature = "otlp")]
 use opentelemetry::metrics::Meter;
-use opentelemetry::metrics::{Counter, Histogram, UpDownCounter};
+use opentelemetry::metrics::{BoundCounter, BoundHistogram, Counter, Histogram, UpDownCounter};
 use opentelemetry::{KeyValue, Value};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+// Attribute combinations are bounded by the query dimensions, but a reload can
+// add authority names, so keep the bound-instrument cache capped and fall back
+// to unbound recording beyond it.
+const MAX_BOUND_OUTCOME_ATTRIBUTES: usize = 1024;
+
+/// The low-cardinality dimensions of one query outcome, normalized so numeric
+/// `Unknown` variants that collapse to the same metric label share one entry.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OutcomeKey {
+    question: Option<(RecordType, Protocol)>,
+    response_code: ResponseCode,
+    authority: Option<Arc<str>>,
+}
+
+impl OutcomeKey {
+    fn new(request: &Request, outcome: &RequestOutcome) -> Self {
+        let question = request.request_info().ok().map(|info| {
+            (
+                normalize_record_type(info.query.query_type()),
+                info.protocol,
+            )
+        });
+        Self {
+            question,
+            response_code: normalize_response_code(outcome.response_code),
+            authority: outcome.authority.clone(),
+        }
+    }
+
+    fn attributes(&self) -> [KeyValue; 4] {
+        let (question_type, protocol) = match self.question {
+            Some((record_type, protocol)) => (
+                metric_record_type_name(record_type),
+                protocol_name(protocol),
+            ),
+            None => (Cow::Borrowed("unknown"), Cow::Borrowed("unknown")),
+        };
+
+        [
+            KeyValue::new("dns.question.type", question_type),
+            KeyValue::new("network.protocol.name", protocol),
+            KeyValue::new(
+                "dns.response.code",
+                metric_response_code_name(self.response_code),
+            ),
+            KeyValue::new(
+                "dns.authority",
+                self.authority
+                    .clone()
+                    .map_or(Value::from("none"), Value::from),
+            ),
+        ]
+    }
+}
+
+struct BoundOutcome {
+    queries: BoundCounter<u64>,
+    duration: BoundHistogram<f64>,
+}
 
 /// DNS-aware metric instruments shared by the observability middleware.
 pub struct DnsMetrics {
@@ -16,6 +78,7 @@ pub struct DnsMetrics {
     duration: Histogram<f64>,
     in_flight: UpDownCounter<i64>,
     rrl_limited: Counter<u64>,
+    bound_outcomes: RwLock<HashMap<OutcomeKey, BoundOutcome>>,
 }
 
 impl DnsMetrics {
@@ -56,6 +119,7 @@ impl DnsMetrics {
             duration,
             in_flight,
             rrl_limited,
+            bound_outcomes: RwLock::new(HashMap::new()),
         }
     }
 
@@ -65,9 +129,47 @@ impl DnsMetrics {
     }
 
     fn record(&self, request: &Request, duration_ms: u64, outcome: &RequestOutcome) {
-        let attributes = outcome_attributes(request, outcome);
-        self.queries.add(1, &attributes);
-        self.duration.record(duration_ms as f64, &attributes);
+        let key = OutcomeKey::new(request, outcome);
+        if let Ok(bounds) = self.bound_outcomes.read() {
+            if let Some(bound) = bounds.get(&key) {
+                bound.queries.add(1);
+                bound.duration.record(duration_ms as f64);
+                drop(bounds);
+                return self.record_rrl_limited(outcome);
+            }
+            if bounds.len() >= MAX_BOUND_OUTCOME_ATTRIBUTES {
+                drop(bounds);
+                let attributes = key.attributes();
+                self.queries.add(1, &attributes);
+                self.duration.record(duration_ms as f64, &attributes);
+                return self.record_rrl_limited(outcome);
+            }
+        }
+        let attributes = key.attributes();
+        let mut bounds = self
+            .bound_outcomes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bound) = bounds.get(&key) {
+            bound.queries.add(1);
+            bound.duration.record(duration_ms as f64);
+        } else if bounds.len() >= MAX_BOUND_OUTCOME_ATTRIBUTES {
+            drop(bounds);
+            self.queries.add(1, &attributes);
+            self.duration.record(duration_ms as f64, &attributes);
+            return self.record_rrl_limited(outcome);
+        } else {
+            let queries = self.queries.bind(&attributes);
+            let duration = self.duration.bind(&attributes);
+            queries.add(1);
+            duration.record(duration_ms as f64);
+            bounds.insert(key, BoundOutcome { queries, duration });
+        }
+        drop(bounds);
+        self.record_rrl_limited(outcome);
+    }
+
+    fn record_rrl_limited(&self, outcome: &RequestOutcome) {
         if let Some(limited) = outcome.rrl {
             self.rrl_limited.add(
                 1,
@@ -193,30 +295,23 @@ impl Middleware for DnsMetricsMiddleware {
 /// one constant label: a client can pick any number, so keeping the number in a
 /// metric attribute would make the series cardinality unbounded. Logs and spans
 /// still carry the detailed spelling.
+#[cfg(all(test, feature = "otlp"))]
 fn outcome_attributes(request: &Request, outcome: &RequestOutcome) -> [KeyValue; 4] {
-    let (question_type, protocol) = match request.request_info() {
-        Ok(info) => (
-            metric_record_type_name(info.query.query_type()),
-            protocol_name(info.protocol),
-        ),
-        Err(_) => (Cow::Borrowed("unknown"), Cow::Borrowed("unknown")),
-    };
+    OutcomeKey::new(request, outcome).attributes()
+}
 
-    [
-        KeyValue::new("dns.question.type", question_type),
-        KeyValue::new("network.protocol.name", protocol),
-        KeyValue::new(
-            "dns.response.code",
-            metric_response_code_name(outcome.response_code),
-        ),
-        KeyValue::new(
-            "dns.authority",
-            outcome
-                .authority
-                .clone()
-                .map_or(Value::from("none"), Value::from),
-        ),
-    ]
+fn normalize_record_type(record_type: RecordType) -> RecordType {
+    match record_type {
+        RecordType::Unknown(_) => RecordType::Unknown(0),
+        other => other,
+    }
+}
+
+fn normalize_response_code(code: ResponseCode) -> ResponseCode {
+    match code {
+        ResponseCode::Unknown(_) => ResponseCode::Unknown(0),
+        other => other,
+    }
 }
 
 /// `dns.question.type` spelling: keep named variants, collapse numeric unknowns.
@@ -371,6 +466,107 @@ mod tests {
             );
             assert_eq!(attribute(&attributes, "dns.authority"), Some("native"));
         }
+    }
+
+    /// Repeated outcomes reuse one pre-bound instrument set, and numeric
+    /// `Unknown(n)` variants that collapse to the same label share it while
+    /// exporting the exact same series as the unbound path.
+    #[test]
+    fn bound_outcomes_collapse_unknown_variants_and_keep_exported_labels() {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+        let (exporter, provider) = crate::test_util::metric_provider();
+        let meter = provider.meter("test");
+        let metrics = DnsMetrics::new(&meter);
+        let first = make_request_with(RecordType::Unknown(65000), Protocol::Udp);
+        let second = make_request_with(RecordType::Unknown(1234), Protocol::Udp);
+        let outcome = RequestOutcome::success(Some("native".into()), 1, None, None);
+
+        metrics.record(&first, 3, &outcome);
+        metrics.record(&second, 3, &outcome);
+        metrics.record(&first, 4, &outcome);
+
+        assert_eq!(
+            metrics.bound_outcomes.read().unwrap().len(),
+            1,
+            "collapsed UNKNOWN labels must share one bound attribute set"
+        );
+        provider.force_flush().expect("flush metrics");
+
+        let exported = crate::test_util::exported_metrics(&exporter);
+        fn find<'a>(
+            exported: &'a [opentelemetry_sdk::metrics::data::ResourceMetrics],
+            name: &str,
+        ) -> &'a opentelemetry_sdk::metrics::data::Metric {
+            exported
+                .iter()
+                .flat_map(|resource| resource.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .find(|metric| metric.name() == name)
+                .unwrap_or_else(|| panic!("{name} must be exported"))
+        }
+
+        let queries = find(&exported, "dns.queries");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = queries.data() else {
+            panic!("dns.queries must be a u64 sum");
+        };
+        let points: Vec<_> = sum.data_points().collect();
+        assert_eq!(points.len(), 1, "one series for the collapsed UNKNOWN type");
+        assert_eq!(points[0].value(), 3);
+        let attributes: Vec<KeyValue> = points[0].attributes().cloned().collect();
+        assert_eq!(attribute(&attributes, "dns.question.type"), Some("UNKNOWN"));
+        assert_eq!(attribute(&attributes, "network.protocol.name"), Some("udp"));
+        assert_eq!(attribute(&attributes, "dns.response.code"), Some("NOERROR"));
+        assert_eq!(attribute(&attributes, "dns.authority"), Some("native"));
+
+        let duration = find(&exported, "dns.query.duration");
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = duration.data() else {
+            panic!("dns.query.duration must be an f64 histogram");
+        };
+        let points: Vec<_> = histogram.data_points().collect();
+        assert_eq!(points.len(), 1, "one histogram series");
+        assert_eq!(points[0].count(), 3);
+    }
+
+    #[test]
+    fn bound_cache_caps_entries_and_keeps_recording_unbound() {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+        let (exporter, provider) = crate::test_util::metric_provider();
+        let meter = provider.meter("test");
+        let metrics = DnsMetrics::new(&meter);
+        let request = make_request();
+        let total = MAX_BOUND_OUTCOME_ATTRIBUTES + 2;
+
+        for index in 0..total {
+            let authority: Arc<str> = format!("authority-{index}").into();
+            let outcome = RequestOutcome::success(Some(authority), 1, None, None);
+            metrics.record(&request, 1, &outcome);
+        }
+        assert_eq!(
+            metrics.bound_outcomes.read().unwrap().len(),
+            MAX_BOUND_OUTCOME_ATTRIBUTES,
+            "the bound cache must stop inserting at its cap"
+        );
+
+        provider.force_flush().expect("flush metrics");
+        let exported = crate::test_util::exported_metrics(&exporter);
+        let queries = exported
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == "dns.queries")
+            .expect("dns.queries must be exported");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = queries.data() else {
+            panic!("dns.queries must be a u64 sum");
+        };
+        let count: u64 = sum.data_points().map(|point| point.value()).sum();
+        assert_eq!(count, total as u64);
+        assert_eq!(
+            sum.data_points().count(),
+            total,
+            "overflow entries must still export their unbound series"
+        );
     }
 
     /// Rare named question types keep the derived spelling; numeric-only

@@ -9,11 +9,20 @@ use doggy_dns_control::reload_control::{
     LoadedFrom, ReloadAdmin, ReloadAdminError, ReloadOutcome, ReloadStatus,
 };
 use doggy_dns_observability::{ConfigMetrics, ConfigState};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-type DeliveryProbe = Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>;
+type DeliveryProbe = Box<dyn Fn() -> (bool, bool, bool, bool) + Send + Sync>;
+
+/// Upper bound on a synchronous policy/log override waiting for the mutation
+/// writer held by a reload commit.
+const OVERRIDE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The mutation writer was still held by a reload commit when an override's
+/// wait bound expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MutationLockTimeout;
 
 pub(crate) struct ReloadState {
     inner: Mutex<ReloadStatus>,
@@ -24,7 +33,6 @@ pub(crate) struct ReloadState {
     persisted_probe: Mutex<Option<DeliveryProbe>>,
     metrics: Mutex<Option<Arc<ConfigMetrics>>>,
     started: Mutex<Option<tokio::time::Instant>>,
-    last_persist_failures: AtomicU64,
     lkg_since: Mutex<Option<u64>>,
 }
 
@@ -51,7 +59,6 @@ impl ReloadState {
             persisted_probe: Mutex::new(None),
             metrics: Mutex::new(None),
             started: Mutex::new(None),
-            last_persist_failures: AtomicU64::new(0),
             lkg_since: Mutex::new(match loaded_from {
                 LoadedFrom::Lkg => Some(lkg_since.unwrap_or_else(|| now.unwrap_or(0))),
                 LoadedFrom::File | LoadedFrom::Nacos => None,
@@ -98,27 +105,23 @@ impl ReloadState {
     fn metric_values(
         &self,
         status: &ReloadStatus,
-        delivery: Option<(bool, bool, bool, bool, u64)>,
+        delivery: Option<(bool, bool, bool, bool)>,
     ) -> ConfigState {
         let remote_available = delivery.map(|delivery| delivery.1);
         let lkg_active = delivery
             .map(|delivery| delivery.2)
             .unwrap_or(matches!(status.loaded_from, LoadedFrom::Lkg));
+        // Read-only: age is derived from the timestamp recorded when LKG
+        // became active (startup or set_loaded_from), never mutated at scrape.
         let lkg_age_secs = if lkg_active {
-            let mut since = self
-                .lkg_since
+            self.lkg_since
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let start = *since.get_or_insert_with(|| {
-                u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0)
-            });
-            let now = u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0);
-            Some(now.saturating_sub(start) as f64)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|start| {
+                    let now = u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0);
+                    now.saturating_sub(start) as f64
+                })
         } else {
-            *self
-                .lkg_since
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             None
         };
         ConfigState {
@@ -129,7 +132,7 @@ impl ReloadState {
         }
     }
 
-    fn delivery(&self) -> Option<(bool, bool, bool, bool, u64)> {
+    fn delivery(&self) -> Option<(bool, bool, bool, bool)> {
         let guard = self
             .persisted_probe
             .lock()
@@ -141,7 +144,7 @@ impl ReloadState {
         &self,
         result: Option<&'static str>,
         status: &ReloadStatus,
-    ) -> Option<(bool, bool, bool, bool, u64)> {
+    ) -> Option<(bool, bool, bool, bool)> {
         let delivery = self.delivery();
         let metrics = self
             .metrics
@@ -161,12 +164,9 @@ impl ReloadState {
                 .unwrap_or(0.0);
             metrics.record_reload(result, elapsed_ms);
         }
-        if let Some((_, _, _, _, failures)) = delivery {
-            let previous = self.last_persist_failures.swap(failures, Ordering::Relaxed);
-            if failures > previous {
-                metrics.record_persist_failures(failures - previous);
-            }
-        }
+        // Persist failures are reported by the LKG writer hook directly, so
+        // read endpoints (`snapshot`, `/readyz`) and metric scrape callbacks
+        // stay side-effect free.
         let values = self.metric_values(status, delivery);
         metrics.update_state(
             values.generation,
@@ -196,11 +196,10 @@ impl ReloadState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let delivery = self.sync_metrics(None, &status);
         if let Some(kernel) = &self.kernel {
             status.kernel_pending = kernel.pending();
         }
-        if let Some((persisted, _, _, _, _)) = delivery {
+        if let Some((persisted, _, _, _)) = self.delivery() {
             status.persisted = persisted;
         }
         status
@@ -262,11 +261,38 @@ impl ReloadState {
         self.sync_metrics(None, &snapshot);
     }
 
-    /// Acquire the mutation writer from synchronous code. Callers must already be
-    /// on a blocking thread (`spawn_blocking`), never an async worker:
-    /// `blocking_lock` panics inside an async runtime thread.
-    pub(crate) fn lock_mutation_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.mutation.blocking_lock()
+    /// Acquire the mutation writer from synchronous code, waiting at most
+    /// `OVERRIDE_LOCK_TIMEOUT` so a long reload commit cannot pin a blocking
+    /// thread indefinitely. Callers must already be on `spawn_blocking`.
+    pub(crate) fn lock_mutation_blocking(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, MutationLockTimeout> {
+        self.lock_mutation_blocking_timeout(OVERRIDE_LOCK_TIMEOUT)
+    }
+
+    pub(crate) fn lock_mutation_blocking_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, MutationLockTimeout> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.mutation.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(_) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(MutationLockTimeout);
+                    }
+                    // `tokio::time::sleep` needs the async runtime; this is a
+                    // blocking thread, so park for a short poll interval.
+                    std::thread::park_timeout(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(2)),
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) async fn lock_mutation_async(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -280,7 +306,7 @@ impl ReloadState {
         &self,
         expected_generation: Option<u64>,
     ) -> Result<CommitGuard<'_>, u64> {
-        let guard = self.lock_mutation_blocking();
+        let guard = self.lock_mutation_blocking().expect("mutation writer");
         self.check_expected_generation(expected_generation, guard)
     }
 
@@ -371,11 +397,23 @@ impl ReloadState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .loaded_from = loaded_from;
+        let mut since = self
+            .lkg_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match loaded_from {
+            LoadedFrom::Lkg => {
+                since.get_or_insert_with(|| {
+                    u64::try_from(doggy_dns_basic::time::unix_now_secs()).unwrap_or(0)
+                });
+            }
+            LoadedFrom::File | LoadedFrom::Nacos => *since = None,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn set_override(&self, field: &str, active: bool) -> u64 {
-        let guard = self.lock_mutation_blocking();
+        let guard = self.lock_mutation_blocking().expect("mutation writer");
         self.set_override_locked(&guard, field, active, false)
     }
 
@@ -545,6 +583,82 @@ mod tests {
         assert_eq!(
             error,
             ReloadAdminError::Internal("reload request timed out".to_string())
+        );
+    }
+
+    #[test]
+    fn read_callbacks_do_not_mutate_the_lkg_timestamp() {
+        let state = state();
+        *state
+            .lkg_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(123);
+        let values = state.live_state();
+        assert_eq!(values.lkg_age_secs, None);
+        assert_eq!(
+            *state
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(123),
+            "a metric scrape must not clear lkg_since"
+        );
+
+        let active = ReloadState::new(doggy_dns_basic::Source::Local, LoadedFrom::Lkg, None, None);
+        *active
+            .lkg_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let values = active.live_state();
+        assert!(
+            values.lkg_active,
+            "loaded from LKG without a timestamp stays active"
+        );
+        assert_eq!(
+            values.lkg_age_secs, None,
+            "an unknown LKG start must not fabricate an age"
+        );
+        assert_eq!(
+            *active
+                .lkg_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            None,
+            "a metric scrape must not insert lkg_since"
+        );
+    }
+
+    #[test]
+    fn set_loaded_from_manages_the_lkg_timestamp_on_record_paths() {
+        let state = state();
+        state.set_loaded_from(LoadedFrom::Lkg);
+        assert!(state.live_state().lkg_active);
+        assert!(state.live_state().lkg_age_secs.is_some());
+        state.set_loaded_from(LoadedFrom::Nacos);
+        assert!(!state.live_state().lkg_active);
+        assert_eq!(state.live_state().lkg_age_secs, None);
+    }
+
+    #[tokio::test]
+    async fn a_held_mutation_writer_bounds_the_blocking_override_wait() {
+        let state = state();
+        let _guard = state.lock_mutation_async().await;
+        let waiter = Arc::clone(&state);
+        let started = tokio::time::Instant::now();
+        let timed_out = tokio::task::spawn_blocking(move || {
+            waiter
+                .lock_mutation_blocking_timeout(Duration::from_millis(30))
+                .is_err()
+        })
+        .await
+        .expect("join");
+        assert!(
+            timed_out,
+            "a held mutation writer must time out instead of pinning the thread"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must be bounded"
         );
     }
 

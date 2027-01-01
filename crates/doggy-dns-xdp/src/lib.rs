@@ -13,6 +13,8 @@ pub mod program;
 pub mod rrl;
 pub mod stats;
 pub mod types;
+#[cfg(any(target_os = "linux", test))]
+mod view_rules;
 #[cfg(target_os = "linux")]
 mod views;
 

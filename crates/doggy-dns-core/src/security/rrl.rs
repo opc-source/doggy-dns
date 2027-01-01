@@ -221,16 +221,6 @@ impl Rrl {
         category: RrlCategory,
         size: impl FnOnce() -> u16,
     ) -> Option<RrlLimited> {
-        self.charge_enabled(compiled, ip, category, size)
-    }
-
-    fn charge_enabled(
-        &self,
-        compiled: &doggy_dns_basic::CompiledRrl,
-        ip: IpAddr,
-        category: RrlCategory,
-        size: impl FnOnce() -> u16,
-    ) -> Option<RrlLimited> {
         let config = compiled.config();
         // The fast-path flag is stored with release ordering after the policy,
         // so a reader can see the old flag over a disabled replacement;

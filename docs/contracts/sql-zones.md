@@ -17,10 +17,12 @@
   malformed escapes and repeated TLS settings. The same read-only session
   settings apply on TLS connections.
 - Bump serial on every change. PostgreSQL/MySQL depend on serial movement.
-  Snapshot rebuilds require forward progress. Reject rollback and exact 2^31
-  differences, retaining old metadata. Lazy-to-snapshot builds must not trail
-  or be incomparable with the served serial. Retry an accepted snapshot
-  switch at the same serial after an interrupted metadata round.
+  Snapshot rebuilds require forward progress, except retrying a failed build at
+  the serial it failed so a repaired row installs without a serial bump.
+  Reject rollback and exact 2^31 differences, retaining old metadata.
+  Lazy-to-snapshot builds must not trail or be incomparable with the served
+  serial. Retry an accepted snapshot switch at the same serial after an
+  interrupted metadata round.
   Validate lazy delegations against the routing serial across metadata polls.
   A non-referral for a routed cut fails closed without publishing or purging
   cache entries.
@@ -78,7 +80,10 @@
   cache. The service keeps `rrsets.ttl`; operators/control planes lower it
   when enabling weight mode. A corrupt `names.weighted` value fails closed:
   a lazy A/AAAA lookup for that name fails, and a snapshot build of the zone
-  fails.
+  fails. A corrupt `records.weight` also fails closed where consumed: a lazy
+  A/AAAA answer validates it, lazy full `ANY`, glue and referral reads ignore
+  the column, and a snapshot build validates every row in a declared view
+  (stored SOA RRsets are still ignored).
 - A poisoned SQL authority, lazy state, cache or singleflight lock is recovered
   instead of panicking for every later lookup.
 - Include `view` in [names and RRset keys](../views.md#sql-storage).

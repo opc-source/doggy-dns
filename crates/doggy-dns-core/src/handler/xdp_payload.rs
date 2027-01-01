@@ -29,6 +29,9 @@ pub(super) fn serialize_for_xdp_with_shape(
 }
 
 fn log_skipped_xdp(request: &Request, bytes: usize, reason: &str) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     if let Ok(info) = request.request_info() {
         tracing::debug!(
             request_id = request.metadata.id,

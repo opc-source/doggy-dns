@@ -1,7 +1,8 @@
 //! Wildcard synthesis shared by exact-name misses and CNAME chases.
 
 use super::{
-    AnswerChoice, SqlSourceConfig, ZoneStore, answer_choice, cname_target_of, minimal_any_record,
+    AnswerChoice, SqlSourceConfig, ZoneStore, answer_choice, cname_target_of, is_weighted_type,
+    minimal_any_record,
 };
 use crate::zone::ZoneRow;
 use anyhow::{Context, Result};
@@ -71,6 +72,12 @@ pub(super) async fn wildcard_synthesis<S: ZoneStore>(
     if qtype != RecordType::CNAME
         && let Some(answers) = store.rrset(&wildcard, qname, RecordType::CNAME).await?
     {
+        // The CNAME read carries no weights, so validate the stored owner's
+        // switch here: a corrupt `names.weighted` must still fail closed for
+        // the address query that will follow the chain.
+        if is_weighted_type(qtype) {
+            store.check_weighted_switch(&wildcard).await?;
+        }
         let target = cname_target_of(answers.as_slice())?;
         return Ok(Some(WildcardMatch {
             answers: answers.into_vec(),
@@ -101,6 +108,9 @@ pub(super) async fn wildcard_synthesis<S: ZoneStore>(
                 cname_target: None,
             },
         }));
+    }
+    if is_weighted_type(qtype) {
+        store.check_weighted_switch(&wildcard).await?;
     }
     Ok(Some(WildcardMatch {
         answers: Vec::new(),

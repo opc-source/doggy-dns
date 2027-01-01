@@ -32,7 +32,8 @@
     shape. An upstream response keeps its response code; truncation is decided
     by doggy-dns for the client.
 - Failures stay on the `Err` channel, which has no class:
-  `AuthorityHandler::is_authoritative_for(name)` decides AA/RA there.
+  `AuthorityHandler::is_authoritative_for(name)` decides AA/RA there. A response
+  whose send fails is replaced by `SERVFAIL` in the failed response's class.
 - Overlay: positives and referrals `Break`; `NXDOMAIN`/`NODATA`/empty `Skip`; a
   backend failure is `Continue(SERVFAIL)`. An overlay implies a resolver after
   it — with none, an unknown name ends as `REFUSED`. It never answers from a

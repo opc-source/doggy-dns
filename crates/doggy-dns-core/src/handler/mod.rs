@@ -14,8 +14,8 @@ mod security;
 mod xdp_payload;
 
 pub use explain::{
-    ExplainAcl, ExplainCache, ExplainOutcome, ExplainQuery, ExplainResolution, ExplainResult,
-    ExplainRoute, ExplainRouteDetail, ExplainSql,
+    ExplainAcl, ExplainCache, ExplainNacos, ExplainOutcome, ExplainQuery, ExplainResolution,
+    ExplainResult, ExplainRoute, ExplainRouteDetail, ExplainSql,
 };
 pub use refresh::{Resolution, resolve_in_process};
 pub use rotation::AnswerRotation;
@@ -28,9 +28,9 @@ use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::naming::{protocol_name, response_code_name};
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome};
 use hickory_proto::op::{Edns, OpCode, ResponseCode};
-use hickory_proto::rr::{DNSClass, LowerName, Record, RecordType};
+use hickory_proto::rr::{DNSClass, LowerName, Record, RecordSet, RecordType, RrsetRecords};
 use hickory_server::server::{Request, RequestHandler, RequestInfo, ResponseHandler, ResponseInfo};
-use hickory_server::zone_handler::LookupControlFlow;
+use hickory_server::zone_handler::{LookupControlFlow, LookupOptions, LookupRecords};
 use std::sync::Arc;
 use tokio::time::Instant;
 use tracing::Instrument;
@@ -80,15 +80,18 @@ pub(crate) enum ResponseClass {
     Referral,
 }
 
-/// One response section, either a borrowed record slice or borrowed
-/// references into hickory's iterator-backed lookup records.
+/// One response section, either a borrowed record slice or a borrowed lookup
+/// section iterated in place so no per-query reference vector is allocated.
 #[derive(Clone, Copy)]
 pub(super) enum Records<'a> {
     Borrowed(&'a [Record]),
-    Refs(&'a [&'a Record]),
     /// A slice prefix followed by one selected record, used by weighted
     /// answers so selection borrows instead of rebuilding the record list.
     PrefixPlusOne(&'a [Record], &'a Record),
+    Lookup {
+        records: &'a LookupRecords,
+        len: usize,
+    },
 }
 
 impl<'a> Records<'a> {
@@ -100,19 +103,19 @@ impl<'a> Records<'a> {
         Self::Borrowed(records)
     }
 
-    pub(super) fn refs(records: &'a [&'a Record]) -> Self {
-        Self::Refs(records)
-    }
-
     pub(super) fn prefix_plus_one(prefix: &'a [Record], selected: &'a Record) -> Self {
         Self::PrefixPlusOne(prefix, selected)
+    }
+
+    pub(super) fn lookup(records: &'a LookupRecords, len: usize) -> Self {
+        Self::Lookup { records, len }
     }
 
     pub(super) fn len(self) -> usize {
         match self {
             Self::Borrowed(records) => records.len(),
-            Self::Refs(records) => records.len(),
             Self::PrefixPlusOne(prefix, _) => prefix.len() + 1,
+            Self::Lookup { len, .. } => len,
         }
     }
 
@@ -123,11 +126,11 @@ impl<'a> Records<'a> {
     pub(super) fn iter(self) -> RecordsIter<'a> {
         match self {
             Self::Borrowed(records) => RecordsIter::Borrowed(records.iter()),
-            Self::Refs(records) => RecordsIter::Refs(records.iter()),
             Self::PrefixPlusOne(prefix, selected) => RecordsIter::PrefixPlusOne {
                 prefix: prefix.iter(),
                 selected: Some(selected),
             },
+            Self::Lookup { records, .. } => RecordsIter::Lookup(LookupIter::new(records)),
         }
     }
 }
@@ -141,14 +144,13 @@ impl<'a> IntoIterator for Records<'a> {
     }
 }
 
-#[derive(Clone)]
 pub(super) enum RecordsIter<'a> {
     Borrowed(std::slice::Iter<'a, Record>),
-    Refs(std::slice::Iter<'a, &'a Record>),
     PrefixPlusOne {
         prefix: std::slice::Iter<'a, Record>,
         selected: Option<&'a Record>,
     },
+    Lookup(LookupIter<'a>),
 }
 
 impl<'a> Iterator for RecordsIter<'a> {
@@ -157,20 +159,73 @@ impl<'a> Iterator for RecordsIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Borrowed(records) => records.next(),
-            Self::Refs(records) => records.next().copied(),
             Self::PrefixPlusOne { prefix, selected } => prefix.next().or_else(|| selected.take()),
+            Self::Lookup(records) => records.next(),
         }
     }
 }
 
-impl DoubleEndedIterator for RecordsIter<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
+/// Iterates a borrowed lookup without hickory's `LookupRecords::iter()`, which
+/// allocates a `Vec` on every call for `ManyRecords`. The set order matches
+/// hickory's: its iterator pops the stored sets from the end.
+pub(super) enum LookupIter<'a> {
+    Empty,
+    Slice(std::slice::Iter<'a, Record>),
+    Sets {
+        options: LookupOptions,
+        sets: &'a [Arc<RecordSet>],
+        next_from_end: usize,
+        current: Option<RrsetRecords<'a>>,
+    },
+}
+
+impl<'a> LookupIter<'a> {
+    fn new(records: &'a LookupRecords) -> Self {
+        match records {
+            LookupRecords::Empty => Self::Empty,
+            LookupRecords::Section(records) => Self::Slice(records.iter()),
+            LookupRecords::Records {
+                lookup_options,
+                records,
+            } => Self::Sets {
+                options: *lookup_options,
+                sets: std::slice::from_ref(records),
+                next_from_end: 0,
+                current: None,
+            },
+            LookupRecords::ManyRecords(lookup_options, sets) => Self::Sets {
+                options: *lookup_options,
+                sets: sets.as_slice(),
+                next_from_end: 0,
+                current: None,
+            },
+        }
+    }
+}
+
+impl<'a> Iterator for LookupIter<'a> {
+    type Item = &'a Record;
+
+    fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Borrowed(records) => records.next_back(),
-            Self::Refs(records) => records.next_back().copied(),
-            Self::PrefixPlusOne { prefix, selected } => {
-                selected.take().or_else(|| prefix.next_back())
-            }
+            Self::Empty => None,
+            Self::Slice(records) => records.next(),
+            Self::Sets {
+                options,
+                sets,
+                next_from_end,
+                current,
+            } => loop {
+                if let Some(record) = current.as_mut().and_then(Iterator::next) {
+                    return Some(record);
+                }
+                if *next_from_end >= sets.len() {
+                    return None;
+                }
+                let index = sets.len() - 1 - *next_from_end;
+                *next_from_end += 1;
+                *current = Some(options.rrset_with_rrigs(&sets[index]));
+            },
         }
     }
 }
@@ -422,7 +477,7 @@ impl DoggyDnsHandler {
             // Anything the handler cannot serve is refused before middleware
             // and the authority chain; the reason is logged with the request.
             if let Some((response_code, reason)) = early_refusal(request) {
-                tracing::warn!(
+                tracing::debug!(
                     request_id,
                     reason,
                     op_code = %request.metadata.op_code,
@@ -475,7 +530,7 @@ impl DoggyDnsHandler {
             let request_info = match request.request_info() {
                 Ok(info) => info,
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::debug!(
                         request_id = request_id,
                         error = %e,
                         "failed to parse request info"
@@ -501,7 +556,7 @@ impl DoggyDnsHandler {
             // implemented. Both are refused after middleware but before the
             // chain, so no authority can answer them with IN records or NODATA.
             if let Some((response_code, reason)) = unsupported_query(&request_info) {
-                tracing::warn!(
+                tracing::debug!(
                     request_id,
                     reason,
                     query = %request_info.query.name(),

@@ -1,10 +1,10 @@
 //! Read-only query explanation: view, ACL, first matching chain entry and its
-//! SQL detail without touching counters, caches or middleware.
+//! SQL/Nacos detail without touching counters, caches or middleware.
 
 use super::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_basic::acl::{AclDecision, normalize_ip};
 use doggy_dns_plugin::explain::{
-    AuthorityExplain, CacheExplain, ExplainDetail, ResultExplain, SqlExplain,
+    AuthorityExplain, CacheExplain, ExplainDetail, NacosExplain, ResultExplain, SqlExplain,
 };
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use std::net::IpAddr;
@@ -19,7 +19,8 @@ pub struct ExplainQuery {
 }
 
 /// Complete read-only diagnosis, plus an optional active resolution. `reason`
-/// classifies a `null` route or SQL detail; it stays `None` for an ACL denial.
+/// classifies a `null` route or SQL/Nacos detail; it stays `None` for an ACL
+/// denial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplainOutcome {
     pub query: ExplainQuery,
@@ -56,16 +57,20 @@ pub struct ExplainRoute {
     pub reason: Option<&'static str>,
 }
 
-/// Plugin-specific detail; only SQL zones are inspectable read-only.
+/// Plugin-specific detail; SQL zones and Nacos authorities are inspectable
+/// read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplainRouteDetail {
     Sql(ExplainSql),
+    Nacos(ExplainNacos),
     Unsupported,
 }
 
 /// SQL detail as reported by the plugin probe; the plugin type is the single
 /// definition so core does not mirror its fields.
 pub type ExplainSql = SqlExplain;
+/// Nacos detail as reported by the plugin probe.
+pub type ExplainNacos = NacosExplain;
 /// SQL lazy cache state.
 pub type ExplainCache = CacheExplain;
 /// Result fixed by read-only state.
@@ -99,6 +104,7 @@ fn plugin_kind(label: &str) -> &'static str {
 fn route_from(plugin: Arc<str>, explain: AuthorityExplain) -> ExplainRoute {
     let (detail, fallback_reason) = match explain.detail {
         ExplainDetail::Sql(sql) => (ExplainRouteDetail::Sql(sql), None),
+        ExplainDetail::Nacos(nacos) => (ExplainRouteDetail::Nacos(nacos), None),
         ExplainDetail::Unsupported => (
             ExplainRouteDetail::Unsupported,
             Some("plugin_not_inspectable"),

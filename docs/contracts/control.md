@@ -22,7 +22,12 @@
   reports the first matching chain entry. Read-only mode touches no counters,
   caches, LRU order, database/upstream or XDP map, runs no middleware, emits no
   request span or metric, does not count ACL denials, and only details `sql`
-  plugins (other kinds report `cache_inspectable = false`). `resolve = true`
+  and `nacos` plugins (other kinds report `cache_inspectable = false`). Nacos
+  detail reports cache state where local evidence exists, the result fixed by
+  read-only evidence and whether a positive address answer is weighted; a cache
+  miss proves neither a negative nor a failure and reports `cache_miss`, and
+  the probe never touches ledger timestamps, arms subscriptions or contacts
+  Nacos. `resolve = true`
   uses the admin resolution path (bypasses ACL/RRL, may write caches/XDP, and
   applies normal logging, metrics and answer rotation) and returns a separate
   `resolution`; with an ACL denial resolution still runs while `route` stays
@@ -31,6 +36,10 @@
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Unknown fields are rejected. Outputs that started disabled
   stay disabled, and an `opentelemetry*` target directive is refused.
+  `set_log_level`, `set_acl` and `set_rrl` wait boundedly for an active reload
+  commit and return `internal_error` without applying the override when that
+  wait expires. If an override already began applying when the outer task
+  bound fires, the error reports that it may still complete.
 - `reload_config(dry_run, expected_generation?)` reads only the current source,
   accepts no path/URL/TOML, and returns field-plan/cache/restart details. A dry
   run validates without constructing connections, changing kernel maps or
@@ -62,7 +71,7 @@
   `observability.profiles.enabled`. Startup fails instead of silently dropping
   the configured output, and the `profiles` feature implies `otlp`.
 - A poisoned internal lock never latches a control-plane failure: policy
-  writers, RRL admission, the admin resolution sink/observer locks and the
-  recursive prime state behind `/readyz` recover the guard, and a `json_text`
-  tool response body that cannot be serialized returns `internal_error` instead
-  of panicking.
+  writers, RRL admission, the admin resolution sink/observer locks, the XDP
+  policy/purge locks and the recursive prime state behind `/readyz` recover the
+  guard, and a `json_text` tool response body that cannot be serialized returns
+  `internal_error` instead of panicking.

@@ -1,4 +1,4 @@
-use crate::authority::{CatalogAnswer, ServiceCatalog};
+use crate::authority::{CatalogAnswer, CatalogPeek, ServiceCatalog};
 use crate::bounded::{CallFailure, bounded_call};
 use crate::client::{NACOS_CLIENT_BUILD_TIMEOUT, build_with_timeout, client_props};
 use nacos_sdk::api::naming::{
@@ -95,6 +95,35 @@ struct NoopListener;
 
 impl NamingEventListener for NoopListener {
     fn event(&self, _event: Arc<NamingChangeEvent>) {}
+}
+
+/// Why a bounded SDK call is being made; drives its budget and whether a
+/// failure counts as a remote failure.
+#[derive(Debug, Clone, Copy)]
+enum CallPurpose {
+    /// Confirm a name against the server with `subscribe = false`.
+    Confirm,
+    /// Read the client cache for a name already in the subscribed ledger.
+    SubscribedCache,
+    /// Short cache probe; a failure is only a miss and never counts.
+    CacheProbe,
+}
+
+impl CallPurpose {
+    fn subscribe(self) -> bool {
+        !matches!(self, Self::Confirm)
+    }
+
+    fn bound(self) -> Duration {
+        match self {
+            Self::CacheProbe => NACOS_CACHE_READ_TIMEOUT,
+            Self::Confirm | Self::SubscribedCache => NACOS_LOOKUP_TIMEOUT,
+        }
+    }
+
+    fn counts_as_remote_failure(self) -> bool {
+        !matches!(self, Self::CacheProbe)
+    }
 }
 
 /// Answers from the Nacos client's own naming cache.
@@ -300,6 +329,22 @@ impl ServiceCatalog for NacosServiceWatcher {
             },
         }
     }
+
+    async fn peek(&self, service: &str) -> CatalogPeek {
+        if !self.filter.is_selected(service) {
+            return CatalogPeek::Local(CatalogAnswer::Unknown);
+        }
+        let now = doggy_dns_basic::time::unix_now_secs();
+        // An unsubscribed name in the open backoff window is refused before
+        // any cache read, so its outcome is already fixed.
+        if self.backoff.is_open(now) && !self.subscriptions.contains(service) {
+            return CatalogPeek::Local(CatalogAnswer::Unavailable);
+        }
+        match self.subscriptions.peek_parsed_answer(service) {
+            Some(answer) => CatalogPeek::Cached(answer),
+            None => CatalogPeek::Miss,
+        }
+    }
 }
 
 impl NacosServiceWatcher {
@@ -326,33 +371,8 @@ impl NacosServiceWatcher {
     /// server's own list, and the reply is what credits the registry for
     /// [`entry_of`] from then on.
     async fn answer_from_server(&self, service: &str) -> CatalogAnswer {
-        let confirmed = match bounded_call(
-            NACOS_LOOKUP_TIMEOUT,
-            self.query_naming_service(service, false),
-        )
-        .await
-        {
-            Ok(instances) => instances,
-            Err(failure) => {
-                match failure {
-                    CallFailure::Sdk(e) => {
-                        tracing::warn!(
-                            "nacos could not confirm service '{}': {}; answering SERVFAIL so a failure is not negative-cached as NXDOMAIN",
-                            service,
-                            e
-                        );
-                    }
-                    CallFailure::Timeout => {
-                        tracing::warn!(
-                            "nacos did not confirm service '{}' within {:?}; answering SERVFAIL so a hang is not negative-cached as NXDOMAIN",
-                            service,
-                            NACOS_LOOKUP_TIMEOUT
-                        );
-                    }
-                }
-                self.record_remote_failure();
-                return CatalogAnswer::Unavailable;
-            }
+        let Some(confirmed) = self.bounded_query(service, CallPurpose::Confirm).await else {
+            return CatalogAnswer::Unavailable;
         };
         // A reply is evidence the server answers, which is what the counter and
         // any window are measuring.
@@ -399,23 +419,7 @@ impl NacosServiceWatcher {
     /// timeout and error policy stay in one place, and callers add their own
     /// ledger rules around it.
     async fn read_cache_bounded(&self, service: &str) -> Option<CatalogAnswer> {
-        let instances = match bounded_call(
-            NACOS_CACHE_READ_TIMEOUT,
-            self.query_naming_service(service, true),
-        )
-        .await
-        {
-            Ok(instances) => instances,
-            Err(CallFailure::Sdk(e)) => {
-                tracing::debug!(
-                    "the nacos client could not read service '{}': {}",
-                    service,
-                    e
-                );
-                return None;
-            }
-            Err(CallFailure::Timeout) => return None,
-        };
+        let instances = self.bounded_query(service, CallPurpose::CacheProbe).await?;
         self.parsed_answer(service, &instances)
     }
 
@@ -473,35 +477,83 @@ impl NacosServiceWatcher {
     /// moments ago can still miss; the SDK then re-fetches inline, which is a call
     /// that reaches Nacos and is bounded and counted like any other.
     async fn read_client_cache(&self, service: &str) -> CatalogAnswer {
-        let instances = match bounded_call(
-            NACOS_LOOKUP_TIMEOUT,
-            self.query_naming_service(service, true),
+        let Some(instances) = self
+            .bounded_query(service, CallPurpose::SubscribedCache)
+            .await
+        else {
+            return CatalogAnswer::Unavailable;
+        };
+        self.parsed_answer(service, &instances)
+            .unwrap_or(CatalogAnswer::Unknown)
+    }
+
+    /// Run one bounded SDK call for `service`; failures go through the single
+    /// classifier and return `None` for the caller's own answer policy.
+    async fn bounded_query(
+        &self,
+        service: &str,
+        purpose: CallPurpose,
+    ) -> Option<Arc<Vec<ServiceInstance>>> {
+        match bounded_call(
+            purpose.bound(),
+            self.query_naming_service(service, purpose.subscribe()),
         )
         .await
         {
-            Ok(instances) => instances,
-            Err(CallFailure::Sdk(e)) => {
-                tracing::warn!(
+            Ok(instances) => Some(instances),
+            Err(failure) => {
+                self.classify_failure(service, purpose, failure);
+                None
+            }
+        }
+    }
+
+    /// Log and account for one failed bounded call. Only calls that reach Nacos
+    /// count toward backoff; a cache probe only logs an SDK error as debug.
+    fn classify_failure(
+        &self,
+        service: &str,
+        purpose: CallPurpose,
+        failure: CallFailure<nacos_sdk::api::error::Error>,
+    ) {
+        match purpose {
+            CallPurpose::Confirm => match failure {
+                CallFailure::Sdk(error) => tracing::warn!(
+                    "nacos could not confirm service '{}': {}; answering SERVFAIL so a failure is not negative-cached as NXDOMAIN",
+                    service,
+                    error
+                ),
+                CallFailure::Timeout => tracing::warn!(
+                    "nacos did not confirm service '{}' within {:?}; answering SERVFAIL so a hang is not negative-cached as NXDOMAIN",
+                    service,
+                    purpose.bound()
+                ),
+            },
+            CallPurpose::SubscribedCache => match failure {
+                CallFailure::Sdk(error) => tracing::warn!(
                     "failed to read the nacos client cache for subscribed service '{}': {}; answering SERVFAIL",
                     service,
-                    e
-                );
-                self.record_remote_failure();
-                return CatalogAnswer::Unavailable;
-            }
-            Err(CallFailure::Timeout) => {
-                tracing::warn!(
+                    error
+                ),
+                CallFailure::Timeout => tracing::warn!(
                     "the nacos client did not answer for subscribed service '{}' within {:?}; answering SERVFAIL",
                     service,
-                    NACOS_LOOKUP_TIMEOUT
-                );
-                self.record_remote_failure();
-                return CatalogAnswer::Unavailable;
+                    purpose.bound()
+                ),
+            },
+            CallPurpose::CacheProbe => {
+                if let CallFailure::Sdk(error) = failure {
+                    tracing::debug!(
+                        "the nacos client could not read service '{}': {}",
+                        service,
+                        error
+                    );
+                }
             }
-        };
-
-        self.parsed_answer(service, &instances)
-            .unwrap_or(CatalogAnswer::Unknown)
+        }
+        if purpose.counts_as_remote_failure() {
+            self.record_remote_failure();
+        }
     }
 
     /// Arm the subscription for `service` without waiting on it.
@@ -577,6 +629,44 @@ mod tests {
         assert_eq!(watcher.subscriptions.count(), 0);
         assert!(!watcher.subscriptions.is_in_flight("new-service"));
         assert!(!watcher.subscriptions.is_confirmed("new-service"));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn peek_reports_local_miss_failure_and_filter_rejection_without_side_effects() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("doggy-dns-nacos-peek-{}", std::process::id()));
+        let watcher = NacosServiceWatcher::with_cache_dir(
+            "127.0.0.1:1",
+            "ns",
+            "group",
+            ServiceFilter::from_config(None).expect("default filter"),
+            8,
+            None,
+            Some(cache_dir.clone()),
+        )
+        .await
+        .expect("watcher builds without a reachable server");
+
+        assert!(matches!(
+            watcher.peek("order-service").await,
+            CatalogPeek::Miss
+        ));
+        assert!(matches!(
+            watcher.peek("com.foo.Bar").await,
+            CatalogPeek::Local(CatalogAnswer::Unknown)
+        ));
+
+        let now = doggy_dns_basic::time::unix_now_secs();
+        watcher.backoff.record_failure(now);
+        watcher.backoff.record_failure(now);
+        assert!(watcher.backoff.record_failure(now));
+        assert!(matches!(
+            watcher.peek("order-service").await,
+            CatalogPeek::Local(CatalogAnswer::Unavailable)
+        ));
+        assert_eq!(watcher.subscriptions.count(), 0);
+        assert!(!watcher.subscriptions.is_in_flight("order-service"));
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

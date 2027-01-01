@@ -35,11 +35,15 @@ impl Remote {
 
     pub(crate) fn persisted_probe(
         &self,
-    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>> {
+    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool) + Send + Sync>> {
         None
     }
 
-    pub(crate) fn start(&mut self, _live: &mut LiveState) -> JoinHandle<()> {
+    pub(crate) fn start(
+        &mut self,
+        _live: &mut LiveState,
+        _on_persist_failure: Option<super::PersistFailureRecorder>,
+    ) -> JoinHandle<()> {
         tokio::spawn(async {})
     }
 

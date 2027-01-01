@@ -4,8 +4,9 @@ mod common;
 
 use common::{FakeExplain, forward_plugins, test_live, test_state};
 use doggy_dns_control::explain_control::{
-    AclOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest, QueryOutcome,
-    RouteDetailOutcome, RouteOutcome, UnsupportedOutcome, XdpOutcome,
+    AclOutcome, CacheOutcome, ExplainAdmin, ExplainAdminError, ExplainOutcome, ExplainRequest,
+    NacosOutcome, QueryOutcome, ResultOutcome, RouteDetailOutcome, RouteOutcome,
+    UnsupportedOutcome, XdpOutcome,
 };
 use doggy_dns_control::server::{DoggyMcpServer, ExplainQueryArgs};
 use rmcp::handler::server::wrapper::Parameters;
@@ -126,12 +127,6 @@ impl ExplainAdmin for KindExplain {
                     reason: "plugin_not_inspectable",
                 },
             },
-            "nacos" => RouteDetailOutcome::Nacos {
-                nacos: UnsupportedOutcome {
-                    cache_inspectable: false,
-                    reason: "plugin_not_inspectable",
-                },
-            },
             _ => panic!("unsupported kind fixture"),
         };
         Ok(ExplainOutcome {
@@ -161,7 +156,7 @@ impl ExplainAdmin for KindExplain {
 
 #[tokio::test]
 async fn explain_query_serializes_each_unsupported_kind_nested() {
-    for kind in ["native", "forward", "recursive", "nacos"] {
+    for kind in ["native", "forward", "recursive"] {
         let state = test_state(forward_plugins(), CONFIG_TEXT)
             .with_explain_control(Arc::new(KindExplain { kind }));
         let server = DoggyMcpServer::new(Arc::new(state), test_live());
@@ -291,4 +286,71 @@ fn explain_query_args_reject_unknown_missing_and_non_bool() {
     }))
     .expect_err("non-boolean resolve is rejected");
     assert!(error.to_string().contains("boolean"), "{error}");
+}
+
+/// Returns a Nacos detail payload so its nested shape can be checked through
+/// the tool without a live Nacos registry.
+struct NacosExplainFixture;
+
+#[async_trait::async_trait]
+impl ExplainAdmin for NacosExplainFixture {
+    async fn explain(&self, request: ExplainRequest) -> Result<ExplainOutcome, ExplainAdminError> {
+        Ok(ExplainOutcome {
+            query: QueryOutcome {
+                name: "api.example.com.".into(),
+                record_type: request.record_type,
+                client_ip: request.client_ip,
+            },
+            view: "default".into(),
+            acl: AclOutcome {
+                decision: "allow",
+                action: None,
+            },
+            xdp: XdpOutcome { enabled: false },
+            route: Some(RouteOutcome {
+                plugin: "nacos[0]".into(),
+                kind: "nacos",
+                matched_zone: Some("example.com.".into()),
+                authoritative: Some(true),
+                detail: RouteDetailOutcome::Nacos {
+                    nacos: NacosOutcome {
+                        cache: Some(CacheOutcome {
+                            state: "hit",
+                            remaining_ttl_secs: None,
+                        }),
+                        result: Some(ResultOutcome {
+                            status: "NOERROR".into(),
+                            aa: 1,
+                            ra: 0,
+                        }),
+                        weighted: Some(true),
+                    },
+                },
+            }),
+            resolution: None,
+            reason: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn explain_query_serializes_nacos_detail_nested() {
+    let state = test_state(forward_plugins(), CONFIG_TEXT)
+        .with_explain_control(Arc::new(NacosExplainFixture));
+    let server = DoggyMcpServer::new(Arc::new(state), test_live());
+    let json = first_text_json(
+        &server
+            .explain_query(args("api.example.com.", false))
+            .await
+            .expect("tool succeeds"),
+    );
+    assert_eq!(json["route"]["kind"], "nacos");
+    assert_eq!(json["route"]["nacos"]["cache"]["state"], "hit");
+    assert!(json["route"]["nacos"]["cache"]["remaining_ttl_secs"].is_null());
+    assert_eq!(json["route"]["nacos"]["result"]["status"], "NOERROR");
+    assert_eq!(json["route"]["nacos"]["result"]["aa"], 1);
+    assert_eq!(json["route"]["nacos"]["result"]["ra"], 0);
+    assert_eq!(json["route"]["nacos"]["weighted"], true);
+    assert!(json["route"].get("sql").is_none());
+    assert!(json["reason"].is_null());
 }

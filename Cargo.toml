@@ -73,7 +73,8 @@ nacos-sdk = { workspace = true }
 reqwest = { workspace = true }
 # Reload tests exercise a real SQLite-backed SQL plugin through the config path.
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
-tokio = { workspace = true }
+# Nacos e2e and runtime smoke tests spawn the binary and relay its gRPC port.
+tokio = { workspace = true, features = ["process"] }
 toml = { workspace = true }
 
 # musl is excluded conservatively: it is not among the crate's tested targets
@@ -103,7 +104,20 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false }
-tokio = { version = "1", features = ["full"] }
+# Explicit union of features used by the workspace. Crates that only need a
+# subset keep their own tokio dependency (plugin, sql); test-only `process` is
+# enabled on the root dev-dependency.
+tokio = { version = "1", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -116,12 +130,19 @@ libc = "0.2"
 tikv-jemallocator = "0.8"
 
 # Observability (OTLP -> OpenObserve / OTel Collector / Vector)
+# 0.23 matches reqwest/rmcp/hyper-util; sqlx-core and tonic (via nacos-sdk)
+# still pull 0.22 transitively, so the duplicate cannot be unified without
+# replacing those dependents.
 base64 = "0.23"
-opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
+# `experimental_metrics_bound_instruments` is an upstream experimental API used
+# by the bounded query-metric attributes; revisit when the feature stabilizes
+# or when bumping the 0.33 line.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs", "experimental_metrics_bound_instruments"] }
 opentelemetry-appender-tracing = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "logs", "internal-logs"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs", "metrics"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
+# Same experimental bound-instrument feature as `opentelemetry` above.
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "internal-logs", "experimental_metrics_bound_instruments"] }
 pprof = "0.15"
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }

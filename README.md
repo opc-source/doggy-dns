@@ -44,7 +44,7 @@ doggy-dns/                    # Binary entrypoint
   crates/
     doggy-dns-basic/          # Config types, loading, validation and dependency-free compiled policy matchers
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
-    doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
+    doggy-dns-core/           # Server runtime, handler, middleware
     doggy-dns-runtime/        # Management loop, reload coordination and control adapters
     doggy-dns-nacos/          # Nacos service discovery backend
     doggy-dns-sql/            # Read-only SQL zones: SQLite, PostgreSQL, MySQL; lazy or snapshot

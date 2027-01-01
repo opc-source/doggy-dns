@@ -1054,6 +1054,201 @@ async fn prepare_added_view(fixture: &SqlReloadFixture) -> crate::reload::coordi
         .expect("prepare candidate")
 }
 
+async fn local_reload_fixture() -> (
+    doggy_dns_testutil::TempDir,
+    std::path::PathBuf,
+    crate::reload::Coordinator,
+    Arc<crate::reload_admin::ReloadState>,
+    tokio::runtime::Handle,
+) {
+    let dir = doggy_dns_testutil::TempDir::new().expect("temp dir");
+    let path = dir.path().join("doggy-dns.toml");
+    let base = "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+                [[plugins]]\nname='upstream'\nkind='forward'\n\
+                upstream=['127.0.0.1:9']\n";
+    std::fs::write(&path, base).expect("write config");
+    let loaded = doggy_dns_basic::load_config(&path).expect("load config");
+    let view_catalog = Arc::new(ViewCatalog::compile(&loaded.config.views).expect("views"));
+    let views = ViewPolicy::new(Arc::clone(&view_catalog));
+    let handle = tokio::runtime::Handle::current();
+    let build = crate::plugins::build_authority_chain(
+        &loaded.config,
+        crate::plugins::Resources::new(),
+        &views,
+        &handle,
+    )
+    .await
+    .expect("build chain");
+    let factory = crate::reload::Factory {
+        middleware: Vec::new(),
+        acl: doggy_dns_core::security::Acl::new(loaded.config.acl.clone()).expect("acl"),
+        rrl: doggy_dns_core::security::Rrl::disabled(),
+        views,
+        kernel: None,
+        xdp_enabled: false,
+        purge: None,
+        rotation: AnswerRotation::new(false),
+        dns_handle: handle.clone(),
+    };
+    let status = crate::reload_admin::ReloadState::new(
+        loaded.config.delivery.source,
+        doggy_dns_control::reload_control::LoadedFrom::File,
+        None,
+        None,
+    );
+    let coordinator =
+        crate::reload::Coordinator::new(factory, loaded, build, view_catalog, Arc::clone(&status));
+    (dir, path, coordinator, status, handle)
+}
+
+#[tokio::test]
+async fn local_reload_classifies_read_failures_as_failed_and_invalid_candidates_as_rejected() {
+    let (_dir, path, mut coordinator, status, handle) = local_reload_fixture().await;
+
+    std::fs::remove_file(&path).expect("remove config");
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("a missing configuration file must fail");
+    assert_eq!(error.kind(), "failed");
+    assert_eq!(error.message(), "could not read the configuration file");
+    status.record_error(error.kind(), error.message());
+    let snapshot = status.snapshot();
+    assert_eq!(snapshot.last_result.as_deref(), Some("failed"));
+    assert_eq!(
+        snapshot.last_error.as_deref(),
+        Some("could not read the configuration file")
+    );
+    assert_eq!(snapshot.generation, 1);
+    assert!(!snapshot.in_progress);
+    let dry = coordinator.dry_run_local().await;
+    assert_eq!(dry.result, "failed");
+    assert_eq!(
+        dry.message.as_deref(),
+        Some("could not read the configuration file")
+    );
+
+    // An unreadable path is also a source read failure.
+    std::fs::create_dir(&path).expect("replace config with a directory");
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("a directory configuration path must fail");
+    assert_eq!(error.kind(), "failed");
+    assert_eq!(coordinator.dry_run_local().await.result, "failed");
+    std::fs::remove_dir(&path).expect("remove directory");
+
+    // Invalid TOML must not echo the offending source line or candidate values.
+    std::fs::write(
+        &path,
+        "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+         password = top-secret-value\n",
+    )
+    .expect("write invalid toml");
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("invalid TOML must be rejected");
+    assert_eq!(error.kind(), "rejected");
+    assert_eq!(
+        error.message(),
+        "could not parse or validate the configuration file"
+    );
+    assert!(!error.message().contains("top-secret-value"));
+    status.record_error(error.kind(), error.message());
+    let snapshot = status.snapshot();
+    assert_eq!(snapshot.last_result.as_deref(), Some("rejected"));
+    assert_eq!(snapshot.generation, 1);
+    assert!(!snapshot.in_progress);
+    let dry = coordinator.dry_run_local().await;
+    assert_eq!(dry.result, "rejected");
+    assert_eq!(
+        dry.message.as_deref(),
+        Some("could not parse or validate the configuration file")
+    );
+    assert!(
+        !dry.message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("top-secret-value")
+    );
+
+    // A readable document that fails validation is also a rejected candidate.
+    std::fs::write(
+        &path,
+        "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n",
+    )
+    .expect("write validation failure");
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("an invalid candidate must be rejected");
+    assert_eq!(error.kind(), "rejected");
+    assert_eq!(coordinator.dry_run_local().await.result, "rejected");
+}
+
+#[tokio::test]
+async fn local_reload_rejects_non_utf8_config_content() {
+    let (_dir, path, mut coordinator, status, handle) = local_reload_fixture().await;
+
+    std::fs::write(&path, [0xff, 0xfe, 0xfd]).expect("write non-UTF-8 config");
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("non-UTF-8 configuration content must be rejected");
+    assert_eq!(error.kind(), "rejected");
+    assert_eq!(
+        error.message(),
+        "could not parse or validate the configuration file"
+    );
+    status.record_error(error.kind(), error.message());
+    let snapshot = status.snapshot();
+    assert_eq!(snapshot.last_result.as_deref(), Some("rejected"));
+    assert_eq!(snapshot.generation, 1);
+    assert!(!snapshot.in_progress);
+
+    let dry = coordinator.dry_run_local().await;
+    assert_eq!(dry.result, "rejected");
+    assert_eq!(
+        dry.message.as_deref(),
+        Some("could not parse or validate the configuration file")
+    );
+}
+
+#[tokio::test]
+async fn local_reload_of_a_nacos_bootstrap_requires_restart() {
+    let (_dir, path, mut coordinator, status, handle) = local_reload_fixture().await;
+
+    std::fs::write(
+        &path,
+        "[server]\nlisten_addr='127.0.0.1'\nport=15353\nworker_threads=1\n\
+         [config]\nsource='nacos'\n[config.nacos]\nserver_addr='127.0.0.1:8848'\n\
+         namespace='public'\ngroup='DNS'\ndata_id='runtime'\n\
+         cache_dir='/tmp/doggy-dns-test-cache'\n",
+    )
+    .expect("write Nacos bootstrap");
+
+    let error = coordinator
+        .reload(&handle, None)
+        .await
+        .expect_err("switching a local process to a Nacos bootstrap requires restart");
+    assert_eq!(error.kind(), "restart_required");
+    assert_eq!(
+        error.message(),
+        "changing configuration source requires restart"
+    );
+    assert_eq!(error.restart_reasons(), vec!["config.source".to_string()]);
+
+    let dry = coordinator.dry_run_local().await;
+    assert_eq!(dry.result, "restart_required");
+    assert_eq!(dry.restart_required, vec!["config.source".to_string()]);
+    assert_eq!(
+        dry.message.as_deref(),
+        Some("changing configuration source requires restart")
+    );
+    assert_eq!(status.snapshot().generation, 1);
+}
+
 #[tokio::test]
 async fn commit_reprepares_sql_views_when_a_metadata_round_interleaves() {
     let mut fixture = sql_reload_fixture().await;

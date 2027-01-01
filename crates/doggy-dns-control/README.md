@@ -309,7 +309,7 @@ startup because dropping the manager detaches the program.
 
 Diagnoses how one hypothetical IN/QUERY would be handled: the view selected
 from `client_ip`, the ACL verdict, whether XDP is enabled, the first matching
-chain entry and, for SQL plugins, its cache state and SOA serial. Read-only by
+chain entry and, for SQL and Nacos plugins, its read-only detail. Read-only by
 default; `resolve = true` also performs a real admin resolution.
 
 **Input:** `name`, `type` and `client_ip` are required; `resolve` is optional
@@ -368,11 +368,31 @@ A SQL lazy hit:
   `matched_zone` is the matched origin (`null` for a resolver with empty
   `zones` or an unknown SQL zone set); `authoritative` is the entry's effective
   mode (`null` when undeterminable).
-- `mode`, `cache`, `soa_serial` and `result` are SQL-only. `cache.state` is
-  `hit` (with `remaining_ttl_secs`, rounded down), `stale` or `miss` for lazy
-  zones and `null` for snapshot zones; `result` is filled only when read-only
-  state determines it (`status`, `aa` and `ra` as 0/1). Other kinds emit their
-  own `route.<kind>` object with no cache detail, for example
+- `mode`, `cache`, `soa_serial` and `result` belong to `route.sql`.
+  `cache.state` is `hit` (with `remaining_ttl_secs`, rounded down), `stale` or
+  `miss` for lazy zones and `null` for snapshot zones; `result` is filled only
+  when read-only state determines it (`status`, `aa` and `ra` as 0/1).
+- `route.nacos` carries `cache` (`hit` or `miss` where local evidence exists,
+  `null` for apex answers and local policy decisions; `remaining_ttl_secs` is
+  always `null`), `result` (same shape as SQL `result`; `null` on cache miss,
+  an overlay-skipped negative or a failure) and `weighted` (`true`/`false` for
+  a positive A/AAAA service answer, `null` otherwise). A cache hit with a
+  weighted answer looks like:
+
+  ```json
+  "nacos": {
+    "cache": { "state": "hit", "remaining_ttl_secs": null },
+    "result": { "status": "NOERROR", "aa": 1, "ra": 0 },
+    "weighted": true
+  }
+  ```
+
+  A cache miss reports `cache_miss` with `result: null` and `weighted: null`.
+
+  Read-only explain never touches Nacos ledger timestamps, arms subscriptions
+  or contacts the registry.
+- `native`, `forward` and `recursive` emit their own `route.<kind>` object with
+  no cache detail, for example
   `{"forward": {"cache_inspectable": false, "reason": "plugin_not_inspectable"}}`;
   that `plugin_not_inspectable` reason stays nested there and never moves to
   the top-level `reason`.
@@ -381,7 +401,7 @@ A SQL lazy hit:
   entry skipped) and `answers` (answer-section record count). A resolution
   failure such as `SERVFAIL` appears in `resolution.status` and does not fail
   the tool call. `route` still shows the pre-resolution read-only verdict.
-- Top-level `reason` explains a `null` route or SQL detail, and is `null`
+- Top-level `reason` explains a `null` route or SQL/Nacos detail, and is `null`
   otherwise — including on an ACL denial, whose verdict is already in `acl`.
   Values: `no_matching_plugin`, `zone_not_loaded`, `zone_tombstoned` (also
   used when a zone is refused for signed rows, since both are held in the same
@@ -637,7 +657,10 @@ The following JSON field names are part of the stable contract and must not be r
   `route.matched_zone`, `route.authoritative`, `route.sql.mode`,
   `route.sql.cache.state`, `route.sql.cache.remaining_ttl_secs`,
   `route.sql.soa_serial`, `route.sql.result.status`, `route.sql.result.aa`,
-  `route.sql.result.ra`, per-kind `route.<kind>.cache_inspectable`,
+  `route.sql.result.ra`, `route.nacos.cache.state`,
+  `route.nacos.cache.remaining_ttl_secs`, `route.nacos.result.status`,
+  `route.nacos.result.aa`, `route.nacos.result.ra`, `route.nacos.weighted`,
+  per-kind `route.<kind>.cache_inspectable`,
   `route.<kind>.reason`, `resolution.status`, `resolution.aa`,
   `resolution.ra`, `resolution.answered_by`, `resolution.answers`, `reason`
 - `GET /readyz` → `signals`

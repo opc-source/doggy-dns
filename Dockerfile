@@ -23,8 +23,13 @@
 #   --build-arg CARGO_MIRROR_INDEX=sparse+https://rsproxy.cn/index/
 #   --build-arg GHPROXY=https://gh-proxy.com/
 
-ARG BUILDER_IMAGE=docker.io/library/rust:1-slim-bookworm
-ARG RUNTIME_IMAGE=docker.io/library/debian:12-slim
+# Overriding BUILDER_IMAGE/RUNTIME_IMAGE replaces the pinned digest; append
+# the mirror's own @sha256:... digest when reproducibility matters.
+#
+# Digests pin the multi-arch manifests observed on 2027-01-01. Update them
+# together with the mirror examples above when refreshing either image.
+ARG BUILDER_IMAGE=docker.io/library/rust:1-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de
+ARG RUNTIME_IMAGE=docker.io/library/debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # ----------------------------------------------------------------------------
 # builder: the release binary, with or without the XDP fast path.

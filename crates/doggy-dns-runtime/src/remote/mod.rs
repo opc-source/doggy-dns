@@ -13,6 +13,9 @@ pub(crate) use backend::Remote;
 use doggy_dns_basic::{LoadedConfig, StartupFile};
 use std::sync::Arc;
 
+/// Called once per failed LKG persist so metrics do not depend on a later poll.
+pub(crate) type PersistFailureRecorder = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Why the reload driver woke up for a remote source.
 #[cfg_attr(not(feature = "nacos"), allow(dead_code))]
 pub(crate) enum Wake {

@@ -143,13 +143,13 @@ async fn rotated_cname_tail_reaches_the_xdp_cache_payload() {
 }
 
 #[tokio::test]
-async fn rotate_answers_cycles_the_cloned_record_path() {
+async fn rotate_answers_cycles_the_record_set_path() {
     // Rotation lives at the one choke point every record path passes through.
     //
-    // The fake authority keeps its records behind an `Arc` rather than an owned
-    // `Vec`: that is a record-set shape, which `ExternalView` materializes by
-    // clone. `native` and `forward` return `AuthLookup::Resolved` instead, which
-    // the next test covers.
+    // The fake authority keeps its records in a `RecordSet` rather than an
+    // owned `Vec`: `ExternalView` borrows that lookup section and iterates it
+    // in place. `native` and `forward` return `AuthLookup::Resolved` instead,
+    // which the next test covers.
     let chain = AuthorityChain::new(vec![(
         "external".to_string(),
         external_authority(MockZoneHandler::new(
@@ -187,7 +187,7 @@ async fn rotate_answers_cycles_the_cloned_record_path() {
             vec![Ipv4Addr::new(203, 0, 113, 2), Ipv4Addr::new(203, 0, 113, 1)],
             vec![Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::new(203, 0, 113, 2)],
         ],
-        "the clone-collect path must rotate like the move path"
+        "the record-set path must rotate like the move path"
     );
 }
 

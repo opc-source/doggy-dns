@@ -112,36 +112,34 @@ pub(crate) fn validate_bootstrap(config: &DoggyDnsConfig) -> anyhow::Result<()> 
             || config.xdp.hook_mode != XdpHookMode::Native,
         "xdp.hook_mode = \"native\" requires xdp.attach_mode = \"auto\""
     );
-    if config.xdp.enabled {
+    anyhow::ensure!(
+        config.xdp.cache_size > 0,
+        "xdp.cache_size must be greater than 0"
+    );
+    anyhow::ensure!(
+        config.xdp.positive_ttl > 0,
+        "xdp.positive_ttl must be greater than 0"
+    );
+    anyhow::ensure!(
+        config.xdp.negative_ttl > 0,
+        "xdp.negative_ttl must be greater than 0"
+    );
+    if config.xdp.refresh_mode == XdpRefreshMode::Stale {
         anyhow::ensure!(
-            config.xdp.cache_size > 0,
-            "xdp.cache_size must be greater than 0"
-        );
-        anyhow::ensure!(
-            config.xdp.positive_ttl > 0,
-            "xdp.positive_ttl must be greater than 0"
-        );
-        anyhow::ensure!(
-            config.xdp.negative_ttl > 0,
-            "xdp.negative_ttl must be greater than 0"
-        );
-        if config.xdp.refresh_mode == XdpRefreshMode::Stale {
-            anyhow::ensure!(
-                (1..=3600).contains(&config.xdp.refresh_lease_secs),
-                "xdp.refresh_lease_secs must be between 1 and 3600 in stale mode"
-            );
-        }
-        anyhow::ensure!(
-            config.xdp.pin_path.starts_with("/sys/fs/bpf/"),
-            "xdp.pin_path must be under /sys/fs/bpf/"
-        );
-        // bpffs will not pin an object whose name contains a dot — the loader's
-        // `BPF_OBJ_PIN` fails with `EPERM` — so a dotted path can never attach.
-        anyhow::ensure!(
-            !config.xdp.pin_path.contains('.'),
-            "xdp.pin_path must not contain '.': bpffs cannot pin an object with that name"
+            (1..=3600).contains(&config.xdp.refresh_lease_secs),
+            "xdp.refresh_lease_secs must be between 1 and 3600 in stale mode"
         );
     }
+    anyhow::ensure!(
+        config.xdp.pin_path.starts_with("/sys/fs/bpf/"),
+        "xdp.pin_path must be under /sys/fs/bpf/"
+    );
+    // bpffs will not pin an object whose name contains a dot — the loader's
+    // `BPF_OBJ_PIN` fails with `EPERM` — so a dotted path can never attach.
+    anyhow::ensure!(
+        !config.xdp.pin_path.contains('.'),
+        "xdp.pin_path must not contain '.': bpffs cannot pin an object with that name"
+    );
     if config.control.enabled {
         crate::net::socket_addr(&config.control.listen_addr, config.control.port).map_err(
             |_| {
@@ -451,6 +449,13 @@ fn validate_upstream(label: &str, upstream: Option<&[String]>) -> anyhow::Result
 }
 
 fn validate_observability(config: &ObservabilityConfig) -> anyhow::Result<()> {
+    // `log_format` shapes stdout even when OTLP export is disabled.
+    if let Some(format) = &config.log_format {
+        anyhow::ensure!(
+            format.eq_ignore_ascii_case("text") || format.eq_ignore_ascii_case("json"),
+            "observability.log_format must be one of text, json"
+        );
+    }
     if !config.enabled {
         return Ok(());
     }

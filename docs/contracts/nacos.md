@@ -54,3 +54,9 @@
   consecutive failures trigger 30 s of backoff. See
   [lookup paths](../architecture.md#nacos-integration)
   and [subscription rules](../configuration.md#nacos-subscription).
+- `explain` is read-only: it reports the matched zone and the decision
+  derivable from local cached evidence (plain/weighted positive, NODATA,
+  NXDOMAIN, overlay-skipped negative or failure) with cache hit/miss state
+  where available. It never touches ledger timestamps, arms subscriptions or
+  contacts Nacos; without local evidence it reports `cache_miss` instead of a
+  verdict.

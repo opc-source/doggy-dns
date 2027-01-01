@@ -375,7 +375,34 @@ enabled = true
 }
 
 #[test]
-fn validate_xdp_disabled_skips_validation() {
+fn validate_xdp_disabled_still_rejects_invalid_fields() {
+    for (field, settings) in [
+        ("cache_size", "cache_size = 0"),
+        ("positive_ttl", "positive_ttl = 0"),
+        ("negative_ttl", "negative_ttl = 0"),
+        ("refresh_lease_secs", "refresh_lease_secs = 0"),
+        ("refresh_lease_secs", "refresh_lease_secs = 3601"),
+        ("pin_path", "pin_path = \"/tmp/dns_cache\""),
+        (
+            "pin_path",
+            "pin_path = \"/sys/fs/bpf/doggy-dns/dns_cache.v1\"",
+        ),
+    ] {
+        let toml = format!(
+            "[server]\nlisten_addr = \"0.0.0.0\"\nport = 53\n\n[xdp]\nenabled = false\n\
+             {settings}\n\n[[plugins]]\nname = \"system\"\nkind = \"native\"\nenabled = true\n"
+        );
+        let config: DoggyDnsConfig = toml::from_str(&toml).expect("parse failed");
+        let err = validate_config(&config).expect_err("disabled XDP must still validate");
+        assert!(
+            err.to_string().contains(field),
+            "error should name {field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn validate_xdp_disabled_valid_defaults_accepted() {
     let toml = r#"
 [server]
 listen_addr = "0.0.0.0"
@@ -383,7 +410,8 @@ port = 53
 
 [xdp]
 enabled = false
-cache_size = 0
+refresh_mode = "off"
+refresh_lease_secs = 0
 
 [[plugins]]
 name = "system"
@@ -391,5 +419,5 @@ kind = "native"
 enabled = true
 "#;
     let config: DoggyDnsConfig = toml::from_str(toml).expect("parse failed");
-    validate_config(&config).expect("disabled XDP should skip validation");
+    validate_config(&config).expect("valid disabled XDP config should be accepted");
 }

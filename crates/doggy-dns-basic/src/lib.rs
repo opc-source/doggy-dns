@@ -29,7 +29,9 @@ use serde::Deserialize;
 
 pub use acl::{AclAction, AclConfig, AclDecision, AclDefault, Cidr, CompiledAcl};
 pub use control::{CONTROL_ENDPOINTS, ControlConfig};
-pub use load::{Bootstrap, LoadedConfig, StartupFile, load_config, read_startup};
+pub use load::{
+    Bootstrap, LoadedConfig, SourceChangeRequiresRestart, StartupFile, load_config, read_startup,
+};
 pub use middleware::MiddlewareConfig;
 pub use observability::{
     BasicAuthConfig, LogsConfig, MetricsConfig, MetricsTemporality, OTLP_SIGNAL_PATHS,
