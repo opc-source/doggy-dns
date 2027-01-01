@@ -1,8 +1,8 @@
 #![cfg(feature = "nacos")]
 #![allow(clippy::disallowed_methods)]
 
-use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
+use doggy_dns_nacos::test_support::TestCatalog;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
@@ -15,8 +15,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn setup_nacos_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
-    let cache = Arc::new(DashMap::new());
+fn setup_nacos_cache() -> Arc<TestCatalog> {
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "web-app".to_string(),
         vec![CachedInstance {
@@ -72,7 +72,7 @@ async fn chain_nacos_hit() {
 
 #[tokio::test]
 async fn chain_outside_nacos_zone_falls_to_forward() {
-    let cache = Arc::new(DashMap::new()); // empty cache
+    let cache = Arc::new(TestCatalog::new()); // empty cache
     let nacos = NacosAuthority::new(cache, nacos_zone(), 6);
 
     let chain = AuthorityChain::new(vec![
@@ -101,7 +101,7 @@ async fn chain_outside_nacos_zone_falls_to_forward() {
 
 #[tokio::test]
 async fn chain_unknown_service_in_nacos_zone_does_not_fall_to_forward() {
-    let cache = Arc::new(DashMap::new()); // empty cache
+    let cache = Arc::new(TestCatalog::new()); // empty cache
     let nacos = NacosAuthority::new(cache, nacos_zone(), 6);
 
     let chain = AuthorityChain::new(vec![

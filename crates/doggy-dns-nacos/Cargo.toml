@@ -12,7 +12,6 @@ doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-dashmap = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 nacos-sdk = { workspace = true }
@@ -22,6 +21,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+dashmap = { workspace = true }
 
 [[bench]]
 name = "nacos_bench"

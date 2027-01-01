@@ -1,10 +1,9 @@
 #![allow(clippy::disallowed_methods)]
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
 use doggy_dns_nacos::mapping::{service_name_from_name, to_dns_records};
-use doggy_dns_nacos::test_support::qname;
+use doggy_dns_nacos::test_support::{TestCatalog, qname};
 use doggy_dns_nacos::watcher::{CachedInstance, ServiceFilter};
 use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use hickory_proto::rr::{LowerName, Name, RecordType};
@@ -14,8 +13,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 
-fn make_populated_cache(count: usize) -> Arc<DashMap<String, Vec<CachedInstance>>> {
-    let cache = Arc::new(DashMap::new());
+fn make_populated_cache(count: usize) -> Arc<TestCatalog> {
+    let cache = Arc::new(TestCatalog::new());
     for i in 0..count {
         let key = format!("service-{}", i);
         let instances = vec![CachedInstance {

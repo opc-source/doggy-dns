@@ -3,7 +3,7 @@
 use doggy_dns_basic::AnyPolicy;
 use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
-use doggy_dns_plugin::response::{AuthorityResponse, resolve_weighted};
+use doggy_dns_plugin::response::{AuthorityResponse, pick_weighted_index};
 use doggy_dns_sql::ZoneSource;
 use doggy_dns_sql::snapshot::ZoneSnapshot;
 use doggy_dns_sql::source::{SqlSourceConfig, SqlZoneSource, is_invalid_zone};
@@ -137,9 +137,10 @@ async fn sql_keeps_all_candidates_and_original_ttl() {
             answers.iter().all(|record| record.ttl == 60),
             "the service keeps the stored rrset TTL"
         );
-        let selected = resolve_weighted(&Arc::from(answers.to_vec()), start, weights);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(a_ip(&selected[0]), Ipv4Addr::new(192, 0, 2, 2));
+        let index =
+            pick_weighted_index(answers.len(), start, weights).expect("one positive weight wins");
+        assert_eq!(index, 1);
+        assert_eq!(a_ip(&answers[index]), Ipv4Addr::new(192, 0, 2, 2));
     }
 }
 
@@ -355,9 +356,10 @@ async fn cname_chain_and_wildcard_carry_start_and_weights() {
     assert!(matches!(answers[0].data, RData::CNAME(CNAME(_))));
     assert_eq!(answers.len(), 3);
     assert_eq!(weights, &[0, 5]);
-    let selected = resolve_weighted(&Arc::from(answers.to_vec()), start, weights);
-    assert_eq!(selected.len(), 2);
-    assert_eq!(a_ip(&selected[1]), Ipv4Addr::new(192, 0, 2, 4));
+    let index =
+        pick_weighted_index(answers.len(), start, weights).expect("one positive weight wins");
+    assert_eq!(index, start + 1);
+    assert_eq!(a_ip(&answers[index]), Ipv4Addr::new(192, 0, 2, 4));
 }
 
 #[tokio::test]
@@ -388,6 +390,14 @@ async fn views_union_the_name_switch_and_invalid_data_fails_closed() {
         ],
     )
     .await;
+    insert_name(&mut conn, zone_id, "other.example.com.", false).await;
+    insert_a_record(
+        &mut conn,
+        zone_id,
+        "other.example.com.",
+        Ipv4Addr::new(192, 0, 2, 9),
+    )
+    .await;
     conn.close().await.expect("close writer");
 
     let views = Arc::new(
@@ -414,8 +424,8 @@ async fn views_union_the_name_switch_and_invalid_data_fails_closed() {
     let (answers, _, weights) = weighted_tail(&response);
     assert_eq!(answers.len(), 2);
     assert_eq!(weights, &[0, 5]);
-    let selected = resolve_weighted(&Arc::from(answers.to_vec()), 0, weights);
-    assert_eq!(a_ip(&selected[0]), Ipv4Addr::new(192, 0, 2, 4));
+    let index = pick_weighted_index(answers.len(), 0, weights).expect("one positive weight wins");
+    assert_eq!(a_ip(&answers[index]), Ipv4Addr::new(192, 0, 2, 4));
 
     let snapshot = snapshot_of(&source).await;
     let response = snapshot
@@ -430,8 +440,8 @@ async fn views_union_the_name_switch_and_invalid_data_fails_closed() {
     let (answers, _, weights) = weighted_tail(&response);
     assert_eq!(answers.len(), 2);
     assert_eq!(weights, &[0, 5]);
-    let selected = resolve_weighted(&Arc::from(answers.to_vec()), 0, weights);
-    assert_eq!(a_ip(&selected[0]), Ipv4Addr::new(192, 0, 2, 4));
+    let index = pick_weighted_index(answers.len(), 0, weights).expect("one positive weight wins");
+    assert_eq!(a_ip(&answers[index]), Ipv4Addr::new(192, 0, 2, 4));
 
     let mut corrupt = writer(&db.url()).await;
     sqlx::query("PRAGMA ignore_check_constraints = ON")
@@ -456,6 +466,17 @@ async fn views_union_the_name_switch_and_invalid_data_fails_closed() {
         .err()
         .expect("corrupt weighted must fail lazy lookup");
     assert!(is_invalid_zone(&error), "{error:#}");
+    // Lazy failure is scoped to the corrupt name; a sibling name still answers.
+    let other = source
+        .lookup(
+            &lower("example.com."),
+            DEFAULT_VIEW_ID,
+            &lower("other.example.com."),
+            RecordType::A,
+        )
+        .await
+        .expect("a sibling name is unaffected by another name's corrupt switch");
+    assert!(matches!(other.response, AuthorityResponse::Answer { .. }));
     let error = source
         .snapshot(&lower("example.com."))
         .await
@@ -516,9 +537,10 @@ async fn aaaa_shares_the_owner_name_switch() {
         assert_eq!(start, 0);
         assert_eq!(answers.len(), 2);
         assert_eq!(weights, &[0, 5]);
-        let selected = resolve_weighted(&Arc::from(answers.to_vec()), start, weights);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(a_ip(&selected[0]), Ipv4Addr::new(192, 0, 2, 2));
+        let index =
+            pick_weighted_index(answers.len(), start, weights).expect("one positive weight wins");
+        assert_eq!(index, 1);
+        assert_eq!(a_ip(&answers[index]), Ipv4Addr::new(192, 0, 2, 2));
     }
     let lazy_aaaa = source
         .lookup(&origin, DEFAULT_VIEW_ID, &query, RecordType::AAAA)
@@ -544,9 +566,9 @@ async fn aaaa_shares_the_owner_name_switch() {
                 .iter()
                 .all(|record| record.record_type() == RecordType::AAAA)
         );
-        let selected = resolve_weighted(&Arc::from(answers.to_vec()), start, weights);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(aaaa_ip(&selected[0]), v6(2));
+        let index =
+            pick_weighted_index(answers.len(), start, weights).expect("one positive weight wins");
+        assert_eq!(aaaa_ip(&answers[index]), v6(2));
     }
 }
 

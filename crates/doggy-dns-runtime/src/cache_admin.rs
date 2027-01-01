@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use doggy_dns_basic::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME};
 use doggy_dns_control::cache_control::{
     AnswerRecord, CacheAdmin, CacheAdminError, CacheFlushOutcome, FlushStrategy, RefreshedName,
-    validate_names_flush,
 };
 use doggy_dns_core::handler::{DoggyDnsHandler, resolve_in_process};
 use doggy_dns_plugin::CachePurge;
@@ -321,8 +320,8 @@ impl CacheAdmin for Caches {
         strategy: FlushStrategy,
         view: Option<&str>,
     ) -> Result<CacheFlushOutcome, CacheAdminError> {
-        validate_names_flush(names, record_types, strategy, view)
-            .map_err(CacheAdminError::Invalid)?;
+        // The MCP handler validates through `plan_flush` before dispatch; parse
+        // here is the one normalization step shared by all layers.
         let (names, record_types) = parse_inputs(names, record_types)?;
         // The catalog only holds declared views, so `default` (the reserved
         // one) is absent from it and has to be admitted explicitly; anything

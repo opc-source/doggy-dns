@@ -148,6 +148,9 @@ impl ConfigMetrics {
         }
     }
 
+    /// Update the fallback snapshot used before a live source is installed.
+    /// Once [`set_state_source`](Self::set_state_source) runs, gauge callbacks
+    /// read the live source directly, so later pushes are dropped.
     pub fn update_state(
         &self,
         generation: u64,
@@ -155,6 +158,14 @@ impl ConfigMetrics {
         lkg_active: bool,
         lkg_age_secs: Option<f64>,
     ) {
+        if self
+            .source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return;
+        }
         *self
             .state
             .lock()
@@ -238,6 +249,7 @@ mod tests {
             lkg_active: true,
             lkg_age_secs: Some(12.5),
         }));
+        metrics.update_state(2, Some(false), false, Some(99.0));
         provider.force_flush().expect("flush metrics");
 
         let exported = exported_metrics(&exporter);

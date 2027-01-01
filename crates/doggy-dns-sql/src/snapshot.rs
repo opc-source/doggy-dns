@@ -137,13 +137,8 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         }))
     }
 
-    fn negative_soa(&self, config: &SqlSourceConfig, zone: &ZoneRow) -> Arc<Record> {
-        let base_ttl = zone.minimum.min(zone.soa_ttl);
-        if crate::query::negative_ttl(base_ttl, config.negative_ttl_cap) < base_ttl {
-            negative_soa(config, zone)
-        } else {
-            Arc::clone(self.negative_soa)
-        }
+    fn negative_soa(&self, _config: &SqlSourceConfig, _zone: &ZoneRow) -> Arc<Record> {
+        Arc::clone(self.negative_soa)
     }
 
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {
@@ -251,9 +246,35 @@ impl ZoneSnapshot {
         }
     }
 
+    /// The negative SOA for `config`: the precomputed record when the cap
+    /// leaves its TTL unchanged, otherwise one record built for the cap. The
+    /// handler caches the result once per installed snapshot; this method is
+    /// for direct callers and tests.
+    fn negative_soa_for(&self, config: &SqlSourceConfig) -> Arc<Record> {
+        let base_ttl = self.zone.minimum.min(self.zone.soa_ttl);
+        if crate::query::negative_ttl(base_ttl, config.negative_ttl_cap) < base_ttl {
+            negative_soa(config, &self.zone)
+        } else {
+            Arc::clone(&self.negative_soa)
+        }
+    }
+
     pub async fn answer(
         &self,
         config: &SqlSourceConfig,
+        view: u32,
+        name: &LowerName,
+        record_type: RecordType,
+    ) -> Result<AuthorityResponse> {
+        let negative_soa = self.negative_soa_for(config);
+        self.answer_with_soa(config, &negative_soa, view, name, record_type)
+            .await
+    }
+
+    async fn answer_with_soa(
+        &self,
+        config: &SqlSourceConfig,
+        negative_soa: &Arc<Record>,
         view: u32,
         name: &LowerName,
         record_type: RecordType,
@@ -273,7 +294,7 @@ impl ZoneSnapshot {
             origin: &self.zone.origin_lower,
             view: view_data,
             default,
-            negative_soa: &self.negative_soa,
+            negative_soa,
         };
         // The lazy handler routes names at or below a cut before it reaches the
         // answer algorithm; a snapshot owns the same cut sets in memory, so it
@@ -303,6 +324,10 @@ pub struct SnapshotZoneHandler {
 
 struct SnapshotState {
     snapshot: Arc<ZoneSnapshot>,
+    /// `snapshot`'s negative SOA for this handler's fixed [`SqlSourceConfig`],
+    /// computed when the snapshot is installed so negative answers never
+    /// rebuild the record.
+    negative_soa: Arc<Record>,
     generation: u64,
     built_at: Instant,
 }
@@ -310,11 +335,13 @@ struct SnapshotState {
 impl SnapshotZoneHandler {
     pub fn new(snapshot: ZoneSnapshot, config: SqlSourceConfig) -> Self {
         let origin = snapshot.origin().clone();
+        let negative_soa = snapshot.negative_soa_for(&config);
         Self {
             origin,
             config,
             state: RwLock::new(SnapshotState {
                 snapshot: Arc::new(snapshot),
+                negative_soa,
                 generation: 0,
                 built_at: Instant::now(),
             }),
@@ -356,6 +383,7 @@ impl SnapshotZoneHandler {
             return false;
         }
         state.generation += 1;
+        state.negative_soa = snapshot.negative_soa_for(&self.config);
         state.snapshot = Arc::new(snapshot);
         state.built_at = Instant::now();
         self.builds.fetch_add(1, Ordering::Relaxed);
@@ -376,11 +404,19 @@ impl SnapshotZoneHandler {
     }
 
     fn current(&self) -> Arc<ZoneSnapshot> {
-        self.state
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&state.snapshot)
+    }
+
+    fn current_with_soa(&self) -> (Arc<ZoneSnapshot>, Arc<Record>) {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (Arc::clone(&state.snapshot), Arc::clone(&state.negative_soa))
     }
 
     pub(crate) async fn explain(
@@ -392,9 +428,12 @@ impl SnapshotZoneHandler {
         if !self.origin.zone_of(name) {
             return None;
         }
-        let snapshot = self.current();
+        let (snapshot, negative_soa) = self.current_with_soa();
         let authoritative = snapshot.authoritative();
-        let (result, reason) = match snapshot.answer(&self.config, view, name, record_type).await {
+        let (result, reason) = match snapshot
+            .answer_with_soa(&self.config, &negative_soa, view, name, record_type)
+            .await
+        {
             Ok(response) => crate::explain::classify_response(&response, authoritative),
             Err(_) => (None, Some("lookup_error")),
         };
@@ -452,11 +491,11 @@ impl AuthorityHandler for SnapshotZoneHandler {
         if !self.origin.zone_of(name) {
             return LookupControlFlow::Skip;
         }
-        let snapshot = self.current();
+        let (snapshot, negative_soa) = self.current_with_soa();
         let authoritative = snapshot.authoritative();
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let outcome = snapshot
-            .answer(&self.config, view, name, record_type)
+            .answer_with_soa(&self.config, &negative_soa, view, name, record_type)
             .await
             .map_err(|error| {
                 self.lookup_failures.fetch_add(1, Ordering::Relaxed);

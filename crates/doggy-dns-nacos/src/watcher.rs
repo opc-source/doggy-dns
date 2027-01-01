@@ -1,9 +1,9 @@
 use crate::authority::{CatalogAnswer, ServiceCatalog};
 use crate::bounded::{CallFailure, bounded_call};
+use crate::client::{NACOS_CLIENT_BUILD_TIMEOUT, build_with_timeout, client_props};
 use nacos_sdk::api::naming::{
     NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder, ServiceInstance,
 };
-use nacos_sdk::api::props::ClientProps;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -186,13 +186,11 @@ impl NacosServiceWatcher {
             max_subscriptions > 0,
             "nacos max_subscriptions must be greater than 0"
         );
-        let props = ClientProps::new()
-            .server_addr(server_addr)
-            .namespace(namespace)
-            .app_name(doggy_dns_plugin::APP_NAME)
-            // A service whose last instance disappears must reach the cache: with
-            // the SDK's empty-push protection on, that push is dropped and the
-            // stale address keeps being served until something else changes.
+        let (props, auth_enabled) = client_props(server_addr, namespace, auth);
+        // A service whose last instance disappears must reach the cache: with
+        // the SDK's empty-push protection on, that push is dropped and the
+        // stale address keeps being served until something else changes.
+        let props = props
             .naming_push_empty_protection(false)
             // Load the client's naming cache from disk at start-up. What a loaded
             // entry answers is a name the registry has not been reached yet, so it
@@ -200,21 +198,23 @@ impl NacosServiceWatcher {
             // live server gives afterwards. It also keeps a Nacos outage at boot
             // from failing the build (the client retries in the background).
             .naming_load_cache_at_start(true);
-        let props = match auth {
-            Some((username, password)) => props.auth_username(username).auth_password(password),
-            None => props,
-        };
         let props = match cache_dir {
             Some(cache_dir) => props.cache_dir(cache_dir),
             None => props,
         };
 
         let builder = NamingServiceBuilder::new(props);
-        let builder = match auth {
-            Some(_) => builder.enable_auth_plugin_http(),
-            None => builder,
+        let builder = if auth_enabled {
+            builder.enable_auth_plugin_http()
+        } else {
+            builder
         };
-        let naming_service = builder.build().await?;
+        let naming_service = build_with_timeout(
+            NACOS_CLIENT_BUILD_TIMEOUT,
+            "Nacos NamingService build",
+            builder.build(),
+        )
+        .await?;
 
         let watcher = Arc::new(Self {
             naming_service: Arc::new(naming_service),
@@ -376,12 +376,11 @@ impl NacosServiceWatcher {
     /// re-stamping an open window instead of letting it expire. The caller decides
     /// what a `None` means - ask the server, or refuse.
     ///
-    /// A hit is what arms the subscription. `get_all_instances` returns a cached
-    /// entry before a new subscribe request is sent, so without the call below a
-    /// disk-loaded entry would never be refreshed by a push or the polling updater,
-    /// and the name would stay out of the ledger to be probed again on every query.
-    /// The subscribe itself runs in the background: a cache answer never waits
-    /// for a registry round trip.
+    /// `arm_cache_probe` arms the subscription when the name is new (reserving
+    /// its ledger slot before the read), so even a disk-loaded entry is later
+    /// refreshed by a push or the polling updater instead of being probed again
+    /// on every query. A cache hit confirms the probe. The subscribe itself runs
+    /// in the background: a cache answer never waits for a registry round trip.
     async fn answer_from_cache(&self, service: &str) -> Option<CatalogAnswer> {
         if !self
             .subscriptions
@@ -392,7 +391,6 @@ impl NacosServiceWatcher {
         let hit = self.read_cache_bounded(service).await;
         if hit.is_some() {
             self.subscriptions.confirm(service);
-            self.subscribe_name(service);
         }
         hit
     }

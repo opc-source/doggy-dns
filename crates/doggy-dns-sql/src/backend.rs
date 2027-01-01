@@ -279,16 +279,18 @@ pub(crate) enum SqlBind<'a> {
 /// Build one statement and its bind list side by side. Every `bind_*` appends
 /// one placeholder to the SQL text, so statement and binds stay aligned by
 /// construction.
-pub(crate) struct SqlBuilder<'a, DB: SqlBackend> {
-    sql: String,
+pub(crate) struct SqlBuilder<'a, 'b, DB: SqlBackend> {
+    sql: &'b mut String,
     binds: Vec<SqlBind<'a>>,
     _backend: std::marker::PhantomData<fn() -> DB>,
 }
 
-impl<'a, DB: SqlBackend> SqlBuilder<'a, DB> {
-    pub(crate) fn with_capacity(binds: usize, sql_bytes: usize) -> Self {
+impl<'a, 'b, DB: SqlBackend> SqlBuilder<'a, 'b, DB> {
+    pub(crate) fn with_capacity(sql: &'b mut String, binds: usize, sql_bytes: usize) -> Self {
+        sql.clear();
+        sql.reserve(sql_bytes);
         Self {
-            sql: String::with_capacity(sql_bytes),
+            sql,
             binds: Vec::with_capacity(binds),
             _backend: std::marker::PhantomData,
         }
@@ -300,7 +302,8 @@ impl<'a, DB: SqlBackend> SqlBuilder<'a, DB> {
     }
 
     fn bind(&mut self, bind: SqlBind<'a>) {
-        DB::push_placeholder(self.binds.len() + 1, &mut self.sql);
+        let index = self.binds.len() + 1;
+        DB::push_placeholder(index, self.sql);
         self.binds.push(bind);
     }
 
@@ -319,7 +322,63 @@ impl<'a, DB: SqlBackend> SqlBuilder<'a, DB> {
     }
 
     pub(crate) fn sql(&self) -> &str {
-        &self.sql
+        self.sql.as_str()
+    }
+}
+
+/// One statement built into a caller-owned SQL buffer with stack-allocated
+/// binds. The fixed bind list covers the fixed-shape lazy reads, which never
+/// exceed a handful of placeholders and run on every cache miss, so neither
+/// the statement text nor the bind list allocates per query.
+pub(crate) struct ReusableSqlBuilder<'a, 'b, DB: SqlBackend> {
+    sql: &'b mut String,
+    binds: [SqlBind<'a>; 16],
+    len: usize,
+    _backend: std::marker::PhantomData<fn() -> DB>,
+}
+
+impl<'a, 'b, DB: SqlBackend> ReusableSqlBuilder<'a, 'b, DB> {
+    pub(crate) fn new(sql: &'b mut String) -> Self {
+        sql.clear();
+        Self {
+            sql,
+            binds: [SqlBind::Int(0); 16],
+            len: 0,
+            _backend: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn push(&mut self, literal: &str) -> &mut Self {
+        self.sql.push_str(literal);
+        self
+    }
+
+    fn bind(&mut self, bind: SqlBind<'a>) {
+        assert!(
+            self.len < self.binds.len(),
+            "statement bind capacity exceeded"
+        );
+        DB::push_placeholder(self.len + 1, self.sql);
+        self.binds[self.len] = bind;
+        self.len += 1;
+    }
+
+    pub(crate) fn bind_int(&mut self, value: i64) -> &mut Self {
+        self.bind(SqlBind::Int(value));
+        self
+    }
+
+    pub(crate) fn bind_text(&mut self, value: &'a str) -> &mut Self {
+        self.bind(SqlBind::Text(value));
+        self
+    }
+
+    pub(crate) fn binds(&self) -> &[SqlBind<'a>] {
+        &self.binds[..self.len]
+    }
+
+    pub(crate) fn sql(&self) -> &str {
+        self.sql.as_str()
     }
 }
 
@@ -492,7 +551,8 @@ mod tests {
 
     #[test]
     fn sql_builder_keeps_placeholders_and_binds_in_order() {
-        let mut builder = SqlBuilder::<sqlx::Sqlite>::with_capacity(2, 16);
+        let mut sql = String::new();
+        let mut builder = SqlBuilder::<sqlx::Sqlite>::with_capacity(&mut sql, 2, 16);
         builder
             .push("SELECT ")
             .bind_int(7)

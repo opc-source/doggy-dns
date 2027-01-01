@@ -83,12 +83,6 @@ pub fn xdp_cache_admission(request: &Request) -> Option<XdpCacheAdmission> {
     })
 }
 
-/// Classify a request for the XDP cache, or return `None` when its reply must
-/// not be shared through a question-keyed entry.
-pub fn xdp_cache_shape(request: &Request) -> Option<XdpCacheShape> {
-    xdp_cache_admission(request).map(|admission| admission.shape)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
@@ -100,6 +94,10 @@ mod tests {
     use hickory_server::net::xfer::Protocol;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::str::FromStr;
+
+    fn shape(request: &Request) -> Option<XdpCacheShape> {
+        xdp_cache_admission(request).map(|admission| admission.shape)
+    }
 
     fn request_on(protocol: Protocol) -> Request {
         let mut message = Message::new(77, MessageType::Query, OpCode::Query);
@@ -117,14 +115,14 @@ mod tests {
     #[test]
     fn udp_queries_are_cacheable() {
         let request = dns_request(77, "my-svc.example.", RecordType::A, None);
-        assert_eq!(xdp_cache_shape(&request), Some(XdpCacheShape::Plain));
+        assert_eq!(shape(&request), Some(XdpCacheShape::Plain));
     }
 
     #[test]
     fn non_udp_queries_are_not_cacheable() {
         for protocol in [Protocol::Tcp, Protocol::Tls, Protocol::Https] {
             assert_eq!(
-                xdp_cache_shape(&request_on(protocol)),
+                shape(&request_on(protocol)),
                 None,
                 "{protocol:?} must not populate the UDP XDP cache"
             );
@@ -141,7 +139,7 @@ mod tests {
         let request = dns_request(77, "my-svc.example.", RecordType::A, None);
         let mut bytes = request.as_slice().to_vec();
         bytes.extend_from_slice(b"junk");
-        assert_eq!(xdp_cache_shape(&request_from_bytes(bytes)), None);
+        assert_eq!(shape(&request_from_bytes(bytes)), None);
     }
 
     #[test]
@@ -151,6 +149,6 @@ mod tests {
         let request = dns_request(77, "my-svc.example.", RecordType::A, Some(edns));
         let mut bytes = request.as_slice().to_vec();
         bytes.push(0);
-        assert_eq!(xdp_cache_shape(&request_from_bytes(bytes)), None);
+        assert_eq!(shape(&request_from_bytes(bytes)), None);
     }
 }

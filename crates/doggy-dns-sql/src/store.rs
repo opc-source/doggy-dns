@@ -1,6 +1,6 @@
 //! Lazy SQL reads for one zone: the `ZoneStore` over a read transaction.
 
-use crate::backend::{SqlBackend, SqlBind, SqlBuilder, render_sql_into, sql_read_impl};
+use crate::backend::{ReusableSqlBuilder, SqlBackend, SqlBind, SqlBuilder, sql_read_impl};
 use crate::error::{invalid_zone, validate_record_weight};
 use crate::limits::{MAX_ANY_RECORDS, MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::query::{ZoneStore, ensure_any_limits};
@@ -10,7 +10,7 @@ use doggy_dns_basic::view::DEFAULT_VIEW_NAME;
 use futures_util::TryStreamExt;
 use hickory_proto::rr::{LowerName, Name, Record, RecordType};
 use sqlx::Row;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use tracing::warn;
 
 /// The view merge rule shared by the batched glue query and the per-name read:
@@ -153,13 +153,38 @@ sql_read_impl!(
             Ok(found)
         }
 
+        /// Deepest delegation cut strictly below `origin` on `name`'s path, read
+        /// in one batched probe. Only the lazy source calls this: the snapshot
+        /// store answers from its in-memory cut sets.
+        pub(crate) async fn deepest_cut(
+            &mut self,
+            origin: &LowerName,
+            name: &LowerName,
+        ) -> Result<Option<LowerName>> {
+            if !self.has_cuts || !origin.zone_of(name) {
+                return Ok(None);
+            }
+            let mut ancestors = Vec::new();
+            let mut probe = name.clone();
+            while probe != *origin {
+                ancestors.push(probe.clone());
+                probe = probe.base_name();
+            }
+            if ancestors.is_empty() {
+                return Ok(None);
+            }
+            let cuts = self.load_names_in(&ancestors, true).await?;
+            let index = self.probe_keys.iter().position(|key| cuts.contains(key));
+            Ok(index.map(|index| ancestors[index].clone()))
+        }
+
         /// Batch the A/AAAA reads for every additional target into one statement,
         /// capped at `limit` rows.
         ///
         /// A cold lookup with many MX/SRV/NS targets otherwise issues two queries
         /// per target inside the same read transaction. The statement orders rows
-        /// by the target's answer position, then type; the caller still regroups
-        /// them into target order and truncates at `limit`.
+        /// by the target's answer position, then type; this method groups them
+        /// into target order and the caller truncates at `limit`.
         async fn load_additional_records(
             &mut self,
             targets: &[LowerName],
@@ -172,9 +197,11 @@ sql_read_impl!(
             let baseline = self.view == DEFAULT_VIEW_NAME;
             let zone_id = self.zone_id;
             let view = self.view;
-            let Self { conn, .. } = self;
+            let Self {
+                conn, sql, origin, ..
+            } = self;
             let mut builder =
-                SqlBuilder::<DB>::with_capacity(2 * names.len() + 6, 512 + names.len() * 64);
+                SqlBuilder::<DB>::with_capacity(sql, 2 * names.len() + 6, 512 + names.len() * 64);
             if baseline {
                 builder.push(
                     "SELECT r.name, r.record_type, r.ttl, c.rdata, c.weight FROM rrsets r \
@@ -234,51 +261,54 @@ sql_read_impl!(
                 };
             }
             let mut rows = query.fetch(&mut **conn);
-            let mut grouped: HashMap<String, (Vec<Record>, HashMap<u16, usize>)> =
-                HashMap::with_capacity(targets.len());
-            let mut parsed_owner: Option<(String, Name)> = None;
+            let mut grouped: Vec<Vec<Record>> = names.iter().map(|_| Vec::new()).collect();
+            let mut current = 0usize;
+            let mut previous_type = None;
+            let mut in_set = 0usize;
+            let mut owner: Option<Name> = None;
             while let Some(row) = rows.try_next().await? {
                 let stored: String = row.try_get("name")?;
+                let index = if names.get(current).is_some_and(|name| name == &stored) {
+                    current
+                } else if let Some(index) = names.iter().position(|name| name == &stored) {
+                    current = index;
+                    previous_type = None;
+                    in_set = 0;
+                    owner = None;
+                    index
+                } else {
+                    // The ORDER BY CASE ranks only the requested names; a row
+                    // outside that list cannot belong to any target.
+                    continue;
+                };
                 let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
-                    .map_err(|_| invalid_zone(self.origin, "rrset type"))?;
-                let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
-                    .map_err(|_| invalid_zone(self.origin, "rrset ttl"))?;
-                let blob: Vec<u8> = row.try_get("rdata")?;
-                let data = rdata::decode(RecordType::from(code), &blob)
-                    .map_err(|_| invalid_zone(self.origin, "record rdata"))?;
-                validate_record_weight(self.origin, row.try_get::<i64, _>("weight")?)?;
-                if parsed_owner
-                    .as_ref()
-                    .is_none_or(|(name, _)| name != &stored)
-                {
-                    let owner = Name::from_ascii(&stored)
-                        .map_err(|_| invalid_zone(self.origin, "rrset name"))?;
-                    parsed_owner = Some((stored.clone(), owner));
+                    .map_err(|_| invalid_zone(origin, "rrset type"))?;
+                if previous_type != Some(code) {
+                    previous_type = Some(code);
+                    in_set = 0;
                 }
-                let owner = parsed_owner
-                    .as_ref()
-                    .expect("parsed owner set above")
-                    .1
-                    .clone();
-                let (records, counts) = grouped.entry(stored.clone()).or_default();
-                let count = counts.entry(code).or_default();
-                *count += 1;
+                in_set += 1;
                 anyhow::ensure!(
-                    *count <= MAX_RECORDS_PER_RRSET,
+                    in_set <= MAX_RECORDS_PER_RRSET,
                     "rrset at {stored} holds more than {MAX_RECORDS_PER_RRSET} records"
                 );
-                records.push(Record::from_rdata(owner, ttl, data));
+                let ttl = u32::try_from(row.try_get::<i64, _>("ttl")?)
+                    .map_err(|_| invalid_zone(origin, "rrset ttl"))?;
+                let blob: Vec<u8> = row.try_get("rdata")?;
+                let data = rdata::decode(RecordType::from(code), &blob)
+                    .map_err(|_| invalid_zone(origin, "record rdata"))?;
+                validate_record_weight(origin, row.try_get::<i64, _>("weight")?)?;
+                if owner.is_none() {
+                    owner = Some(
+                        Name::from_ascii(&stored)
+                            .map_err(|_| invalid_zone(origin, "rrset name"))?,
+                    );
+                }
+                let record_owner = owner.as_ref().expect("owner parsed above");
+                grouped[index].push(Record::from_rdata(record_owner.clone(), ttl, data));
             }
             drop(rows);
-            Ok(names
-                .into_iter()
-                .map(|name| {
-                    grouped
-                        .remove(&name)
-                        .map(|(records, _)| records)
-                        .unwrap_or_default()
-                })
-                .collect())
+            Ok(grouped)
         }
 
         /// Select the winning nonempty RRset and its records in one statement.
@@ -296,132 +326,97 @@ sql_read_impl!(
             };
             let baseline = self.view == DEFAULT_VIEW_NAME;
             let collect_weights = matches!(ty, Some(RecordType::A) | Some(RecordType::AAAA));
+            let zone_id = self.zone_id;
+            let view = self.view;
             // A non-baseline view bounds the name lookup in a subquery before
             // ordering; otherwise SQLite can scan the entire zone in type order
-            // for a merged ANY. The statement's literal segments and its bind
-            // order are built side by side so the placeholder count matches.
-            let mut segments = [""; 11];
-            let mut segment_count = 0usize;
-            macro_rules! segment {
-                ($text:expr) => {{
-                    segments[segment_count] = $text;
-                    segment_count += 1;
-                }};
-            }
-            #[derive(Clone, Copy)]
-            enum Bind<'a> {
-                Int(i64),
-                Text(&'a str),
-            }
-            let mut binds = [Bind::Int(0); 10];
-            let mut bind_count = 0usize;
-            macro_rules! bind_int {
-                ($value:expr) => {{
-                    binds[bind_count] = Bind::Int($value);
-                    bind_count += 1;
-                }};
-            }
-            macro_rules! bind_text {
-                ($value:expr) => {{
-                    binds[bind_count] = Bind::Text($value);
-                    bind_count += 1;
-                }};
-            }
+            // for a merged ANY. The reusable builder appends each placeholder
+            // with its bind, so statement and binds cannot drift apart.
+            let Self { conn, sql, .. } = self;
+            let mut builder = ReusableSqlBuilder::<'_, '_, DB>::new(sql);
             if baseline && collect_weights {
-                segment!(
+                builder.push(
                     "SELECT r.record_type, r.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
-                 FROM rrsets r JOIN records c ON c.rrset_id = r.id \
-                 CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
-                 COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = "
-                );
-                segment!(" AND name = ");
-                segment!(" AND view IN (");
-                segment!(", 'default')) n WHERE r.zone_id = ");
-                bind_int!(self.zone_id);
-                bind_text!(name.as_str());
-                bind_text!(self.view);
-            } else if baseline {
-                segment!(
-                    "SELECT r.record_type, r.ttl, c.rdata, c.weight \
-                 FROM rrsets r JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = "
-                );
-            } else if collect_weights {
-                segment!(
-                    "SELECT s.record_type, s.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
-                 FROM (\
-                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = "
-                );
-            } else {
-                segment!(
-                    "SELECT s.record_type, s.ttl, c.rdata, c.weight FROM (\
-                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = "
-                );
-            }
-            segment!(" AND r.name = ");
-            segment!(predicate);
-            if baseline {
-                segment!(" AND r.view = ");
-                segment!(" ORDER BY r.record_type, c.ordinal LIMIT ");
-            } else {
-                segment!(" AND r.view IN (");
-                segment!(VIEW_MERGE_OVERLAY);
-                if collect_weights {
-                    segment!(
-                        ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT "
-                    );
-                    segment!(
-                        ") s JOIN records c ON c.rrset_id = s.id \
+                     FROM rrsets r JOIN records c ON c.rrset_id = r.id \
                      CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
-                     COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = "
+                     COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = ",
+                );
+                builder.bind_int(zone_id);
+                builder.push(" AND name = ");
+                builder.bind_text(name.as_str());
+                builder.push(" AND view IN (");
+                builder.bind_text(view);
+                builder.push(", 'default')) n WHERE r.zone_id = ");
+                builder.bind_int(zone_id);
+            } else if baseline {
+                builder.push(
+                    "SELECT r.record_type, r.ttl, c.rdata, c.weight \
+                     FROM rrsets r JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                );
+                builder.bind_int(zone_id);
+            } else if collect_weights {
+                builder.push(
+                    "SELECT s.record_type, s.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
+                     FROM (\
+                     SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                );
+                builder.bind_int(zone_id);
+            } else {
+                builder.push(
+                    "SELECT s.record_type, s.ttl, c.rdata, c.weight FROM (\
+                     SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                );
+                builder.bind_int(zone_id);
+            }
+            builder.push(" AND r.name = ");
+            builder.bind_text(name.as_str());
+            builder.push(predicate);
+            builder.bind_int(i64::from(u16::from(code)));
+            if baseline {
+                builder.push(" AND r.view = ");
+                builder.bind_text(view);
+                builder.push(" ORDER BY r.record_type, c.ordinal LIMIT ");
+                builder.bind_int(i64::try_from(cap + 1)?);
+            } else {
+                builder.push(" AND r.view IN (");
+                builder.bind_text(view);
+                builder.push(VIEW_MERGE_OVERLAY);
+                builder.bind_text(view);
+                builder
+                    .push(")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT ");
+                builder.bind_int(i64::try_from(MAX_RRSETS_PER_NAME + 1)?);
+                if collect_weights {
+                    builder.push(
+                        ") s JOIN records c ON c.rrset_id = s.id \
+                         CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
+                         COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = ",
                     );
-                    segment!(" AND name = ");
-                    segment!(" AND view IN (");
-                    segment!(", 'default')) n ORDER BY s.record_type, c.ordinal LIMIT ");
+                    builder.bind_int(zone_id);
+                    builder.push(" AND name = ");
+                    builder.bind_text(name.as_str());
+                    builder.push(" AND view IN (");
+                    builder.bind_text(view);
+                    builder.push(", 'default')) n ORDER BY s.record_type, c.ordinal LIMIT ");
+                    builder.bind_int(i64::try_from(cap + 1)?);
                 } else {
-                    segment!(
-                        ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT "
+                    builder.push(
+                        ") s JOIN records c ON c.rrset_id = s.id ORDER BY s.record_type, c.ordinal LIMIT ",
                     );
-                    segment!(
-                        ") s JOIN records c ON c.rrset_id = s.id ORDER BY s.record_type, c.ordinal LIMIT "
-                    );
+                    builder.bind_int(i64::try_from(cap + 1)?);
                 }
             }
-            segment!("");
-            bind_int!(self.zone_id);
-            bind_text!(name.as_str());
-            bind_int!(i64::from(u16::from(code)));
-            if baseline {
-                bind_text!(self.view);
-            } else {
-                bind_text!(self.view);
-                bind_text!(self.view);
-                bind_int!(i64::try_from(MAX_RRSETS_PER_NAME + 1)?);
-            }
-            if !baseline && collect_weights {
-                bind_int!(self.zone_id);
-                bind_text!(name.as_str());
-                bind_text!(self.view);
-            }
-            bind_int!(i64::try_from(cap + 1)?);
-            debug_assert_eq!(
-                bind_count,
-                segment_count - 1,
-                "load_records bind count matches placeholders"
-            );
-            let Self { conn, sql, .. } = self;
-            render_sql_into::<DB>(&segments[..segment_count], sql);
-            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()));
-            for bind in &binds[..bind_count] {
+            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(builder.sql()));
+            for bind in builder.binds() {
                 query = match *bind {
-                    Bind::Int(value) => query.bind(value),
-                    Bind::Text(value) => query.bind(value),
+                    SqlBind::Int(value) => query.bind(value),
+                    SqlBind::Text(value) => query.bind(value),
                 };
             }
             let mut rows = query.fetch(&mut **conn);
             let mut records = Vec::new();
             let mut weights = Vec::new();
             let mut weighted = false;
-            let owner_name = Name::from(owner.clone());
+            let mut owner_name: Option<Name> = None;
             let mut previous = None;
             let apex = ty.is_none() && lookup == self.origin;
             let mut sets = 0;
@@ -462,6 +457,7 @@ sql_read_impl!(
                     };
                     weights.push(weight);
                 }
+                let owner_name = owner_name.get_or_insert_with(|| Name::from(owner.clone()));
                 records.push(Record::from_rdata(owner_name.clone(), ttl, data));
             }
             Ok((records, weights, weighted))
@@ -479,29 +475,6 @@ sql_read_impl!(trait ZoneStore, impl<DB> SqlStore<'_, DB> {
 
     async fn names_has(&mut self, name: &LowerName) -> Result<bool> {
         self.load_name_present(name, false).await
-    }
-
-    async fn deepest_cut(
-        &mut self,
-        origin: &LowerName,
-        name: &LowerName,
-    ) -> Result<Option<LowerName>> {
-        if !self.has_cuts || !origin.zone_of(name) {
-            return Ok(None);
-        }
-        let mut ancestors = Vec::new();
-        let mut probe = name.clone();
-        while probe != *origin {
-            ancestors.push(probe.clone());
-            probe = probe.base_name();
-        }
-        if ancestors.is_empty() {
-            return Ok(None);
-        }
-        let cuts = self.load_names_in(&ancestors, true).await?;
-        Ok(ancestors
-            .into_iter()
-            .find(|candidate| cuts.contains(&candidate.to_ascii())))
     }
 
     async fn any_cut_between(&mut self, origin: &LowerName, name: &LowerName) -> Result<bool> {

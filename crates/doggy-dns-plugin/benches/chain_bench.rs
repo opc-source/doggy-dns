@@ -1,8 +1,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dashmap::DashMap;
 use doggy_dns_nacos::authority::NacosAuthority;
+use doggy_dns_nacos::test_support::TestCatalog;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
@@ -36,7 +36,7 @@ fn bench_authority_chain_empty(c: &mut Criterion) {
 }
 
 fn bench_authority_chain_nacos_hit(c: &mut Criterion) {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "my-svc".to_string(),
         vec![CachedInstance {

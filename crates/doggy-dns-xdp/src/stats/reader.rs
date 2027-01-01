@@ -70,6 +70,7 @@ pub fn spawn_stats_poller(
     mut stop: watch::Receiver<bool>,
     mut sink: impl FnMut(&'static str, u64) + Send + 'static,
 ) -> JoinHandle<()> {
+    let reader = std::sync::Arc::new(reader);
     tokio::spawn(async move {
         let mut previous = XdpStats::default();
         let mut ticker = tokio::time::interval(period);
@@ -85,7 +86,13 @@ pub fn spawn_stats_poller(
                 _ = stop.changed() => break,
             }
 
-            match reader.snapshot() {
+            let snapshot = {
+                let reader = std::sync::Arc::clone(&reader);
+                tokio::task::spawn_blocking(move || reader.snapshot()).await
+            };
+            match snapshot
+                .unwrap_or_else(|error| Err(anyhow::anyhow!("XDP stats read task failed: {error}")))
+            {
                 Ok(current) => {
                     warned = false;
                     emit_delta(&mut previous, current, &mut sink);
@@ -103,7 +110,11 @@ pub fn spawn_stats_poller(
             }
         }
 
-        if let Ok(current) = reader.snapshot() {
+        let snapshot = {
+            let reader = std::sync::Arc::clone(&reader);
+            tokio::task::spawn_blocking(move || reader.snapshot()).await
+        };
+        if let Ok(Ok(current)) = snapshot {
             emit_delta(&mut previous, current, &mut sink);
         }
     })

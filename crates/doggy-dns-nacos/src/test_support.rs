@@ -3,27 +3,49 @@
 //! These cannot be gated behind `#[cfg(test)]`: this crate's integration tests
 //! (`authority_test`, `mapping_test`) and `benches/nacos_bench.rs` compile the
 //! library without `cfg(test)`. The module is `#[doc(hidden)] pub` so those
-//! targets can import `qname`/`instances` through the library path; a private
-//! module's trait impls were already visible crate-wide, so exposing the module
-//! adds only those functions, and `doc(hidden)` keeps them out of the documented
-//! API.
+//! targets can import `qname`/`instances`/`TestCatalog` through the library
+//! path; `doc(hidden)` keeps them out of the documented API.
 
 use crate::authority::{CatalogAnswer, ServiceCatalog};
 use crate::watcher::{CachedInstance, SubscriptionLedger};
-use dashmap::DashMap;
 use hickory_proto::rr::{LowerName, Name};
+use std::collections::HashMap;
 use std::future::Future;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-/// A plain map is a catalog as well: the authority tests and benchmarks fill one
+/// An in-memory catalog for authority tests and benchmarks that fill instances
 /// directly instead of standing up a Nacos client. Production always hands in
-/// the watcher. The borrowed `&str` a query yields looks the name up without
-/// building anything.
-impl ServiceCatalog for DashMap<String, Vec<CachedInstance>> {
+/// the watcher. A query looks the name up without building anything; keeping
+/// this type inside the crate avoids a production dependency on a concurrent
+/// map for test-only support.
+#[derive(Default)]
+pub struct TestCatalog {
+    entries: RwLock<HashMap<String, Vec<CachedInstance>>>,
+}
+
+impl TestCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, service: impl Into<String>, instances: Vec<CachedInstance>) {
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(service.into(), instances);
+    }
+}
+
+impl ServiceCatalog for TestCatalog {
     async fn instances(&self, service: &str) -> CatalogAnswer {
-        match self.get(service) {
-            Some(entry) => CatalogAnswer::Instances(Arc::from(entry.value().as_slice())),
+        match self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(service)
+        {
+            Some(instances) => CatalogAnswer::Instances(Arc::from(instances.as_slice())),
             None => CatalogAnswer::Unknown,
         }
     }

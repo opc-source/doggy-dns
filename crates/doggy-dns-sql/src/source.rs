@@ -5,7 +5,7 @@
 //! is the snapshot that answer was derived from.
 
 use crate::backend::{Backend, SqlBackend, sql_read_impl};
-use crate::query::{ZoneStore, answer, route_cut};
+use crate::query::{answer, route_cut};
 use crate::store::SqlStore;
 use crate::zone::Reads;
 use crate::{LoadMode, LookupResult, ZoneMetadata, ZoneSource};
@@ -428,15 +428,21 @@ impl SqlZoneSource {
         }
     }
 
+    /// Direct metadata read, for tests and benchmarks. Production drives the
+    /// generic source inside [`crate::authority::SqlAuthority`].
+    #[doc(hidden)]
     pub async fn metadata(&self, origin: &LowerName) -> Result<Option<ZoneMetadata>> {
         on_source!(self, inner => inner.metadata(origin).await)
     }
 
+    /// Direct snapshot build, for tests and benchmarks.
+    #[doc(hidden)]
     pub async fn snapshot(&self, origin: &LowerName) -> Result<Option<ZoneSnapshot>> {
         on_source!(self, inner => inner.snapshot(origin).await)
     }
 
-    /// Every zone origin the database holds.
+    /// Every zone origin the database holds, for tests and benchmarks.
+    #[doc(hidden)]
     pub async fn zone_names(&self) -> Result<Vec<String>> {
         on_source!(self, inner => inner.zone_names().await)
     }

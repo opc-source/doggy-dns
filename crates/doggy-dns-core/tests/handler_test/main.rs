@@ -4,9 +4,9 @@
 mod common;
 
 use common::dns_request;
-use dashmap::DashMap;
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_nacos::authority::NacosAuthority;
+use doggy_dns_nacos::test_support::TestCatalog;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;

@@ -1,9 +1,9 @@
 //! Configuration delivery through the public Nacos ConfigService API.
+use crate::client::{NACOS_CLIENT_BUILD_TIMEOUT, build_with_timeout, client_props};
 use doggy_dns_basic::NacosConfig;
 use nacos_sdk::api::config::{
     ConfigChangeListener, ConfigResponse, ConfigService, ConfigServiceBuilder,
 };
-use nacos_sdk::api::props::ClientProps;
 use std::sync::Arc;
 
 /// Watches Nacos config service for changes and triggers a callback.
@@ -30,22 +30,21 @@ impl<F: Fn(String) + Send + Sync + 'static> ConfigChangeListener for ConfigReloa
 
 impl NacosConfigWatcher {
     pub async fn new(config: &NacosConfig) -> anyhow::Result<Self> {
-        let props = ClientProps::new()
-            .server_addr(&config.server_addr)
-            .namespace(&config.namespace)
-            .app_name(doggy_dns_plugin::APP_NAME)
-            .config_load_cache_at_start(true);
         let auth = config.username.as_deref().zip(config.password.as_deref());
-        let props = match auth {
-            Some((username, password)) => props.auth_username(username).auth_password(password),
-            None => props,
-        };
+        let (props, auth_enabled) = client_props(&config.server_addr, &config.namespace, auth);
+        let props = props.config_load_cache_at_start(true);
         let builder = ConfigServiceBuilder::new(props);
-        let builder = match auth {
-            Some(_) => builder.enable_auth_plugin_http(),
-            None => builder,
+        let builder = if auth_enabled {
+            builder.enable_auth_plugin_http()
+        } else {
+            builder
         };
-        let config_service = builder.build().await?;
+        let config_service = build_with_timeout(
+            NACOS_CLIENT_BUILD_TIMEOUT,
+            "Nacos ConfigService build",
+            builder.build(),
+        )
+        .await?;
 
         Ok(Self {
             config_service,

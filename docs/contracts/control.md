@@ -3,9 +3,14 @@
 - `/mcp` is the only token-guarded endpoint. `/healthz` and `/readyz` need no
   auth and always answer 200; `readyz` is a report, not a verdict.
 - [flush_cache](../../crates/doggy-dns-control/README.md#flush_cache) accepts up to
-  1024 distinct names and 1024 distinct (name, type) pairs. `clear` purges
-  lazy SQL and native/forward caches across views before XDP. Purge recursive
-  only for `all = true` and omit it from targeted purge results.
+  1024 distinct names and 1024 distinct (name, type) pairs. With explicit names,
+  `record_types` defaults to `A`/`AAAA`; other stored types stay cached.
+  Invalid combinations, names, types or views fail with `invalid_params` before
+  any change. `clear` purges lazy SQL and native/forward caches across views
+  before XDP, so concurrent writes can survive a full purge and a failed call
+  may already have cleared earlier layers; no configured purge layer or a layer
+  failure returns `internal_error`. Purge recursive only for `all = true` and
+  omit it from targeted purge results.
 - `refresh` bypasses ACL and RRL. Clear targeted native/forward entries, then
   resolve up to 16 pairs concurrently per call. Wait for SQL permits within
   the lookup deadline. Clients can share an admitted SQL lookup but must
@@ -15,10 +20,13 @@
   and the Nacos naming cache untouched.
 - `explain_query` selects the view from `client_ip`, evaluates ACL read-only and
   reports the first matching chain entry. Read-only mode touches no counters,
-  caches, LRU order, database/upstream or XDP map and only details `sql` plugins
-  (other kinds report `cache_inspectable = false`). `resolve = true` uses the
-  admin resolution path (bypasses ACL/RRL, may write caches/XDP) and returns a
-  separate `resolution`. Output is nested snake_case; see
+  caches, LRU order, database/upstream or XDP map, runs no middleware, emits no
+  request span or metric, does not count ACL denials, and only details `sql`
+  plugins (other kinds report `cache_inspectable = false`). `resolve = true`
+  uses the admin resolution path (bypasses ACL/RRL, may write caches/XDP, and
+  applies normal logging, metrics and answer rotation) and returns a separate
+  `resolution`; with an ACL denial resolution still runs while `route` stays
+  `null`. Output is nested snake_case; see
   [control README](../../crates/doggy-dns-control/README.md#explain_query).
 - `set_log_level` replaces or resets both log filters, affects events only, and
   is not persisted. Unknown fields are rejected. Outputs that started disabled

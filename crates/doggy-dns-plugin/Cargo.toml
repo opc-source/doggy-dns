@@ -28,7 +28,6 @@ tracing = { workspace = true }
 doggy-dns-nacos = { path = "../doggy-dns-nacos" }
 doggy-dns-testutil = { path = "../doggy-dns-testutil" }
 criterion = { workspace = true }
-dashmap = { workspace = true }
 tokio = { version = "1", features = [
     "macros",
     "net",

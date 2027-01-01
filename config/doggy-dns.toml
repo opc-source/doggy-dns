@@ -51,7 +51,6 @@ logging = true
 enabled = true
 backend = "openobserve"              # openobserve | otel-collector | vector | custom
 endpoint = "http://127.0.0.1:5080/api/default"
-# protocol = "http/protobuf"
 service_name = "doggy-dns"
 environment = "prod"
 timeout_secs = 10

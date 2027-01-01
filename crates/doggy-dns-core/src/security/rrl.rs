@@ -98,7 +98,10 @@ pub struct Rrl {
     // Keep budgets together so even a one-row table cannot evict its own total.
     buckets: DashMap<IpAddr, Prefix>,
     // Only misses take this lock. The FIFO gives both the exact size and an
-    // eviction victim without walking the DashMap shards.
+    // eviction victim without walking the DashMap shards. It stays one global
+    // lock: sharding would change the oldest-admitted eviction order pinned by
+    // the admission contract, and the policy writer relies on this lock to
+    // serialize clears/trims with admission.
     admission: Mutex<VecDeque<IpAddr>>,
     candidates: [Counter; STRIPES],
     exempt: AtomicU64,

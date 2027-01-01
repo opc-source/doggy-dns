@@ -75,8 +75,9 @@ replace data at the same serial; see [views.md](views.md).
   `records.weight` is an integer in `0..=100`, default 1: weighted mode
   selects one positive-weight record per response, `0` excludes a record, and
   an all-zero RRset answers NODATA. Apex needs its own `names` row to carry
-  the switch. Invalid values fail closed like other corrupt records. Lower
-  `rrsets.ttl` when enabling weight mode so clients re-query quickly; the
+  the switch. Invalid values fail closed like other corrupt records: a lazy
+  A/AAAA lookup for that name fails, and a snapshot build refuses the zone.
+  Lower `rrsets.ttl` when enabling weight mode so clients re-query quickly; the
   service does not clamp TTL. Lazy caches keep all candidates and selection
   happens on every userspace response, while XDP caching is bypassed for
   weighted answers.

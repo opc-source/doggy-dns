@@ -105,11 +105,21 @@ fn publish_and_record(
     result
 }
 
+enum RetryStep {
+    Done,
+    Retry(String),
+}
+
 /// Start a background retry unless one is already running for `version`.
 ///
 /// The caller holds the `state` lock, and the task clears its own marker under
 /// that same lock before it stops, so a retry finishing as another failure
 /// arrives can never lose the new retry.
+///
+/// The task is detached and ends with the management runtime, like the kernel
+/// log drain. Each attempt runs on the blocking pool: `publish_target` writes
+/// BPF maps synchronously, and this task shares the single-threaded management
+/// runtime with the control plane and health probes.
 fn spawn_retry(shared: &Arc<KernelShared>, state: &mut KernelState, version: u64) {
     if state.retry_version == Some(version) {
         return;
@@ -120,10 +130,11 @@ fn spawn_retry(shared: &Arc<KernelShared>, state: &mut KernelState, version: u64
         let mut delay = 1u64;
         loop {
             tokio::time::sleep(Duration::from_secs(delay)).await;
-            let result = {
+            let shared = Arc::clone(&shared);
+            let result = tokio::task::spawn_blocking(move || {
                 let mut state = match shared.state.lock() {
                     Ok(state) => state,
-                    Err(_) => return,
+                    Err(_) => return RetryStep::Done,
                 };
                 if state.retry_version != Some(version)
                     || shared.generation.load(Ordering::Acquire) != version
@@ -131,26 +142,38 @@ fn spawn_retry(shared: &Arc<KernelShared>, state: &mut KernelState, version: u64
                     if state.retry_version == Some(version) {
                         state.retry_version = None;
                     }
-                    return;
+                    return RetryStep::Done;
                 }
-                let Some(target) = state.target.take() else {
+                let KernelState {
+                    maps,
+                    target: target_slot,
+                    retry_version,
+                    ..
+                } = &mut *state;
+                let Some(target) = target_slot.as_ref() else {
                     shared.pending.store(false, Ordering::Release);
-                    state.retry_version = None;
-                    return;
+                    *retry_version = None;
+                    return RetryStep::Done;
                 };
-                let result = publish_target(&mut state.maps, &target);
-                if result.is_ok() {
-                    shared.pending.store(false, Ordering::Release);
-                    state.retry_version = None;
-                } else {
-                    state.target = Some(target);
+                match publish_target(maps, target) {
+                    Ok(()) => {
+                        *target_slot = None;
+                        shared.pending.store(false, Ordering::Release);
+                        *retry_version = None;
+                        RetryStep::Done
+                    }
+                    Err(error) => RetryStep::Retry(error),
                 }
-                result
-            };
+            })
+            .await;
             match result {
-                Ok(()) => return,
-                Err(error) => {
+                Ok(RetryStep::Done) => return,
+                Ok(RetryStep::Retry(error)) => {
                     tracing::warn!(%error, "kernel policy retry failed");
+                    delay = (delay * 2).min(60);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "kernel policy retry task failed");
                     delay = (delay * 2).min(60);
                 }
             }

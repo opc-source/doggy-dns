@@ -170,7 +170,7 @@ mod tests {
     use super::super::response::{response_builder, response_edns};
     use super::{ResponseClass, serialize_for_xdp_with_shape, xdp_error};
     use doggy_dns_plugin::MAX_RESPONSE_SIZE;
-    use doggy_dns_plugin::xdp_cache_shape;
+    use doggy_dns_plugin::xdp_cache_admission;
     use doggy_dns_testutil::dns_request;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
@@ -187,11 +187,15 @@ mod tests {
     /// anything else (TSIG, extra additionals, EDNS options, DO=1, a non-zero
     /// version) cannot be replayed to another client. The kernel applies the
     /// same classification from the wire, so the two sides admit the same set.
+    fn cache_shape(request: &Request) -> Option<doggy_dns_plugin::XdpCacheShape> {
+        xdp_cache_admission(request).map(|admission| admission.shape)
+    }
+
     fn serialize_for_test(
         request: &Request,
         emit: impl FnOnce(&mut BinEncoder<'_>, Option<&Edns>) -> bool,
     ) -> Option<Vec<u8>> {
-        let shape = xdp_cache_shape(request)?;
+        let shape = cache_shape(request)?;
         let edns = response_edns(request);
         serialize_for_xdp_with_shape(request, shape, edns.as_ref(), emit)
     }
@@ -204,7 +208,7 @@ mod tests {
         edns.set_max_payload(1232);
         let request = dns_request(1234, "my-svc.example.", RecordType::A, Some(edns));
 
-        let shape = xdp_cache_shape(&request).expect("clean OPT is cacheable");
+        let shape = cache_shape(&request).expect("clean OPT is cacheable");
         let edns = response_edns(&request);
         let bytes = xdp_error(
             &request,
@@ -352,7 +356,7 @@ mod tests {
         );
         let probe = super::probe_for_xdp_with_shape(
             &request,
-            xdp_cache_shape(&request).expect("plain query is cacheable"),
+            cache_shape(&request).expect("plain query is cacheable"),
             None,
             true,
             |encoder, _| {
@@ -461,7 +465,7 @@ mod tests {
         );
         let probe = super::probe_for_xdp_with_shape(
             &request,
-            xdp_cache_shape(&request).expect("clean OPT is cacheable"),
+            cache_shape(&request).expect("clean OPT is cacheable"),
             Some(&response_edns),
             false,
             |encoder, edns| {
