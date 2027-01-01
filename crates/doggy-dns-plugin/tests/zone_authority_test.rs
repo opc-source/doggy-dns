@@ -514,6 +514,17 @@ async fn overlay_cname_negatives_fall_through() {
         lookup(&authority).await,
         LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. }))
     ));
+
+    let cname_query = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        let mut message = cname_message(ResponseCode::NoError);
+        message.authorities.push(test_soa("example.com.", 60));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::overlay(Arc::new(cname_query));
+    assert!(matches!(
+        lookup_type(&authority, RecordType::CNAME).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. }))
+    ));
 }
 
 #[tokio::test]
@@ -675,6 +686,21 @@ async fn authoritative_cname_negatives_become_chained_negative() {
     );
     assert!(matches!(
         lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
+
+    let cname_query = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        let mut message = cname_message(ResponseCode::NoError);
+        message.authorities.push(test_soa("example.com.", 60));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::authoritative(
+        Arc::new(cname_query),
+        Arc::new(test_soa("example.com.", 60)),
+        60,
+    );
+    assert!(matches!(
+        lookup_type(&authority, RecordType::CNAME).await,
         LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
     ));
 }

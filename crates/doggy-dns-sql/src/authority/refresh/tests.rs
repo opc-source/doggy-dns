@@ -235,10 +235,17 @@ async fn pruning_reclaim_survives_metadata_timeout() -> anyhow::Result<()> {
     let options = SqliteConnectOptions::from_str(&url)?.create_if_missing(true);
     let mut conn = SqliteConnection::connect_with(&options).await?;
     conn.execute(include_str!("../../../schema.sql")).await?;
-    let failure = authority
-        .refresh(&mut conn, Some(Duration::from_millis(500)), None)
-        .await
-        .expect_err("metadata timeout after pruning must fail the round");
+    let expire = async {
+        authority.prune_gate.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+    };
+    let (result, ()) = tokio::join!(
+        authority.refresh(&mut conn, Some(Duration::from_secs(30)), None),
+        expire
+    );
+    tokio::time::resume();
+    let failure = result.expect_err("metadata timeout after pruning must fail the round");
 
     assert!(
         failure

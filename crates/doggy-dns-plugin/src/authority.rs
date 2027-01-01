@@ -153,15 +153,11 @@ impl ZoneAuthority {
                     && is_negative_message(resolved.message(), record_type)
                 {
                     let message = resolved.message();
-                    let response_code = message.metadata.response_code;
-                    if message.answers.is_empty() {
-                        return Ok(negative(soa, response_code));
-                    }
-                    return Ok(AuthorityResponse::ChainedNegative {
-                        response_code,
-                        answers: message.answers.to_vec().into(),
-                        soa: Arc::clone(soa),
-                    });
+                    return Ok(negative_response(
+                        soa,
+                        message.metadata.response_code,
+                        message.answers.to_vec(),
+                    ));
                 }
                 let (answers, additionals) = split_lookup(lookup);
                 if answers.is_empty() {
@@ -271,6 +267,21 @@ fn negative(soa: &Arc<Record>, response_code: ResponseCode) -> AuthorityResponse
     }
 }
 
+fn negative_response(
+    soa: &Arc<Record>,
+    response_code: ResponseCode,
+    answers: Vec<Record>,
+) -> AuthorityResponse {
+    if answers.is_empty() {
+        return negative(soa, response_code);
+    }
+    AuthorityResponse::ChainedNegative {
+        response_code,
+        answers: answers.into(),
+        soa: Arc::clone(soa),
+    }
+}
+
 /// The response code of a zone owner's negative verdict: the name exists
 /// without the requested type, or does not exist. A `NetError` is a resolver
 /// failure shape and stays out of this narrow set.
@@ -360,15 +371,11 @@ fn authoritative_message(
     record_type: RecordType,
 ) -> Result<AuthorityResponse, LookupError> {
     if is_negative_message(&message, record_type) {
-        let response_code = message.metadata.response_code;
-        if message.answers.is_empty() {
-            return Ok(negative(soa, response_code));
-        }
-        return Ok(AuthorityResponse::ChainedNegative {
-            response_code,
-            answers: message.answers.into(),
-            soa: Arc::clone(soa),
-        });
+        return Ok(negative_response(
+            soa,
+            message.metadata.response_code,
+            message.answers,
+        ));
     }
     if !message.answers.is_empty() {
         return Ok(AuthorityResponse::Answer {

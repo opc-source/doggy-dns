@@ -236,6 +236,8 @@ fn sql_remote_urls_accept_and_validate_tls_parameters() {
         "postgres://user:ssl=pw@host:5432/db",
         // A fragment is not part of the query, and `;` is part of a value.
         "postgres://user:pw@host:5432/db?application_name=x#sslmode=require",
+        "postgres://user:pw@host:5432/db#x?sslmode=verify-full",
+        "postgres://user:pw@host:5432/db#x?sslmode=allow",
         "mysql://user:pw@host:3306/db?application_name=a;sslkey=/x",
     ] {
         validate_config(&sql_plugin_config(good))

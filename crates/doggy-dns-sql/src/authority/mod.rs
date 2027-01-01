@@ -100,6 +100,8 @@ pub(crate) struct Inner<DB: SqlBackend> {
     reclaim_pending: AtomicBool,
     #[cfg(test)]
     pause_after_prune: AtomicBool,
+    #[cfg(test)]
+    prune_gate: tokio::sync::Notify,
     /// The process-wide view policy, shared with every lazy handler so a
     /// lookup's view id names the rows its answer merges.
     views: ViewPolicy,
@@ -302,6 +304,8 @@ sql_read_impl!(
                 reclaim_pending: AtomicBool::new(false),
                 #[cfg(test)]
                 pause_after_prune: AtomicBool::new(false),
+                #[cfg(test)]
+                prune_gate: tokio::sync::Notify::new(),
                 views,
                 source_health,
                 default_authoritative,

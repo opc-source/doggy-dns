@@ -92,10 +92,14 @@ fn validate_sql_remote(
 ) -> anyhow::Result<()> {
     // Only the query string carries parameters: `key=value` pairs after the
     // first `?` and before any `#` fragment, separated by `&` — the same split
-    // `url::query_pairs` gives sqlx. Keys and values are percent-decoded first,
-    // because an encoded `ssl` key would otherwise slip past.
-    let query = rest.split_once('?').map_or("", |(_, query)| query);
-    let query = query.split('#').next().unwrap_or_default();
+    // `url::query_pairs` gives sqlx. Strip the fragment first so a `?` inside
+    // it cannot masquerade as the query delimiter. Keys and values are
+    // percent-decoded first, because an encoded `ssl` key would otherwise slip
+    // past.
+    let before_fragment = rest.split('#').next().unwrap_or_default();
+    let query = before_fragment
+        .split_once('?')
+        .map_or("", |(_, query)| query);
     let mut seen_slots = Vec::new();
     for parameter in query.split('&') {
         // A parameter without `=` is a key with an empty value, as

@@ -424,7 +424,8 @@ sql_read_impl!(
             }
             #[cfg(test)]
             if self.pause_after_prune.load(AtomicOrdering::Acquire) {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.prune_gate.notify_one();
+                self.prune_gate.notified().await;
             }
             self.set_known.store(true, AtomicOrdering::Relaxed);
             if discovered > 0 {
