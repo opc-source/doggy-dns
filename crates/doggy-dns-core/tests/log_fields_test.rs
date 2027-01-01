@@ -9,12 +9,12 @@
 mod common;
 
 use common::dns_request;
-use dashmap::DashMap;
 use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
 use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::security::Acl;
 use doggy_dns_nacos::authority::NacosAuthority;
+use doggy_dns_nacos::test_support::TestCatalog;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
@@ -47,7 +47,7 @@ impl SharedLogs {
 }
 
 fn hit_authority() -> Arc<dyn AuthorityHandler> {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "my-svc".to_string(),
         vec![CachedInstance {

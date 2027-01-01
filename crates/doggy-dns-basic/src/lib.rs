@@ -1,9 +1,10 @@
-//! Lightweight doggy-dns configuration types.
+//! Lightweight doggy-dns configuration types and compiled policies.
 //!
-//! This crate holds every TOML config struct and validation rule, with no
-//! transitive dependency on hickory, tokio, rustls, or the DNS runtime itself.
-//! Consumers (observability, xdp, the control plane, tests) can depend on it
-//! alone.
+//! This crate holds every TOML config struct and validation rule, plus the
+//! dependency-free compiled policy matchers (ACL, RRL, views) and the shared
+//! `ViewPolicy` swap handle. It has no dependency on hickory, tokio, rustls or
+//! the DNS runtime itself, so consumers (observability, xdp, sql, the control
+//! plane, tests) can depend on it alone.
 
 pub mod acl;
 pub mod control;
@@ -32,7 +33,7 @@ pub use load::{Bootstrap, LoadedConfig, StartupFile, load_config, read_startup};
 pub use middleware::MiddlewareConfig;
 pub use observability::{
     BasicAuthConfig, LogsConfig, MetricsConfig, MetricsTemporality, OTLP_SIGNAL_PATHS,
-    ObservabilityBackend, ObservabilityConfig, ObservabilityProtocol, ProfilesConfig, TracesConfig,
+    ObservabilityBackend, ObservabilityConfig, ProfilesConfig, TracesConfig,
     validate_otlp_base_url,
 };
 pub use plugin::{

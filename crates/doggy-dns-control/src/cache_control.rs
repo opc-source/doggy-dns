@@ -135,8 +135,9 @@ pub fn plan_flush<'a>(
     }
 }
 
-/// Validate an explicit-name flush (`all = false`), shared by `plan_flush`
-/// and direct `CacheAdmin::flush_names` implementations.
+/// Validate an explicit-name flush (`all = false`). `plan_flush` runs this once
+/// at the MCP entry point; implementations of [`CacheAdmin::flush_names`] can
+/// rely on a validated request rather than repeating the checks.
 pub fn validate_names_flush(
     names: &[String],
     record_types: &[String],
@@ -161,9 +162,9 @@ pub fn validate_names_flush(
 pub trait CacheAdmin: Send + Sync {
     async fn flush_all(&self) -> Result<CacheFlushOutcome, CacheAdminError>;
 
-    /// Flush or refresh `names`. `view` selects the view a refresh resolves
-    /// through (an unknown name is `Invalid`); `default` is valid and omitting
-    /// it means the same.
+    /// Flush or refresh a validated `names` request. `view` selects the view a
+    /// refresh resolves through (an unknown name is `Invalid`); `default` is
+    /// valid and omitting it means the same.
     async fn flush_names(
         &self,
         names: &[String],

@@ -54,7 +54,7 @@ fn with_override<T, E>(
     active: bool,
     apply: impl FnOnce() -> Result<(T, bool), E>,
 ) -> Result<T, E> {
-    let guard = reload.lock_mutation();
+    let guard = reload.lock_mutation_blocking();
     let (value, changed) = apply()?;
     reload.set_override_locked(&guard, field, active, changed);
     Ok(value)

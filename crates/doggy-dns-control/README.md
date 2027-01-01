@@ -389,23 +389,13 @@ A SQL lazy hit:
   `overlay_negative_skip`, `lookup_error`. `plugin_not_inspectable` is never a
   top-level reason: it appears only as `route.<kind>.reason`.
 
-**Read-only guarantees** (`resolve = false`, the default):
-
-- No ACL, RRL, SQL or XDP counters change; the SQL lazy cache is peeked
-  without promoting LRU order, and snapshot zones are read from the published
-  snapshot without counting lookups.
-- No cache is written, no upstream or database is contacted, no background
-  refresh is started, and XDP kernel maps are never read.
-- Middleware does not run and no request span or metric is produced.
-- An ACL denial short-circuits: `route` is `null`, top-level `reason` is
-  `null`, `action` is `refuse` (a `REFUSED` reply) or `drop` (silent discard),
-  and the denial is not counted.
-
-**`resolve = true`** runs once through the admin resolution path, bypassing
-ACL and RRL, through the view selected from `client_ip`. It may populate
-plugin caches and overwrite cacheable plain XDP replies, and it fills
-`resolution`. With an ACL denial the resolution still runs while `route`
-stays `null`. Normal logging, metrics and answer rotation apply.
+**Read-only guarantees** (`resolve = false`, the default) and the
+**`resolve = true`** admin path follow the
+[control contract](../../docs/contracts/control.md#control-and-observability):
+read-only mode touches no counters, caches, upstream, database or kernel map;
+active resolution bypasses ACL/RRL and may populate plugin caches and
+overwrite cacheable plain XDP replies. With an ACL denial the resolution still
+runs while `route` stays `null`.
 
 ### `set_log_level`
 
@@ -446,14 +436,13 @@ Use `clear` (default) to evict entries or `refresh` to resolve names in process.
 {"strategy":"refresh","view":"default","names":["a.example.com."],"record_types":["A"]}
 ```
 
-- Supply either nonempty `names` or `"all": true`. Only `clear` supports `all`.
-- With `names`, `record_types` defaults to `["A","AAAA"]`. An explicit list
-  must be nonempty and case-sensitive. Other types stay cached.
-- Only `refresh` accepts `view`. Use a [declared view](../../docs/views.md)
-  or `default` (also used when omitted).
-- Invalid combinations, names, types or views and requests exceeding 1024
-  distinct names or 1024 distinct (name, type) pairs fail with `invalid_params`
-  before any changes.
+- Supply either nonempty `names` or `"all": true`; only `clear` supports `all`.
+- With `names`, `record_types` defaults to `["A","AAAA"]`; explicit types are
+  case-sensitive and must be nonempty.
+- Only `refresh` accepts `view`: a [declared view](../../docs/views.md) or
+  `default` (also used when omitted).
+- Validation and size limits (1024 names / 1024 pairs) follow the
+  [control contract](../../docs/contracts/control.md#control-and-observability).
 
 | Layer | `clear` (all views) | `refresh` (one view) |
 |---|---|---|
@@ -463,14 +452,12 @@ Use `clear` (default) to evict entries or `refresh` to resolve names in process.
 | SQL snapshot and Nacos naming cache | Unchanged | Unchanged |
 | [XDP](../../docs/xdp.md#limitations--notes) | Purge matching keys or the whole map | Overwrite only cacheable plain replies. EDNS entries expire independently |
 
-`clear` runs plugin layers before XDP. Concurrent writes can survive a full
-purge. The tool returns `internal_error` if no purge layer is configured
-or a layer fails.
-A failed call may already have cleared some entries.
-
-**Access warning.** `refresh` bypasses ACL and RRL and returns answers to the
-MCP caller even when the ACL denies every client. It runs up to 16 pairs
-concurrently per call, with normal logging, metrics and answer rotation.
+`clear` runs plugin layers before XDP; concurrent writes can survive a full
+purge, and a failed call may already have cleared some entries. It returns
+`internal_error` when no purge layer is configured or a layer fails.
+`refresh` bypasses ACL and RRL and returns answers to the MCP caller even when
+the ACL denies every client; it runs up to 16 pairs concurrently per call with
+normal logging, metrics and answer rotation.
 
 **Output:** snake_case, unlike the camelCase bodies of the other tools.
 

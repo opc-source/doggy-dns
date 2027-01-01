@@ -76,7 +76,9 @@
   referrals keep all stored records, including `weight = 0`. Wildcards and
   CNAME chains test the stored RRset owner. Weighted answers bypass the XDP
   cache. The service keeps `rrsets.ttl`; operators/control planes lower it
-  when enabling weight mode.
+  when enabling weight mode. A corrupt `names.weighted` value fails closed:
+  a lazy A/AAAA lookup for that name fails, and a snapshot build of the zone
+  fails.
 - A poisoned SQL authority, lazy state, cache or singleflight lock is recovered
   instead of panicking for every later lookup.
 - Include `view` in [names and RRset keys](../views.md#sql-storage).

@@ -8,13 +8,13 @@ mod common;
 use async_trait::async_trait;
 use common::dns_request;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dashmap::DashMap;
 use doggy_dns_basic::acl::{AclAction, AclConfig, AclDefault};
 use doggy_dns_basic::rrl::RrlConfig;
 use doggy_dns_basic::view::{ViewCatalog, ViewConfig};
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_core::security::{Acl, Rrl};
 use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
+use doggy_dns_nacos::test_support::TestCatalog;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_testutil::{MockZoneHandler, external_authority};
@@ -91,7 +91,7 @@ fn bench_pipeline(c: &mut Criterion, group_name: &str, handler: DoggyDnsHandler,
 /// Nacos authority over `instance_count` instances of `my-svc`, answering from
 /// the move path (`LookupRecords::Section`).
 fn nacos_handler(instance_count: u8, xdp_enabled: bool, rotate: bool) -> DoggyDnsHandler {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "my-svc".to_string(),
         (1..=instance_count)

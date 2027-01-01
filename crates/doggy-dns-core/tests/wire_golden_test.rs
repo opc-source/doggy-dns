@@ -11,9 +11,9 @@
 mod common;
 
 use common::dns_request;
-use dashmap::DashMap;
 use doggy_dns_core::handler::{AnswerRotation, DoggyDnsHandler};
 use doggy_dns_nacos::authority::NacosAuthority;
+use doggy_dns_nacos::test_support::TestCatalog;
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_testutil::CapturingHandler;
@@ -32,7 +32,7 @@ fn make_request(domain: &str, rtype: RecordType) -> Request {
 /// One A instance under `my-svc.default_group.public`, so a v6 query on the
 /// same name is a real NODATA (the spec's golden set pins that shape).
 fn nacos_handler() -> (DoggyDnsHandler, CapturingHandler) {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "my-svc".to_string(),
         vec![CachedInstance {

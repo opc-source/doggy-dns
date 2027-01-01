@@ -158,6 +158,36 @@ impl LiveState {
         self.snapshot_with(None, None, None)
     }
 
+    /// Like [`snapshot`](Self::snapshot), off the async worker. Probes take
+    /// shared-state locks; the management runtime is single-threaded and also
+    /// serves `/readyz`, so a slow probe must not stall it.
+    pub async fn snapshot_async(self: &Arc<Self>) -> Value {
+        let live = Arc::clone(self);
+        tokio::task::spawn_blocking(move || live.snapshot())
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "live state snapshot task failed");
+                serde_json::json!({"signals": {}})
+            })
+    }
+
+    /// Like [`snapshot_with_controls`](Self::snapshot_with_controls), off the
+    /// async worker.
+    pub async fn snapshot_with_controls_async(
+        self: &Arc<Self>,
+        logs: LogLevelState,
+        acl: AclState,
+        rrl: RrlState,
+    ) -> Value {
+        let live = Arc::clone(self);
+        tokio::task::spawn_blocking(move || live.snapshot_with_controls(logs, acl, rrl))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "runtime status snapshot task failed");
+                serde_json::json!({"signals": {}})
+            })
+    }
+
     /// Like [`snapshot`](Self::snapshot), with the log filter state under
     /// `logs` and the runtime ACL/RRL policies under `acl`/`rrl`. Only the MCP
     /// `get_runtime_status` payload carries them; `/readyz` calls

@@ -377,3 +377,27 @@ enabled = true
         "error echoed credentials: {error}"
     );
 }
+
+#[test]
+fn observability_protocol_field_is_rejected() {
+    let toml_str = r#"
+[server]
+listen_addr = "0.0.0.0"
+port = 53
+
+[observability]
+protocol = "http/protobuf"
+
+[[plugins]]
+name = "system"
+kind = "native"
+enabled = true
+"#;
+
+    let error = toml::from_str::<DoggyDnsConfig>(toml_str)
+        .expect_err("the removed protocol field must be rejected as unknown");
+    assert!(
+        error.to_string().contains("protocol"),
+        "unexpected error: {error}"
+    );
+}

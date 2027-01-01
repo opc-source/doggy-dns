@@ -344,7 +344,8 @@ impl DoggyMcpServer {
         let logs = self.state.log_control.current();
         let acl = self.state.acl_control.current();
         let rrl = self.state.rrl_control.current();
-        json_text(&self.live.snapshot_with_controls(logs, acl, rrl))
+        let snapshot = self.live.snapshot_with_controls_async(logs, acl, rrl).await;
+        json_text(&snapshot)
     }
 
     #[tool(

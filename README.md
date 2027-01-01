@@ -42,7 +42,7 @@ graph, plugin axes, Nacos integration, protocol ports, log events — in
 ```
 doggy-dns/                    # Binary entrypoint
   crates/
-    doggy-dns-basic/          # Config types, loading & validation (serde/toml/anyhow/arc-swap)
+    doggy-dns-basic/          # Config types, loading, validation and dependency-free compiled policy matchers
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
     doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
     doggy-dns-runtime/        # Management loop, reload coordination and control adapters

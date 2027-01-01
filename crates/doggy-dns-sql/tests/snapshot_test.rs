@@ -737,3 +737,65 @@ async fn cname_targets_preserve_soa_and_negative_results_in_both_modes() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_snapshot_handler_clamps_negative_ttl_and_recomputes_on_replace() {
+    let db = TempDb::new().await;
+    rich_zone(&db, 7).await;
+    let source = source(&db.url(), SqlSourceConfig::default());
+    let config = SqlSourceConfig {
+        negative_ttl_cap: Some(5),
+        ..SqlSourceConfig::default()
+    };
+    let snapshot = source
+        .snapshot(&lower("example.com."))
+        .await
+        .expect("snapshot")
+        .expect("zone");
+    let handler = SnapshotZoneHandler::new(snapshot, config);
+    let soa_ttl = |response: LookupControlFlow<AuthorityResponse, _>| match response {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative { soa, .. })) => soa.ttl,
+        _ => panic!("expected an authoritative negative"),
+    };
+    assert_eq!(
+        soa_ttl(
+            handler
+                .lookup(
+                    &lower("missing.example.com."),
+                    RecordType::A,
+                    None,
+                    LookupOptions::default(),
+                    DEFAULT_VIEW_ID,
+                )
+                .await
+        ),
+        5
+    );
+
+    let mut conn = writer(&db.url()).await;
+    sqlx::query("UPDATE zones SET soa_minimum = 3, soa_serial = 8 WHERE name = 'example.com.'")
+        .execute(&mut conn)
+        .await
+        .expect("lower minimum and bump serial");
+    conn.close().await.expect("close writer");
+    let next = source
+        .snapshot(&lower("example.com."))
+        .await
+        .expect("snapshot")
+        .expect("zone");
+    handler.replace(next);
+    assert_eq!(
+        soa_ttl(
+            handler
+                .lookup(
+                    &lower("missing.example.com."),
+                    RecordType::A,
+                    None,
+                    LookupOptions::default(),
+                    DEFAULT_VIEW_ID,
+                )
+                .await
+        ),
+        3
+    );
+}

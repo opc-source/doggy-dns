@@ -807,7 +807,6 @@ name = "doggy-dns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "dashmap",
  "doggy-dns-basic",
  "doggy-dns-nacos",
  "doggy-dns-plugin",
@@ -932,7 +931,6 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "criterion",
- "dashmap",
  "doggy-dns-nacos",
  "doggy-dns-testutil",
  "doggy-dns-xdp-abi",

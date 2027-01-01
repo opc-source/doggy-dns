@@ -74,7 +74,10 @@ sanitizes stream names: a `stream-name` of `doggy-dns` appears as
 The endpoint is the OpenObserve **base** URL, `http://<host>:5080/api/<org>`;
 doggy-dns appends `/v1/<signal>`. Do not put a trailing slash or a `/v1` suffix
 in `[observability] endpoint` — use the per-signal `endpoint` for a full URL
-(trailing slashes there are normalized).
+(trailing slashes there are normalized). OTLP/HTTP protobuf is the only
+supported protocol; there is no `protocol` config field, and non-empty
+`OTEL_EXPORTER_OTLP_*_PROTOCOL` values other than `http/protobuf` are ignored
+with a warning.
 
 ## Configuration reference
 
@@ -83,7 +86,6 @@ in `[observability] endpoint` — use the per-signal `endpoint` for a full URL
 enabled = false
 backend = "openobserve"        # openobserve | otel-collector | vector | custom
 endpoint = ""                  # empty: env var, then backend default
-protocol = "http/protobuf"     # only HTTP/protobuf; grpc/http-json env vars are ignored with a warning
 service_name = ""              # default doggy-dns / OTEL_SERVICE_NAME
 environment = ""               # deployment.environment.name
 timeout_secs = 10
@@ -407,10 +409,10 @@ head sampling dropped the root; outside any span it becomes a root span. OTel
 SDK internal ERROR logs are excluded to avoid an export feedback loop.
 
 > This is driven by `tracing::error!`, not by DNS response codes. Authority
-> paths that log at `WARN` do not trigger it; the forward authority logs
-> upstream lookup failures at `ERROR`, so those do. The `recursive` authority
-> logs failures (including a deadline hit) at `WARN`, and its negatives at
-> `DEBUG`, so recursion does not force-sample.
+> paths that log at `WARN` do not trigger it: the `forward` and `recursive`
+> authorities log upstream lookup failures (including deadline hits) at `WARN`,
+> and `recursive` negatives at `DEBUG`, so those do not force-sample. A failed
+> client reply send logs at `ERROR` and does trigger capture.
 
 ## Profiles
 

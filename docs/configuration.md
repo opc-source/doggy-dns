@@ -204,10 +204,6 @@ names are trailing-dot FQDNs, canonicalized to lowercase, and exact duplicate
 owner zones are rejected (SQL checks only the configured filter entries). Each
 label is letters, digits and `-` (no `_`, `*`, or edge hyphens).
 
-For migration, move `server.rotate_answers` to `response.rotate_answers` and
-`middleware.log_format` to `observability.log_format`. Remove the former
-`[remote_config]` block.
-
 ## Nacos runtime configuration
 
 Use `[config] source = "nacos"` for a locally managed bootstrap and one
@@ -560,8 +556,11 @@ does not negotiate TLS; use a trusted network or a TLS-terminating proxy.
 The bundled client (nacos-sdk 0.9.1) requires a Nacos server of at least
 2.3.0.
 
-The SDK's disk cache can serve a startup outage. See [Nacos integration](architecture.md#nacos-integration)
-for lookup order, subscription timing and backoff.
+The SDK's disk cache can serve a startup outage. Constructing the SDK client
+(ConfigService or NamingService) is bounded to 10 s; a timeout fails the client
+build instead of blocking startup or a plugin rebuild. See
+[Nacos integration](architecture.md#nacos-integration) for lookup order,
+subscription timing and backoff.
 
 `max_subscriptions` caps the names a plugin keeps subscribed (default 65536,
 must be greater than 0). Every subscription holds an SDK listener, a polling

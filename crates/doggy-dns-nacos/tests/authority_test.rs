@@ -1,8 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
-use dashmap::DashMap;
 use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
-use doggy_dns_nacos::test_support::{instances, qname};
+use doggy_dns_nacos::test_support::{TestCatalog, instances, qname};
 use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
 use doggy_dns_plugin::response::AuthorityResponse;
@@ -30,8 +29,8 @@ async fn lookup(
         .await
 }
 
-fn make_test_cache() -> Arc<DashMap<String, Vec<CachedInstance>>> {
-    let cache = Arc::new(DashMap::new());
+fn make_test_cache() -> Arc<TestCatalog> {
+    let cache = Arc::new(TestCatalog::new());
     // Keys are stored lowercase since DNS names are case-insensitive
     cache.insert(
         "user-service".to_string(),
@@ -72,7 +71,7 @@ async fn resolves_known_service() {
 
 #[tokio::test]
 async fn resolves_dotted_service_name() {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "com.example.api".to_string(),
         vec![cached_instance("10.0.2.7", 1000, false)],
@@ -273,7 +272,7 @@ async fn family_without_records_returns_nodata() {
 
 #[tokio::test]
 async fn a_query_returns_only_a_records() {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "user-service".to_string(),
         vec![
@@ -297,7 +296,7 @@ async fn a_query_returns_only_a_records() {
 
 #[tokio::test]
 async fn aaaa_query_returns_only_aaaa_records() {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "user-service".to_string(),
         vec![
@@ -891,7 +890,7 @@ fn weighted_catalog_authority(
     entries: &[(&str, u32, bool)],
     authoritative: bool,
 ) -> Arc<dyn AuthorityHandler> {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "weighted-service".to_string(),
         entries

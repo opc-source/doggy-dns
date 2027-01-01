@@ -262,7 +262,10 @@ impl ReloadState {
         self.sync_metrics(None, &snapshot);
     }
 
-    pub(crate) fn lock_mutation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    /// Acquire the mutation writer from synchronous code. Callers must already be
+    /// on a blocking thread (`spawn_blocking`), never an async worker:
+    /// `blocking_lock` panics inside an async runtime thread.
+    pub(crate) fn lock_mutation_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.mutation.blocking_lock()
     }
 
@@ -277,7 +280,7 @@ impl ReloadState {
         &self,
         expected_generation: Option<u64>,
     ) -> Result<CommitGuard<'_>, u64> {
-        let guard = self.lock_mutation();
+        let guard = self.lock_mutation_blocking();
         self.check_expected_generation(expected_generation, guard)
     }
 
@@ -372,7 +375,7 @@ impl ReloadState {
 
     #[cfg(test)]
     pub(crate) fn set_override(&self, field: &str, active: bool) -> u64 {
-        let guard = self.lock_mutation();
+        let guard = self.lock_mutation_blocking();
         self.set_override_locked(&guard, field, active, false)
     }
 

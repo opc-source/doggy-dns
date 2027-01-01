@@ -175,6 +175,38 @@ async fn additional_records_keep_target_order_under_the_cap() {
     }
 }
 
+/// The batched probe maps the deepest cut back to the right ancestor when
+/// several cuts lie on the lookup path.
+#[tokio::test]
+async fn deepest_cut_picks_the_deepest_cut_on_the_path() {
+    let mut conn = memory_db().await;
+    let origin = LowerName::from(Name::from_str("example.com.").expect("origin"));
+    for (name, is_cut) in [
+        ("example.com.", 1),
+        ("a.example.com.", 1),
+        ("deep.a.example.com.", 1),
+        ("other.example.com.", 1),
+    ] {
+        sqlx::query("INSERT INTO names (zone_id, view, name, is_cut) VALUES (1, ?1, ?2, ?3)")
+            .bind(DEFAULT_VIEW_NAME)
+            .bind(name)
+            .bind(is_cut)
+            .execute(&mut conn)
+            .await
+            .expect("insert cut");
+    }
+    let mut store =
+        SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, DEFAULT_VIEW_NAME, true);
+    let query = LowerName::from(Name::from_str("x.deep.a.example.com.").expect("query"));
+    assert_eq!(
+        store.deepest_cut(&origin, &query).await.expect("cut probe"),
+        Some(LowerName::from(
+            Name::from_str("deep.a.example.com.").expect("deepest cut")
+        )),
+        "the query path must select deep.a.example.com., not a.example.com."
+    );
+}
+
 /// Batched glue reads obey the same empty-view fallback as typed reads.
 #[tokio::test]
 async fn emptied_view_glue_falls_back_to_default() {

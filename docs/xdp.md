@@ -96,8 +96,9 @@ the TTL are answered by the kernel. The sequence diagram below shows both paths.
         |             QNAME, RD and CD kept from the query                     |
         |       pre-resize failure  -> XDP_PASS                                |
         |       post-resize failure -> XDP_DROP (query already rewritten)      |
-        |  6  swap MAC/IP/ports, fix lengths; IPv4 also writes an RFC 1624     |
-        |     incremental header+UDP checksum and returns XDP_TX               |
+        |  6  swap MAC/IP/ports, fix lengths; IPv4 rewrites its header         |
+        |     checksum incrementally (RFC 1624) and zeroes the UDP checksum    |
+        |     (optional for IPv4), then returns XDP_TX                         |
         |  7  IPv6: bpf_tail_call(PROGS, 2); a failed call drops the frame     |
         +----------------------------------------------------------------------+
         | CHECKSUM PROGRAM `dns_xdp_v6_finish` (IPv6 tail-call target)         |
@@ -273,7 +274,7 @@ diagram leaves out:
 - The QNAME is validated label by label per RFC 1035: compression pointers,
   reserved label types, labels past the 255-byte wire bound and labels holding
   an embedded zero byte are passed to userspace. A QUERY with ANCOUNT or
-  NSCOUNT non-zero is also passed, and userspace's `xdp_cache_shape` applies
+  NSCOUNT non-zero is also passed, and userspace's `xdp_cache_admission` applies
   the same raw QNAME and clean-OPT check to its own cache admission (hickory
   silently accepts some malformed EDNS option bytes).
 - Only the standard `QUERY` opcode is replayed. `NOTIFY`, `UPDATE`, `STATUS`
@@ -302,7 +303,9 @@ diagram leaves out:
   warning and the query is passed, as is any length outside [17, 512].
 - Header rewrite swaps the MAC, IP addresses and ports with `u32`/`u16` moves
   (the 6-byte MAC takes one `u32` and one `u16`), fixes IP total length and UDP
-  length, and updates the IPv4 checksum incrementally (RFC 1624).
+  length, and updates the IPv4 header checksum incrementally (RFC 1624). The
+  IPv4 UDP checksum is zeroed (optional per RFC 768); IPv6 computes a full UDP
+  checksum in its finish tail call.
 - After `bpf_xdp_adjust_tail` the original query no longer exists, so any later
   failure drops the packet rather than passing a truncated frame upward.
 - Failure paths log through `aya-log-ebpf` into the `AYA_LOGS` ring buffer.
@@ -320,8 +323,8 @@ diagram leaves out:
 
 - **`XdpManager`** loads the embedded ELF, hands `DNS_CACHE` and its versioned
   pin path to the loader (`EbpfLoader::map_pin_path`), wraps `XDP_STATS`, writes
-  `XDP_CONFIG { dns_port, refresh_mode, refresh_lease_secs }`, then loads the
-  program and (in `auto` mode)
+  `XDP_CONFIG { dns_port, refresh_mode, views_enabled, refresh_lease_secs }`,
+  then loads the program and (in `auto` mode)
   attaches it to the interface using `hook_mode` (`default` for `auto`, driver
   mode for `native`). The loader opens the pin path before creating
   anything: an existing map there is reused — that is how the cache survives a

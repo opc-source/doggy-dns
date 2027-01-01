@@ -240,5 +240,5 @@ async fn healthz() -> Json<HealthBody> {
 /// Choosing what counts as "not ready" is the operator's (or
 /// doggy-dns-console's) call, not this server's.
 async fn readyz(live: Arc<LiveState>) -> Json<Value> {
-    Json(live.snapshot())
+    Json(live.snapshot_async().await)
 }

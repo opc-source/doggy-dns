@@ -223,7 +223,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     !nacos.zones.is_empty(),
                     "{label}.zones must not be empty; list the zones this nacos plugin owns"
                 );
-                for zone in validate_zone_list(&label, &nacos.zones, false)? {
+                for zone in validate_zone_list(&label, &nacos.zones, false, true)? {
                     anyhow::ensure!(
                         owner_zones.insert(zone.clone()),
                         "zone '{zone}' is already owned by another enabled plugin at {label}"
@@ -242,13 +242,13 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
             PluginConfig::Native(native) => {
                 validate_resolver_cache_size(&label, native.cache_size)?;
                 validate_resolver_ttls(&label, native.min_ttl(), native.max_ttl())?;
-                validate_zone_list(&label, &native.zones, true)?;
+                validate_zone_list(&label, &native.zones, true, false)?;
             }
             PluginConfig::Forward(forward) => {
                 validate_resolver_cache_size(&label, forward.cache_size)?;
                 validate_resolver_ttls(&label, forward.min_ttl(), forward.max_ttl())?;
                 validate_upstream(&label, forward.upstream.as_deref())?;
-                validate_zone_list(&label, &forward.zones, true)?;
+                validate_zone_list(&label, &forward.zones, true, false)?;
             }
             PluginConfig::Sql(sql) => {
                 let url = sql.database_url.as_deref().unwrap_or_default();
@@ -260,7 +260,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                 // `zones` is an optional pre-filter: the database's `zones`
                 // table decides what is actually served, so an entry that is not
                 // in the database is ignored at runtime (one warn), not an error.
-                for zone in validate_zone_list(&label, &sql.zones, false)? {
+                for zone in validate_zone_list(&label, &sql.zones, false, true)? {
                     anyhow::ensure!(
                         owner_zones.insert(zone.clone()),
                         "zone '{zone}' is already owned by another enabled plugin at {label}"
@@ -338,7 +338,7 @@ fn validate_plugins(plugins: &[PluginConfig]) -> anyhow::Result<()> {
                     );
                 }
                 validate_resolver_ttls(&label, recursive.min_ttl(), recursive.max_ttl())?;
-                validate_zone_list(&label, &recursive.zones, true)?;
+                validate_zone_list(&label, &recursive.zones, true, false)?;
             }
         }
     }
@@ -353,9 +353,14 @@ fn validate_zone_list(
     label: &str,
     zones: &[String],
     allow_root: bool,
+    collect: bool,
 ) -> anyhow::Result<Vec<String>> {
     let mut seen = HashSet::with_capacity(zones.len());
-    let mut canonical = Vec::with_capacity(zones.len());
+    let mut canonical = if collect {
+        Vec::with_capacity(zones.len())
+    } else {
+        Vec::new()
+    };
     for (index, zone) in zones.iter().enumerate() {
         let field = format!("{label}.zones[{index}]");
         let name = crate::zone::normalize_zone_name(zone)
@@ -366,11 +371,13 @@ fn validate_zone_list(
                 "{field}: the root zone '.' is only valid for a resolver plugin"
             );
         }
+        if collect {
+            canonical.push(name.clone());
+        }
         anyhow::ensure!(
-            seen.insert(name.clone()),
+            seen.insert(name),
             "{field} duplicates an earlier zone in this plugin"
         );
-        canonical.push(name);
     }
     Ok(canonical)
 }

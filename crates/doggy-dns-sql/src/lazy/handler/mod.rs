@@ -195,7 +195,9 @@ impl LazyZoneHandler {
     /// epoch are read under one state guard, released before the cache lock is
     /// taken, so this probe never nests the two locks. The cache insert paths
     /// (`store_response`, `mark_failure`) take the state guard first; no path
-    /// takes the two locks in the other order.
+    /// takes the two locks in the other order. Test/benchmark convenience;
+    /// production reads [`Self::stats_with_age`].
+    #[doc(hidden)]
     pub fn stats(&self) -> LazyZoneStats {
         self.stats_with_age().0
     }

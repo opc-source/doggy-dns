@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use tracing::warn;
 
 /// Constant `IN (...)` predicate for DNSSEC type codes, built once.
-static DNSSEC_PREDICATE: LazyLock<String> = LazyLock::new(|| {
+fn dnssec_predicate() -> String {
     format!(
         " AND record_type IN ({}) LIMIT 1",
         crate::query::DNSSEC_TYPE_CODES
@@ -27,6 +27,20 @@ static DNSSEC_PREDICATE: LazyLock<String> = LazyLock::new(|| {
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(", ")
+    )
+}
+
+// Fixed DNSSEC probe statements, pre-rendered for both placeholder styles.
+static DNSSEC_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM rrsets WHERE zone_id = ?{}",
+        dnssec_predicate()
+    )
+});
+static DNSSEC_SQL_NUMBERED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM rrsets WHERE zone_id = $1{}",
+        dnssec_predicate()
     )
 });
 
@@ -269,11 +283,12 @@ sql_read_impl!(
         }
 
         pub(crate) async fn zone_has_dnssec(&mut self, zone_id: i64) -> Result<bool> {
-            let sql = render_sql::<DB>(&[
-                "SELECT 1 FROM rrsets WHERE zone_id = ",
-                DNSSEC_PREDICATE.as_str(),
-            ]);
-            let found = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            let sql = if DB::NUMBERED_PLACEHOLDERS {
+                DNSSEC_SQL_NUMBERED.as_str()
+            } else {
+                DNSSEC_SQL.as_str()
+            };
+            let found = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql))
                 .bind(zone_id)
                 .fetch_optional(&mut *self.conn)
                 .await?;
@@ -512,6 +527,8 @@ mod tests {
             LOAD_SNAPSHOT_NAMES_SQL,
             render_sql::<sqlx::Sqlite>(&snapshot_names)
         );
+        let dnssec = ["SELECT 1 FROM rrsets WHERE zone_id = ", &dnssec_predicate()];
+        assert_eq!(*DNSSEC_SQL, render_sql::<sqlx::Sqlite>(&dnssec));
         #[cfg(feature = "postgres")]
         {
             assert_eq!(LOAD_ZONE_SQL_NUMBERED, render_sql::<sqlx::Postgres>(&zone));
@@ -520,6 +537,7 @@ mod tests {
                 LOAD_SNAPSHOT_NAMES_SQL_NUMBERED,
                 render_sql::<sqlx::Postgres>(&snapshot_names)
             );
+            assert_eq!(*DNSSEC_SQL_NUMBERED, render_sql::<sqlx::Postgres>(&dnssec));
         }
     }
 }

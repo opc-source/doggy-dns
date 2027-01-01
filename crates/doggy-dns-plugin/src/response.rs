@@ -115,18 +115,6 @@ pub fn pick_weighted_index(answers_len: usize, start: usize, weights: &[u32]) ->
     crate::weight::pick_weighted(weights).map(|offset| start + offset)
 }
 
-/// Selects the weighted record for a `Weighted` response. Malformed metadata
-/// or all-zero weights fall back to the full candidate slice.
-pub fn resolve_weighted(answers: &Arc<[Record]>, start: usize, weights: &[u32]) -> Arc<[Record]> {
-    let Some(index) = pick_weighted_index(answers.len(), start, weights) else {
-        return Arc::clone(answers);
-    };
-    let mut selected = Vec::with_capacity(start + 1);
-    selected.extend(answers[..start].iter().cloned());
-    selected.push(answers[index].clone());
-    selected.into()
-}
-
 /// Whether an authority section has the referral shape: NS records and no SOA.
 /// Shared by the plugin message adapter and the core response sections so the
 /// two cannot drift.
@@ -156,24 +144,6 @@ mod tests {
             60,
             RData::A(A(Ipv4Addr::new(192, 0, 2, octet))),
         )
-    }
-
-    #[test]
-    fn resolve_weighted_keeps_prefix_and_picks_one_positive_record() {
-        let records: Arc<[Record]> = vec![a_record(1), a_record(2), a_record(3)].into();
-        let selected = resolve_weighted(&records, 1, &[0, 7]);
-        assert_eq!(selected.len(), 2, "prefix plus one selected record");
-        assert_eq!(selected[0].data, records[0].data);
-        assert_eq!(selected[1].data, records[2].data);
-    }
-
-    #[test]
-    fn resolve_weighted_falls_back_for_malformed_or_all_zero_weights() {
-        let records: Arc<[Record]> = vec![a_record(1), a_record(2)].into();
-        let malformed = resolve_weighted(&records, 0, &[1]);
-        assert_eq!(malformed.len(), 2);
-        let zero = resolve_weighted(&records, 0, &[0, 0]);
-        assert_eq!(zero.len(), 2);
     }
 
     #[test]

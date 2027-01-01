@@ -39,6 +39,10 @@ impl Drop for PrimeTasks {
 /// including a server that stops on its own and any early `?` arm. It lives
 /// outside the fallible body so [`async_main`] runs one cleanup sequence before
 /// returning whatever the body produced.
+///
+/// Kernel reconciliation, the XDP retry and the kernel log drain are detached
+/// tasks that end with the management runtime; they hold no state that must
+/// outlive shutdown.
 #[derive(Default)]
 pub(crate) struct BackgroundTasks {
     lkg: Option<tokio::task::JoinHandle<()>>,

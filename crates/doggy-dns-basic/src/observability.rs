@@ -46,7 +46,6 @@ pub struct ObservabilityConfig {
     /// OTLP base URL, e.g. `http://127.0.0.1:5080/api/default`. Do not append
     /// `/v1/logs` here; use the signal-specific `endpoint` for a full URL.
     pub endpoint: String,
-    pub protocol: ObservabilityProtocol,
     /// Defaults to `doggy-dns`, then `OTEL_SERVICE_NAME`.
     pub service_name: Option<String>,
     /// Mapped to the `deployment.environment.name` resource attribute.
@@ -71,7 +70,6 @@ impl fmt::Debug for ObservabilityConfig {
             .field("enabled", &self.enabled)
             .field("backend", &self.backend)
             .field("endpoint", &self.endpoint)
-            .field("protocol", &self.protocol)
             .field("service_name", &self.service_name)
             .field("environment", &self.environment)
             .field("timeout_secs", &self.timeout_secs)
@@ -96,7 +94,6 @@ impl Default for ObservabilityConfig {
             enabled: false,
             backend: ObservabilityBackend::default(),
             endpoint: String::new(),
-            protocol: ObservabilityProtocol::default(),
             service_name: None,
             environment: None,
             timeout_secs: 10,
@@ -138,13 +135,6 @@ impl ObservabilityBackend {
     pub fn supports_profiles(self) -> bool {
         !matches!(self, Self::Vector)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-pub enum ObservabilityProtocol {
-    #[default]
-    #[serde(rename = "http/protobuf")]
-    HttpProtobuf,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

@@ -138,11 +138,11 @@ async fn empty_chain_returns_skip() {
 
 #[tokio::test]
 async fn single_handler_hit_returns_break() {
-    use dashmap::DashMap;
     use doggy_dns_nacos::authority::NacosAuthority;
+    use doggy_dns_nacos::test_support::TestCatalog;
     use doggy_dns_nacos::watcher::CachedInstance;
 
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "my-svc".to_string(),
         vec![CachedInstance {
@@ -168,10 +168,10 @@ async fn single_handler_hit_returns_break() {
 
 #[tokio::test]
 async fn single_handler_miss_is_authoritative_nxdomain() {
-    use dashmap::DashMap;
     use doggy_dns_nacos::authority::NacosAuthority;
+    use doggy_dns_nacos::test_support::TestCatalog;
 
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     let authority = NacosAuthority::new(cache, zones(&["nacos.local."]), 60);
     let chain = AuthorityChain::new(vec![("nacos".to_string(), authority.into_authority(true))]);
 
@@ -191,16 +191,16 @@ async fn single_handler_miss_is_authoritative_nxdomain() {
 
 #[tokio::test]
 async fn first_skips_second_resolves() {
-    use dashmap::DashMap;
     use doggy_dns_nacos::authority::NacosAuthority;
+    use doggy_dns_nacos::test_support::TestCatalog;
     use doggy_dns_nacos::watcher::CachedInstance;
 
     // First handler has no data → will skip
-    let empty_cache = Arc::new(DashMap::new());
+    let empty_cache = Arc::new(TestCatalog::new());
     let first = NacosAuthority::new(empty_cache, zones(&["zone-a.local."]), 60);
 
     // Second handler has data → will resolve
-    let populated_cache = Arc::new(DashMap::new());
+    let populated_cache = Arc::new(TestCatalog::new());
     populated_cache.insert(
         "web".to_string(),
         vec![CachedInstance {
@@ -230,11 +230,11 @@ async fn first_skips_second_resolves() {
 
 #[tokio::test]
 async fn all_handlers_skip_returns_skip() {
-    use dashmap::DashMap;
     use doggy_dns_nacos::authority::NacosAuthority;
+    use doggy_dns_nacos::test_support::TestCatalog;
 
-    let cache1 = Arc::new(DashMap::new());
-    let cache2 = Arc::new(DashMap::new());
+    let cache1 = Arc::new(TestCatalog::new());
+    let cache2 = Arc::new(TestCatalog::new());
     let h1 = NacosAuthority::new(cache1, zones(&["zone-a.local."]), 60);
     let h2 = NacosAuthority::new(cache2, zones(&["zone-b.local."]), 60);
 
@@ -305,10 +305,10 @@ async fn break_error_propagated_with_handler_name() {
 
 #[tokio::test]
 async fn authoritative_negative_carries_apex_soa() {
-    use dashmap::DashMap;
+    use doggy_dns_nacos::test_support::TestCatalog;
 
     let authority = doggy_dns_nacos::authority::NacosAuthority::new(
-        Arc::new(DashMap::new()),
+        Arc::new(TestCatalog::new()),
         zones(&["nacos.local."]),
         60,
     );

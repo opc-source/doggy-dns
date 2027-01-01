@@ -18,7 +18,7 @@ xdp → basic, plugin, xdp-abi
 testutil (dev only) → plugin
 ```
 
-`basic` owns configuration and `plugin` owns the chain and built-in resolvers.
+`basic` owns configuration and the dependency-free compiled policy matchers, while `plugin` owns the chain and built-in resolvers.
 `runtime` holds the management loop, reload coordinator and control adapters, so
 the binary crate keeps only allocator wiring and the entry point.
 `testutil` supplies wire builders, capturing handlers and mock zones.
@@ -92,7 +92,7 @@ See [selection and merged reads](views.md#selection).
 
 | Layer | Trait | Purpose | Implementations |
 |-------|-------|---------|-----------------|
-| Middleware | `Middleware` | Cross-cutting concerns | `LoggingMiddleware`, OTel metrics in `doggy-dns-observability` |
+| Middleware | `Middleware` | Cross-cutting concerns | `LoggingMiddleware`, OTel metrics in `doggy-dns-observability`, `XdpCacheMiddleware` in `doggy-dns-xdp` (feature `xdp`) |
 | Authority | `AuthorityHandler` | DNS data sources, one entry per plugin | `ZoneAuthority` over `NativeAuthority`/`ForwardAuthority`/`RecursiveAuthority`, `ZoneAuthority::in_zones` over any of them, `NacosAuthority`, `SqlAuthority` (its own entry, several zones) |
 
 `ZoneAuthority::in_zones` checks label suffixes before invoking a resolver.
@@ -223,8 +223,9 @@ falls back to every parseable instance. Any usable instance flagged
 [Nacos contract](contracts/nacos.md).
 
 The following deadlines and backoff settings are fixed in code.
-Registry calls and subscribed reads have a three-second deadline. Cache-only
-reads have 50 ms. Three consecutive failures open a 30-second backoff window.
+SDK client construction has a ten-second timeout. Registry calls and
+subscribed reads have a three-second deadline. Cache-only reads have 50 ms.
+Three consecutive failures open a 30-second backoff window.
 A registry answer resets the streak. A recently subscribed name can still
 trigger a fetch during backoff until the first push or periodic SDK refresh.
 

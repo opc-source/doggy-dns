@@ -51,7 +51,7 @@ pub(crate) fn make_nacos_authority_with_hit() -> Arc<dyn AuthorityHandler> {
 }
 
 pub(crate) fn make_nacos_authority_with_ips(ips: &[&str]) -> Arc<dyn AuthorityHandler> {
-    let cache = Arc::new(DashMap::new());
+    let cache = Arc::new(TestCatalog::new());
     cache.insert(
         "my-svc".to_string(),
         ips.iter()

@@ -7,6 +7,9 @@
   change requires a restart. The config pair is required to activate the SDK
   auth plugin; setting only `NACOS_CLIENT_USERNAME`/`NACOS_CLIENT_PASSWORD`
   does not enable auth.
+- Constructing the Nacos SDK client (ConfigService or NamingService) is
+  bounded to 10 s; a timeout fails the client build instead of holding it
+  indefinitely.
 - Match the longest zone suffix. Everything above it is the service name.
   Group and namespace are client settings. Use the SDK naming cache as the
   source of truth; a derived parsed-instance memo is allowed only while bound
