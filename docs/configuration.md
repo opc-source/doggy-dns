@@ -228,8 +228,9 @@ This setting is independent of `kind = "nacos"`, which uses Nacos Naming for DNS
 | Local bootstrap | `config`, `server`, `control`, `observability`, `xdp` |
 | Nacos runtime | `response`, `middleware`, `acl`, `rrl`, `views`, `plugins` |
 
-Cross-boundary fields fail even when set to defaults. All five example
-`[config.nacos]` fields are required. The SDK parses `server_addr`. For example, use
+Cross-boundary fields fail even when set to defaults. The example's five
+`[config.nacos]` fields (`server_addr`, `namespace`, `group`, `data_id`,
+`cache_dir`) are required. The SDK parses `server_addr`. For example, use
 `nacos-a:8848,nacos-b:8848` for two servers. Specify the Nacos base port
 (usually 8848). Allow the SDK to reach its gRPC port (base + 1000, usually
 9848). Configuration access uses only the Nacos SDK `ConfigService`.

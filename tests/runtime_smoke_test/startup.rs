@@ -96,6 +96,77 @@ fn bind_failure_exits_non_zero() {
     );
 }
 
+#[cfg(feature = "nacos")]
+#[test]
+fn signal_during_slow_startup_exits_cleanly() {
+    let (listener, base_port) = loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow Nacos");
+        let grpc_port = listener.local_addr().expect("listener address").port();
+        if let Some(base) = grpc_port.checked_sub(1000).filter(|port| *port > 0) {
+            break (listener, base);
+        }
+    };
+    let (connected_tx, connected_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept Nacos connection");
+        let _ = connected_tx.send(());
+        let _ = stop_rx.recv_timeout(Duration::from_secs(20));
+        drop(stream);
+    });
+    let cache_dir = temp_config_path("nacos-startup-cache");
+    let contents = format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1"
+port = {}
+
+[config]
+source = "nacos"
+
+[config.nacos]
+server_addr = "127.0.0.1:{base_port}"
+namespace = "public"
+group = "DNS"
+data_id = "runtime"
+cache_dir = "{}"
+"#,
+        dns_port(),
+        cache_dir.display()
+    );
+    let (config_path, _config_guard) = write_config_text("slow-startup", &contents);
+    let (mut guard, lines_rx, readers) = start_binary_with_env(
+        &config_path,
+        &[("NACOS_CLIENT_CACHE_KIND", std::ffi::OsStr::new("none"))],
+    );
+
+    connected_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("doggy-dns never reached the Nacos connection");
+    let kill = Command::new("kill")
+        .arg("-TERM")
+        .arg(guard.0.id().to_string())
+        .status()
+        .expect("run kill");
+    assert!(kill.success(), "failed to send SIGTERM: {kill}");
+
+    let status = match wait_for_exit(&mut guard.0) {
+        Some(status) => status,
+        None => panic!("doggy-dns did not exit after SIGTERM during startup"),
+    };
+    let _ = stop_tx.send(());
+    let _ = holder.join();
+    let output = collect_output(readers, &lines_rx);
+    assert!(
+        status.success(),
+        "doggy-dns exited with {status} during startup:\n{output}"
+    );
+    assert!(
+        output.contains("shutdown requested during startup"),
+        "expected the startup shutdown path; output:\n{output}"
+    );
+}
+
 #[test]
 fn encrypted_listeners_start_with_default_binary_features() {
     let (conf, _conf) = write_config_text(

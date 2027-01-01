@@ -272,8 +272,8 @@ fn is_negative_error(error: &LookupError) -> bool {
 /// Whether an `Ok` lookup still carries a negative verdict: an empty answer
 /// set, or a response with an NXDOMAIN/NODATA code that is not a referral.
 /// Built-in resolvers map negatives to `Err`; a custom ZoneHandler may return
-/// them through `Ok`, and a CNAME chain ending in NXDOMAIN still carries
-/// answer records.
+/// them through `Ok`, and a CNAME chain ending in NXDOMAIN or NODATA still
+/// carries answer records.
 fn is_negative_lookup(lookup: &AuthLookup) -> bool {
     match lookup {
         AuthLookup::Response(message) => is_negative_message(message),
@@ -284,10 +284,22 @@ fn is_negative_lookup(lookup: &AuthLookup) -> bool {
 }
 
 fn is_negative_message(message: &Message) -> bool {
-    message.metadata.response_code == ResponseCode::NXDomain
-        || (message.metadata.response_code == ResponseCode::NoError
-            && message.answers.is_empty()
-            && !is_referral(message))
+    match message.metadata.response_code {
+        ResponseCode::NXDomain => true,
+        ResponseCode::NoError => {
+            !is_referral(message)
+                && (message.answers.is_empty()
+                    || (message
+                        .answers
+                        .iter()
+                        .all(|record| record.record_type() == RecordType::CNAME)
+                        && message
+                            .authorities
+                            .iter()
+                            .any(|record| record.record_type() == RecordType::SOA)))
+        }
+        _ => false,
+    }
 }
 
 /// Hand a negative verdict to the next plugin; positives and failures keep

@@ -37,6 +37,14 @@ fn ns_record(owner: &str, target: &str) -> Record {
     )
 }
 
+fn cname_record(owner: &str, target: &str) -> Record {
+    Record::from_rdata(
+        Name::from_str(owner).expect("valid owner"),
+        60,
+        RData::CNAME(CNAME(Name::from_str(target).expect("valid target"))),
+    )
+}
+
 async fn lookup(handler: &dyn AuthorityHandler) -> LookupControlFlow<AuthorityResponse> {
     handler
         .lookup(
@@ -223,6 +231,30 @@ async fn non_authoritative_external_hands_on_ok_negatives() {
     });
     let authority = ZoneAuthority::external_with_authoritative(Arc::new(cname_nxdomain), false);
     assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let cname_nodata = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        let mut message = response_message();
+        message
+            .answers
+            .push(cname_record("www.example.com.", "target.example.com."));
+        message.authorities.push(test_soa("example.com.", 60));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(cname_nodata), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let positive_cname = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        let mut message = response_message();
+        message
+            .answers
+            .push(cname_record("www.example.com.", "target.example.com."));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(positive_cname), false);
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::External(_)))
+    ));
 
     let empty_records = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
         LookupControlFlow::Break(Ok(AuthLookup::answers(

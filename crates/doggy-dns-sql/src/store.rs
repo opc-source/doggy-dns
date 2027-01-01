@@ -1,6 +1,6 @@
 //! Lazy SQL reads for one zone: the `ZoneStore` over a read transaction.
 
-use crate::backend::{SqlBackend, SqlBind, SqlBuilder, sql_read_impl};
+use crate::backend::{SqlBackend, SqlBind, SqlBuilder, render_sql_into, sql_read_impl};
 use crate::error::{invalid_zone, validate_record_weight};
 use crate::limits::{MAX_ANY_RECORDS, MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::query::{ZoneStore, ensure_any_limits};
@@ -63,6 +63,8 @@ pub(crate) struct SqlStore<'a, DB: SqlBackend> {
     /// reuses the rendered `IN` statement and key list without reallocating.
     probe_sql: String,
     probe_keys: Vec<String>,
+    /// Reusable statement buffer for fixed-shape record reads.
+    sql: String,
 }
 
 impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
@@ -81,6 +83,7 @@ impl<'a, DB: SqlBackend> SqlStore<'a, DB> {
             has_cuts,
             probe_sql: String::new(),
             probe_keys: Vec::new(),
+            sql: String::new(),
         }
     }
 
@@ -293,96 +296,125 @@ sql_read_impl!(
             };
             let baseline = self.view == DEFAULT_VIEW_NAME;
             let collect_weights = matches!(ty, Some(RecordType::A) | Some(RecordType::AAAA));
-            let zone_id = self.zone_id;
-            let view = self.view;
-            let Self { conn, .. } = self;
             // A non-baseline view bounds the name lookup in a subquery before
             // ordering; otherwise SQLite can scan the entire zone in type order
-            // for a merged ANY. The builder keeps every literal and bind in
-            // statement order.
-            let mut builder = SqlBuilder::<DB>::with_capacity(14, 1280);
+            // for a merged ANY. The statement's literal segments and its bind
+            // order are built side by side so the placeholder count matches.
+            let mut segments = [""; 11];
+            let mut segment_count = 0usize;
+            macro_rules! segment {
+                ($text:expr) => {{
+                    segments[segment_count] = $text;
+                    segment_count += 1;
+                }};
+            }
+            #[derive(Clone, Copy)]
+            enum Bind<'a> {
+                Int(i64),
+                Text(&'a str),
+            }
+            let mut binds = [Bind::Int(0); 10];
+            let mut bind_count = 0usize;
+            macro_rules! bind_int {
+                ($value:expr) => {{
+                    binds[bind_count] = Bind::Int($value);
+                    bind_count += 1;
+                }};
+            }
+            macro_rules! bind_text {
+                ($value:expr) => {{
+                    binds[bind_count] = Bind::Text($value);
+                    bind_count += 1;
+                }};
+            }
             if baseline && collect_weights {
-                builder.push(
+                segment!(
                     "SELECT r.record_type, r.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
                  FROM rrsets r JOIN records c ON c.rrset_id = r.id \
                  CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
-                 COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = ",
+                 COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = "
                 );
-                builder.bind_int(zone_id);
-                builder.push(" AND name = ");
-                builder.bind_text(name.as_str());
-                builder.push(" AND view IN (");
-                builder.bind_text(view);
-                builder.push(", 'default')) n WHERE r.zone_id = ");
-                builder.bind_int(zone_id);
+                segment!(" AND name = ");
+                segment!(" AND view IN (");
+                segment!(", 'default')) n WHERE r.zone_id = ");
+                bind_int!(self.zone_id);
+                bind_text!(name.as_str());
+                bind_text!(self.view);
             } else if baseline {
-                builder.push(
+                segment!(
                     "SELECT r.record_type, r.ttl, c.rdata, c.weight \
-                 FROM rrsets r JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                 FROM rrsets r JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = "
                 );
-                builder.bind_int(zone_id);
             } else if collect_weights {
-                builder.push(
+                segment!(
                     "SELECT s.record_type, s.ttl, c.rdata, c.weight, n.min_weighted, n.max_weighted \
                  FROM (\
-                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = "
                 );
-                builder.bind_int(zone_id);
             } else {
-                builder.push(
+                segment!(
                     "SELECT s.record_type, s.ttl, c.rdata, c.weight FROM (\
-                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                    SELECT r.id, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = "
                 );
-                builder.bind_int(zone_id);
             }
-            builder.push(" AND r.name = ");
-            builder.bind_text(name.as_str());
-            builder.push(predicate);
-            builder.bind_int(i64::from(u16::from(code)));
+            segment!(" AND r.name = ");
+            segment!(predicate);
             if baseline {
-                builder.push(" AND r.view = ");
-                builder.bind_text(view);
-                builder.push(" ORDER BY r.record_type, c.ordinal LIMIT ");
-                builder.bind_int(i64::try_from(cap + 1)?);
+                segment!(" AND r.view = ");
+                segment!(" ORDER BY r.record_type, c.ordinal LIMIT ");
             } else {
-                builder.push(" AND r.view IN (");
-                builder.bind_text(view);
-                builder.push(VIEW_MERGE_OVERLAY);
-                builder.bind_text(view);
-                let inner_limit = i64::try_from(MAX_RRSETS_PER_NAME + 1)?;
+                segment!(" AND r.view IN (");
+                segment!(VIEW_MERGE_OVERLAY);
                 if collect_weights {
-                    builder.push(
-                        ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT ",
+                    segment!(
+                        ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT "
                     );
-                    builder.bind_int(inner_limit);
-                    builder.push(
+                    segment!(
                         ") s JOIN records c ON c.rrset_id = s.id \
                      CROSS JOIN (SELECT COALESCE(MIN(weighted), 0) AS min_weighted, \
-                     COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = ",
+                     COALESCE(MAX(weighted), 0) AS max_weighted FROM names WHERE zone_id = "
                     );
-                    builder.bind_int(zone_id);
-                    builder.push(" AND name = ");
-                    builder.bind_text(name.as_str());
-                    builder.push(" AND view IN (");
-                    builder.bind_text(view);
-                    builder.push(", 'default')) n ORDER BY s.record_type, c.ordinal LIMIT ");
-                    builder.bind_int(i64::try_from(cap + 1)?);
+                    segment!(" AND name = ");
+                    segment!(" AND view IN (");
+                    segment!(", 'default')) n ORDER BY s.record_type, c.ordinal LIMIT ");
                 } else {
-                    builder.push(
-                        ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT ",
+                    segment!(
+                        ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id) LIMIT "
                     );
-                    builder.bind_int(inner_limit);
-                    builder.push(
-                        ") s JOIN records c ON c.rrset_id = s.id ORDER BY s.record_type, c.ordinal LIMIT ",
+                    segment!(
+                        ") s JOIN records c ON c.rrset_id = s.id ORDER BY s.record_type, c.ordinal LIMIT "
                     );
-                    builder.bind_int(i64::try_from(cap + 1)?);
                 }
             }
-            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(builder.sql()));
-            for bind in builder.binds() {
+            segment!("");
+            bind_int!(self.zone_id);
+            bind_text!(name.as_str());
+            bind_int!(i64::from(u16::from(code)));
+            if baseline {
+                bind_text!(self.view);
+            } else {
+                bind_text!(self.view);
+                bind_text!(self.view);
+                bind_int!(i64::try_from(MAX_RRSETS_PER_NAME + 1)?);
+            }
+            if !baseline && collect_weights {
+                bind_int!(self.zone_id);
+                bind_text!(name.as_str());
+                bind_text!(self.view);
+            }
+            bind_int!(i64::try_from(cap + 1)?);
+            debug_assert_eq!(
+                bind_count,
+                segment_count - 1,
+                "load_records bind count matches placeholders"
+            );
+            let Self { conn, sql, .. } = self;
+            render_sql_into::<DB>(&segments[..segment_count], sql);
+            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()));
+            for bind in &binds[..bind_count] {
                 query = match *bind {
-                    SqlBind::Int(value) => query.bind(value),
-                    SqlBind::Text(value) => query.bind(value),
+                    Bind::Int(value) => query.bind(value),
+                    Bind::Text(value) => query.bind(value),
                 };
             }
             let mut rows = query.fetch(&mut **conn);

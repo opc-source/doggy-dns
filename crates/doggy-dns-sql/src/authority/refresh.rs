@@ -479,6 +479,9 @@ sql_read_impl!(
             // polled version, so the state it read is retried on the next poll.
             if let Err(error) = tx.commit().await {
                 self.mark_source_down();
+                if round.reclaim_shares {
+                    self.reshard_lazy(Vec::new());
+                }
                 return Err(error.into());
             }
             if !round.new_lazy.is_empty() {

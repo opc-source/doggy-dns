@@ -19,7 +19,7 @@ cargo test -p doggy-dns-basic --test config_test -- parse_full_config  # Single 
 cargo clippy --workspace --all-features --all-targets -- -D warnings    # Lint (CI uses -D, not -W)
 cargo fmt --all -- --check                     # Format check
 cargo bench --no-run --workspace               # Verify benchmarks compile
-cargo test --workspace --no-default-features   # Workspace tests with default features off (root nacos/otlp off)
+cargo test --workspace --no-default-features   # Workspace tests with default features off (root nacos/otlp/sql drivers off)
 cargo bench --workspace                        # Run all benchmarks
 cargo bench -p doggy-dns-core                 # Handler pipeline benchmarks only
 cargo bench --bench nacos_bench                # Single benchmark file

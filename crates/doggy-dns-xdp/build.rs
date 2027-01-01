@@ -138,11 +138,17 @@ fn main() {
         match prebuilt {
             Some(path) => match path.canonicalize() {
                 Ok(path) if elf_is_usable(&path) && !needs_rebuild(&path, &inputs) => {
-                    if path != elf_path {
+                    let same_file = elf_path
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|built| built == path);
+                    if !same_file {
                         if let Some(parent) = elf_path.parent() {
                             std::fs::create_dir_all(parent).expect("create eBPF target dir");
                         }
-                        std::fs::copy(&path, &elf_path).expect("copy prebuilt eBPF ELF");
+                        let staged = elf_path.with_extension("prebuilt.tmp");
+                        std::fs::copy(&path, &staged).expect("copy prebuilt eBPF ELF");
+                        std::fs::rename(&staged, &elf_path).expect("install prebuilt eBPF ELF");
                     }
                     true
                 }

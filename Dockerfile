@@ -96,10 +96,9 @@ RUN if [ -n "${CARGO_MIRROR_INDEX}" ]; then \
 WORKDIR /src
 COPY . /src
 
-# Build the eBPF program first when the fast path is asked for: `build.rs` looks
-# for this exact artifact and only invokes cargo itself when it is missing or
-# stale, so doing it here keeps the nightly toolchain, bpf-linker and the
-# `-Z build-std` flags in one place.
+# Build the eBPF program first when the fast path is asked for: the root build
+# then points `build.rs` at this exact artifact, so only one toolchain,
+# bpf-linker and `-Z build-std` invocation is needed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
@@ -142,6 +141,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         cd /src/xdp; \
         cargo build --locked -Z build-std=core,alloc --release --target bpfel-unknown-none; \
         cd /src; \
+        export DOGGY_DNS_XDP_ELF=/src/xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf; \
     fi; \
     # An arm64 jemalloc build must assume the largest page size a host may use:
     # one built for 4 KiB pages aborts on a 64 KiB-page host. The variable is
