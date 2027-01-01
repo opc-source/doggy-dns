@@ -292,23 +292,25 @@ sql_read_impl!(
             }
             let mut rows = query.fetch(&mut **conn);
             let mut grouped: Vec<Vec<Record>> = names.iter().map(|_| Vec::new()).collect();
-            let mut current = usize::MAX;
+            let mut current = 0usize;
             let mut previous_type = None;
             let mut in_set = 0usize;
             let mut owner: Option<Name> = None;
             while let Some(row) = rows.try_next().await? {
                 let stored: String = row.try_get("name")?;
-                let Some(index) = names.iter().position(|name| name == &stored) else {
-                    // The ORDER BY CASE ranks only the requested names; a row
-                    // outside that list cannot belong to any target.
-                    continue;
-                };
-                if index != current {
+                let index = if names.get(current).is_some_and(|name| name == &stored) {
+                    current
+                } else if let Some(index) = names.iter().position(|name| name == &stored) {
                     current = index;
                     previous_type = None;
                     in_set = 0;
                     owner = None;
-                }
+                    index
+                } else {
+                    // The ORDER BY CASE ranks only the requested names; a row
+                    // outside that list cannot belong to any target.
+                    continue;
+                };
                 let code = u16::try_from(row.try_get::<i64, _>("record_type")?)
                     .map_err(|_| invalid_zone(origin, "rrset type"))?;
                 if previous_type != Some(code) {

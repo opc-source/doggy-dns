@@ -1,5 +1,57 @@
 use super::*;
 
+async fn corrupt_names(db: &TempDb, zone_id: i64, names: &[&str]) {
+    let mut corrupt = writer(&db.url()).await;
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&mut corrupt)
+        .await
+        .expect("disable checks");
+    for name in names {
+        sqlx::query("UPDATE names SET weighted = 2 WHERE zone_id = ?1 AND name = ?2")
+            .bind(zone_id)
+            .bind(name)
+            .execute(&mut corrupt)
+            .await
+            .expect("corrupt name switch");
+    }
+    corrupt.close().await.expect("close corrupt writer");
+}
+
+async fn corrupt_record_weights(db: &TempDb, zone_id: i64, names: &[&str]) {
+    let mut corrupt = writer(&db.url()).await;
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&mut corrupt)
+        .await
+        .expect("disable checks");
+    for name in names {
+        sqlx::query(
+            "UPDATE records SET weight = 101 WHERE rrset_id IN (\
+             SELECT id FROM rrsets WHERE zone_id = ?1 AND name = ?2)",
+        )
+        .bind(zone_id)
+        .bind(name)
+        .execute(&mut corrupt)
+        .await
+        .expect("corrupt record weight");
+    }
+    corrupt.close().await.expect("close corrupt writer");
+}
+
+async fn expect_address_lookup_fails(
+    source: &SqlZoneSource,
+    origin: &hickory_proto::rr::LowerName,
+    name: &str,
+) {
+    for record_type in [RecordType::A, RecordType::AAAA] {
+        let error = source
+            .lookup(origin, DEFAULT_VIEW_ID, &lower(name), record_type)
+            .await
+            .err()
+            .expect("corrupt weighted name must fail a lazy address lookup");
+        assert!(is_invalid_zone(&error), "{record_type}: {error:#}");
+    }
+}
+
 #[tokio::test]
 async fn corrupt_owner_record_weight_fails_closed_in_lazy_and_snapshot() {
     let db = TempDb::new().await;
@@ -15,21 +67,7 @@ async fn corrupt_owner_record_weight_fails_closed_in_lazy_and_snapshot() {
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query(
-        "UPDATE records SET weight = 101 WHERE rrset_id IN (\
-         SELECT id FROM rrsets WHERE zone_id = ?1 AND name = 'www.example.com.' \
-         AND record_type = 1)",
-    )
-    .bind(zone_id)
-    .execute(&mut corrupt)
-    .await
-    .expect("corrupt record weight");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_record_weights(&db, zone_id, &["www.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let error = source
@@ -70,33 +108,11 @@ async fn corrupt_name_switch_without_address_rows_fails_lazy_lookups() {
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query("UPDATE names SET weighted = 2 WHERE zone_id = ?1 AND name = 'empty.example.com.'")
-        .bind(zone_id)
-        .execute(&mut corrupt)
-        .await
-        .expect("corrupt name switch without an address rrset");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_names(&db, zone_id, &["empty.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
-    for record_type in [RecordType::A, RecordType::AAAA] {
-        let error = source
-            .lookup(
-                &origin,
-                DEFAULT_VIEW_ID,
-                &lower("empty.example.com."),
-                record_type,
-            )
-            .await
-            .err()
-            .expect("corrupt weighted must fail a lazy address lookup without an address rrset");
-        assert!(is_invalid_zone(&error), "{error:#}");
-    }
+    expect_address_lookup_fails(&source, &origin, "empty.example.com.").await;
 
     let flagged = source
         .lookup(
@@ -196,33 +212,11 @@ async fn corrupt_first_cname_owner_switch_fails_address_lookups_but_keeps_cname_
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query("UPDATE names SET weighted = 2 WHERE zone_id = ?1 AND name = 'alias.example.com.'")
-        .bind(zone_id)
-        .execute(&mut corrupt)
-        .await
-        .expect("corrupt first CNAME owner switch");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_names(&db, zone_id, &["alias.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
-    for record_type in [RecordType::A, RecordType::AAAA] {
-        let error = source
-            .lookup(
-                &origin,
-                DEFAULT_VIEW_ID,
-                &lower("alias.example.com."),
-                record_type,
-            )
-            .await
-            .err()
-            .expect("corrupt first CNAME owner switch must fail an address lookup");
-        assert!(is_invalid_zone(&error), "{record_type}: {error:#}");
-    }
+    expect_address_lookup_fails(&source, &origin, "alias.example.com.").await;
     let cname = source
         .lookup(
             &origin,
@@ -264,30 +258,12 @@ async fn corrupt_stored_owner_switch_fails_wildcard_and_cname_lookups_without_ad
     insert_name(&mut conn, zone_id, "target.example.com.", false).await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    for name in ["*.example.com.", "target.example.com."] {
-        sqlx::query("UPDATE names SET weighted = 2 WHERE zone_id = ?1 AND name = ?2")
-            .bind(zone_id)
-            .bind(name)
-            .execute(&mut corrupt)
-            .await
-            .expect("corrupt stored owner switch");
-    }
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_names(&db, zone_id, &["*.example.com.", "target.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
     for name in ["foo.example.com.", "alias.example.com."] {
-        let error = source
-            .lookup(&origin, DEFAULT_VIEW_ID, &lower(name), RecordType::A)
-            .await
-            .err()
-            .expect("corrupt stored owner weighted must fail a lazy address lookup");
-        assert!(is_invalid_zone(&error), "{name}: {error:#}");
+        expect_address_lookup_fails(&source, &origin, name).await;
     }
 }
 
@@ -317,33 +293,11 @@ async fn corrupt_stored_wildcard_cname_switch_fails_address_lookups_but_keeps_cn
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query("UPDATE names SET weighted = 2 WHERE zone_id = ?1 AND name = '*.example.com.'")
-        .bind(zone_id)
-        .execute(&mut corrupt)
-        .await
-        .expect("corrupt wildcard owner switch");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_names(&db, zone_id, &["*.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
-    for record_type in [RecordType::A, RecordType::AAAA] {
-        let error = source
-            .lookup(
-                &origin,
-                DEFAULT_VIEW_ID,
-                &lower("foo.example.com."),
-                record_type,
-            )
-            .await
-            .err()
-            .expect("corrupt wildcard weighted must fail a lazy address lookup through its CNAME");
-        assert!(is_invalid_zone(&error), "{error:#}");
-    }
+    expect_address_lookup_fails(&source, &origin, "foo.example.com.").await;
 
     let cname = source
         .lookup(
@@ -404,33 +358,11 @@ async fn corrupt_intermediate_cname_owner_switch_fails_lazy_address_lookups() {
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query("UPDATE names SET weighted = 2 WHERE zone_id = ?1 AND name = 'mid.example.com.'")
-        .bind(zone_id)
-        .execute(&mut corrupt)
-        .await
-        .expect("corrupt intermediate owner switch");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_names(&db, zone_id, &["mid.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let origin = lower("example.com.");
-    for record_type in [RecordType::A, RecordType::AAAA] {
-        let error = source
-            .lookup(
-                &origin,
-                DEFAULT_VIEW_ID,
-                &lower("alias.example.com."),
-                record_type,
-            )
-            .await
-            .err()
-            .expect("corrupt intermediate CNAME owner must fail a lazy address lookup");
-        assert!(is_invalid_zone(&error), "{error:#}");
-    }
+    expect_address_lookup_fails(&source, &origin, "alias.example.com.").await;
 }
 
 #[tokio::test]
@@ -465,21 +397,7 @@ async fn corrupt_glue_record_weight_is_ignored_by_lazy_mx_but_refused_by_snapsho
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query(
-        "UPDATE records SET weight = 101 WHERE rrset_id IN (\
-         SELECT id FROM rrsets WHERE zone_id = ?1 AND name = 'mail.example.com.' \
-         AND record_type = 1)",
-    )
-    .bind(zone_id)
-    .execute(&mut corrupt)
-    .await
-    .expect("corrupt glue weight");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_record_weights(&db, zone_id, &["mail.example.com."]).await;
 
     let source = source(&db.url(), SqlSourceConfig::default());
     let response = source
@@ -560,20 +478,7 @@ async fn corrupt_referral_and_non_address_weights_are_ignored_by_lazy_reads() {
     .await;
     conn.close().await.expect("close writer");
 
-    let mut corrupt = writer(&db.url()).await;
-    sqlx::query("PRAGMA ignore_check_constraints = ON")
-        .execute(&mut corrupt)
-        .await
-        .expect("disable checks");
-    sqlx::query(
-        "UPDATE records SET weight = 101 WHERE rrset_id IN (\
-         SELECT id FROM rrsets WHERE zone_id = ?1 AND name IN ('sub.example.com.', 'txt.example.com.'))",
-    )
-    .bind(zone_id)
-    .execute(&mut corrupt)
-    .await
-    .expect("corrupt non-address weights");
-    corrupt.close().await.expect("close corrupt writer");
+    corrupt_record_weights(&db, zone_id, &["sub.example.com.", "txt.example.com."]).await;
 
     let source = source(&db.url(), FULL_ANY);
     let referral = source

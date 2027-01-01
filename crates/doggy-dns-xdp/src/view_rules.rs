@@ -47,15 +47,13 @@ impl fmt::Display for ViewKey {
 pub(crate) struct PlannedRule {
     pub(crate) key: ViewKey,
     pub(crate) value: u32,
-    address: IpAddr,
-    prefix: u8,
 }
 
 impl PlannedRule {
     fn error_prefix(&self, nth: usize, total: usize) -> String {
         format!(
-            "insert view rule {nth}/{total} {}/{} (view {})",
-            self.address, self.prefix, self.value
+            "insert view rule {nth}/{total} {} (view {})",
+            self.key, self.value
         )
     }
 }
@@ -66,8 +64,6 @@ pub(crate) fn plan_catalog(catalog: &ViewCatalog) -> Vec<PlannedRule> {
         .map(|(cidr, id)| PlannedRule {
             key: ViewKey::from_cidr(cidr),
             value: id,
-            address: cidr.network(),
-            prefix: cidr.prefix(),
         })
         .collect()
 }
