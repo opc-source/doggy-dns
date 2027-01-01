@@ -33,6 +33,7 @@ async fn explain_lazy_zone_reports_miss_then_hit_without_counters() {
             assert_eq!(sql.cache.expect("cache").state, "miss");
             assert!(sql.result.is_none());
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
     let ZoneStats::Lazy(stats) = zone_stats(&authority, "example.com.") else {
@@ -60,6 +61,7 @@ async fn explain_lazy_zone_reports_miss_then_hit_without_counters() {
             assert!(result.aa);
             assert!(!result.ra);
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
     let ZoneStats::Lazy(after) = zone_stats(&authority, "example.com.") else {
@@ -104,6 +106,7 @@ async fn explain_snapshot_zone_does_not_count_lookups() {
             assert!(result.aa);
             assert!(!result.ra);
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
     let ZoneStats::Snapshot(after) = zone_stats(&authority, "example.com.") else {
@@ -139,6 +142,7 @@ async fn explain_tombstoned_zone_reports_reason() {
             assert!(sql.cache.is_none());
             assert!(sql.result.is_none());
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 }
@@ -191,6 +195,7 @@ async fn explain_lazy_zone_isolates_views() {
     assert!(default_hit.reason.is_none());
     match default_hit.detail {
         ExplainDetail::Sql(sql) => assert_eq!(sql.cache.expect("cache").state, "hit"),
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
     let city_miss = authority
@@ -200,6 +205,7 @@ async fn explain_lazy_zone_isolates_views() {
     assert_eq!(city_miss.reason, Some("cache_miss"));
     match city_miss.detail {
         ExplainDetail::Sql(sql) => assert_eq!(sql.cache.expect("cache").state, "miss"),
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 
@@ -225,6 +231,7 @@ async fn explain_lazy_zone_isolates_views() {
     assert!(city_hit.reason.is_none());
     match city_hit.detail {
         ExplainDetail::Sql(sql) => assert_eq!(sql.cache.expect("cache").state, "hit"),
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 }
@@ -251,6 +258,7 @@ async fn explain_unloaded_zone_reports_zone_not_loaded() {
             assert!(sql.soa_serial.is_none());
             assert!(sql.result.is_none());
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 }
@@ -272,6 +280,7 @@ async fn explain_unknown_zone_set_reports_zone_set_unknown() {
             assert!(sql.soa_serial.is_none());
             assert!(sql.result.is_none());
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 

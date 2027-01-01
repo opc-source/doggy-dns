@@ -2,7 +2,10 @@
 
 use super::answer::{positive_answer, positive_weighted_answer};
 use super::wildcard::{WildcardMatch, wildcard_synthesis};
-use super::{AnswerChoice, SqlSourceConfig, ZoneStore, answer_choice, apex_soa, cname_target_of};
+use super::{
+    AnswerChoice, SqlSourceConfig, ZoneStore, answer_choice, apex_soa, cname_target_of,
+    is_weighted_type,
+};
 use crate::limits::{MAX_CNAME_LINKS, MAX_CNAME_RECORDS};
 use crate::zone::ZoneRow;
 use anyhow::Result;
@@ -60,8 +63,14 @@ pub(super) async fn chase_chain<S: ZoneStore>(
                         return positive_weighted_answer(store, zone, answers, start, weights)
                             .await;
                     }
+                    // `load_records` already validated the stored owner's switch
+                    // when it read the RRset, so an all-zero set ends the chain as
+                    // NODATA without a second switch query or CNAME probe.
                     AnswerChoice::Empty => break ResponseCode::NoError,
                 }
+            }
+            if is_weighted_type(qtype) {
+                store.check_weighted_switch(&current).await?;
             }
             let Some(chain) = store.rrset(&current, &current, RecordType::CNAME).await? else {
                 break ResponseCode::NoError;

@@ -406,6 +406,7 @@ pub(crate) fn source_recreating_an_address() -> Arc<FakeSource> {
 pub(crate) fn sql_detail(explain: &AuthorityExplain) -> &SqlExplain {
     match &explain.detail {
         ExplainDetail::Sql(sql) => sql,
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 }

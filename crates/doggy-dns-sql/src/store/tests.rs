@@ -1,6 +1,10 @@
-use super::{NAME_PRESENT_CUTS_SQL, NAME_PRESENT_SQL, SqlStore, render_names_in_sql};
+use super::{
+    NAME_PRESENT_CUTS_SQL, NAME_PRESENT_SQL, NAME_WEIGHTED_SQL, SqlStore, render_names_in_sql,
+};
 #[cfg(feature = "postgres")]
-use super::{NAME_PRESENT_CUTS_SQL_NUMBERED, NAME_PRESENT_SQL_NUMBERED};
+use super::{
+    NAME_PRESENT_CUTS_SQL_NUMBERED, NAME_PRESENT_SQL_NUMBERED, NAME_WEIGHTED_SQL_NUMBERED,
+};
 use crate::backend::render_sql;
 use crate::query::ZoneStore;
 use crate::rdata;
@@ -245,6 +249,46 @@ async fn emptied_view_glue_falls_back_to_default() {
     assert_eq!(glue[0][0].data, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
 }
 
+/// The weight switch check uses the same view union as name presence and
+/// rejects corrupt values even when no RRset row exists.
+#[tokio::test]
+async fn weighted_switch_check_uses_the_view_union() {
+    let mut conn = memory_db().await;
+    let origin = LowerName::from(Name::from_str("example.com.").expect("origin"));
+    let name = LowerName::from(Name::from_str("www.example.com.").expect("name"));
+    sqlx::query("INSERT INTO names (zone_id, view, name, weighted) VALUES (1, 'default', ?1, 1)")
+        .bind(name.to_ascii())
+        .execute(&mut conn)
+        .await
+        .expect("default switch");
+    let mut store =
+        SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, DEFAULT_VIEW_NAME, true);
+    store
+        .check_weighted_switch(&name)
+        .await
+        .expect("valid switch without an rrset");
+
+    sqlx::query("INSERT INTO names (zone_id, view, name, weighted) VALUES (1, 'city', ?1, 2)")
+        .bind(name.to_ascii())
+        .execute(&mut conn)
+        .await
+        .expect("corrupt city switch");
+    let mut city = SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, "city", true);
+    let error = city
+        .check_weighted_switch(&name)
+        .await
+        .expect_err("a corrupt switch in the selected view must fail");
+    assert!(crate::error::is_invalid_zone(&error), "{error:#}");
+
+    let other = LowerName::from(Name::from_str("missing.example.com.").expect("missing"));
+    let mut store =
+        SqlStore::<'_, sqlx::Sqlite>::new(&mut conn, 1, &origin, DEFAULT_VIEW_NAME, true);
+    store
+        .check_weighted_switch(&other)
+        .await
+        .expect("a name without rows carries no switch");
+}
+
 /// The pre-rendered probe statements and the reusable buffer builder must stay
 /// byte-for-byte identical to `render_sql`'s output.
 #[test]
@@ -272,6 +316,18 @@ fn probe_statements_match_render_sql() {
     assert_eq!(
         NAME_PRESENT_SQL_NUMBERED,
         render_sql::<sqlx::Postgres>(&plain)
+    );
+    let weighted = [
+        "SELECT weighted FROM names WHERE zone_id = ",
+        " AND view IN (",
+        ", 'default') AND name = ",
+        "",
+    ];
+    assert_eq!(NAME_WEIGHTED_SQL, render_sql::<sqlx::Sqlite>(&weighted));
+    #[cfg(feature = "postgres")]
+    assert_eq!(
+        NAME_WEIGHTED_SQL_NUMBERED,
+        render_sql::<sqlx::Postgres>(&weighted)
     );
 
     for key_count in [1, 2, 5] {

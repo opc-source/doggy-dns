@@ -7,7 +7,7 @@
 
 use crate::query::{
     RecordSet, SqlSourceConfig, ZoneStore, answer, ensure_any_limits, nearest_cut, negative_soa,
-    route_cut,
+    route_cut, weighted_for,
 };
 use crate::zone::ZoneRow;
 use crate::{LoadMode, SnapshotZoneStats};
@@ -112,11 +112,11 @@ impl ZoneStore for MergedSnapshotStore<'_> {
         else {
             return Ok(None);
         };
-        let weighted = matches!(record_type, RecordType::A | RecordType::AAAA)
-            && (self
-                .view
-                .is_some_and(|view| view.weighted_names.contains(lookup))
-                || self.default.weighted_names.contains(lookup));
+        let switch_on = self
+            .view
+            .is_some_and(|view| view.weighted_names.contains(lookup))
+            || self.default.weighted_names.contains(lookup);
+        let weighted = weighted_for(record_type, switch_on);
         if lookup == owner {
             return Ok(Some(RecordSet::Shared {
                 records: Arc::clone(&set.records),
@@ -139,6 +139,44 @@ impl ZoneStore for MergedSnapshotStore<'_> {
 
     fn negative_soa(&self, _config: &SqlSourceConfig, _zone: &ZoneRow) -> Arc<Record> {
         Arc::clone(self.negative_soa)
+    }
+
+    async fn additional_records(
+        &mut self,
+        targets: &[LowerName],
+        limit: usize,
+    ) -> Result<Vec<Vec<Record>>> {
+        let mut out = Vec::with_capacity(targets.len());
+        let mut total = 0usize;
+        for target in targets {
+            let mut records = Vec::new();
+            let mut remaining = limit.saturating_sub(total);
+            if remaining > 0 {
+                for record_type in [RecordType::A, RecordType::AAAA] {
+                    if remaining == 0 {
+                        break;
+                    }
+                    // The view's RRset shadows `default`'s per type only when it
+                    // holds records; weight never applies to glue.
+                    let Some(set) = self
+                        .view
+                        .and_then(|view| {
+                            view.rrset(target, record_type)
+                                .filter(|set| !set.records.is_empty())
+                        })
+                        .or_else(|| self.default.rrset(target, record_type))
+                    else {
+                        continue;
+                    };
+                    let take = set.records.len().min(remaining);
+                    records.extend_from_slice(&set.records[..take]);
+                    remaining -= take;
+                    total += take;
+                }
+            }
+            out.push(records);
+        }
+        Ok(out)
     }
 
     async fn all_rrsets(&mut self, lookup: &LowerName, owner: &LowerName) -> Result<Vec<Record>> {

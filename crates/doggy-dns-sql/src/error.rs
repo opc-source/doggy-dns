@@ -76,3 +76,43 @@ pub(crate) fn validate_record_weight(origin: &LowerName, weight: i64) -> anyhow:
         .filter(|&weight| weight <= MAX_RECORD_WEIGHT)
         .ok_or_else(|| invalid_zone(origin, "record weight"))
 }
+
+/// Interpret the `names.weighted` switch values seen for one stored owner.
+/// The lazy read aggregates the selected view's rows with `default`'s into a
+/// `(min, max)` pair; a single stored row is passed as `(value, value)`.
+/// `(0, 0)` is off, `(0, 1)` or `(1, 1)` is on, anything else is corrupt.
+pub(crate) fn name_weighted_switch(origin: &LowerName, min: i64, max: i64) -> anyhow::Result<bool> {
+    match (min, max) {
+        (0, 0) => Ok(false),
+        (0, 1) | (1, 1) => Ok(true),
+        _ => Err(invalid_zone(origin, "name weighted")),
+    }
+}
+
+/// Validate one stored `names.weighted` value and return whether it is on.
+pub(crate) fn validate_name_weighted(origin: &LowerName, value: i64) -> anyhow::Result<bool> {
+    name_weighted_switch(origin, value, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::Name;
+    use std::str::FromStr;
+
+    #[test]
+    fn name_weighted_switch_truth_table() -> anyhow::Result<()> {
+        let origin = LowerName::from(Name::from_str("example.com.").expect("origin"));
+        assert!(!name_weighted_switch(&origin, 0, 0)?);
+        assert!(name_weighted_switch(&origin, 0, 1)?);
+        assert!(name_weighted_switch(&origin, 1, 1)?);
+        for (min, max) in [(1, 0), (0, 2), (2, 2), (-1, 1)] {
+            let error = name_weighted_switch(&origin, min, max).expect_err("invalid bounds");
+            assert!(is_invalid_zone(&error), "{error:#}");
+        }
+        assert!(!validate_name_weighted(&origin, 0)?);
+        assert!(validate_name_weighted(&origin, 1)?);
+        assert!(validate_name_weighted(&origin, 2).is_err());
+        Ok(())
+    }
+}

@@ -95,6 +95,15 @@ sql_read_impl!(
                 removed_views,
             })
         }
+
+        /// Clear backoff state for snapshot zones whose replacement installed a
+        /// snapshot at the same served serial; a stale entry would schedule an
+        /// unnecessary full rebuild once its backoff expires.
+        pub(crate) fn clear_build_retries(&self, origins: &[LowerName]) {
+            for origin in origins {
+                self.build_retries.clear_build_retry(origin);
+            }
+        }
     }
 );
 
@@ -109,13 +118,15 @@ pub struct PreparedViews {
 }
 
 impl PreparedViews {
-    pub fn commit(self) {
+    /// Publish the prepared data and return the snapshot origins it installed.
+    pub fn commit(self) -> Vec<LowerName> {
         for handler in &self.lazy_handlers {
             handler.purge_views(&self.removed_views);
         }
         for (handler, metadata) in self.lazy {
             handler.apply_view_metadata(metadata);
         }
+        let mut installed = Vec::new();
         for (handler, snapshot) in self.snapshots {
             let old = handler.serial();
             let new = snapshot.serial();
@@ -132,8 +143,12 @@ impl PreparedViews {
                     new,
                     "zone serial differs by 2^31; keeping the snapshot"
                 ),
-                SerialOrder::Same | SerialOrder::Newer => handler.replace(snapshot),
+                SerialOrder::Same | SerialOrder::Newer => {
+                    installed.push(snapshot.origin().clone());
+                    handler.replace(snapshot);
+                }
             }
         }
+        installed
     }
 }

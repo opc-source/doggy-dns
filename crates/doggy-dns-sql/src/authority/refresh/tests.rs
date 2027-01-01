@@ -280,8 +280,8 @@ fn installed(mode: LoadMode, serial: u32) -> InstalledZone {
         mode,
         serial,
         snapshot_pending: false,
-        flip_retry_pending: false,
-        flip_retry_allowed: false,
+        retry_pending: false,
+        retry_allowed: true,
     }
 }
 
@@ -319,8 +319,24 @@ fn refresh_plan_covers_absent_handlers_and_same_mode_moves() {
                 LoadMode::Snapshot,
                 serial
             ),
-            RefreshPlan::KeepSnapshot,
+            RefreshPlan::KeepSnapshot {
+                retry_pending: false,
+                retry_allowed: true,
+            },
             "same, older and incomparable serials keep the snapshot, serial {serial}"
+        );
+    }
+    for (retry_pending, retry_allowed) in [(true, false), (true, true)] {
+        let mut retrying = installed(LoadMode::Snapshot, 7);
+        retrying.retry_pending = retry_pending;
+        retrying.retry_allowed = retry_allowed;
+        assert_eq!(
+            plan_refresh(Some(retrying), LoadMode::Snapshot, 7),
+            RefreshPlan::KeepSnapshot {
+                retry_pending,
+                retry_allowed,
+            },
+            "a snapshot retry at the served serial reports its backoff state"
         );
     }
 }
@@ -343,15 +359,15 @@ fn refresh_plan_covers_mode_flips_and_flip_retry_carryover() {
     }
 
     let mut retry = installed(LoadMode::Lazy, 7);
-    retry.flip_retry_pending = true;
-    retry.flip_retry_allowed = true;
+    retry.retry_pending = true;
+    retry.retry_allowed = true;
     assert_eq!(
         plan_refresh(Some(retry), LoadMode::Snapshot, 7),
         RefreshPlan::KeepFlipRetry {
             retry_allowed: true
         }
     );
-    retry.flip_retry_allowed = false;
+    retry.retry_allowed = false;
     assert_eq!(
         plan_refresh(Some(retry), LoadMode::Snapshot, 7),
         RefreshPlan::KeepFlipRetry {
@@ -369,8 +385,8 @@ fn refresh_plan_covers_mode_flips_and_flip_retry_carryover() {
     }
 
     let mut snapshot = installed(LoadMode::Snapshot, 7);
-    snapshot.flip_retry_pending = true;
-    snapshot.flip_retry_allowed = true;
+    snapshot.retry_pending = true;
+    snapshot.retry_allowed = true;
     assert_eq!(
         plan_refresh(Some(snapshot), LoadMode::Lazy, 7),
         RefreshPlan::RejectModeChange,
@@ -391,4 +407,176 @@ fn refresh_plan_covers_mode_flips_and_flip_retry_carryover() {
         RefreshPlan::QueueFlipToLazy,
         "a forward serial publishes the lazy switch"
     );
+}
+
+#[test]
+fn snapshot_rebuild_allows_the_same_serial_but_rejects_rollback_and_2_pow_31() {
+    use super::snapshot_serial_allowed;
+    assert!(!snapshot_serial_allowed(8, 8, 6));
+    assert!(!snapshot_serial_allowed(9, 8, 6));
+    assert!(!snapshot_serial_allowed(8, 8, 8 + (1 << 31)));
+    assert!(!snapshot_serial_allowed(9, 8, 8 + (1 << 31)));
+    assert!(
+        snapshot_serial_allowed(8, 8, 8),
+        "a repaired retry queued at the served serial installs at that serial"
+    );
+    assert!(
+        !snapshot_serial_allowed(9, 8, 8),
+        "an advanced build must not install a snapshot that stayed at the served serial"
+    );
+    assert!(snapshot_serial_allowed(8, 8, 9));
+    assert!(snapshot_serial_allowed(9, 8, 9));
+    assert!(snapshot_serial_allowed(u32::MAX, u32::MAX, 0));
+    assert!(snapshot_serial_allowed(0, u32::MAX, 0));
+}
+
+#[tokio::test]
+async fn keep_snapshot_rebuilds_a_due_retry_at_the_served_serial() -> anyhow::Result<()> {
+    use super::Inner;
+    use crate::source::GenericSource;
+    use doggy_dns_basic::view::ViewCatalog;
+    use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
+    use doggy_dns_plugin::response::AuthorityResponse;
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{RData, RecordType};
+    use hickory_server::zone_handler::LookupControlFlow;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{Connection, Executor, Sqlite, SqliteConnection};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "doggy-sql-snapshot-retry-{}-{}.db",
+        std::process::id(),
+        NEXT_DB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let url = format!("sqlite://{}", path.display());
+    let options = SqliteConnectOptions::from_str(&url)?.create_if_missing(true);
+    let mut writer = SqliteConnection::connect_with(&options).await?;
+    writer.execute(include_str!("../../../schema.sql")).await?;
+    let zone_id: i64 = sqlx::query(
+        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, \
+         soa_expire, soa_minimum, soa_ttl, load_mode) \
+         VALUES ('example.test.', 'ns.test.', 'admin.test.', 1, 3600, 600, 86400, 60, 60, 'snapshot')",
+    )
+    .execute(&mut writer)
+    .await?
+    .last_insert_rowid();
+    sqlx::query(
+        "INSERT INTO names (zone_id, view, name, is_cut, weighted) \
+         VALUES (?1, 'default', 'www.example.test.', 0, 0)",
+    )
+    .bind(zone_id)
+    .execute(&mut writer)
+    .await?;
+    let rrset_id: i64 = sqlx::query(
+        "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+         VALUES (?1, 'default', 'www.example.test.', 1, 60)",
+    )
+    .bind(zone_id)
+    .execute(&mut writer)
+    .await?
+    .last_insert_rowid();
+    let first = crate::rdata::encode(&RData::A(A(Ipv4Addr::new(192, 0, 2, 1))))?;
+    sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata, weight) VALUES (?1, 0, ?2, 1)")
+        .bind(rrset_id)
+        .bind(first)
+        .execute(&mut writer)
+        .await?;
+
+    let origin = LowerName::from(Name::from_str("example.test.").expect("origin"));
+    let query_name = LowerName::from(Name::from_str("www.example.test.").expect("query name"));
+    let views = Arc::new(ViewCatalog::empty());
+    let source = GenericSource::<Sqlite>::connect(&url, 1, Default::default(), views.clone())?;
+    let authority = Inner::build(
+        Arc::new(source),
+        vec![],
+        Default::default(),
+        views,
+        Default::default(),
+        true,
+    )
+    .await?;
+    async fn served_ip(
+        authority: &Inner<sqlx::Sqlite>,
+        origin: &LowerName,
+        query_name: &LowerName,
+    ) -> Ipv4Addr {
+        let handler = authority.handler(origin).expect("snapshot handler");
+        match handler
+            .lookup(
+                query_name,
+                RecordType::A,
+                None,
+                Default::default(),
+                DEFAULT_VIEW_ID,
+            )
+            .await
+        {
+            LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
+                match answers.first().map(|record| &record.data) {
+                    Some(RData::A(address)) => address.0,
+                    other => panic!("expected one A record, got {other:?}"),
+                }
+            }
+            _ => panic!("expected a positive answer"),
+        }
+    }
+    assert_eq!(
+        served_ip(&authority, &origin, &query_name).await,
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+
+    // A writer repairs the corrupt row without a serial bump. Model a permanent
+    // build failure at the served serial (a same-serial replacement left the
+    // handler at the failed build's target serial with its retry still pending).
+    let repaired = crate::rdata::encode(&RData::A(A(Ipv4Addr::new(192, 0, 2, 2))))?;
+    sqlx::query("UPDATE records SET rdata = ?1 WHERE rrset_id = ?2")
+        .bind(repaired)
+        .bind(rrset_id)
+        .execute(&mut writer)
+        .await?;
+    writer.close().await?;
+    authority.build_retries.record_build_retry(&origin, 1);
+
+    let mut conn = SqliteConnection::connect(&url).await?;
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(
+        served_ip(&authority, &origin, &query_name).await,
+        Ipv4Addr::new(192, 0, 2, 1),
+        "the backoff holds the retry"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    sqlx::query("UPDATE zones SET soa_serial = 0 WHERE name = 'example.test.'")
+        .execute(&mut conn)
+        .await?;
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(
+        served_ip(&authority, &origin, &query_name).await,
+        Ipv4Addr::new(192, 0, 2, 1),
+        "a rollback while a retry is pending must keep the snapshot and retry state"
+    );
+    assert!(
+        authority.build_retries.retry_state(&origin, 1).0,
+        "the rejected build must not clear the pending retry"
+    );
+    sqlx::query("UPDATE zones SET soa_serial = 1 WHERE name = 'example.test.'")
+        .execute(&mut conn)
+        .await?;
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(
+        served_ip(&authority, &origin, &query_name).await,
+        Ipv4Addr::new(192, 0, 2, 2),
+        "the due retry rebuilds and installs the repaired snapshot once the serial returns"
+    );
+    conn.close().await?;
+    let _ = std::fs::remove_file(&path);
+    Ok(())
 }

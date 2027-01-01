@@ -1,25 +1,27 @@
 //! Lazy single-zone handler: cache, singleflight and source refresh.
 
+mod cached;
 mod explain;
 mod fetch;
 mod resolve;
+mod route;
 
-use super::cache::{BoundedCache, CacheKey, CachedValue, Owner, Slot, min_ttl};
+use super::cache::{BoundedCache, Owner};
 use super::config::LazyZoneConfig;
 use super::flight::Flights;
 use crate::health::SourceHealth;
 use crate::stats::LazyZoneStats;
 use crate::{ZoneMetadata, ZoneSource};
 use async_trait::async_trait;
-use doggy_dns_basic::view::{DEFAULT_VIEW_ID, DEFAULT_VIEW_NAME, ViewPolicy};
+use cached::{backoff, cached_form};
+use doggy_dns_basic::view::ViewPolicy;
 use doggy_dns_plugin::authority::AuthorityHandler;
 use doggy_dns_plugin::cache_purge::CachePurge;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
-use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::{LowerName, Name, RecordType, SerialNumber};
+use hickory_proto::rr::{LowerName, Name, RecordType};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
-use std::cmp::Ordering as CmpOrdering;
+use route::Route;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -27,31 +29,11 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tracing::warn;
 
+pub(crate) use route::SerialOrder;
+
 #[derive(Clone)]
 pub struct LazyZoneHandler {
     inner: Arc<Inner>,
-}
-
-/// How a newly read serial compares with the metadata currently in force.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SerialOrder {
-    Newer,
-    Same,
-    Older,
-    Incomparable,
-}
-
-impl SerialOrder {
-    /// RFC 1982 ordering of `new` against `old`; an exact 2^31 difference is
-    /// incomparable rather than newer or older.
-    pub(crate) fn compare(old: u32, new: u32) -> Self {
-        match SerialNumber::new(new).partial_cmp(&SerialNumber::new(old)) {
-            Some(CmpOrdering::Greater) => Self::Newer,
-            Some(CmpOrdering::Equal) => Self::Same,
-            Some(CmpOrdering::Less) => Self::Older,
-            None => Self::Incomparable,
-        }
-    }
 }
 
 /// What a same-serial metadata update does to the stored delegation cuts.
@@ -59,45 +41,6 @@ impl SerialOrder {
 enum SameSerial {
     Keep,
     ReplaceCuts,
-}
-
-/// Delegation and the version used to validate it must come from one read.
-#[derive(Clone, Copy)]
-struct Route {
-    delegated: bool,
-    view: u32,
-    serial: u32,
-    authoritative: bool,
-    epoch: u64,
-    has_cuts: bool,
-}
-
-impl Route {
-    fn owner(self, name: &LowerName) -> Owner {
-        Owner {
-            epoch: self.epoch,
-            view: self.view,
-            name: name.clone(),
-        }
-    }
-
-    fn question(self, name: &LowerName, ty: RecordType) -> CacheKey {
-        self.key(
-            name,
-            if self.delegated {
-                Slot::Referral
-            } else {
-                Slot::Typed(ty)
-            },
-        )
-    }
-
-    fn key(self, name: &LowerName, slot: Slot) -> CacheKey {
-        CacheKey {
-            owner: self.owner(name),
-            slot,
-        }
-    }
 }
 
 struct Inner {
@@ -401,208 +344,6 @@ impl LazyZoneHandler {
         state.loaded_at = Instant::now();
         (order, old, new)
     }
-
-    /// The closest cut at or above `name`: the selected view's own cut, or
-    /// `default`'s (which applies to every view).
-    fn route(&self, name: &LowerName, view: u32) -> (Route, Option<LowerName>) {
-        let state = self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.route_from_state(&state, name, view)
-    }
-
-    fn route_from_state(
-        &self,
-        state: &State,
-        name: &LowerName,
-        view: u32,
-    ) -> (Route, Option<LowerName>) {
-        let views = self.inner.views.load();
-        let view_name = views.data_view_name(view);
-        let view = views.id(view_name).unwrap_or(DEFAULT_VIEW_ID);
-        let view_cuts = state.metadata.cuts.get(view_name);
-        let default_cuts = state.metadata.cuts.get(DEFAULT_VIEW_NAME);
-        let cut = crate::query::nearest_cut(view_cuts, default_cuts, &self.inner.origin, name);
-        let has_cuts = view_cuts.is_some_and(|cuts| !cuts.is_empty())
-            || default_cuts.is_some_and(|cuts| !cuts.is_empty());
-        (
-            Route {
-                delegated: cut.is_some(),
-                view,
-                serial: state.metadata.serial(),
-                authoritative: state.metadata.authoritative,
-                epoch: state.epoch,
-                has_cuts,
-            },
-            cut,
-        )
-    }
-
-    /// One consistent metadata snapshot for read-only explanation: the route
-    /// and a DS-at-cut synthesized NODATA share the same locked state, so a
-    /// concurrent refresh cannot leave the pair mismatched.
-    fn route_for_explain(
-        &self,
-        name: &LowerName,
-        record_type: RecordType,
-        view: u32,
-    ) -> (Route, CacheKey, Option<AuthorityResponse>) {
-        let state = self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (route, cut) = self.route_from_state(&state, name, view);
-        if let Some(key) = Self::ds_cut_key(route, name, record_type, cut.as_ref()) {
-            return (route, key, Some(self.apex_nodata(&state.metadata)));
-        }
-        let key = match &cut {
-            Some(cut) => route.question(cut, RecordType::NS),
-            None => route.question(name, record_type),
-        };
-        (route, key, None)
-    }
-
-    /// The key the DS-at-cut question shares with the synthesized NODATA.
-    fn ds_cut_key(
-        route: Route,
-        name: &LowerName,
-        record_type: RecordType,
-        cut: Option<&LowerName>,
-    ) -> Option<CacheKey> {
-        let cut = cut?;
-        (cut == name && record_type == RecordType::DS)
-            .then(|| route.key(name, Slot::Typed(record_type)))
-    }
-
-    /// The synthesized DS-at-cut NODATA when the route's epoch is still current.
-    fn ds_cut_nodata(&self, route: Route) -> Option<AuthorityResponse> {
-        let state = self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (state.epoch == route.epoch).then(|| self.apex_nodata(&state.metadata))
-    }
-
-    /// The synthesized DS-at-cut NODATA. The carried SOA is clamped to the
-    /// negative TTL — and to the configured cap, exactly as `store_response`
-    /// clamps the entry — so the wire TTL and the cache expiry agree.
-    fn apex_nodata(&self, metadata: &ZoneMetadata) -> AuthorityResponse {
-        let mut soa = metadata.soa.clone();
-        let negative_ttl = crate::query::negative_ttl(
-            crate::query::negative_ttl_of_soa(&soa),
-            self.inner.config.negative_ttl_cap,
-        );
-        soa.ttl = negative_ttl;
-        AuthorityResponse::Negative {
-            response_code: ResponseCode::NoError,
-            soa: Arc::new(soa),
-        }
-    }
-}
-
-/// The cache key, value and TTL for a response. `External` is never cached,
-/// and neither is `Overlay`: the source only ever produces `Answer` or
-/// `Weighted`, so an overlay is finalized by `enter_chain` on lookup after the
-/// response was stored, if at all.
-fn cached_form(
-    name: &LowerName,
-    record_type: RecordType,
-    route: Route,
-    response: &AuthorityResponse,
-) -> Option<(CacheKey, CachedValue, Option<u32>)> {
-    match response {
-        AuthorityResponse::Answer {
-            answers,
-            additionals,
-        } => Some((
-            route.key(name, Slot::Typed(record_type)),
-            CachedValue::Positive {
-                answers: Arc::clone(answers),
-                additionals: Arc::clone(additionals),
-            },
-            min_ttl(answers)
-                .into_iter()
-                .chain(min_ttl(additionals))
-                .min(),
-        )),
-        AuthorityResponse::Negative { response_code, soa } => {
-            let key = if *response_code == ResponseCode::NXDomain {
-                route.key(name, Slot::NxDomain)
-            } else {
-                route.key(name, Slot::Typed(record_type))
-            };
-            Some((
-                key,
-                CachedValue::Negative {
-                    response_code: *response_code,
-                    soa: Arc::clone(soa),
-                },
-                Some(soa.ttl),
-            ))
-        }
-        AuthorityResponse::ChainedNegative {
-            response_code,
-            answers,
-            soa,
-        } => Some((
-            route.key(name, Slot::Typed(record_type)),
-            CachedValue::ChainedNegative {
-                response_code: *response_code,
-                answers: Arc::clone(answers),
-                soa: Arc::clone(soa),
-            },
-            Some(min_ttl(answers).unwrap_or(soa.ttl).min(soa.ttl)),
-        )),
-        AuthorityResponse::Referral {
-            authorities,
-            additionals,
-        } => Some((
-            // The route determines which questions may share this result.
-            // A newly discovered delegation must replace the queried name's
-            // old answer before metadata starts routing by the cut.
-            route.question(name, record_type),
-            CachedValue::Referral {
-                authorities: Arc::clone(authorities),
-                additionals: Arc::clone(additionals),
-            },
-            min_ttl(authorities)
-                .into_iter()
-                .chain(min_ttl(additionals))
-                .min(),
-        )),
-        AuthorityResponse::Weighted {
-            answers,
-            additionals,
-            start,
-            weights,
-            ..
-        } => Some((
-            route.key(name, Slot::Typed(record_type)),
-            CachedValue::Weighted {
-                answers: Arc::clone(answers),
-                additionals: Arc::clone(additionals),
-                start: *start,
-                weights: Arc::clone(weights),
-            },
-            min_ttl(answers)
-                .into_iter()
-                .chain(min_ttl(additionals))
-                .min(),
-        )),
-        AuthorityResponse::External(_) => None,
-        AuthorityResponse::Overlay { .. } => None,
-    }
-}
-
-/// Exponential backoff after `failures` consecutive refresh failures: 1s, 2s,
-/// 4s, 8s, 16s, then 30s.
-fn backoff(failures: u8) -> Duration {
-    let exponent = failures.saturating_sub(1).min(5);
-    Duration::from_secs((1u64 << exponent).min(30))
 }
 
 #[async_trait]
@@ -668,6 +409,8 @@ impl CachePurge for LazyZoneHandler {
 mod tests {
     use super::*;
     use crate::{LoadMode, LookupResult, ZoneSource};
+    use doggy_dns_basic::view::DEFAULT_VIEW_ID;
+    use hickory_proto::op::ResponseCode;
     use hickory_proto::rr::rdata::SOA;
     use std::collections::HashMap;
 

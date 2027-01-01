@@ -79,6 +79,78 @@ async fn nxdomain_is_shared_across_qtypes() {
 }
 
 #[tokio::test]
+async fn weighted_cache_round_trip_and_shared_nxdomain_fallback() {
+    let weighted = name("www.example.com.");
+    let source = FakeSource::new(1, move |owner, record_type| {
+        if owner == &weighted && record_type == RecordType::A {
+            let owner = Name::from(weighted.clone());
+            let target = Name::from_str("target.example.com.").expect("cname target");
+            AuthorityResponse::Weighted {
+                answers: vec![
+                    Record::from_rdata(
+                        owner.clone(),
+                        60,
+                        RData::CNAME(hickory_proto::rr::rdata::CNAME(target)),
+                    ),
+                    a_record("www.example.com."),
+                    Record::from_rdata(owner, 60, RData::A(A(Ipv4Addr::new(192, 0, 2, 2)))),
+                ]
+                .into(),
+                additionals: Vec::new().into(),
+                start: 1,
+                weights: vec![0, 5].into(),
+                overlay: false,
+            }
+        } else {
+            AuthorityResponse::Negative {
+                response_code: ResponseCode::NXDomain,
+                soa: Arc::new(soa("example.com.", 60)),
+            }
+        }
+    });
+    let handler = default_handler(&source);
+    for _ in 0..2 {
+        match lookup(&handler, "www.example.com.", RecordType::A).await {
+            LookupControlFlow::Break(Ok(AuthorityResponse::Weighted {
+                answers,
+                start,
+                weights,
+                overlay,
+                ..
+            })) => {
+                assert_eq!(
+                    answers.len(),
+                    3,
+                    "cache keeps the chain and both candidates"
+                );
+                assert_eq!(start, 1);
+                assert_eq!(weights.as_ref(), &[0, 5]);
+                assert!(!overlay);
+            }
+            other => panic!("expected the cached weighted answer, got {other}"),
+        }
+    }
+    assert_eq!(
+        source.lookups(),
+        1,
+        "the second lookup round-trips from cache"
+    );
+    for record_type in [RecordType::A, RecordType::AAAA] {
+        match lookup(&handler, "missing.example.com.", record_type).await {
+            LookupControlFlow::Break(Ok(AuthorityResponse::Negative { response_code, .. })) => {
+                assert_eq!(response_code, ResponseCode::NXDomain);
+            }
+            other => panic!("expected the shared NXDOMAIN fallback, got {other}"),
+        }
+    }
+    assert_eq!(
+        source.lookups(),
+        2,
+        "the shared NXDOMAIN slot answers the second qtype"
+    );
+}
+
+#[tokio::test]
 async fn nodata_is_per_type() {
     let source = FakeSource::new(1, answer);
     let handler = default_handler(&source);

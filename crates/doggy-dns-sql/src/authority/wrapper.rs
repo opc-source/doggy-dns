@@ -175,6 +175,10 @@ impl SqlAuthority {
         }
     }
 
+    pub fn clear_build_retries(&self, origins: &[LowerName]) {
+        on_inner!(self, inner => inner.clear_build_retries(origins));
+    }
+
     pub fn snapshot(&self) -> SqlSnapshot {
         on_inner!(self, inner => inner.snapshot())
     }

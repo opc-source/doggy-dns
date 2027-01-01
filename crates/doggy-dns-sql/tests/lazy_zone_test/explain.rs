@@ -24,6 +24,7 @@ async fn explain_miss_is_read_only() {
             assert_eq!(sql.cache.expect("cache").state, "miss");
             assert!(sql.result.is_none());
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 
@@ -69,6 +70,7 @@ async fn explain_hit_reports_result_without_counting_or_promoting_lru() {
             assert!(result.aa);
             assert!(!result.ra);
         }
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 
@@ -85,6 +87,7 @@ async fn explain_hit_reports_result_without_counting_or_promoting_lru() {
         .expect("claimed by zone");
     match again.detail {
         ExplainDetail::Sql(sql) => assert_eq!(sql.cache.expect("cache").state, "miss"),
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
 }
@@ -107,6 +110,7 @@ async fn explain_overlay_negative_reports_skip_reason() {
         .expect("claimed by zone");
     match explain.detail {
         ExplainDetail::Sql(sql) => assert!(sql.result.is_none()),
+        ExplainDetail::Nacos(_) => panic!("expected sql detail"),
         ExplainDetail::Unsupported => panic!("expected sql detail"),
     }
     assert_eq!(explain.reason, Some("overlay_negative_skip"));
