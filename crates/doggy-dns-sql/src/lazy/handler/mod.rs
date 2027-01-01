@@ -403,14 +403,23 @@ impl LazyZoneHandler {
     /// The closest cut at or above `name`: the selected view's own cut, or
     /// `default`'s (which applies to every view).
     fn route(&self, name: &LowerName, view: u32) -> (Route, Option<LowerName>) {
-        let views = self.inner.views.load();
-        let view_name = views.data_view_name(view);
-        let view = views.id(view_name).unwrap_or(DEFAULT_VIEW_ID);
         let state = self
             .inner
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.route_from_state(&state, name, view)
+    }
+
+    fn route_from_state(
+        &self,
+        state: &State,
+        name: &LowerName,
+        view: u32,
+    ) -> (Route, Option<LowerName>) {
+        let views = self.inner.views.load();
+        let view_name = views.data_view_name(view);
+        let view = views.id(view_name).unwrap_or(DEFAULT_VIEW_ID);
         let view_cuts = state.metadata.cuts.get(view_name);
         let default_cuts = state.metadata.cuts.get(DEFAULT_VIEW_NAME);
         let cut = crate::query::nearest_cut(view_cuts, default_cuts, &self.inner.origin, name);
@@ -427,6 +436,31 @@ impl LazyZoneHandler {
             },
             cut,
         )
+    }
+
+    /// One consistent metadata snapshot for read-only explanation: the route
+    /// and a DS-at-cut synthesized NODATA share the same locked state, so a
+    /// concurrent refresh cannot leave the pair mismatched.
+    fn route_for_explain(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        view: u32,
+    ) -> (Route, CacheKey, Option<AuthorityResponse>) {
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (route, cut) = self.route_from_state(&state, name, view);
+        if let Some(key) = Self::ds_cut_key(route, name, record_type, cut.as_ref()) {
+            return (route, key, Some(self.apex_nodata(&state.metadata)));
+        }
+        let key = match &cut {
+            Some(cut) => route.question(cut, RecordType::NS),
+            None => route.question(name, record_type),
+        };
+        (route, key, None)
     }
 
     /// The key the DS-at-cut question shares with the synthesized NODATA.

@@ -25,7 +25,7 @@ every area you touch; this is the index.
 ```bash
 cargo build
 cargo test --workspace
-cargo clippy --all-features --all-targets -- -D warnings
+cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo bench --no-run --workspace
 ```

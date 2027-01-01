@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-type Probe = dyn Fn() -> Value + Send + Sync;
+type Probe = dyn Fn() -> Arc<Value> + Send + Sync;
 
 /// Standard signal shape for one Nacos plugin. One watcher is shared by all
 /// zones of that plugin, so the count is plugin-wide and the signal is keyed
@@ -55,7 +55,7 @@ pub struct RecursiveSignal {
 /// `preserve_order` feature in this workspace).
 #[derive(Serialize)]
 struct RuntimeSnapshot {
-    signals: BTreeMap<String, Value>,
+    signals: BTreeMap<String, Arc<Value>>,
     /// Only the MCP `get_runtime_status` payload carries it; `/readyz` does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     logs: Option<LogLevelState>,
@@ -90,6 +90,16 @@ impl LiveState {
         &mut self,
         name: impl Into<String>,
         probe: impl Fn() -> Value + Send + Sync + 'static,
+    ) {
+        self.register_shared(name, move || Arc::new(probe()));
+    }
+
+    /// Register a probe that already holds its rendered JSON value, so a
+    /// snapshot signal built off the request path is not rebuilt per request.
+    pub fn register_shared(
+        &mut self,
+        name: impl Into<String>,
+        probe: impl Fn() -> Arc<Value> + Send + Sync + 'static,
     ) {
         self.probes.push((name.into(), Arc::new(probe)));
     }

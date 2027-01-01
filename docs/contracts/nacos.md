@@ -2,6 +2,11 @@
 
 - Every Nacos plugin, including a disabled entry, requires explicit nonblank
   `server_addr`, `namespace` and `group`. The client and MCP use the configured values.
+  Optional `username`/`password` enable SDK HTTP login auth; they are accepted
+  only as a non-blank pair, are resolved through environment expansion, and a
+  change requires a restart. The config pair is required to activate the SDK
+  auth plugin; setting only `NACOS_CLIENT_USERNAME`/`NACOS_CLIENT_PASSWORD`
+  does not enable auth.
 - Match the longest zone suffix. Everything above it is the service name.
   Group and namespace are client settings. Use the SDK naming cache as the
   source of truth; a derived parsed-instance memo is allowed only while bound

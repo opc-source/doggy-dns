@@ -3,29 +3,18 @@ name: Image
 # Rolling images from `main` and immutable `v*` release tags — there is no
 # `:latest`. Every push to main publishes eight multi-arch (amd64 + arm64) tags,
 # and every `v*` tag publishes the same four variants under `:<tag>` plus a
-# GitHub Release:
+# GitHub Release. The four variants (userspace/jemalloc/xdp/xdp-jemalloc), their
+# cargo features and host requirements are documented in
+# docs/deployment.md#the-four-images. Every variant compiles `recursor,profiles`
+# so published images keep the built-in recursive resolver and CPU profiles.
 #
-#   :main                  userspace resolver
-#   :main-jemalloc         userspace + jemalloc
-#   :main-xdp              the same plus the XDP fast path
-#   :main-xdp-jemalloc     XDP fast path + jemalloc
-#   :sha-<7>               :main for that exact commit
-#   :sha-<7>-jemalloc      :main-jemalloc for that commit
-#   :sha-<7>-xdp           :main-xdp for that commit
-#   :sha-<7>-xdp-jemalloc  :main-xdp-jemalloc for that commit
-#
-# Each build job compiles one architecture on a native runner (no QEMU: the
-# workspace's fat-LTO release profile is slow enough without emulation), smoke
-# tests it, and pushes a per-arch tag. Every variant passes `recursor` in its
-# feature list, so the shipped binary has the built-in recursive resolver even
-# though a plain `cargo build` does not. The publish job then joins the two
-# per-arch images into a manifest list under the rolling names, so a node pulls
-# e.g. `:main-xdp-jemalloc` and gets the image built for its own architecture.
-#
-# Only a run on refs/heads/main or a v* tag publishes. A workflow_dispatch from
-# another ref builds and smokes only; a dispatch publishes when dry_run is false
-# (it defaults to true). Tag runs verify the tag against Cargo.toml's workspace
-# version, publish :<tag> variants plus :sha-<7>, and create a GitHub Release.
+# Each build job compiles one architecture on a native runner, smoke-tests it,
+# and pushes a per-arch tag; publish joins the per-arch images into a manifest
+# list under the rolling names. Only a run on refs/heads/main or a v* tag
+# publishes. A workflow_dispatch from another ref builds and smokes only; a
+# dispatch publishes when dry_run is false (it defaults to true). Tag runs
+# verify the tag against Cargo.toml's workspace version, publish :<tag> variants
+# plus :sha-<7>, and create a GitHub Release.
 
 on:
   push:
@@ -66,56 +55,56 @@ jobs:
             arch: amd64
             runner: ubuntu-latest
             target: runtime
-            features: recursor
+            features: recursor,profiles
             user: "65532:65532"
             allocator: system
           - variant: userspace
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime
-            features: recursor
+            features: recursor,profiles
             user: "65532:65532"
             allocator: system
           - variant: jemalloc
             arch: amd64
             runner: ubuntu-latest
             target: runtime
-            features: jemalloc,recursor
+            features: jemalloc,recursor,profiles
             user: "65532:65532"
             allocator: jemalloc
           - variant: jemalloc
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime
-            features: jemalloc,recursor
+            features: jemalloc,recursor,profiles
             user: "65532:65532"
             allocator: jemalloc
           - variant: xdp
             arch: amd64
             runner: ubuntu-latest
             target: runtime-xdp
-            features: xdp,recursor
+            features: xdp,recursor,profiles
             user: root
             allocator: system
           - variant: xdp
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime-xdp
-            features: xdp,recursor
+            features: xdp,recursor,profiles
             user: root
             allocator: system
           - variant: xdp-jemalloc
             arch: amd64
             runner: ubuntu-latest
             target: runtime-xdp
-            features: "xdp,jemalloc,recursor"
+            features: "xdp,jemalloc,recursor,profiles"
             user: root
             allocator: jemalloc
           - variant: xdp-jemalloc
             arch: arm64
             runner: ubuntu-24.04-arm
             target: runtime-xdp
-            features: "xdp,jemalloc,recursor"
+            features: "xdp,jemalloc,recursor,profiles"
             user: root
             allocator: jemalloc
 
@@ -149,8 +138,8 @@ jobs:
             *) echo "unknown variant: $variant"; exit 1 ;;
           esac
           # A variant's features are its names (minus `userspace`) plus
-          # `recursor`, in build order: jemalloc first, then xdp.
-          expected_features=recursor
+          # `recursor,profiles`, in build order: jemalloc first, then xdp.
+          expected_features=recursor,profiles
           case "$variant" in *jemalloc*) expected_features="jemalloc,$expected_features" ;; esac
           case "$variant" in *xdp*) expected_features="xdp,$expected_features" ;; esac
           if [ "$features" != "$expected_features" ]; then

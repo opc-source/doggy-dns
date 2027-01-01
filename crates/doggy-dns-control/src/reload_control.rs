@@ -15,16 +15,6 @@ pub enum LoadedFrom {
     Lkg,
 }
 
-impl LoadedFrom {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Nacos => "nacos",
-            Self::Lkg => "lkg",
-        }
-    }
-}
-
 /// Point-in-time reload state for this process.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

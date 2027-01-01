@@ -950,6 +950,50 @@ fn runtime_set_and_reset_replace_the_policy() {
 }
 
 #[test]
+fn re_enable_and_window_change_reset_the_userspace_budgets() {
+    let rrl = limiter(1, 0);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_none());
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_some());
+
+    rrl.set(RrlConfig {
+        enabled: false,
+        positive_per_second: 1,
+        window_secs: 1,
+        slip: 0,
+        ..RrlConfig::default()
+    })
+    .expect("disabled policy compiles");
+    rrl.set(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        window_secs: 1,
+        slip: 0,
+        ..RrlConfig::default()
+    })
+    .expect("re-enabled policy compiles");
+    assert!(
+        rrl.limit(ip, RrlCategory::Positive).is_none(),
+        "re-enabling starts every budget full, matching the XDP reset"
+    );
+    assert!(rrl.limit(ip, RrlCategory::Positive).is_some());
+
+    rrl.set(RrlConfig {
+        enabled: true,
+        positive_per_second: 1,
+        window_secs: 2,
+        slip: 0,
+        ..RrlConfig::default()
+    })
+    .expect("window change compiles");
+    assert!(
+        rrl.limit(ip, RrlCategory::Positive).is_none(),
+        "a window change resets the userspace budget, matching the XDP reset"
+    );
+}
+
+#[test]
 fn set_and_reset_sync_the_kernel_sink() {
     #[derive(Default)]
     struct RecordingSink(Mutex<Vec<bool>>);

@@ -31,9 +31,10 @@
 - `log_only` sends and caches normally. Simulated drops spend no aggregate
   budget and simulated slips reserve the full reply size.
 - Userspace evicts the oldest admitted prefix at capacity. Newly enabled
-  budgets start full and active balances survive rate changes. XDP charges
-  hits and plain ACL refusals separately per CPU. An effective aggregate rate
-  change resets that budget. A window change or re-enable resets both. The
+  budgets start full and active balances survive rate changes. A window change
+  or re-enable resets every userspace budget. XDP charges hits and plain ACL
+  refusals separately per CPU. An effective aggregate rate change resets that
+  budget. A window change or re-enable resets both. The
   kernel rounds a configured byte rate up per CPU, and a per-CPU response
   budget keeps a minimum burst of one reply with fractional refill. Configure
   a byte window that fits at least one expected answer per active CPU.

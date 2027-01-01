@@ -1,7 +1,6 @@
-use super::{
-    NAME_PRESENT_CUTS_SQL, NAME_PRESENT_CUTS_SQL_NUMBERED, NAME_PRESENT_SQL,
-    NAME_PRESENT_SQL_NUMBERED, SqlStore, render_names_in_sql,
-};
+use super::{NAME_PRESENT_CUTS_SQL, NAME_PRESENT_SQL, SqlStore, render_names_in_sql};
+#[cfg(feature = "postgres")]
+use super::{NAME_PRESENT_CUTS_SQL_NUMBERED, NAME_PRESENT_SQL_NUMBERED};
 use crate::backend::render_sql;
 use crate::query::ZoneStore;
 use crate::rdata;
@@ -231,11 +230,13 @@ fn probe_statements_match_render_sql() {
         " LIMIT 1",
     ];
     assert_eq!(NAME_PRESENT_CUTS_SQL, render_sql::<sqlx::Sqlite>(&cuts));
+    #[cfg(feature = "postgres")]
     assert_eq!(
         NAME_PRESENT_CUTS_SQL_NUMBERED,
         render_sql::<sqlx::Postgres>(&cuts)
     );
     assert_eq!(NAME_PRESENT_SQL, render_sql::<sqlx::Sqlite>(&plain));
+    #[cfg(feature = "postgres")]
     assert_eq!(
         NAME_PRESENT_SQL_NUMBERED,
         render_sql::<sqlx::Postgres>(&plain)
@@ -253,8 +254,11 @@ fn probe_statements_match_render_sql() {
             let mut rendered = String::new();
             render_names_in_sql::<sqlx::Sqlite>(key_count, cuts_only, &mut rendered);
             assert_eq!(rendered, render_sql::<sqlx::Sqlite>(&segments));
-            render_names_in_sql::<sqlx::Postgres>(key_count, cuts_only, &mut rendered);
-            assert_eq!(rendered, render_sql::<sqlx::Postgres>(&segments));
+            #[cfg(feature = "postgres")]
+            {
+                render_names_in_sql::<sqlx::Postgres>(key_count, cuts_only, &mut rendered);
+                assert_eq!(rendered, render_sql::<sqlx::Postgres>(&segments));
+            }
         }
     }
 }

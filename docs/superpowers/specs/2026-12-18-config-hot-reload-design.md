@@ -1,6 +1,6 @@
 # 配置热加载与插件资源复用
 
-日期 2026-12-18 · 状态 分阶段实现中 · 设计基线 `90e0b62` · 实现起点 `e198e10`
+日期 2026-12-18 · 状态 已实现（2026-12-31 代码已合入；以 docs/contracts 为准） · 设计基线 `90e0b62` · 实现起点 `e198e10`
 
 本文描述目标行为。当前已实现必填且唯一的插件名、本地 SIGHUP、DNS 与 MCP 共用快照、部分字段更新、SQL 轮询调频，以及 [Bootstrap 拆分、Nacos 2.x 配置中心和同源 LKG](../../configuration.md#nacos-runtime-configuration)。收尾阶段已落地 ACL/RRL/Views 在线切换与内核旁路发布、MCP `reload_config`/`get_reload_status`/`/readyz` 状态和 `dns.config.*` 指标。
 

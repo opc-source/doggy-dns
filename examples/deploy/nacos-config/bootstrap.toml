@@ -8,6 +8,11 @@ namespace = "public"
 group = "DNS"
 data_id = "doggy-runtime.toml"
 cache_dir = "/var/lib/doggy-dns/config"
+# Optional HTTP login auth pair for a server that requires it. Set both or
+# neither to enable the SDK auth plugin; setting only the matching nacos-sdk
+# environment variables does not enable auth.
+#username = "${NACOS_CLIENT_USERNAME}"
+#password = "${NACOS_CLIENT_PASSWORD}"
 
 [server]
 listen_addr = "127.0.0.1"

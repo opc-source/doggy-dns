@@ -35,8 +35,9 @@ copied here.
 - The image must be pullable: make the `ghcr` package public, or add an
   `imagePullSecrets` entry to the Deployment's pod spec (see
   [Registry](../README.md#registry)).
-- Network policy that keeps the database port private: the SQL source has no
-  TLS backend, so a TLS-asking DSN is rejected and the connection is cleartext.
+- Network policy that keeps the database port private. SQL DSNs can enable TLS
+  (`sslmode=require`/`verify-full` with a CA); this example's in-cluster DSN
+  does not request it, so keep the database private.
 
 ## Apply order
 
@@ -157,8 +158,9 @@ kubectl -n doggy-dns rollout restart deployment/doggy-dns-authoritative
   matters. To use MCP, publish it on an internal Service, set
   `[control].token`, and add the Host you will use to `allowed_hosts` (the
   default only accepts loopback names).
-- **Database access is cleartext.** The SQL source has no TLS backend, so keep
-  the database on a private network, and give the server a `SELECT`-only role.
+- **The example DSN does not enable TLS.** SQL keeps the connection private on
+  the example's network; add `sslmode` and CA parameters to the DSN when
+  crossing an untrusted network, and give the server a `SELECT`-only role.
 - **Bump the serial on every change.** PostgreSQL detects changes only through
   `zones.soa_serial`; a data write that leaves the serial unchanged is never
   observed. Each replica converges after its own metadata poll

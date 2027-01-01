@@ -22,6 +22,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'scripts/dns_harness.py'
       - 'scripts/perf_ab.py'
       - 'scripts/perf_upstream.c'
       - '.github/workflows/perf-bundle.yml'
@@ -95,7 +96,7 @@ jobs:
 
       - name: Assemble bundle
         run: |
-          cp scripts/perf_ab.py dist/bundle/
+          cp scripts/perf_ab.py scripts/dns_harness.py dist/bundle/
           # The runner's configs double as the reference ones in the tarball;
           # perf_ab.py regenerates them from the same code for each run. The
           # thread count is pinned so the shipped files do not vary with the
@@ -115,7 +116,7 @@ jobs:
           } >> dist/bundle/MANIFEST.txt
           (
             cd dist/bundle
-            sha256sum bin/* config/*.toml perf_ab.py MANIFEST.txt > SHA256SUMS
+            sha256sum bin/* config/*.toml dns_harness.py perf_ab.py MANIFEST.txt > SHA256SUMS
           )
           chmod +x dist/bundle/bin/*
 

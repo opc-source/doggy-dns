@@ -1,7 +1,7 @@
 # 内置递归解析（`recursive` kind）设计
 
 日期：2026-12-14
-状态：待评审（已按 hickory 0.26.4 源码与 #102 之后的 main 逐条核对）
+状态：已实现（2026-12-31 代码已合入；以 docs/contracts 为准）
 前置：`docs/resolvers.md`（使用文档，已按本设计编写）、`config/doggy-dns.toml` 注释块
 
 ## 1. 目标

@@ -127,6 +127,7 @@ pub async fn mock_otlp_server() -> (SocketAddr, UnboundedReceiver<CapturedReques
     (addr, receiver)
 }
 
+#[cfg(feature = "otlp")]
 pub fn resource_attribute(
     attributes: &[opentelemetry_proto::tonic::common::v1::KeyValue],
     key: &str,

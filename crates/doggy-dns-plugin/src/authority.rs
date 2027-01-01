@@ -141,13 +141,24 @@ impl ZoneAuthority {
     fn convert(
         &self,
         result: Result<AuthLookup, LookupError>,
+        record_type: RecordType,
     ) -> Result<AuthorityResponse, LookupError> {
         let Kind::Authoritative { soa } = &self.kind else {
             return result.map(AuthorityResponse::External);
         };
         match result {
-            Ok(AuthLookup::Response(message)) => authoritative_message(soa, message),
+            Ok(AuthLookup::Response(message)) => authoritative_message(soa, message, record_type),
             Ok(lookup) => {
+                if let AuthLookup::Resolved(resolved) = &lookup
+                    && is_negative_message(resolved.message(), record_type)
+                {
+                    let message = resolved.message();
+                    return Ok(negative_response(
+                        soa,
+                        message.metadata.response_code,
+                        message.answers.to_vec(),
+                    ));
+                }
                 let (answers, additionals) = split_lookup(lookup);
                 if answers.is_empty() {
                     return Ok(negative(soa, ResponseCode::NoError));
@@ -172,13 +183,16 @@ impl ZoneAuthority {
     fn convert_flow(
         &self,
         result: LookupControlFlow<AuthLookup>,
+        record_type: RecordType,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         match result {
             LookupControlFlow::Skip => LookupControlFlow::Skip,
             LookupControlFlow::Continue(result) => {
-                LookupControlFlow::Continue(self.convert(result))
+                LookupControlFlow::Continue(self.convert(result, record_type))
             }
-            LookupControlFlow::Break(result) => LookupControlFlow::Break(self.convert(result)),
+            LookupControlFlow::Break(result) => {
+                LookupControlFlow::Break(self.convert(result, record_type))
+            }
         }
     }
 
@@ -187,11 +201,12 @@ impl ZoneAuthority {
     fn authoritative_flow(
         &self,
         result: LookupControlFlow<AuthLookup>,
+        record_type: RecordType,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         match result {
             LookupControlFlow::Skip => LookupControlFlow::Skip,
             LookupControlFlow::Continue(result) | LookupControlFlow::Break(result) => {
-                LookupControlFlow::Break(self.convert(result))
+                LookupControlFlow::Break(self.convert(result, record_type))
             }
         }
     }
@@ -202,18 +217,22 @@ impl ZoneAuthority {
     /// fall back the same way; only when nothing else answers is it SERVFAIL.
     fn overlay_result(
         result: Result<AuthLookup, LookupError>,
+        record_type: RecordType,
     ) -> LookupControlFlow<AuthorityResponse, LookupError> {
         match result {
             Ok(AuthLookup::Response(message)) => {
-                if !message.answers.is_empty() {
-                    return LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
-                        answers: message.answers.into(),
-                        additionals: message.additionals.into(),
-                    }));
+                if is_negative_message(&message, record_type) {
+                    return LookupControlFlow::Skip;
                 }
                 if is_referral(&message) {
                     return LookupControlFlow::Break(Ok(AuthorityResponse::Referral {
                         authorities: message.authorities.into(),
+                        additionals: message.additionals.into(),
+                    }));
+                }
+                if !message.answers.is_empty() {
+                    return LookupControlFlow::Break(Ok(AuthorityResponse::Overlay {
+                        answers: message.answers.into(),
                         additionals: message.additionals.into(),
                     }));
                 }
@@ -223,6 +242,9 @@ impl ZoneAuthority {
                 }
             }
             Ok(lookup) => {
+                if is_negative_lookup(&lookup, record_type) {
+                    return LookupControlFlow::Skip;
+                }
                 let (answers, additionals) = split_lookup(lookup);
                 if answers.is_empty() {
                     return LookupControlFlow::Skip;
@@ -241,6 +263,21 @@ impl ZoneAuthority {
 fn negative(soa: &Arc<Record>, response_code: ResponseCode) -> AuthorityResponse {
     AuthorityResponse::Negative {
         response_code,
+        soa: Arc::clone(soa),
+    }
+}
+
+fn negative_response(
+    soa: &Arc<Record>,
+    response_code: ResponseCode,
+    answers: Vec<Record>,
+) -> AuthorityResponse {
+    if answers.is_empty() {
+        return negative(soa, response_code);
+    }
+    AuthorityResponse::ChainedNegative {
+        response_code,
+        answers: answers.into(),
         soa: Arc::clone(soa),
     }
 }
@@ -269,14 +306,54 @@ fn is_negative_error(error: &LookupError) -> bool {
         )
 }
 
+/// Whether an `Ok` lookup still carries a negative verdict: an empty answer
+/// set, or a response with an NXDOMAIN/NODATA code that is not a referral.
+/// Built-in resolvers map negatives to `Err`; a custom ZoneHandler may return
+/// them through `Ok`, and a CNAME chain ending in NXDOMAIN or NODATA still
+/// carries answer records.
+fn is_negative_lookup(lookup: &AuthLookup, record_type: RecordType) -> bool {
+    match lookup {
+        AuthLookup::Response(message) => is_negative_message(message, record_type),
+        AuthLookup::Resolved(lookup) => is_negative_message(lookup.message(), record_type),
+        AuthLookup::Empty | AuthLookup::Records { .. } => lookup.iter().next().is_none(),
+        _ => false,
+    }
+}
+
+fn is_negative_message(message: &Message, record_type: RecordType) -> bool {
+    match message.metadata.response_code {
+        ResponseCode::NXDomain => true,
+        ResponseCode::NoError => {
+            !is_referral(message)
+                && (message.answers.is_empty()
+                    || (record_type != RecordType::CNAME
+                        && message
+                            .answers
+                            .iter()
+                            .all(|record| record.record_type() == RecordType::CNAME)
+                        && message
+                            .authorities
+                            .iter()
+                            .any(|record| record.record_type() == RecordType::SOA)))
+        }
+        _ => false,
+    }
+}
+
 /// Hand a negative verdict to the next plugin; positives and failures keep
-/// their control flow. Only the `Err` channel is inspected: native/forward map
-/// an empty or negative upstream answer to `Err`, so an `Ok` lookup is a
-/// positive.
-fn hand_negative_on(result: LookupControlFlow<AuthLookup>) -> LookupControlFlow<AuthLookup> {
+/// their control flow.
+fn hand_negative_on(
+    result: LookupControlFlow<AuthLookup>,
+    record_type: RecordType,
+) -> LookupControlFlow<AuthLookup> {
     match result {
         LookupControlFlow::Break(Err(error)) | LookupControlFlow::Continue(Err(error))
             if is_negative_error(&error) =>
+        {
+            LookupControlFlow::Skip
+        }
+        LookupControlFlow::Break(Ok(lookup)) | LookupControlFlow::Continue(Ok(lookup))
+            if is_negative_lookup(&lookup, record_type) =>
         {
             LookupControlFlow::Skip
         }
@@ -285,12 +362,21 @@ fn hand_negative_on(result: LookupControlFlow<AuthLookup>) -> LookupControlFlow<
 }
 
 /// Map a zone owner's `AuthLookup::Response` without dropping its verdict: a
-/// non-empty answer is positive, an NS-only authority section is a referral,
-/// and an empty NoError/NXDomain message is the zone's negative.
+/// negative verdict carries the configured SOA (and its CNAME chain, when it
+/// has one), a referral keeps its NS section, and any other non-empty answer is
+/// positive.
 fn authoritative_message(
     soa: &Arc<Record>,
     message: Message,
+    record_type: RecordType,
 ) -> Result<AuthorityResponse, LookupError> {
+    if is_negative_message(&message, record_type) {
+        return Ok(negative_response(
+            soa,
+            message.metadata.response_code,
+            message.answers,
+        ));
+    }
     if !message.answers.is_empty() {
         return Ok(AuthorityResponse::Answer {
             answers: message.answers.into(),
@@ -376,16 +462,16 @@ impl AuthorityHandler for ZoneAuthority {
             Kind::Overlay => match result {
                 LookupControlFlow::Skip => LookupControlFlow::Skip,
                 LookupControlFlow::Continue(result) | LookupControlFlow::Break(result) => {
-                    Self::overlay_result(result)
+                    Self::overlay_result(result, record_type)
                 }
             },
             Kind::External {
                 owns_negatives: false,
-            } => self.convert_flow(hand_negative_on(result)),
-            Kind::Authoritative { .. } => self.authoritative_flow(result),
+            } => self.convert_flow(hand_negative_on(result, record_type), record_type),
+            Kind::Authoritative { .. } => self.authoritative_flow(result, record_type),
             Kind::External {
                 owns_negatives: true,
-            } => self.convert_flow(result),
+            } => self.convert_flow(result, record_type),
         }
     }
 

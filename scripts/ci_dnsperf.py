@@ -13,7 +13,7 @@ from perf_ab import (
     BenchError, check_xdp_hits, dns_probe, dump_upstream_count, require, run_dnsperf, start_process, stop_process,
     tail, wait_ready, xdp_attachment, xdp_stats_snapshot,
 )
-from sql_e2e_load import parse_dnsperf
+from dns_harness import parse_dnsperf
 
 UPSTREAM_PORT = 15354
 

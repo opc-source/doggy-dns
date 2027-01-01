@@ -95,7 +95,14 @@ fn redact_assignments(message: &str) -> String {
                         let quote = bytes[j];
                         output.push(quote as char);
                         j += 1;
-                        while j < bytes.len() && bytes[j] != quote {
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == quote {
+                                break;
+                            }
                             j += 1;
                         }
                         output.push_str("***");

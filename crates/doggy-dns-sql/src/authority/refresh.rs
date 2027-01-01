@@ -66,6 +66,8 @@ struct MetadataRound {
     pending: Vec<PendingBuild>,
     new_lazy: Vec<(LowerName, ZoneMetadata)>,
     failure: Option<anyhow::Error>,
+    /// A pruned startup-unloaded origin no longer dilutes the lazy budgets.
+    reclaim_shares: bool,
 }
 
 /// The state of the handler currently installed for one refreshed zone.
@@ -182,6 +184,7 @@ sql_read_impl!(
                         Ok(round) => round,
                         Err(_) => {
                             self.mark_source_down();
+                            self.reshard_pending_lazy();
                             return Err(RefreshFailure {
                                 error: anyhow::anyhow!("metadata refresh timed out"),
                                 connection_lost: true,
@@ -199,8 +202,8 @@ sql_read_impl!(
             // Zone-local metadata errors still let the other zones' builds run; the
             // round reports them afterwards so the poll retries the same version.
             let mut failure = round.failure;
+            let mut reclaim_shares = round.reclaim_shares;
             let mut connection_lost = false;
-            let mut reclaim_shares = false;
             let mut builds = round.pending.into_iter();
             while let Some(pending) = builds.next() {
                 let origin = pending.origin.clone();
@@ -272,7 +275,8 @@ sql_read_impl!(
                     }
                 }
             }
-            if reclaim_shares {
+            let pending = self.take_reclaim_pending();
+            if reclaim_shares || pending {
                 // A lazy handler rebuilt here must not race a reload that already
                 // collected the previous handler for its view metadata update.
                 let _reload_guard = self.reload_barrier.lock().await;
@@ -341,6 +345,7 @@ sql_read_impl!(
                 pending: Vec::new(),
                 new_lazy: Vec::new(),
                 failure: None,
+                reclaim_shares: false,
             };
 
             // The database decides the set. Re-read it every round so a zone added
@@ -409,9 +414,18 @@ sql_read_impl!(
                 }
             }
             // `remove_configured` already dropped any handler and index entry;
-            // clear the build retry state for the unclaimed origin as well.
+            // clear the build retry state and startup budget share for the
+            // unclaimed origin as well.
             for origin in pruned {
                 self.build_retries.clear_build_retry(&origin);
+                if self.take_startup_unloaded(&origin) {
+                    round.reclaim_shares = true;
+                }
+            }
+            #[cfg(test)]
+            if self.pause_after_prune.load(AtomicOrdering::Acquire) {
+                self.prune_gate.notify_one();
+                self.prune_gate.notified().await;
             }
             self.set_known.store(true, AtomicOrdering::Relaxed);
             if discovered > 0 {
@@ -472,10 +486,12 @@ sql_read_impl!(
             // polled version, so the state it read is retried on the next poll.
             if let Err(error) = tx.commit().await {
                 self.mark_source_down();
+                self.reshard_pending_lazy();
                 return Err(error.into());
             }
             if !round.new_lazy.is_empty() {
                 self.reshard_lazy(std::mem::take(&mut round.new_lazy));
+                round.reclaim_shares = false;
             }
             Ok(round)
         }

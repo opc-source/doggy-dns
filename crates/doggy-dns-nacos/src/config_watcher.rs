@@ -35,8 +35,17 @@ impl NacosConfigWatcher {
             .namespace(&config.namespace)
             .app_name(doggy_dns_plugin::APP_NAME)
             .config_load_cache_at_start(true);
-
-        let config_service = ConfigServiceBuilder::new(props).build().await?;
+        let auth = config.username.as_deref().zip(config.password.as_deref());
+        let props = match auth {
+            Some((username, password)) => props.auth_username(username).auth_password(password),
+            None => props,
+        };
+        let builder = ConfigServiceBuilder::new(props);
+        let builder = match auth {
+            Some(_) => builder.enable_auth_plugin_http(),
+            None => builder,
+        };
+        let config_service = builder.build().await?;
 
         Ok(Self {
             config_service,

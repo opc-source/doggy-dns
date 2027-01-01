@@ -21,22 +21,7 @@ impl LazyZoneHandler {
         if !self.inner.origin.zone_of(name) {
             return None;
         }
-        // Recompute the route if metadata advanced between choosing it and
-        // reading the metadata a synthesized DS-at-cut NODATA needs: an owned
-        // zone must be explained, never reported as Skip.
-        let (route, key, synthesized) = loop {
-            let (route, cut) = self.route(name, view);
-            if let Some(key) = Self::ds_cut_key(route, name, record_type, cut.as_ref()) {
-                let Some(response) = self.ds_cut_nodata(route) else {
-                    continue;
-                };
-                break (route, key, Some(response));
-            }
-            match &cut {
-                Some(cut) => break (route, route.question(cut, RecordType::NS), None),
-                None => break (route, route.question(name, record_type), None),
-            }
-        };
+        let (route, key, synthesized) = self.route_for_explain(name, record_type, view);
         let authoritative = route.authoritative;
         let now = Instant::now();
         let (cache, result, reason) = {

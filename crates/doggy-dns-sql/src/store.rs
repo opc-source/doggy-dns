@@ -1,6 +1,6 @@
 //! Lazy SQL reads for one zone: the `ZoneStore` over a read transaction.
 
-use crate::backend::{SqlBackend, render_sql_into, sql_read_impl};
+use crate::backend::{SqlBackend, SqlBind, SqlBuilder, render_sql_into, sql_read_impl};
 use crate::error::{invalid_zone, validate_record_weight};
 use crate::limits::{MAX_ANY_RECORDS, MAX_RECORDS_PER_RRSET, MAX_RRSETS_PER_NAME};
 use crate::query::{ZoneStore, ensure_any_limits};
@@ -63,7 +63,7 @@ pub(crate) struct SqlStore<'a, DB: SqlBackend> {
     /// reuses the rendered `IN` statement and key list without reallocating.
     probe_sql: String,
     probe_keys: Vec<String>,
-    /// Reusable statement buffer for the hot record reads.
+    /// Reusable statement buffer for fixed-shape record reads.
     sql: String,
 }
 
@@ -170,68 +170,69 @@ sql_read_impl!(
             }
             let names: Vec<String> = targets.iter().map(|target| target.to_ascii()).collect();
             let baseline = self.view == DEFAULT_VIEW_NAME;
-            let mut segments: Vec<String> = Vec::with_capacity(names.len() * 2 + 12);
-            if baseline {
-                segments.push(
-                    "SELECT r.name, r.record_type, r.ttl, c.rdata, c.weight FROM rrsets r \
-                 JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = "
-                        .to_string(),
-                );
-            } else {
-                segments.push(
-                    "SELECT s.name, s.record_type, s.ttl, c.rdata, c.weight FROM (\
-                    SELECT r.id, r.name, r.record_type, r.ttl FROM rrsets r \
-                    WHERE r.zone_id = "
-                        .to_string(),
-                );
-            }
-            segments.push(" AND r.name IN (".to_string());
-            segments.extend(names.iter().skip(1).map(|_| ", ".to_string()));
-            segments.push(") AND r.record_type IN (".to_string());
-            segments.push(", ".to_string());
-            if baseline {
-                segments.push(") AND r.view = ".to_string());
-                segments.push(" ORDER BY CASE r.name WHEN ".to_string());
-            } else {
-                segments.push(") AND r.view IN (".to_string());
-                segments.push(VIEW_MERGE_OVERLAY.to_string());
-                segments.push(
-                    ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id)\
-                 ) s JOIN records c ON c.rrset_id = s.id \
-                 ORDER BY CASE s.name WHEN "
-                        .to_string(),
-                );
-            }
-            let prefix = if baseline { "r" } else { "s" };
-            for (index, _) in names.iter().enumerate() {
-                let tail = if index + 1 == names.len() {
-                    format!(" THEN {index} END, {prefix}.record_type, c.ordinal LIMIT ")
-                } else {
-                    format!(" THEN {index} WHEN ")
-                };
-                segments.push(tail);
-            }
-            segments.push(String::new());
             let zone_id = self.zone_id;
             let view = self.view;
-            let Self { conn, sql, .. } = self;
-            render_sql_into::<DB>(&segments, sql);
-            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str())).bind(zone_id);
-            for name in &names {
-                query = query.bind(name.as_str());
-            }
-            query = query
-                .bind(i64::from(u16::from(RecordType::A)))
-                .bind(i64::from(u16::from(RecordType::AAAA)));
+            let Self { conn, .. } = self;
+            let mut builder =
+                SqlBuilder::<DB>::with_capacity(2 * names.len() + 6, 512 + names.len() * 64);
             if baseline {
-                query = query.bind(view);
+                builder.push(
+                    "SELECT r.name, r.record_type, r.ttl, c.rdata, c.weight FROM rrsets r \
+                     JOIN records c ON c.rrset_id = r.id WHERE r.zone_id = ",
+                );
             } else {
-                query = query.bind(view).bind(view);
+                builder.push(
+                    "SELECT s.name, s.record_type, s.ttl, c.rdata, c.weight FROM (\
+                     SELECT r.id, r.name, r.record_type, r.ttl FROM rrsets r WHERE r.zone_id = ",
+                );
             }
-            for name in &names {
-                query = query.bind(name.as_str());
+            builder.bind_int(zone_id);
+            builder.push(" AND r.name IN (");
+            for (index, name) in names.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder.bind_text(name.as_str());
             }
-            query = query.bind(i64::try_from(limit)?);
+            builder.push(") AND r.record_type IN (");
+            builder.bind_int(i64::from(u16::from(RecordType::A)));
+            builder.push(", ");
+            builder.bind_int(i64::from(u16::from(RecordType::AAAA)));
+            let prefix = if baseline { "r" } else { "s" };
+            if baseline {
+                builder.push(") AND r.view = ");
+                builder.bind_text(view);
+                builder.push(" ORDER BY CASE r.name WHEN ");
+            } else {
+                builder.push(") AND r.view IN (");
+                builder.bind_text(view);
+                builder.push(VIEW_MERGE_OVERLAY);
+                builder.bind_text(view);
+                builder.push(
+                    ")) AND EXISTS (SELECT 1 FROM records e WHERE e.rrset_id = r.id)\
+                     ) s JOIN records c ON c.rrset_id = s.id ORDER BY CASE s.name WHEN ",
+                );
+            }
+            for (index, name) in names.iter().enumerate() {
+                builder.bind_text(name.as_str());
+                builder.push(" THEN ");
+                builder.push(&index.to_string());
+                if index + 1 == names.len() {
+                    builder.push(" END, ");
+                    builder.push(prefix);
+                    builder.push(".record_type, c.ordinal LIMIT ");
+                } else {
+                    builder.push(" WHEN ");
+                }
+            }
+            builder.bind_int(i64::try_from(limit)?);
+            let mut query = sqlx::query::<DB>(sqlx::AssertSqlSafe(builder.sql()));
+            for bind in builder.binds() {
+                query = match *bind {
+                    SqlBind::Int(value) => query.bind(value),
+                    SqlBind::Text(value) => query.bind(value),
+                };
+            }
             let mut rows = query.fetch(&mut **conn);
             let mut grouped: HashMap<String, (Vec<Record>, HashMap<u16, usize>)> =
                 HashMap::with_capacity(targets.len());

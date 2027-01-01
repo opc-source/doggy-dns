@@ -87,7 +87,7 @@ impl Bootstrap {
         }
         let raw = toml::to_string(&document)?;
         let config = expand(document)?;
-        let runtime = crate::validate::validate_config_compiled(&config)?;
+        let runtime = crate::validate::validate_runtime(&config)?;
         Ok(LoadedConfig {
             path: self.path.clone(),
             config,

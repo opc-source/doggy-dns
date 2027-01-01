@@ -18,7 +18,7 @@ on:
     paths: &paths
       - 'src/**'
       - 'tests/nacos_e2e_test.rs'
-      - 'tests/runtime_smoke_test.rs'
+      - 'tests/runtime_smoke_test/**'
       - 'tests/runtime/nacos_config.rs'
       - 'config/**'
       - 'crates/doggy-dns-nacos/**'
@@ -27,6 +27,7 @@ on:
       - 'crates/doggy-dns-basic/**'
       - 'crates/doggy-dns-core/**'
       - 'crates/doggy-dns-control/**'
+      - 'crates/doggy-dns-runtime/**'
       - 'crates/doggy-dns-observability/**'
       - 'crates/doggy-dns-sql/**'
       - 'Cargo.toml'

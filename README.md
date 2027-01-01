@@ -45,6 +45,7 @@ doggy-dns/                    # Binary entrypoint
     doggy-dns-basic/          # Config types, loading & validation (serde/toml/anyhow/arc-swap)
     doggy-dns-plugin/         # Plugin traits, authority chain, built-in authorities
     doggy-dns-core/           # Server runtime, handler, middleware (config re-exported from basic)
+    doggy-dns-runtime/        # Management loop, reload coordination and control adapters
     doggy-dns-nacos/          # Nacos service discovery backend
     doggy-dns-sql/            # Read-only SQL zones: SQLite, PostgreSQL, MySQL; lazy or snapshot
     doggy-dns-observability/  # OTLP logs/metrics/traces/profiles export
@@ -101,8 +102,9 @@ doggy-dns/                    # Binary entrypoint
   ACL and RRL policies at runtime. Runtime overrides survive reload; `reset`
   restores the latest configured baseline and a restart clears overrides.
 - **[OTLP observability](docs/observability.md)** exports logs, metrics and
-  traces when enabled (opt-in), with CPU profiles and presets for OpenObserve,
-  OpenTelemetry Collector and Vector.
+  traces when enabled (opt-in), with presets for OpenObserve, OpenTelemetry
+  Collector and Vector. CPU profiles require a binary built with
+  `--features profiles`; the default `otlp` feature does not link `pprof`.
 
 ## Configuration
 
@@ -133,7 +135,11 @@ Full reference (TLS/HTTPS, observability, Nacos, remote config, MCP):
 
 Cargo features: `nacos` and `otlp` are enabled by default; disable them with
 `--no-default-features` (plus any opt-ins you need) to build without the Nacos
-SDK or OTLP/pprof dependencies. `recursor`, `xdp` and `jemalloc` remain opt-in.
+SDK or OTLP dependencies. `otlp` excludes `pprof`; CPU profiles stay out of the
+default build and need `--features profiles` (published container images already
+enable it). `recursor`, `xdp`, `jemalloc` and `profiles` remain opt-in.
+`sql-postgres` and `sql-mysql` are default features; drop either to build a
+SQLite-only or single-remote-backend binary (SQLite is always compiled).
 
 Every plugin now requires a unique `name`, including disabled entries. To
 apply supported changes without rebinding DNS sockets, see

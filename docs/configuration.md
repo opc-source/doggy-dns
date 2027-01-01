@@ -228,14 +228,28 @@ This setting is independent of `kind = "nacos"`, which uses Nacos Naming for DNS
 | Local bootstrap | `config`, `server`, `control`, `observability`, `xdp` |
 | Nacos runtime | `response`, `middleware`, `acl`, `rrl`, `views`, `plugins` |
 
-Cross-boundary fields fail even when set to defaults. All five example
-`[config.nacos]` fields are required. The SDK parses `server_addr`. For example, use
+Cross-boundary fields fail even when set to defaults. The example's five
+`[config.nacos]` fields (`server_addr`, `namespace`, `group`, `data_id`,
+`cache_dir`) are required. The SDK parses `server_addr`. For example, use
 `nacos-a:8848,nacos-b:8848` for two servers. Specify the Nacos base port
 (usually 8848). Allow the SDK to reach its gRPC port (base + 1000, usually
-9848). Configuration access uses only the Nacos SDK `ConfigService`.
-Use a trusted network with a server that allows unauthenticated SDK access.
-The runtime document limit is 8 MiB. Nacos configuration and Nacos plugins
-require a binary built with the default `nacos` cargo feature.
+9848). With HTTP login auth, the SDK also posts to plaintext
+`http://<server_addr>/nacos/v1/auth/login` on the base HTTP port, so that port
+must be reachable too. Configuration access uses only the Nacos SDK
+`ConfigService`.
+When the server requires HTTP login auth, set optional `username` and
+`password` under `[config.nacos]` (both or neither, neither blank; both also
+accept `${ENV}` references). Use `${NACOS_CLIENT_USERNAME}` and
+`${NACOS_CLIENT_PASSWORD}` to reuse the SDK client's own auth environment
+variable names. The config pair is required to activate the SDK auth plugin;
+setting only those SDK environment variables does not enable auth. When the
+pair is set, the SDK is environment-first and those variables override the
+configured values. Otherwise use a trusted network with a server that allows
+unauthenticated SDK access. The Nacos client transport and HTTP login auth do
+not negotiate TLS; terminate TLS in a sidecar or proxy when the registry link
+crosses an untrusted network. The runtime document limit is 8 MiB. Nacos
+configuration and Nacos plugins require a binary built with the default
+`nacos` cargo feature.
 
 Like Nacos Naming, Config uses the SDK's environment-first settings and
 loads its disk cache at startup by default. Keep the SDK cache private.
@@ -409,11 +423,17 @@ override effective.
 
 `database_url` selects SQLite, PostgreSQL 15+ or MySQL 8.4. Each row of
 `zones` selects ownership and `load_mode` (`lazy` or `snapshot`). See the
-[SQL guide](sql-zones.md) for schema, serial updates and recovery.
+[SQL guide](sql-zones.md) for schema, serial updates and recovery. SQLite is
+always compiled; the PostgreSQL and MySQL drivers are the default cargo
+features `sql-postgres` and `sql-mysql`. Drop either with
+`--no-default-features --features nacos,otlp,sql-postgres` (or the matching
+subset) to build a SQLite-only or single-remote-backend binary; a URL for a
+driver the binary lacks fails at startup with an error naming both the crate
+feature (`postgres`/`mysql`) and the binary feature (`sql-postgres`/`sql-mysql`).
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path, a SQLite URL with no database path before `?`/`#` (a query-only DSN), or one that asks for TLS. Opened read-only |
+| `database_url` | required | `sqlite:`/`sqlite://` URL or a file path; `postgres://`/`postgresql://`; `mysql://`. Any other `scheme://` is rejected when the config is parsed, and so is a PostgreSQL/MySQL URL with no database path or a SQLite URL with no database path before `?`/`#` (a query-only DSN). PostgreSQL/MySQL TLS follows the DSN (`sslmode`/`ssl-mode` and certificate parameters; see [sql-zones.md](sql-zones.md#read-only-access)). Opened read-only |
 | `zones` | optional | Pre-filter: only database zones whose origin is listed are served. Omit (or `[]`) to serve every zone in the database. The database's `zones` table remains the authority; a listed origin with no row is ignored with one `warn` |
 | `authoritative` | `true` | Plugin-level default, used only for a configured zone whose metadata is not loaded (database unavailable at startup). Once loaded, each zone's own `zones.authoritative` column decides; see "Non-authoritative overlay zones" |
 | `metadata_refresh_interval_secs` | 5 | Polling interval for the [database change signal](sql-zones.md#the-writers-contract). A change triggers a [metadata round](architecture.md#metadata-and-refresh) |
@@ -434,7 +454,9 @@ lazy. Snapshots and tombstones take no share.
 Each redistribution resets lazy caches, epochs and per-zone counters.
 A mixed round can do this twice, once at metadata commit for additions
 and switches to lazy, then once after successful switches to snapshot.
-Deletion alone leaves other caches intact.
+Deleting a database zone row alone leaves other caches intact; pruning a
+configured provisional filter origin that never matched a row reclaims its
+startup share.
 
 SQL rejects the Nacos fields `nameservers`, `server_addr`, `namespace`,
 `group` and `service_pattern`, and the resolver fields `upstream`, `min_ttl`
@@ -525,6 +547,15 @@ Every `kind = "nacos"` entry requires explicit `server_addr`, `namespace` and
 `group`, even when disabled. Startup and SIGHUP reject missing, empty or
 whitespace-only values after environment expansion. To use the public namespace
 and default group, set `namespace = "public"` and `group = "DEFAULT_GROUP"`.
+Optional `username` and `password` enable the SDK's HTTP login auth when the
+server requires it; they must be set together, neither may be blank, and
+changing them requires a restart. Both accept `${ENV}` references, including
+`${NACOS_CLIENT_USERNAME}` and `${NACOS_CLIENT_PASSWORD}` to reuse the SDK
+client's own auth environment variable names. The config pair activates the
+SDK auth plugin; setting only the SDK environment variables does not enable
+auth. HTTP login auth uses plaintext HTTP on the base port (usually 8848), so
+keep it reachable in addition to gRPC (base + 1000). The Nacos client transport
+does not negotiate TLS; use a trusted network or a TLS-terminating proxy.
 
 The bundled client (nacos-sdk 0.9.1) requires a Nacos server of at least
 2.3.0.
@@ -603,9 +634,9 @@ Invalid ACL and RRL entries fail validation even in disabled sections.
   listener needs existing certificate and key paths.
 - Each plugin `kind` accepts only its own fields: a field from another kind
   fails deserialization as unknown. Only Nacos accepts configured `nameservers`;
-  its optional `service_pattern` must contain non-whitespace and its optional
-  `max_subscriptions` must be greater than 0. SQL reads apex records from the
-  database.
+  its optional `service_pattern` must contain non-whitespace, its optional
+  `max_subscriptions` must be greater than 0, and `username`/`password` are an
+  all-or-nothing non-blank pair. SQL reads apex records from the database.
 - Resolver TTLs must satisfy `min_ttl <= max_ttl`. Every configured
   `cache_size` must be greater than 0; recursive `worker_threads` and both SQL
   and recursive `max_inflight_lookups` must also be positive.

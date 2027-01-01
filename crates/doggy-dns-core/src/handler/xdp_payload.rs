@@ -2,8 +2,8 @@
 
 use super::response::{emit_built_response, response_metadata};
 use super::{Records, ResponseClass, Sections};
+use doggy_dns_plugin::MAX_RESPONSE_SIZE;
 use doggy_dns_plugin::XdpCacheShape;
-use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
 use hickory_proto::op::{Edns, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
@@ -169,9 +169,9 @@ pub(super) fn max_message_size(protocol: Protocol, edns: Option<&hickory_proto::
 mod tests {
     use super::super::response::{response_builder, response_edns};
     use super::{ResponseClass, serialize_for_xdp_with_shape, xdp_error};
+    use doggy_dns_plugin::MAX_RESPONSE_SIZE;
     use doggy_dns_plugin::xdp_cache_shape;
     use doggy_dns_testutil::dns_request;
-    use doggy_dns_xdp_abi::MAX_RESPONSE_SIZE;
     use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::rdata::tsig::TsigAlgorithm;
     use hickory_proto::rr::rdata::{A, TSIG, opt::EdnsOption};

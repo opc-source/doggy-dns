@@ -16,11 +16,26 @@ of the serial, cuts and records even if the server defaults to `READ COMMITTED`.
 Grant the account only `SELECT` on both servers. The read-only session
 setting adds a second safeguard.
 
-The service rejects TLS requests in `database_url`, including certificate
-or key parameters. Omit the mode or use `sslmode=disable` for PostgreSQL
-and `ssl-mode=disabled` for MySQL. PostgreSQL connections also override
-`PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` and log a warning
-at source creation if those settings request TLS.
+PostgreSQL and MySQL connections negotiate TLS through the DSN with sqlx's
+rustls backend (aws-lc-rs, matching the DNS listeners). PostgreSQL accepts
+`sslmode`/`ssl-mode` (`disable`, `prefer`, `require`, `verify-ca`,
+`verify-full`; sqlx treats `allow` as plaintext, so validation rejects it)
+plus `sslrootcert`/`ssl-root-cert`/`ssl-ca`, `sslcert`/`ssl-cert`
+and `sslkey`/`ssl-key`. MySQL accepts `sslmode`/`ssl-mode` (`disabled`,
+`preferred`, `required`, `verify_ca`, `verify_identity`) plus
+`sslca`/`ssl-ca`, `sslcert`/`ssl-cert` and `sslkey`/`ssl-key`. Parameter names
+are lowercase as sqlx parses them; unsupported or uppercase `ssl*` parameters,
+malformed escapes, repeated TLS settings, invalid modes or empty paths fail
+configuration validation instead of silently falling back to cleartext.
+Omitted mode parameters keep sqlx's defaults (`prefer` for PostgreSQL,
+`preferred` for MySQL), which may use cleartext if the server declines TLS;
+set `sslmode=require`/`verify-full` or `ssl-mode=required`/`verify_identity` to
+require it. Only DSN parameters are validated: PostgreSQL honours sqlx's libpq environment
+variables (`PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`) when the DSN
+omits them, but sqlx ignores an invalid `PGSSLMODE` and falls back to `prefer`
+(cleartext permitted). The server logs a warning for an invalid or `allow`
+value; set `sslmode` in the DSN for a guaranteed mode. The read-only session
+settings still apply on TLS connections.
 
 The client deadline
 (`query_timeout_secs`) does not set a server-side statement timeout. A query

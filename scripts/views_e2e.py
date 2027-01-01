@@ -33,8 +33,9 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
+
+from dns_harness import free_port, read_readyz, wait_health
 
 TYPE_A = 1
 TYPE_CNAME = 5
@@ -402,40 +403,6 @@ cache_size = 1024
 max_inflight_lookups = 64
 max_cache_bytes = {16 * 1024 * 1024}
 """
-
-
-def free_port(used=()):
-    """A port free for TCP and UDP: DNS binds both, and it must be unused."""
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
-            tcp.bind(("127.0.0.1", 0))
-            port = tcp.getsockname()[1]
-        if port in used:
-            continue
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-            udp.bind(("127.0.0.1", port))
-        return port
-
-
-def wait_health(control_port, process, timeout):
-    deadline = time.monotonic() + timeout
-    url = f"http://127.0.0.1:{control_port}/healthz"
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise SystemExit(f"server exited during startup with {process.returncode}")
-        try:
-            with urllib.request.urlopen(url, timeout=0.5) as response:
-                if response.status == 200:
-                    return
-        except OSError:
-            time.sleep(0.05)
-    raise SystemExit("server did not become healthy in time")
-
-
-def read_readyz(control_port):
-    url = f"http://127.0.0.1:{control_port}/readyz"
-    with urllib.request.urlopen(url, timeout=2.0) as response:
-        return json.loads(response.read().decode())
 
 
 def sql_signals(snapshot):

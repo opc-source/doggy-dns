@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use doggy_dns_basic::ObservabilityConfig;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+#[cfg(feature = "profiles")]
+use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderName, HeaderValue};
 use std::collections::HashMap;
 
 /// Build the OTLP/HTTP headers for every signal.
@@ -83,6 +85,7 @@ fn resolve_with_env(
 /// [`resolve_with_env`] has already checked every name and value, so these
 /// conversions cannot fail on its output; they still return `Result` rather
 /// than unwrap, because the pair need not have come from there.
+#[cfg(feature = "profiles")]
 pub(crate) fn to_header_map(headers: HashMap<String, String>) -> Result<HeaderMap> {
     let mut map = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
@@ -148,7 +151,9 @@ mod tests {
     use super::*;
     use crate::test_util::env_map;
     use doggy_dns_basic::{BasicAuthConfig, ObservabilityConfig};
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
+    #[cfg(feature = "profiles")]
+    use std::collections::HashMap;
 
     #[test]
     fn env_headers_are_overridden_by_config() {
@@ -328,6 +333,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "profiles")]
     #[test]
     fn header_map_carries_every_resolved_pair() {
         let mut headers = HashMap::new();
@@ -340,6 +346,7 @@ mod tests {
 
     /// `resolve_with_env` screens its own output, so this is the conversion's
     /// own contract: a pair assembled elsewhere still cannot reach the wire.
+    #[cfg(feature = "profiles")]
     #[test]
     fn header_map_rejects_an_invalid_name() {
         let mut headers = HashMap::new();

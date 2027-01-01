@@ -7,6 +7,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# SQLite is always built; the remote backends can be dropped for smaller
+# builds with `default-features = false`.
+default = ["postgres", "mysql"]
+postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql", "sqlx/mysql-rsa"]
+
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }
 doggy-dns-plugin = { path = "../doggy-dns-plugin" }
@@ -19,14 +26,12 @@ hickory-proto = { workspace = true }
 hickory-server = { workspace = true }
 lru = { workspace = true }
 # Runtime query API only: no macros, so the crate needs no compile-time
-# database connection or macro expansion. No TLS feature: a PostgreSQL or MySQL
-# connection is opened with TLS disabled (see `backend.rs`).
+# database connection or macro expansion. TLS uses the same rustls aws-lc-rs
+# provider as the DNS listeners, so PostgreSQL/MySQL DSNs may require TLS.
 sqlx = { workspace = true, features = [
     "runtime-tokio",
     "sqlite",
-    "postgres",
-    "mysql",
-    "mysql-rsa",
+    "tls-rustls-aws-lc-rs",
 ] }
 # The lazy handler needs a runtime (spawn), timers and sync primitives. The
 # workspace tokio enables `full`; this crate deliberately asks only for what it

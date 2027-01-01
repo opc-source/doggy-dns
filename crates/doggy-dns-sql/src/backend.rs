@@ -1,11 +1,15 @@
 //! Backend detection and the per-database connect/poll seam.
 
 use anyhow::{Context, Result};
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
+#[cfg(feature = "mysql")]
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::pool::PoolOptions;
-use sqlx::postgres::{PgConnectOptions, PgSslMode};
+#[cfg(feature = "postgres")]
+use sqlx::postgres::PgConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments, Row, Type};
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use sqlx::{ColumnIndex, Decode, Encode, Executor, IntoArguments, Row, Type};
+use sqlx::{Connection, Database};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +38,8 @@ impl Backend {
     }
 }
 
-/// One configured zone's row as the backend's change probe reports it.
+/// One configured zone's row as a remote backend's change probe reports it.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestEntry {
     pub(crate) name: String,
@@ -46,6 +51,7 @@ pub(crate) struct ManifestEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Probe {
     SqliteVersion(i64),
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
     Manifest(Vec<ManifestEntry>),
 }
 
@@ -57,6 +63,7 @@ pub(crate) enum Probe {
 /// `filter` is the configured `zones` pre-filter: `None` reads every row, so a
 /// zone added to the database is discovered; `Some(names)` narrows the read to
 /// those origins.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 pub(crate) async fn manifest<DB>(
     conn: &mut DB::Connection,
     filter: Option<&[String]>,
@@ -262,6 +269,60 @@ pub(crate) fn render_sql_into<DB: SqlBackend>(segments: &[impl AsRef<str>], sql:
     }
 }
 
+/// One bind value in a [`SqlBuilder`] statement.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SqlBind<'a> {
+    Int(i64),
+    Text(&'a str),
+}
+
+/// Build one statement and its bind list side by side. Every `bind_*` appends
+/// one placeholder to the SQL text, so statement and binds stay aligned by
+/// construction.
+pub(crate) struct SqlBuilder<'a, DB: SqlBackend> {
+    sql: String,
+    binds: Vec<SqlBind<'a>>,
+    _backend: std::marker::PhantomData<fn() -> DB>,
+}
+
+impl<'a, DB: SqlBackend> SqlBuilder<'a, DB> {
+    pub(crate) fn with_capacity(binds: usize, sql_bytes: usize) -> Self {
+        Self {
+            sql: String::with_capacity(sql_bytes),
+            binds: Vec::with_capacity(binds),
+            _backend: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn push(&mut self, literal: &str) -> &mut Self {
+        self.sql.push_str(literal);
+        self
+    }
+
+    fn bind(&mut self, bind: SqlBind<'a>) {
+        DB::push_placeholder(self.binds.len() + 1, &mut self.sql);
+        self.binds.push(bind);
+    }
+
+    pub(crate) fn bind_int(&mut self, value: i64) -> &mut Self {
+        self.bind(SqlBind::Int(value));
+        self
+    }
+
+    pub(crate) fn bind_text(&mut self, value: &'a str) -> &mut Self {
+        self.bind(SqlBind::Text(value));
+        self
+    }
+
+    pub(crate) fn binds(&self) -> &[SqlBind<'a>] {
+        &self.binds
+    }
+
+    pub(crate) fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
 impl SqlBackend for sqlx::Sqlite {
     fn push_placeholder(_index: usize, out: &mut String) {
         out.push('?');
@@ -302,28 +363,14 @@ impl SqlBackend for sqlx::Sqlite {
     }
 }
 
-/// sqlx seeds PostgreSQL's options from the libpq environment
-/// (`PgConnectOptions::new_without_pgpass`), so these four are read before the
-/// URL is applied and then silently overridden by the forced `Disable`. No DSN
-/// can ask for TLS — validation rejects that — but the environment can, so the
-/// ignored request is logged once per source instead of staying invisible.
-fn warn_ignored_pg_ssl_env() {
-    let requested: Vec<String> = ["PGSSLMODE", "PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY"]
-        .into_iter()
-        .filter_map(|name| {
-            let value = std::env::var(name).ok()?;
-            let off = name == "PGSSLMODE" && value.eq_ignore_ascii_case("disable");
-            (!value.is_empty() && !off).then(|| format!("{name}={value}"))
-        })
-        .collect();
-    if !requested.is_empty() {
-        tracing::warn!(
-            variables = %requested.join(", "),
-            "TLS is not supported by this build; ignoring PostgreSQL TLS environment variables"
-        );
-    }
+/// Whether sqlx would ignore `PGSSLMODE` or map it to plaintext despite the
+/// operator's request.
+#[cfg(feature = "postgres")]
+fn pg_ssl_env_mode_is_unsupported(value: &str) -> bool {
+    value.eq_ignore_ascii_case("allow") || value.parse::<sqlx::postgres::PgSslMode>().is_err()
 }
 
+#[cfg(feature = "postgres")]
 impl SqlBackend for sqlx::Postgres {
     const NUMBERED_PLACEHOLDERS: bool = true;
 
@@ -338,19 +385,25 @@ impl SqlBackend for sqlx::Postgres {
     /// `statement_timeout` here: these options also build the dedicated refresh
     /// connection, and startup snapshot builds run on pool connections, both of
     /// which are budgeted well beyond one lookup; the client-side query timeout
-    /// and the connection discard remain the bound, as on SQLite. TLS is off
-    /// because this build carries no TLS features.
+    /// and the connection discard remain the bound, as on SQLite. TLS follows
+    /// the DSN (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) and libpq
+    /// environment variables that sqlx reads during parsing.
     fn connect_options(url: &str) -> Result<<Self::Connection as Connection>::Options> {
-        warn_ignored_pg_ssl_env();
-        Ok(PgConnectOptions::from_str(url)?
-            .ssl_mode(PgSslMode::Disable)
-            .options([
-                ("default_transaction_read_only", "on".to_string()),
-                (
-                    "default_transaction_isolation",
-                    "repeatable read".to_string(),
-                ),
-            ]))
+        if let Ok(value) = std::env::var("PGSSLMODE")
+            && pg_ssl_env_mode_is_unsupported(&value)
+        {
+            tracing::warn!(
+                value = %value,
+                "PGSSLMODE is unsupported or invalid; sqlx ignores it or treats it as plaintext unless the DSN sets sslmode"
+            );
+        }
+        Ok(PgConnectOptions::from_str(url)?.options([
+            ("default_transaction_read_only", "on".to_string()),
+            (
+                "default_transaction_isolation",
+                "repeatable read".to_string(),
+            ),
+        ]))
     }
 
     /// The session default `connect_options` asked for: every transaction this
@@ -372,16 +425,17 @@ impl SqlBackend for sqlx::Postgres {
     }
 }
 
+#[cfg(feature = "mysql")]
 impl SqlBackend for sqlx::MySql {
     fn push_placeholder(_index: usize, out: &mut String) {
         out.push('?');
     }
 
     /// MySQL has no server-wide change counter either, so the poll compares the
-    /// configured zones' rows like PostgreSQL. TLS is off because this build
-    /// carries no TLS features.
+    /// configured zones' rows like PostgreSQL. TLS follows the DSN
+    /// (`ssl-mode`, `ssl-ca`); sqlx's default mode is preferred.
     fn connect_options(url: &str) -> Result<<Self::Connection as Connection>::Options> {
-        Ok(MySqlConnectOptions::from_str(url)?.ssl_mode(MySqlSslMode::Disabled))
+        Ok(MySqlConnectOptions::from_str(url)?)
     }
 
     /// The source only reads, so every pooled connection is read-only. The
@@ -436,6 +490,59 @@ impl SqlBackend for sqlx::MySql {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sql_builder_keeps_placeholders_and_binds_in_order() {
+        let mut builder = SqlBuilder::<sqlx::Sqlite>::with_capacity(2, 16);
+        builder
+            .push("SELECT ")
+            .bind_int(7)
+            .push(" + ")
+            .bind_text("name")
+            .push("");
+        assert_eq!(builder.sql(), "SELECT ? + ?");
+        assert!(matches!(
+            builder.binds(),
+            [SqlBind::Int(7), SqlBind::Text("name")]
+        ));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_ssl_env_reports_values_sqlx_downgrades() {
+        assert!(pg_ssl_env_mode_is_unsupported("allow"));
+        assert!(pg_ssl_env_mode_is_unsupported("verif-full"));
+        assert!(pg_ssl_env_mode_is_unsupported(""));
+        assert!(!pg_ssl_env_mode_is_unsupported("verify-full"));
+        assert!(!pg_ssl_env_mode_is_unsupported("PREfEr"));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_connect_options_preserve_dsn_tls_mode() {
+        let options = <sqlx::Postgres as SqlBackend>::connect_options(
+            "postgres://doggy:doggy@127.0.0.1:5432/doggy?sslmode=verify-full",
+        )
+        .expect("postgres URL");
+        assert!(matches!(
+            options.get_ssl_mode(),
+            sqlx::postgres::PgSslMode::VerifyFull
+        ));
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_connect_options_preserve_dsn_tls_mode() {
+        let options = <sqlx::MySql as SqlBackend>::connect_options(
+            "mysql://doggy:doggy@127.0.0.1:3306/doggy?ssl-mode=REQUIRED",
+        )
+        .expect("mysql URL");
+        assert!(matches!(
+            options.get_ssl_mode(),
+            sqlx::mysql::MySqlSslMode::Required
+        ));
+    }
+
+    #[cfg(feature = "mysql")]
     #[tokio::test]
     #[ignore = "needs MySQL"]
     async fn mysql_reader_overrides_read_committed() -> Result<()> {

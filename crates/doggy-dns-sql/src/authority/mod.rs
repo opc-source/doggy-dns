@@ -93,6 +93,15 @@ pub(crate) struct Inner<DB: SqlBackend> {
     /// Origins the database discovers at runtime were never counted lazy and
     /// stay out of it.
     startup_unloaded: RwLock<HashSet<LowerName>>,
+    /// Set when a startup-unloaded origin leaves [`Self::startup_unloaded`]
+    /// (pruned or loaded as a snapshot), until a reshard recomputes the lazy
+    /// budgets. Keeping it outside the metadata-round result makes the reclaim
+    /// survive timeout or commit errors that drop the round.
+    reclaim_pending: AtomicBool,
+    #[cfg(test)]
+    pause_after_prune: AtomicBool,
+    #[cfg(test)]
+    prune_gate: tokio::sync::Notify,
     /// The process-wide view policy, shared with every lazy handler so a
     /// lookup's view id names the rows its answer merges.
     views: ViewPolicy,
@@ -292,6 +301,11 @@ sql_read_impl!(
                 zone_config: config.split(lazy_zones),
                 base_config: config,
                 startup_unloaded: RwLock::new(unloaded),
+                reclaim_pending: AtomicBool::new(false),
+                #[cfg(test)]
+                pause_after_prune: AtomicBool::new(false),
+                #[cfg(test)]
+                prune_gate: tokio::sync::Notify::new(),
                 views,
                 source_health,
                 default_authoritative,
@@ -367,14 +381,30 @@ sql_read_impl!(
         /// Whether `origin` was counted as a lazy-but-unloaded startup zone and is
         /// now loading for the first time. The entry is consumed either way.
         fn take_startup_unloaded(&self, origin: &LowerName) -> bool {
-            self.startup_unloaded
+            let removed = self
+                .startup_unloaded
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(origin)
+                .remove(origin);
+            if removed {
+                self.reclaim_pending.store(true, Ordering::Release);
+            }
+            removed
+        }
+
+        fn take_reclaim_pending(&self) -> bool {
+            self.reclaim_pending.swap(false, Ordering::AcqRel)
+        }
+
+        fn reshard_pending_lazy(&self) {
+            if self.take_reclaim_pending() {
+                self.reshard_lazy(Vec::new());
+            }
         }
 
         /// Include all additions and flips to lazy before dividing the budgets.
         fn reshard_lazy(&self, extra: Vec<(LowerName, ZoneMetadata)>) {
+            self.reclaim_pending.store(false, Ordering::Release);
             #[cfg(test)]
             self.lazy_redistributions.fetch_add(1, Ordering::Relaxed);
             // Prepare replacements off the routing write lock. Drop the old

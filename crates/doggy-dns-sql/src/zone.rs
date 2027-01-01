@@ -33,6 +33,19 @@ static DNSSEC_PREDICATE: LazyLock<String> = LazyLock::new(|| {
 // Per-view maps start at a small estimate rather than counting the catalog on
 // every load.
 const ESTIMATED_VIEWS: usize = 8;
+// Fixed statements are pre-rendered for both placeholder styles so a lazy cold
+// lookup does not allocate its SQL on every call.
+const LOAD_ZONE_SQL: &str = "SELECT id, authoritative, load_mode, soa_mname, soa_rname, soa_serial, \
+     soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl FROM zones WHERE name = ?";
+const LOAD_ZONE_SQL_NUMBERED: &str = "SELECT id, authoritative, load_mode, soa_mname, soa_rname, \
+     soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl FROM zones WHERE name = $1";
+const LOAD_CUTS_SQL: &str = "SELECT view, name FROM names WHERE zone_id = ? AND is_cut = 1";
+const LOAD_CUTS_SQL_NUMBERED: &str =
+    "SELECT view, name FROM names WHERE zone_id = $1 AND is_cut = 1";
+const LOAD_SNAPSHOT_NAMES_SQL: &str =
+    "SELECT view, name, is_cut, weighted FROM names WHERE zone_id = ?";
+const LOAD_SNAPSHOT_NAMES_SQL_NUMBERED: &str =
+    "SELECT view, name, is_cut, weighted FROM names WHERE zone_id = $1";
 
 // Every read below is generic over `DB: SqlBackend`, and each one states the
 // sqlx bounds `SqlBackend` does not: `&mut` of the backend's connection is an
@@ -124,12 +137,12 @@ sql_read_impl!(
 
         pub(crate) async fn load_zone(&mut self, origin: &LowerName) -> Result<Option<ZoneRow>> {
             let key = origin.to_ascii();
-            let sql = render_sql::<DB>(&[
-                "SELECT id, authoritative, load_mode, soa_mname, soa_rname, soa_serial, \
-             soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl FROM zones WHERE name = ",
-                "",
-            ]);
-            let row = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            let sql = if DB::NUMBERED_PLACEHOLDERS {
+                LOAD_ZONE_SQL_NUMBERED
+            } else {
+                LOAD_ZONE_SQL
+            };
+            let row = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql))
                 .bind(key.as_str())
                 .fetch_optional(&mut *self.conn)
                 .await?;
@@ -217,11 +230,12 @@ sql_read_impl!(
             origin: &LowerName,
             views: &ViewCatalog,
         ) -> Result<HashMap<String, HashSet<LowerName>>> {
-            let sql = render_sql::<DB>(&[
-                "SELECT view, name FROM names WHERE zone_id = ",
-                " AND is_cut = 1",
-            ]);
-            let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            let sql = if DB::NUMBERED_PLACEHOLDERS {
+                LOAD_CUTS_SQL_NUMBERED
+            } else {
+                LOAD_CUTS_SQL
+            };
+            let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql))
                 .bind(zone_id)
                 .fetch(&mut *self.conn);
             // Grouped by view: a view's cut set is checked beside `default`'s, so a
@@ -402,11 +416,12 @@ sql_read_impl!(
             warned: &mut HashSet<String>,
             bytes: &mut usize,
         ) -> Result<HashMap<u32, ViewData>> {
-            let sql = render_sql::<DB>(&[
-                "SELECT view, name, is_cut, weighted FROM names WHERE zone_id = ",
-                "",
-            ]);
-            let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql.as_str()))
+            let sql = if DB::NUMBERED_PLACEHOLDERS {
+                LOAD_SNAPSHOT_NAMES_SQL_NUMBERED
+            } else {
+                LOAD_SNAPSHOT_NAMES_SQL
+            };
+            let mut rows = sqlx::query::<DB>(sqlx::AssertSqlSafe(sql))
                 .bind(zone_id)
                 .fetch(&mut *self.conn);
             let mut per_view = HashMap::<u32, ViewData>::with_capacity(ESTIMATED_VIEWS);
@@ -469,4 +484,42 @@ fn snapshot_name(origin: &LowerName, stored: &str, field: &'static str) -> Resul
         return Err(invalid_zone(origin, field));
     }
     Ok(lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::render_sql;
+
+    #[test]
+    fn fixed_statements_match_render_sql() {
+        let zone = [
+            "SELECT id, authoritative, load_mode, soa_mname, soa_rname, soa_serial, \
+             soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl FROM zones WHERE name = ",
+            "",
+        ];
+        let cuts = [
+            "SELECT view, name FROM names WHERE zone_id = ",
+            " AND is_cut = 1",
+        ];
+        let snapshot_names = [
+            "SELECT view, name, is_cut, weighted FROM names WHERE zone_id = ",
+            "",
+        ];
+        assert_eq!(LOAD_ZONE_SQL, render_sql::<sqlx::Sqlite>(&zone));
+        assert_eq!(LOAD_CUTS_SQL, render_sql::<sqlx::Sqlite>(&cuts));
+        assert_eq!(
+            LOAD_SNAPSHOT_NAMES_SQL,
+            render_sql::<sqlx::Sqlite>(&snapshot_names)
+        );
+        #[cfg(feature = "postgres")]
+        {
+            assert_eq!(LOAD_ZONE_SQL_NUMBERED, render_sql::<sqlx::Postgres>(&zone));
+            assert_eq!(LOAD_CUTS_SQL_NUMBERED, render_sql::<sqlx::Postgres>(&cuts));
+            assert_eq!(
+                LOAD_SNAPSHOT_NAMES_SQL_NUMBERED,
+                render_sql::<sqlx::Postgres>(&snapshot_names)
+            );
+        }
+    }
 }

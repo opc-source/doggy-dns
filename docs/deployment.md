@@ -15,10 +15,15 @@ They differ in the cargo features and the user:
 
 | tag | target | features | runs as | host access needed |
 |---|---|---|---|---|
-| `:main` | `runtime` | `recursor` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
-| `:main-jemalloc` | `runtime` | `recursor,jemalloc` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
-| `:main-xdp` | `runtime-xdp` | `xdp,recursor` | root | `BPF` + `PERFMON` + `NET_ADMIN` + `NET_BIND_SERVICE`, and the host's bpffs |
-| `:main-xdp-jemalloc` | `runtime-xdp` | `xdp,jemalloc,recursor` | root | same as `:main-xdp` |
+| `:main` | `runtime` | `recursor,profiles` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
+| `:main-jemalloc` | `runtime` | `jemalloc,recursor,profiles` | uid 65532 | bind port 53 (`NET_BIND_SERVICE`) |
+| `:main-xdp` | `runtime-xdp` | `xdp,recursor,profiles` | root | `BPF` + `PERFMON` + `NET_ADMIN` + `NET_BIND_SERVICE`, and the host's bpffs |
+| `:main-xdp-jemalloc` | `runtime-xdp` | `xdp,jemalloc,recursor,profiles` | root | same as `:main-xdp` |
+
+Every variant also compiles `recursor,profiles`: the built-in recursive resolver
+and the CPU profile exporter (the `profiles` cargo feature) are compiled into
+all published images. Profiles stay disabled in configuration until
+`observability.profiles.enabled = true`.
 
 The `xdp` tags embed the eBPF program and are the only ones that read `[xdp]`;
 the others ignore it. The `-jemalloc` tags use jemalloc as the global allocator.
@@ -58,15 +63,15 @@ RSS at the measured 2-worker setting, and more arenas/threads can widen that.
 docker build --target runtime -t doggy-dns:local .
 
 # userspace + jemalloc
-docker build --build-arg FEATURES=jemalloc,recursor --target runtime \
+docker build --build-arg FEATURES=jemalloc,recursor,profiles --target runtime \
   -t doggy-dns:local-jemalloc .
 
 # with the XDP fast path
-docker build --build-arg FEATURES=xdp,recursor --target runtime-xdp \
+docker build --build-arg FEATURES=xdp,recursor,profiles --target runtime-xdp \
   -t doggy-dns:local-xdp .
 
 # XDP + jemalloc
-docker build --build-arg FEATURES=xdp,jemalloc,recursor --target runtime-xdp \
+docker build --build-arg FEATURES=xdp,jemalloc,recursor,profiles --target runtime-xdp \
   -t doggy-dns:local-xdp-jemalloc .
 ```
 
@@ -74,12 +79,13 @@ docker build --build-arg FEATURES=xdp,jemalloc,recursor --target runtime-xdp \
 amd64 and arm64; each smoke asserts the startup log reports the allocator the
 matrix built (`system` or `jemalloc`), so a silent no-op fails. Every published
 variant, including a bare `--target runtime` build, defaults to
-`FEATURES=recursor`; `--build-arg FEATURES=...` replaces that wholesale, so keep
-`recursor` in the list unless recursion should be compiled out (a plain `cargo
-build` still excludes it). The opt-in jemalloc allocator is available on
+`FEATURES=recursor,profiles`; `--build-arg FEATURES=...` replaces that wholesale,
+so keep `recursor` and `profiles` in the list unless they should be compiled out
+(a plain `cargo build` still excludes both, and the default `otlp` feature does
+not link `pprof`). The opt-in jemalloc allocator is available on
 non-musl, non-MSVC targets (Linux/glibc and macOS are the supported builds); add
-`jemalloc` to the list (`FEATURES=jemalloc,recursor`, or
-`FEATURES=xdp,jemalloc,recursor`). The default
+`jemalloc` to the list (`FEATURES=jemalloc,recursor,profiles`, or
+`FEATURES=xdp,jemalloc,recursor,profiles`). The default
 `:main`/`:main-xdp` images keep the system allocator; `:main-jemalloc` and
 `:main-xdp-jemalloc` enable it. arm64 builds export
 `JEMALLOC_SYS_WITH_LG_PAGE=16`, so the same image runs on 4, 16 and 64 KiB-page
@@ -337,8 +343,8 @@ Its `README.md` carries the apply order (Secret, read-only role, ConfigMaps,
 init Job, Deployment), verification queries, and the public-exposure checklist:
 no `native`/`forward`/`recursive`, unsigned zones only, no DNS cookies, opt-in
 RRL (with `log_only` while tuning), edge rate limiting, control plane not
-published, `SELECT`-only database role over a cleartext connection, and a serial
-bump on every write. The shipped
+published, a `SELECT`-only database role with TLS or a private network for the
+database connection, and a serial bump on every write. The shipped
 `demo-zone.sql` makes the example answer `www.example.com` end to end.
 
 ## Upgrading and rolling back

@@ -23,10 +23,12 @@ on:
       - 'crates/doggy-dns-core/**'
       - 'crates/doggy-dns-observability/**'
       - 'crates/doggy-dns-control/**'
+      - 'crates/doggy-dns-runtime/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'config/doggy-dns-stress*.toml'
       - 'scripts/ci_dnsperf.py'
+      - 'scripts/dns_harness.py'
       - 'scripts/generate_sql_zone_fixture.py'
       - 'scripts/perf_ab.py'
       - 'scripts/perf_upstream.c'
@@ -45,10 +47,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  xdp-integration-test:
-    name: XDP Integration Tests
+  # One build per workflow ref: the eBPF ELF and the XDP-enabled release
+  # binary are shared by every downstream job that runs them at the same ref.
+  # xdp-component-bench still rebuilds the base and PR-head eBPF objects from
+  # their own checkouts for the base-vs-PR comparison.
+  build:
+    name: Build XDP eBPF + release binary
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -57,39 +65,76 @@ jobs:
         uses: ./.github/actions/setup-bpf
       - name: Build eBPF program
         run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
+      - name: Build doggy-dns (with XDP)
+        run: cargo build --features xdp --release
+        env:
+          DOGGY_DNS_XDP_ELF: ${{ github.workspace }}/xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf
+      - name: Upload eBPF ELF
+        uses: actions/upload-artifact@v7
+        with:
+          name: xdp-ebpf
+          path: xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf
+          if-no-files-found: error
+      - name: Upload release binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: xdp-release-binary
+          path: target/release/doggy-dns
+          if-no-files-found: error
+
+  xdp-integration-test:
+    name: XDP Integration Tests
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOGGY_DNS_XDP_ELF: ${{ github.workspace }}/xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install bpf-linker
+        uses: ./.github/actions/setup-bpf
+      - name: Download eBPF ELF
+        uses: actions/download-artifact@v8
+        with:
+          name: xdp-ebpf
+          path: xdp/target/bpfel-unknown-none/release
+      - name: Mark eBPF ELF newer than checkout
+        run: touch "$DOGGY_DNS_XDP_ELF"
       - name: Run XDP integration tests
-        run: sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored --nocapture
+        run: sudo env "PATH=$PATH" "DOGGY_DNS_XDP_ELF=$DOGGY_DNS_XDP_ELF" cargo test -p doggy-dns-xdp --test xdp_integration_test -- --ignored --nocapture
         env:
           RUST_LOG: debug
       - name: Run XDP purge and refresh-write tests
         run: |
-          sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test purge_test -- --ignored --nocapture
-          sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test refresh_write_test -- --ignored --nocapture
+          sudo env "PATH=$PATH" "DOGGY_DNS_XDP_ELF=$DOGGY_DNS_XDP_ELF" cargo test -p doggy-dns-xdp --test purge_test -- --ignored --nocapture
+          sudo env "PATH=$PATH" "DOGGY_DNS_XDP_ELF=$DOGGY_DNS_XDP_ELF" cargo test -p doggy-dns-xdp --test refresh_write_test -- --ignored --nocapture
       - name: Run XDP ACL tests
-        run: sudo env "PATH=$PATH" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignored --nocapture
+        run: sudo env "PATH=$PATH" "DOGGY_DNS_XDP_ELF=$DOGGY_DNS_XDP_ELF" cargo test -p doggy-dns-xdp --test xdp_acl_test -- --ignored --nocapture
       - name: Cleanup
         if: always()
         run: sudo ip netns delete doggy-dns-test || true
 
   xdp-e2e:
     name: XDP Views + SQL E2E
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install bpf-linker
-        uses: ./.github/actions/setup-bpf
       - name: Install dnsperf
         uses: ./.github/actions/dnsperf-run
         with:
           install: true
           run: false
-      - name: Build eBPF program
-        run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
-      - name: Build doggy-dns (with XDP)
-        run: cargo build --features xdp --release
+      - name: Download doggy-dns (with XDP)
+        uses: actions/download-artifact@v8
+        with:
+          name: xdp-release-binary
+          path: target/release
+      - name: Make doggy-dns executable
+        run: chmod +x target/release/doggy-dns
       - name: Generate SQL fixture
         run: python3 scripts/generate_sql_zone_fixture.py --out target/sql-fixture --zones 4 --names 5000 --max-zone-names 100
       - name: Views e2e (XDP)
@@ -113,6 +158,7 @@ jobs:
 
   xdp-component-bench:
     name: XDP Component Benchmarks
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -125,8 +171,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install bpf-linker
         uses: ./.github/actions/setup-bpf
-      - name: Build eBPF program
-        run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
+      # This checkout is the same ref the build job uploaded an ELF for, so the
+      # size check reuses it. The base and PR arms below still build their own
+      # eBPF objects after checking out their own refs.
+      - name: Download eBPF ELF
+        uses: actions/download-artifact@v8
+        with:
+          name: xdp-ebpf
+          path: xdp/target/bpfel-unknown-none/release
       - name: Check eBPF program sizes
         run: python3 scripts/xdp_program_sizes.py xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf
       # Benchmarks run as root (sudo env "PATH=$PATH"; plain `sudo -E` is
@@ -213,7 +265,7 @@ jobs:
           } > /tmp/comment-body.md
       - name: Upload report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xdp-component-bench-report
           path: |
@@ -238,7 +290,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Download report artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: xdp-component-bench-report
@@ -263,6 +315,7 @@ jobs:
 
   xdp-stress-test:
     name: XDP Stress Test
+    needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -270,20 +323,19 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install bpf-linker
-        uses: ./.github/actions/setup-bpf
       - name: Install dnsperf
         uses: ./.github/actions/dnsperf-run
         with:
           install: true
           run: false
           xdp: true
-      - name: Build eBPF program
-        run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
-      - name: Build doggy-dns (with XDP)
-        run: cargo build --features xdp --release
+      - name: Download doggy-dns (with XDP)
+        uses: actions/download-artifact@v8
+        with:
+          name: xdp-release-binary
+          path: target/release
+      - name: Make doggy-dns executable
+        run: chmod +x target/release/doggy-dns
       - name: Generate query file
         run: |
           for i in $(seq 1 1000); do

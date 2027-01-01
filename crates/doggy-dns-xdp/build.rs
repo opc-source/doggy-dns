@@ -127,13 +127,59 @@ fn main() {
         .join("release")
         .join("doggy-dns-xdp-ebpf");
 
+    // CI builds the eBPF ELF once per workflow ref and hands the path to every
+    // job through this variable, avoiding a nested build per test target.
+    println!("cargo:rerun-if-env-changed=DOGGY_DNS_XDP_ELF");
+    let prebuilt = std::env::var_os("DOGGY_DNS_XDP_ELF").map(PathBuf::from);
+    if let Some(path) = &prebuilt {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let used_prebuilt = if target_os == "linux" {
+        match prebuilt {
+            Some(path) => match path.canonicalize() {
+                Ok(path) if elf_is_usable(&path) && !needs_rebuild(&path, &inputs) => {
+                    let same_file = elf_path
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|built| built == path);
+                    if !same_file {
+                        if let Some(parent) = elf_path.parent() {
+                            std::fs::create_dir_all(parent).expect("create eBPF target dir");
+                        }
+                        let staged = elf_path.with_extension("prebuilt.tmp");
+                        std::fs::copy(&path, &staged).expect("copy prebuilt eBPF ELF");
+                        std::fs::rename(&staged, &elf_path).expect("install prebuilt eBPF ELF");
+                    }
+                    true
+                }
+                Ok(path) => {
+                    println!(
+                        "cargo:warning=prebuilt eBPF ELF at {} is empty or older than its inputs; building instead",
+                        path.display()
+                    );
+                    false
+                }
+                Err(error) => {
+                    println!(
+                        "cargo:warning=prebuilt eBPF ELF at {} cannot be resolved ({error}); building instead",
+                        path.display()
+                    );
+                    false
+                }
+            },
+            None => false,
+        }
+    } else {
+        false
+    };
+
     // The nested build needs Linux and bpf-linker. On any other target it is
     // guaranteed to fail, so skip it before needs_rebuild and write the
     // placeholder unconditionally: there is no ELF there to reuse.
     if target_os != "linux" {
         write_placeholder(&elf_path);
         println!("cargo:warning=eBPF build skipped (target is not Linux)");
-    } else if needs_rebuild(&elf_path, &inputs) {
+    } else if !used_prebuilt && needs_rebuild(&elf_path, &inputs) {
         if !bpf_linker_available() {
             skip_build(&elf_path, "bpf-linker is not on PATH");
         } else {

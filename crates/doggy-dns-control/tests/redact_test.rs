@@ -247,3 +247,15 @@ fn sanitize_error_message_redacts_url_userinfo_and_sensitive_assignments() {
     assert!(!message.contains("letmein"), "{message}");
     assert!(!message.contains("header-secret"), "{message}");
 }
+
+#[test]
+fn sanitize_error_message_handles_escaped_quotes_in_sensitive_values() {
+    let message = sanitize_error_message(
+        r#"failed to parse: password = "ab\"cd" overrides = ok; secret = 'x\'y' tail"#,
+    );
+    assert!(message.contains("overrides = ok"), "{message}");
+    assert!(message.contains("tail"), "{message}");
+    assert!(!message.contains(r#"ab\"cd"#), "{message}");
+    assert!(!message.contains("cd\""), "{message}");
+    assert!(!message.contains(r#"x\'y"#), "{message}");
+}

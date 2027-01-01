@@ -1,38 +1,9 @@
 #!/usr/bin/env python3
 """Parse dnsperf text output and generate a markdown comparison report."""
 
-import re
 import sys
 
-
-def parse_dnsperf(path):
-    with open(path) as f:
-        text = f.read()
-
-    if "Queries per second:" not in text:
-        return None
-
-    def extract(pattern, default=0.0):
-        m = re.search(pattern, text)
-        return float(m.group(1)) if m else default
-
-    def extract_int(pattern, default=0):
-        m = re.search(pattern, text)
-        return int(m.group(1)) if m else default
-
-    latency_m = re.search(
-        r"Average Latency \(s\):\s+([\d.]+)\s+\(min ([\d.]+), max ([\d.]+)\)", text
-    )
-
-    return {
-        "qps": extract(r"Queries per second:\s+([\d.]+)"),
-        "sent": extract_int(r"Queries sent:\s+(\d+)"),
-        "completed": extract_int(r"Queries completed:\s+(\d+)"),
-        "lost": extract_int(r"Queries lost:\s+(\d+)"),
-        "latency_avg": float(latency_m.group(1)) if latency_m else 0,
-        "latency_min": float(latency_m.group(2)) if latency_m else 0,
-        "latency_max": float(latency_m.group(3)) if latency_m else 0,
-    }
+from dns_harness import parse_dnsperf_file as parse_dnsperf
 
 
 def fmt(val, unit=""):

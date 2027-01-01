@@ -19,8 +19,10 @@ otlp = [
     "dep:reqwest",
     "dep:prost",
     "dep:base64",
-    "dep:pprof",
 ]
+# CPU profiles are opt-in: the exporter and pprof sampling build only when this
+# feature is enabled (it implies `otlp`).
+profiles = ["otlp", "dep:pprof", "opentelemetry-proto/profiles"]
 
 [dependencies]
 doggy-dns-basic = { path = "../doggy-dns-basic" }

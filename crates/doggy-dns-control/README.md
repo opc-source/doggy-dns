@@ -424,9 +424,10 @@ survive a restart.
 - `directives` — `EnvFilter`-style string applied to every enabled log output,
   replacing its filter wholesale
 - `"reset": true` — restore the filters each output started with
-- passing both is rejected; so are passing neither, unparsable directives, and
-  directives that name an `opentelemetry*` target (the OTLP output always
-  excludes the OTel SDK's own crates), which leave the current filter untouched
+- passing both is rejected; so are unknown fields, passing neither, unparsable
+  directives, and directives that name an `opentelemetry*` target (the OTLP
+  output always excludes the OTel SDK's own crates), which leave the current
+  filter untouched
 
 **Output:** the directives now in force; `null` means that output is disabled.
 

@@ -79,7 +79,7 @@ max_export_batch_size = 512
 scheduled_delay_ms = 2000
 
 [observability.profiles]
-enabled = false                       # CPU profiles only; Linux/macOS
+enabled = false                       # CPU profiles only; Linux/macOS; needs --features profiles
 interval_secs = 60
 duration_secs = 10
 frequency_hz = 99
@@ -92,6 +92,11 @@ enabled = false
 server_addr = "127.0.0.1:8848"
 namespace = "public"
 group = "DEFAULT_GROUP"
+# Optional HTTP auth pair; set both or neither to enable the SDK auth plugin.
+# These match the nacos-sdk client environment variable names; setting only
+# the environment variables does not enable auth.
+#username = "${NACOS_CLIENT_USERNAME}"
+#password = "${NACOS_CLIENT_PASSWORD}"
 zones = ["nacos.local."]
 max_ttl = 6
 #authoritative = true  # default true. false makes this an overlay: answers the

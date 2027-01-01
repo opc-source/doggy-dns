@@ -13,5 +13,22 @@ runs:
   steps:
     - name: Install bpf-linker
       shell: bash
+      env:
+        BPF_LINKER_VERSION: ${{ inputs.bpf-linker-version }}
       run: |
-        curl -sSL https://github.com/aya-rs/bpf-linker/releases/download/${{ inputs.bpf-linker-version }}/bpf-linker-x86_64-unknown-linux-musl.tar.zst | tar -xI zstd -C ~/.cargo/bin/
+        set -euo pipefail
+        version="${BPF_LINKER_VERSION}"
+        url="https://github.com/aya-rs/bpf-linker/releases/download/${version}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+        archive="$(mktemp "${RUNNER_TEMP:-/tmp}/bpf-linker.XXXXXX.tar.zst")"
+        trap 'rm -f "${archive}"' EXIT
+        curl --fail --retry 3 --retry-delay 2 -sSL -o "${archive}" "${url}"
+        test -s "${archive}"
+        # Pinned sha256 from the v0.12.0 GitHub release asset digest. Keep the
+        # mapping in sync with Dockerfile's BPF_LINKER_VERSION/checksums.
+        case "${version}" in
+          v0.12.0) echo "6789717c8cb6a2a5d920f3b6bfac2bd7efc00f6228ecd149108a99699a75c679  ${archive}" | sha256sum -c - ;;
+          *) echo "::warning::no pinned sha256 for bpf-linker ${version}; skipping checksum verification" ;;
+        esac
+        mkdir -p "${HOME}/.cargo/bin"
+        tar -xI zstd -C "${HOME}/.cargo/bin" -f "${archive}"
+        "${HOME}/.cargo/bin/bpf-linker" --version

@@ -1,9 +1,12 @@
 //! Node identity published on every OTel signal: host name, the address the
 //! node is reachable on, and the listener ports it exposes.
 
+#[cfg(feature = "otlp")]
 use std::collections::BTreeMap;
+#[cfg(feature = "otlp")]
 use std::net::UdpSocket;
 
+#[cfg(feature = "otlp")]
 use doggy_dns_basic::{ControlConfig, ServerConfig};
 
 /// Hostname from the environment, falling back to the OS hostname and finally
@@ -27,6 +30,7 @@ pub(crate) fn detect_hostname_with(env: impl Fn(&str) -> Option<String>) -> Stri
 
 /// Attributes describing where this node is reachable. Explicit
 /// `resource_attributes` entries override any of them.
+#[cfg(feature = "otlp")]
 pub(crate) fn node_attributes(
     server: &ServerConfig,
     control: &ControlConfig,
@@ -60,10 +64,12 @@ pub(crate) fn node_attributes(
 /// Address the console can dial. A concrete bind address is used as-is, a
 /// loopback bind stays loopback (only the same machine can dial it), and a
 /// wildcard bind resolves the egress interface address, then loopback.
+#[cfg(feature = "otlp")]
 fn advertised_ip_addr(listen_addr: &str) -> String {
     advertised_ip_addr_with(listen_addr, detect_ip_addr)
 }
 
+#[cfg(feature = "otlp")]
 fn advertised_ip_addr_with(listen_addr: &str, detect: impl FnOnce() -> Option<String>) -> String {
     match listen_addr.trim() {
         "127.0.0.1" | "::1" | "[::1]" | "localhost" => "127.0.0.1".to_string(),
@@ -74,6 +80,7 @@ fn advertised_ip_addr_with(listen_addr: &str, detect: impl FnOnce() -> Option<St
 
 /// Egress interface address; connecting a UDP socket only selects a route and
 /// sends no packets.
+#[cfg(feature = "otlp")]
 fn detect_ip_addr() -> Option<String> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
@@ -107,6 +114,7 @@ mod tests {
     use super::*;
     use crate::test_util::env_map;
 
+    #[cfg(feature = "otlp")]
     fn server(listen_addr: &str, port: u16) -> ServerConfig {
         ServerConfig {
             listen_addr: listen_addr.to_string(),
@@ -154,6 +162,7 @@ mod tests {
         assert_ne!(detected, "");
     }
 
+    #[cfg(feature = "otlp")]
     #[test]
     fn concrete_bind_address_is_advertised_as_is() {
         assert_eq!(
@@ -162,6 +171,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otlp")]
     #[test]
     fn loopback_bind_address_stays_loopback() {
         assert_eq!(
@@ -174,6 +184,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otlp")]
     #[test]
     fn wildcard_bind_address_resolves_the_egress_ip() {
         assert_eq!(
@@ -182,11 +193,13 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otlp")]
     #[test]
     fn wildcard_bind_address_falls_back_to_loopback() {
         assert_eq!(advertised_ip_addr_with("0.0.0.0", || None), "127.0.0.1");
     }
 
+    #[cfg(feature = "otlp")]
     #[test]
     fn ipv6_bind_address_drops_the_brackets() {
         assert_eq!(
@@ -195,6 +208,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "otlp")]
     #[test]
     fn node_attributes_publish_the_dns_listener_and_optional_ports() {
         let mut server = server("127.0.0.1", 5353);

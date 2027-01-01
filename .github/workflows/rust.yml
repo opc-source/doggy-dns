@@ -27,7 +27,7 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --all-features --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       # xdp/ is a separate workspace pinned to nightly by its rust-toolchain.toml,
       # so the root `cargo fmt --all` never sees it.
       - name: Install nightly rustfmt for xdp
@@ -53,6 +53,8 @@ jobs:
           cargo test --features recursor --test recursive_binary_test
       - name: Check recursor and jemalloc feature combination
         run: cargo check --workspace --features recursor,jemalloc
+      - name: Test profiles feature
+        run: cargo test -p doggy-dns-observability --features profiles
       - name: Test without default features
         run: cargo test --workspace --no-default-features
 

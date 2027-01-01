@@ -18,7 +18,8 @@ pub use plugin::{
 };
 pub use response::AuthorityResponse;
 pub use xdp::{
-    XdpAdmission, XdpCacheAdmission, XdpCacheShape, xdp_cache_admission, xdp_cache_shape,
+    MAX_RESPONSE_SIZE, XdpAdmission, XdpCacheAdmission, XdpCacheShape, xdp_cache_admission,
+    xdp_cache_shape,
 };
 pub use zone_scope::ZoneSet;
 

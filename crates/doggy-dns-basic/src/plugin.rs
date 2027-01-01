@@ -177,7 +177,7 @@ impl PluginConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NacosPluginConfig {
     pub name: String,
@@ -190,6 +190,9 @@ pub struct NacosPluginConfig {
     pub server_addr: Option<String>,
     pub namespace: Option<String>,
     pub group: Option<String>,
+    /// Optional Nacos HTTP auth credentials; both must be set together.
+    pub username: Option<String>,
+    pub password: Option<String>,
     pub service_pattern: Option<String>,
     /// Cap on names kept subscribed; defaults to 65536.
     pub max_subscriptions: Option<usize>,
@@ -199,6 +202,54 @@ pub struct NacosPluginConfig {
     /// Exact TTL for every synthesized record and the negative TTL, because
     /// the registry supplies no TTL to clamp.
     pub max_ttl: Option<u32>,
+}
+
+impl std::fmt::Debug for NacosPluginConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NacosPluginConfig")
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("authoritative", &self.authoritative)
+            .field("zones", &self.zones)
+            .field("server_addr", &self.server_addr)
+            .field("namespace", &self.namespace)
+            .field("group", &self.group)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("service_pattern", &self.service_pattern)
+            .field("max_subscriptions", &self.max_subscriptions)
+            .field("nameservers", &self.nameservers)
+            .field("max_ttl", &self.max_ttl)
+            .finish()
+    }
+}
+
+/// Validate an optional Nacos HTTP auth pair shared by `[[plugins]]` and
+/// `[config.nacos]`: both or neither, with a non-blank username and password.
+pub(crate) fn validate_nacos_credentials<'a>(
+    label: &str,
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+) -> anyhow::Result<Option<(&'a str, &'a str)>> {
+    match (username, password) {
+        (None, None) => Ok(None),
+        (Some(username), Some(password)) => {
+            anyhow::ensure!(
+                !username.trim().is_empty(),
+                "{label}.username must not be blank"
+            );
+            anyhow::ensure!(
+                !password.trim().is_empty(),
+                "{label}.password must not be blank"
+            );
+            Ok(Some((username, password)))
+        }
+        _ => anyhow::bail!(
+            "{label}.username and password must be set together (config values may reference \
+             ${{NACOS_CLIENT_USERNAME}} and ${{NACOS_CLIENT_PASSWORD}})"
+        ),
+    }
 }
 
 impl NacosPluginConfig {
@@ -220,6 +271,15 @@ impl NacosPluginConfig {
             required(index, "namespace", self.namespace.as_deref())?,
             required(index, "group", self.group.as_deref())?,
         ))
+    }
+
+    /// Optional Nacos credentials, validated as an all-or-nothing pair.
+    pub fn credentials(&self, index: usize) -> anyhow::Result<Option<(&str, &str)>> {
+        validate_nacos_credentials(
+            &format!("plugins[{index}] (nacos)"),
+            self.username.as_deref(),
+            self.password.as_deref(),
+        )
     }
 
     /// Effective record TTL: `max_ttl`, or the registry-friendly 6 s default.

@@ -10,9 +10,12 @@ pub(crate) fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String>
     move |name| map.get(name).cloned()
 }
 
+#[cfg(feature = "otlp")]
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
+#[cfg(feature = "otlp")]
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 
+#[cfg(feature = "otlp")]
 pub(crate) fn metric_provider() -> (InMemoryMetricExporter, SdkMeterProvider) {
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
@@ -21,6 +24,7 @@ pub(crate) fn metric_provider() -> (InMemoryMetricExporter, SdkMeterProvider) {
     (exporter, provider)
 }
 
+#[cfg(feature = "otlp")]
 pub(crate) fn exported_metrics(exporter: &InMemoryMetricExporter) -> Vec<ResourceMetrics> {
     exporter
         .get_finished_metrics()
