@@ -43,8 +43,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --verbose
       - name: Run tests
         run: cargo test --workspace --verbose
       - name: Run recursor feature tests
@@ -58,6 +56,29 @@ jobs:
       - name: Test without default features
         run: cargo test --workspace --no-default-features
 
+  feature-matrix:
+    name: Feature matrix (${{ matrix.features || 'no-default' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", nacos, otlp, sql-postgres, sql-mysql, xdp, profiles, recursor, jemalloc]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: feature-matrix-${{ matrix.features || 'none' }}
+      - name: Check selected features
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo check --no-default-features --features "${{ matrix.features }}" --all-targets
+          else
+            cargo check --workspace --no-default-features --all-targets
+          fi
+
   macos:
     name: Build & Test (macOS arm64)
     runs-on: macos-latest
@@ -68,6 +89,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --workspace
+      - name: Check non-Linux XDP feature build
+        run: cargo check --workspace --features xdp
       - name: Run tests
         run: cargo test --workspace
 
@@ -80,6 +103,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Check docs relative links
+        run: python3 scripts/check_docs_links.py
       - name: Run script unit tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 

@@ -63,6 +63,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install bpf-linker
         uses: ./.github/actions/setup-bpf
+      - name: Test shared XDP ABI
+        run: cd xdp && cargo test -p doggy-dns-xdp-abi
       - name: Build eBPF program
         run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
       - name: Build doggy-dns (with XDP)

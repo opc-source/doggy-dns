@@ -58,8 +58,9 @@ jobs:
         uses: ./.github/actions/setup-bpf
 
       # Builds the eBPF program with the pinned nightly toolchain in
-      # xdp/rust-toolchain.toml, before the XDP binary is built. It leaves the
-      # object in xdp/target; build.rs decides what gets embedded.
+      # xdp/rust-toolchain.toml, before the XDP binary is built. The XDP build
+      # reuses this exact object through DOGGY_DNS_XDP_ELF instead of running a
+      # nested eBPF build inside build.rs.
       - name: Build eBPF program
         run: cd xdp && cargo build -Z build-std=core,alloc --release --target bpfel-unknown-none
 
@@ -70,6 +71,8 @@ jobs:
           cp target/release/doggy-dns dist/bundle/bin/doggy-dns
 
       - name: Build XDP binary
+        env:
+          DOGGY_DNS_XDP_ELF: ${{ github.workspace }}/xdp/target/bpfel-unknown-none/release/doggy-dns-xdp-ebpf
         run: |
           cargo build --release --locked --features xdp
           cp target/release/doggy-dns dist/bundle/bin/doggy-dns-xdp
