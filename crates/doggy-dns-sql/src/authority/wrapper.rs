@@ -129,7 +129,9 @@ impl SqlAuthority {
             ),
             #[cfg(not(feature = "postgres"))]
             Backend::Postgres => {
-                anyhow::bail!("the postgres backend requires the `postgres` cargo feature")
+                anyhow::bail!(
+                    "the postgres backend requires the `postgres` cargo feature; enable `sql-postgres` in the binary"
+                )
             }
             #[cfg(feature = "mysql")]
             Backend::MySql => build_inner!(
@@ -144,7 +146,9 @@ impl SqlAuthority {
             ),
             #[cfg(not(feature = "mysql"))]
             Backend::MySql => {
-                anyhow::bail!("the mysql backend requires the `mysql` cargo feature")
+                anyhow::bail!(
+                    "the mysql backend requires the `mysql` cargo feature; enable `sql-mysql` in the binary"
+                )
             }
         }
     }

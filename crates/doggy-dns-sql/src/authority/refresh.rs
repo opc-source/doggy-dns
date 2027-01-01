@@ -184,6 +184,7 @@ sql_read_impl!(
                         Ok(round) => round,
                         Err(_) => {
                             self.mark_source_down();
+                            self.reshard_pending_lazy();
                             return Err(RefreshFailure {
                                 error: anyhow::anyhow!("metadata refresh timed out"),
                                 connection_lost: true,
@@ -274,7 +275,8 @@ sql_read_impl!(
                     }
                 }
             }
-            if reclaim_shares {
+            let pending = self.take_reclaim_pending();
+            if reclaim_shares || pending {
                 // A lazy handler rebuilt here must not race a reload that already
                 // collected the previous handler for its view metadata update.
                 let _reload_guard = self.reload_barrier.lock().await;
@@ -420,6 +422,10 @@ sql_read_impl!(
                     round.reclaim_shares = true;
                 }
             }
+            #[cfg(test)]
+            if self.pause_after_prune.load(AtomicOrdering::Acquire) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
             self.set_known.store(true, AtomicOrdering::Relaxed);
             if discovered > 0 {
                 info!(zones = discovered, "zones discovered in the database");
@@ -479,9 +485,7 @@ sql_read_impl!(
             // polled version, so the state it read is retried on the next poll.
             if let Err(error) = tx.commit().await {
                 self.mark_source_down();
-                if round.reclaim_shares {
-                    self.reshard_lazy(Vec::new());
-                }
+                self.reshard_pending_lazy();
                 return Err(error.into());
             }
             if !round.new_lazy.is_empty() {

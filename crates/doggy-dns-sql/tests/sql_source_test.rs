@@ -1634,6 +1634,7 @@ fn postgres_url_reports_the_missing_driver_feature() {
         error.to_string().contains("`postgres` cargo feature"),
         "{error}"
     );
+    assert!(error.to_string().contains("`sql-postgres`"), "{error}");
 }
 
 #[cfg(not(feature = "mysql"))]
@@ -1651,4 +1652,5 @@ fn mysql_url_reports_the_missing_driver_feature() {
         error.to_string().contains("`mysql` cargo feature"),
         "{error}"
     );
+    assert!(error.to_string().contains("`sql-mysql`"), "{error}");
 }

@@ -46,15 +46,51 @@ fn cname_record(owner: &str, target: &str) -> Record {
 }
 
 async fn lookup(handler: &dyn AuthorityHandler) -> LookupControlFlow<AuthorityResponse> {
+    lookup_type(handler, RecordType::A).await
+}
+
+async fn lookup_type(
+    handler: &dyn AuthorityHandler,
+    record_type: RecordType,
+) -> LookupControlFlow<AuthorityResponse> {
     handler
         .lookup(
             &name(),
-            RecordType::A,
+            record_type,
             None,
             LookupOptions::default(),
             DEFAULT_VIEW_ID,
         )
         .await
+}
+
+fn cname_message(response_code: ResponseCode) -> Message {
+    let mut message = response_message();
+    message.metadata.response_code = response_code;
+    message
+        .answers
+        .push(cname_record("www.example.com.", "target.example.com."));
+    message
+}
+
+fn cname_nodata_message() -> Message {
+    let mut message = cname_message(ResponseCode::NoError);
+    message.authorities.push(test_soa("example.com.", 60));
+    message
+}
+
+fn resolved_cname(with_soa: bool) -> AuthLookup {
+    let mut query = hickory_proto::op::Query::new();
+    query.set_name(Name::from_str("www.example.com.").expect("valid query"));
+    query.set_query_type(RecordType::A);
+    let mut lookup = hickory_resolver::lookup::Lookup::new_with_max_ttl(
+        query,
+        [cname_record("www.example.com.", "target.example.com.")],
+    );
+    if with_soa {
+        lookup.extend_authorities([test_soa("example.com.", 60)]);
+    }
+    AuthLookup::Resolved(lookup)
 }
 
 #[tokio::test]
@@ -218,39 +254,40 @@ async fn non_authoritative_external_hands_on_ok_negatives() {
     assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
 
     let cname_nxdomain = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
-        let mut message = response_message();
-        message.metadata.response_code = ResponseCode::NXDomain;
-        message.answers.push(Record::from_rdata(
-            Name::from_str("www.example.com.").expect("valid owner"),
-            60,
-            RData::CNAME(CNAME(
-                Name::from_str("target.example.com.").expect("valid target"),
-            )),
-        ));
-        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_message(
+            ResponseCode::NXDomain,
+        ))))
     });
     let authority = ZoneAuthority::external_with_authoritative(Arc::new(cname_nxdomain), false);
     assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
 
     let cname_nodata = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
-        let mut message = response_message();
-        message
-            .answers
-            .push(cname_record("www.example.com.", "target.example.com."));
-        message.authorities.push(test_soa("example.com.", 60));
-        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_nodata_message())))
     });
     let authority = ZoneAuthority::external_with_authoritative(Arc::new(cname_nodata), false);
     assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
 
+    let resolved_nodata = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(resolved_cname(true)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(resolved_nodata), false);
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
     let positive_cname = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
-        let mut message = response_message();
-        message
-            .answers
-            .push(cname_record("www.example.com.", "target.example.com."));
-        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_message(
+            ResponseCode::NoError,
+        ))))
     });
     let authority = ZoneAuthority::external_with_authoritative(Arc::new(positive_cname), false);
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::External(_)))
+    ));
+
+    let resolved_positive = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(resolved_cname(false)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(resolved_positive), false);
     assert!(matches!(
         lookup(&authority).await,
         LookupControlFlow::Break(Ok(AuthorityResponse::External(_)))
@@ -275,6 +312,21 @@ async fn non_authoritative_external_hands_on_ok_negatives() {
     let authority = ZoneAuthority::external_with_authoritative(Arc::new(referral), false);
     assert!(matches!(
         lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::External(_)))
+    ));
+}
+
+#[tokio::test]
+async fn non_authoritative_external_keeps_cname_answer_to_cname_query() {
+    let mock = MockZoneHandler::new(ZoneType::External, ".", |_, _, _, _| {
+        let mut message = cname_message(ResponseCode::NoError);
+        message.authorities.push(test_soa("example.com.", 60));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let authority = ZoneAuthority::external_with_authoritative(Arc::new(mock), false);
+
+    assert!(matches!(
+        lookup_type(&authority, RecordType::CNAME).await,
         LookupControlFlow::Break(Ok(AuthorityResponse::External(_)))
     ));
 }
@@ -431,6 +483,40 @@ async fn overlay_empty_answer_falls_through() {
 }
 
 #[tokio::test]
+async fn overlay_cname_negatives_fall_through() {
+    let cname_nxdomain = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_message(
+            ResponseCode::NXDomain,
+        ))))
+    });
+    let authority = ZoneAuthority::overlay(Arc::new(cname_nxdomain));
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let cname_nodata = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_nodata_message())))
+    });
+    let authority = ZoneAuthority::overlay(Arc::new(cname_nodata));
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let resolved_nodata = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(resolved_cname(true)))
+    });
+    let authority = ZoneAuthority::overlay(Arc::new(resolved_nodata));
+    assert!(matches!(lookup(&authority).await, LookupControlFlow::Skip));
+
+    let positive_cname = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_message(
+            ResponseCode::NoError,
+        ))))
+    });
+    let authority = ZoneAuthority::overlay(Arc::new(positive_cname));
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { .. }))
+    ));
+}
+
+#[tokio::test]
 async fn overlay_servfail_stays_provisional() {
     let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
         LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
@@ -518,6 +604,79 @@ async fn a_response_nodata_soa_is_not_mistaken_for_a_referral() {
         }
         other => panic!("expected NODATA, got {other}"),
     }
+}
+
+#[tokio::test]
+async fn authoritative_cname_negatives_become_chained_negative() {
+    for (code, with_soa) in [
+        (ResponseCode::NXDomain, false),
+        (ResponseCode::NoError, true),
+    ] {
+        let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", move |_, _, _, _| {
+            let mut message = cname_message(code);
+            if with_soa {
+                message.authorities.push(test_soa("example.com.", 60));
+            }
+            LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+        });
+        let authority = ZoneAuthority::authoritative(
+            Arc::new(mock),
+            Arc::new(test_soa("example.com.", 60)),
+            60,
+        );
+
+        match lookup(&authority).await {
+            LookupControlFlow::Break(Ok(AuthorityResponse::ChainedNegative {
+                response_code,
+                answers,
+                soa,
+            })) => {
+                assert_eq!(response_code, code);
+                assert_eq!(answers.len(), 1);
+                assert_eq!(answers[0].record_type(), RecordType::CNAME);
+                assert_eq!(
+                    soa.name,
+                    Name::from_str("example.com.").expect("valid zone")
+                );
+            }
+            other => panic!("expected chained negative for {code:?}, got {other}"),
+        }
+    }
+
+    let resolved = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(resolved_cname(true)))
+    });
+    let authority = ZoneAuthority::authoritative(
+        Arc::new(resolved),
+        Arc::new(test_soa("example.com.", 60)),
+        60,
+    );
+    match lookup(&authority).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::ChainedNegative {
+            response_code,
+            answers,
+            ..
+        })) => {
+            assert_eq!(response_code, ResponseCode::NoError);
+            assert_eq!(answers.len(), 1);
+        }
+        other => panic!("expected chained negative for a resolved lookup, got {other}"),
+    }
+
+    let positive = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::Response(cname_message(
+            ResponseCode::NoError,
+        ))))
+    });
+    let authority = ZoneAuthority::authoritative(
+        Arc::new(positive),
+        Arc::new(test_soa("example.com.", 60)),
+        60,
+    );
+    assert!(matches!(
+        lookup(&authority).await,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { .. }))
+    ));
 }
 
 #[tokio::test]

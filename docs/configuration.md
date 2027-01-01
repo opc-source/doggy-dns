@@ -233,7 +233,10 @@ Cross-boundary fields fail even when set to defaults. The example's five
 `cache_dir`) are required. The SDK parses `server_addr`. For example, use
 `nacos-a:8848,nacos-b:8848` for two servers. Specify the Nacos base port
 (usually 8848). Allow the SDK to reach its gRPC port (base + 1000, usually
-9848). Configuration access uses only the Nacos SDK `ConfigService`.
+9848). With HTTP login auth, the SDK also posts to plaintext
+`http://<server_addr>/nacos/v1/auth/login` on the base HTTP port, so that port
+must be reachable too. Configuration access uses only the Nacos SDK
+`ConfigService`.
 When the server requires HTTP login auth, set optional `username` and
 `password` under `[config.nacos]` (both or neither, neither blank; both also
 accept `${ENV}` references). Use `${NACOS_CLIENT_USERNAME}` and
@@ -242,8 +245,8 @@ variable names. The config pair is required to activate the SDK auth plugin;
 setting only those SDK environment variables does not enable auth. When the
 pair is set, the SDK is environment-first and those variables override the
 configured values. Otherwise use a trusted network with a server that allows
-unauthenticated SDK access. The Nacos client transport itself does not
-negotiate TLS; terminate TLS in a sidecar or proxy when the registry link
+unauthenticated SDK access. The Nacos client transport and HTTP login auth do
+not negotiate TLS; terminate TLS in a sidecar or proxy when the registry link
 crosses an untrusted network. The runtime document limit is 8 MiB. Nacos
 configuration and Nacos plugins require a binary built with the default
 `nacos` cargo feature.
@@ -425,7 +428,8 @@ always compiled; the PostgreSQL and MySQL drivers are the default cargo
 features `sql-postgres` and `sql-mysql`. Drop either with
 `--no-default-features --features nacos,otlp,sql-postgres` (or the matching
 subset) to build a SQLite-only or single-remote-backend binary; a URL for a
-driver the binary lacks fails at startup with an error naming the feature.
+driver the binary lacks fails at startup with an error naming both the crate
+feature (`postgres`/`mysql`) and the binary feature (`sql-postgres`/`sql-mysql`).
 
 | Field | Default | Meaning |
 |-------|---------|---------|
@@ -549,8 +553,9 @@ changing them requires a restart. Both accept `${ENV}` references, including
 `${NACOS_CLIENT_USERNAME}` and `${NACOS_CLIENT_PASSWORD}` to reuse the SDK
 client's own auth environment variable names. The config pair activates the
 SDK auth plugin; setting only the SDK environment variables does not enable
-auth. The Nacos client transport does not negotiate TLS; use a trusted network
-or a TLS-terminating proxy.
+auth. HTTP login auth uses plaintext HTTP on the base port (usually 8848), so
+keep it reachable in addition to gRPC (base + 1000). The Nacos client transport
+does not negotiate TLS; use a trusted network or a TLS-terminating proxy.
 
 The bundled client (nacos-sdk 0.9.1) requires a Nacos server of at least
 2.3.0.
