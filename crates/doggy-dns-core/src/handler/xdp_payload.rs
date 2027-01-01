@@ -9,6 +9,17 @@ use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::BinEncoder;
 use hickory_server::net::xfer::Protocol;
 use hickory_server::server::Request;
+use std::cell::Cell;
+
+thread_local! {
+    /// Encoding scratch reused by every probe on this worker. Probes run to
+    /// completion without awaiting, so the buffer never crosses a task
+    /// boundary; only an admitted reply is copied out of it.
+    static PROBE_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+// A skipped oversized response must not pin a large buffer to the worker.
+const SCRATCH_RETAIN_LIMIT: usize = 4096;
 
 /// Serialize a DNS response to wire format for the XDP cache using the shape
 /// and echoed OPT already classified by the caller.
@@ -29,6 +40,9 @@ pub(super) fn serialize_for_xdp_with_shape(
 }
 
 fn log_skipped_xdp(request: &Request, bytes: usize, reason: &str) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     if let Ok(info) = request.request_info() {
         tracing::debug!(
             request_id = request.metadata.id,
@@ -72,42 +86,56 @@ pub(super) fn probe_for_xdp_with_shape(
         XdpCacheShape::Plain => None,
         XdpCacheShape::Edns => edns,
     };
-    let mut bytes = Vec::with_capacity(MAX_RESPONSE_SIZE);
-    let mut encoder = BinEncoder::new(&mut bytes);
     let wire_max = max_message_size(request.protocol(), request.edns.as_ref());
-    encoder.set_max_size(if full_size {
+    let max_size = if full_size {
         wire_max
     } else {
         wire_max.min(MAX_RESPONSE_SIZE as u16)
-    });
-    if !emit_fn(&mut encoder, edns) {
-        tracing::warn!(
-            request_id = request.metadata.id,
-            "failed to serialize response for XDP cache"
-        );
-        return None;
-    }
-
-    // TC, not the length, is the admission gate: a rolled-back record can
-    // leave bytes in the buffer while the header still says truncated.
-    let skip_reason = if bytes.len() > MAX_RESPONSE_SIZE {
-        Some("response exceeds XDP cache capacity")
-    } else if bytes.get(2).is_some_and(|flags| flags & 0x02 != 0) {
-        Some("response is truncated")
-    } else {
-        None
     };
-    let size = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
-    if let Some(reason) = skip_reason {
-        log_skipped_xdp(request, bytes.len(), reason);
-        return Some(XdpProbe {
-            payload: None,
-            size,
-        });
-    }
-    Some(XdpProbe {
-        payload: Some(bytes),
-        size,
+    PROBE_BUFFER.with(|slot| {
+        let mut bytes = slot.take();
+        bytes.clear();
+        let emitted = {
+            let mut encoder = BinEncoder::new(&mut bytes);
+            encoder.set_max_size(max_size);
+            emit_fn(&mut encoder, edns)
+        };
+        let probe = if !emitted {
+            tracing::warn!(
+                request_id = request.metadata.id,
+                "failed to serialize response for XDP cache"
+            );
+            None
+        } else {
+            // TC, not the length, is the admission gate: a rolled-back record
+            // can leave bytes in the buffer while the header still says
+            // truncated.
+            let skip_reason = if bytes.len() > MAX_RESPONSE_SIZE {
+                Some("response exceeds XDP cache capacity")
+            } else if bytes.get(2).is_some_and(|flags| flags & 0x02 != 0) {
+                Some("response is truncated")
+            } else {
+                None
+            };
+            let size = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+            match skip_reason {
+                Some(reason) => {
+                    log_skipped_xdp(request, bytes.len(), reason);
+                    Some(XdpProbe {
+                        payload: None,
+                        size,
+                    })
+                }
+                None => Some(XdpProbe {
+                    payload: Some(bytes[..bytes.len()].to_vec()),
+                    size,
+                }),
+            }
+        };
+        if bytes.capacity() <= SCRATCH_RETAIN_LIMIT {
+            slot.set(bytes);
+        }
+        probe
     })
 }
 

@@ -11,6 +11,7 @@ use doggy_dns_nacos::watcher::CachedInstance;
 use doggy_dns_plugin::authority::{AuthorityHandler, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
+use doggy_dns_plugin::zone_scope::ZoneSet;
 use doggy_dns_plugin::{Middleware, MiddlewareAction, RequestOutcome, RrlCategory, XdpAdmission};
 use doggy_dns_testutil::{
     CapturingHandler, MockZoneHandler, authoritative_authority, dns_request_with_class,

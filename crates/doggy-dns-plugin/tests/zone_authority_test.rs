@@ -5,7 +5,7 @@ use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_testutil::{MockZoneHandler, test_soa};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, CNAME, NS};
-use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
+use hickory_proto::rr::{LowerName, Name, RData, Record, RecordSet, RecordType};
 use hickory_server::zone_handler::{
     AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords, ZoneType,
 };
@@ -91,6 +91,65 @@ fn resolved_cname(with_soa: bool) -> AuthLookup {
         lookup.extend_authorities([test_soa("example.com.", 60)]);
     }
     AuthLookup::Resolved(lookup)
+}
+
+#[tokio::test]
+async fn authoritative_record_set_answer_keeps_answers_and_additionals() {
+    let answer_name = Name::from_str("www.example.com.").expect("valid answer");
+    let glue_name = Name::from_str("glue.example.com.").expect("valid glue");
+    let mut answers = RecordSet::new(answer_name, RecordType::A, 0);
+    answers.set_records(vec![a_record("www.example.com.")]);
+    let mut additionals = RecordSet::new(glue_name, RecordType::A, 0);
+    additionals.set_records(vec![a_record("glue.example.com.")]);
+
+    let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", move |_, _, _, _| {
+        LookupControlFlow::Break(Ok(AuthLookup::Records {
+            answers: LookupRecords::new(LookupOptions::default(), Arc::new(answers.clone())),
+            additionals: Some(LookupRecords::new(
+                LookupOptions::default(),
+                Arc::new(additionals.clone()),
+            )),
+        }))
+    });
+    let authority =
+        ZoneAuthority::authoritative(Arc::new(mock), Arc::new(test_soa("example.com.", 60)), 60);
+
+    match lookup(&authority).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer {
+            answers,
+            additionals,
+        })) => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].name, Name::from_str("www.example.com.").unwrap());
+            assert_eq!(additionals.len(), 1);
+            assert_eq!(
+                additionals[0].name,
+                Name::from_str("glue.example.com.").unwrap()
+            );
+        }
+        other => panic!("expected an answer, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn authoritative_resolved_positive_keeps_its_answers() {
+    let mock = MockZoneHandler::new(ZoneType::Primary, "example.com.", |_, _, _, _| {
+        LookupControlFlow::Break(Ok(resolved_cname(false)))
+    });
+    let authority =
+        ZoneAuthority::authoritative(Arc::new(mock), Arc::new(test_soa("example.com.", 60)), 60);
+
+    match lookup(&authority).await {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer {
+            answers,
+            additionals,
+        })) => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].record_type(), RecordType::CNAME);
+            assert!(additionals.is_empty());
+        }
+        other => panic!("expected an answer, got {other}"),
+    }
 }
 
 #[tokio::test]

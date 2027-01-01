@@ -1,16 +1,16 @@
 #![allow(clippy::disallowed_methods)]
 
 use async_trait::async_trait;
-use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
+use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID, ZoneAuthority};
 use doggy_dns_plugin::authority_chain::AuthorityChain;
 use doggy_dns_plugin::response::AuthorityResponse;
 use doggy_dns_testutil::{
     MockZoneHandler, authoritative_authority, external_authority, external_negative_soa, test_soa,
 };
-use hickory_proto::op::ResponseCode;
-use hickory_proto::rr::rdata::A;
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::rdata::{A, NS};
 use hickory_proto::rr::{LowerName, Name, RData, Record, RecordType};
-use hickory_server::net::{DnsError, NetError};
+use hickory_server::net::{DnsError, NetError, NoRecords};
 use hickory_server::server::RequestInfo;
 use hickory_server::zone_handler::{
     AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords, ZoneHandler, ZoneType,
@@ -559,6 +559,80 @@ impl AuthorityHandler for MixedModeHandler {
 
     fn is_authoritative_for(&self, name: &LowerName) -> bool {
         name.to_string().starts_with("auth.")
+    }
+}
+
+/// A positive answer that also carries the zone's NS records in the authority
+/// section is still a positive, not a referral: the overlay must keep its
+/// answers and break with the overlay class.
+#[tokio::test]
+async fn overlay_answer_with_authority_ns_keeps_its_answers() {
+    let handler = MockZoneHandler::new(ZoneType::External, ".", |name, _, _, _| {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NoError;
+        message.add_answer(Record::from_rdata(
+            Name::from(name.clone()),
+            60,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 1))),
+        ));
+        message.authorities.push(Record::from_rdata(
+            Name::from_str("example.com.").unwrap(),
+            60,
+            RData::NS(NS(Name::from_str("ns.example.com.").unwrap())),
+        ));
+        LookupControlFlow::Break(Ok(AuthLookup::Response(message)))
+    });
+    let chain = AuthorityChain::new(vec![(
+        "overlay".to_string(),
+        Arc::new(ZoneAuthority::overlay(Arc::new(handler))) as Arc<dyn AuthorityHandler>,
+    )]);
+    let name = LowerName::from(Name::from_str("www.example.com.").unwrap());
+
+    let result = chain
+        .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+        .await;
+
+    match result.outcome {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Overlay { answers, .. })) => {
+            assert_eq!(answers.len(), 1, "the answer must survive beside the NS");
+        }
+        other => panic!("expected an overlay answer, got {other}"),
+    }
+    assert_eq!(result.handler_name.as_deref(), Some("overlay"));
+}
+
+/// A negative verdict on the error channel is a name verdict, not a backend
+/// failure: the overlay skips it for a resolver behind it instead of turning it
+/// into a final NXDOMAIN/NODATA.
+#[tokio::test]
+async fn overlay_negative_net_error_is_skipped() {
+    for response_code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+        let handler =
+            MockZoneHandler::new(ZoneType::External, ".", move |name, record_type, _, _| {
+                let mut query = Query::new();
+                query.set_name(Name::from(name.clone()));
+                query.set_query_type(record_type);
+                let error = NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(
+                    query,
+                    response_code,
+                )));
+                LookupControlFlow::Break(Err(LookupError::NetError(error)))
+            });
+        let chain = AuthorityChain::new(vec![(
+            "overlay".to_string(),
+            Arc::new(ZoneAuthority::overlay(Arc::new(handler))) as Arc<dyn AuthorityHandler>,
+        )]);
+        let name = LowerName::from(Name::from_str("missing.example.com.").unwrap());
+
+        let result = chain
+            .resolve(&name, RecordType::A, None, DEFAULT_VIEW_ID)
+            .await;
+
+        assert!(
+            matches!(result.outcome, LookupControlFlow::Skip),
+            "{response_code:?} must fall through, got {}",
+            result.outcome
+        );
     }
 }
 

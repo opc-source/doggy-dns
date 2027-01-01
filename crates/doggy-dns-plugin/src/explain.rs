@@ -1,5 +1,5 @@
 //! Neutral, read-only diagnostics shared between the authority chain, core
-//! and SQL plugins. Nothing here touches counters, caches or the wire.
+//! and SQL/Nacos plugins. Nothing here touches counters, caches or the wire.
 
 use hickory_proto::rr::LowerName;
 
@@ -13,19 +13,20 @@ pub struct AuthorityExplain {
     pub matched_zone: Option<LowerName>,
     /// The entry's effective authoritative mode, or `None` when undeterminable.
     pub authoritative: Option<bool>,
-    /// Plugin-specific detail; only SQL plugins are inspectable.
+    /// Plugin-specific detail; SQL and Nacos plugins are inspectable.
     pub detail: ExplainDetail,
     /// Why detail is missing or not final (for example `cache_miss` or
     /// `overlay_negative_skip`); `None` when the detail is complete.
     pub reason: Option<&'static str>,
 }
 
-/// Plugin-specific diagnostic detail. Only SQL zones can be inspected without
-/// side effects; every other kind reports [`ExplainDetail::Unsupported`].
+/// Plugin-specific diagnostic detail. SQL zones and Nacos authorities expose
+/// read-only details; every other kind reports [`ExplainDetail::Unsupported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplainDetail {
     Unsupported,
     Sql(SqlExplain),
+    Nacos(NacosExplain),
 }
 
 /// SQL zone detail: mode, cache state, SOA serial and any result derivable
@@ -56,9 +57,26 @@ impl SqlExplain {
     }
 }
 
-/// Lazy cache state. `remaining_ttl_secs` is whole seconds until expiry
-/// rounded down and is present only for `state = "hit"`; `stale` and `miss`
-/// leave it `None`.
+/// Nacos authority detail: cache state where cached evidence exists, the
+/// result fixed by read-only evidence, and whether a positive service answer
+/// is weighted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NacosExplain {
+    /// `"hit"` when the decision came from cached catalog evidence, `"miss"`
+    /// when no local evidence exists; `None` for apex answers and local policy
+    /// decisions.
+    pub cache: Option<CacheExplain>,
+    /// The result determined from read-only state, or `None` on cache miss,
+    /// an overlay-skipped negative or a failure.
+    pub result: Option<ResultExplain>,
+    /// Whether a positive A/AAAA answer uses instance weights; `None` when the
+    /// answer is not a positive service address answer.
+    pub weighted: Option<bool>,
+}
+
+/// Lazy and Nacos cache state. `remaining_ttl_secs` is whole seconds until
+/// expiry rounded down and is present only for SQL lazy `state = "hit"`;
+/// `stale`, `miss` and Nacos entries leave it `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheExplain {
     /// `"hit"`, `"stale"` or `"miss"`.

@@ -5,14 +5,14 @@
 //! leaves [`super::DoggyDnsHandler`] to the pipeline itself: admission, the
 //! middleware chain and the authority call.
 
-use super::response::{response_builder, response_edns, response_metadata};
+use super::response::{response_builder, response_metadata};
 use super::{
     DoggyDnsHandler, QueryContext, ResponseClass, ResponseInfo, Sections, record_client_fields,
     record_query_fields,
 };
 use doggy_dns_basic::acl::AclDecision;
 use doggy_dns_plugin::{RequestOutcome, RrlCategory, RrlLimited};
-use hickory_proto::op::{Header, HeaderCounts, ResponseCode};
+use hickory_proto::op::{Edns, Header, HeaderCounts, ResponseCode};
 use hickory_proto::rr::Record;
 use hickory_server::server::{Request, ResponseHandler};
 use tokio::time::Instant;
@@ -110,11 +110,11 @@ impl DoggyDnsHandler {
         sections: &Sections<'_>,
         ctx: &QueryContext<'_>,
         limited: RrlLimited,
+        edns: Option<&Edns>,
     ) -> (ResponseInfo, RequestOutcome) {
         let mut metadata = response_metadata(request, sections.response_code, sections.class);
         metadata.truncation = true;
-        let edns = response_edns(request);
-        let response = response_builder(request, edns.as_ref()).build(
+        let response = response_builder(request, edns).build(
             metadata,
             std::iter::empty::<&Record>(),
             &[],
@@ -138,8 +138,15 @@ impl DoggyDnsHandler {
                     error = %e,
                     "failed to send truncated response"
                 );
-                self.send_failed(request, response_handle, ctx, Some(limited))
-                    .await
+                self.send_failed(
+                    request,
+                    response_handle,
+                    ctx,
+                    Some(limited),
+                    sections.class,
+                    edns,
+                )
+                .await
             }
         }
     }

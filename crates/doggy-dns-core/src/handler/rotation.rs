@@ -73,19 +73,15 @@ impl AnswerRotation {
 /// either way (RFC 4034 §6.3), so one RRset can end up split across the wrap point.
 fn rotating_tail(answers: Records<'_>) -> usize {
     let len = answers.len();
-    let mut backwards = answers.iter().rev();
-    let Some(last) = backwards.next() else {
-        return 0;
-    };
-    if !is_address(last.record_type()) {
-        return len;
-    }
-    let mut start = len - 1;
-    for record in backwards {
-        if !is_address(record.record_type()) {
-            break;
+    let mut start = len;
+    for (index, record) in answers.iter().enumerate() {
+        if is_address(record.record_type()) {
+            if start == len {
+                start = index;
+            }
+        } else {
+            start = len;
         }
-        start -= 1;
     }
     start
 }
@@ -102,9 +98,9 @@ pub(super) fn rotated<'a>(
     offset: usize,
 ) -> impl Iterator<Item = &'a Record> {
     let head = records.iter().take(tail_start);
-    let tail = records.iter().skip(tail_start);
-    head.chain(tail.clone().skip(offset))
-        .chain(tail.take(offset))
+    let tail = records.iter().skip(tail_start + offset);
+    let wrapped = records.iter().skip(tail_start).take(offset);
+    head.chain(tail).chain(wrapped)
 }
 
 #[cfg(test)]
@@ -134,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_plus_one_matches_a_flat_record_list_in_both_directions() {
+    fn prefix_plus_one_matches_a_flat_record_list() {
         let records = records();
         let selected = Record::from_rdata(
             Name::from_str("svc.example.").expect("name"),
@@ -145,27 +141,13 @@ mod tests {
         assert_eq!(combined.len(), 3);
 
         let forward: Vec<_> = combined.iter().map(|record| &record.data).collect();
-        let mut backward: Vec<_> = combined.iter().rev().map(|record| &record.data).collect();
-        backward.reverse();
-        assert_eq!(forward, backward);
         assert_eq!(
-            forward.last().copied(),
-            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 3))))
+            forward,
+            vec![
+                &RData::A(A(Ipv4Addr::new(10, 0, 0, 1))),
+                &RData::A(A(Ipv4Addr::new(10, 0, 0, 2))),
+                &RData::A(A(Ipv4Addr::new(10, 0, 0, 3))),
+            ]
         );
-
-        let mut mixed = combined.iter();
-        assert_eq!(
-            mixed.next().map(|record| &record.data),
-            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 1))))
-        );
-        assert_eq!(
-            mixed.next_back().map(|record| &record.data),
-            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 3))))
-        );
-        assert_eq!(
-            mixed.next().map(|record| &record.data),
-            Some(&RData::A(A(Ipv4Addr::new(10, 0, 0, 2))))
-        );
-        assert!(mixed.next().is_none());
     }
 }
