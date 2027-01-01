@@ -24,4 +24,29 @@ pub trait AclAdmin: Send + Sync {
     /// Restoring the startup policy is infallible for the binary's adapter: that
     /// policy was compiled when the process started.
     fn reset(&self) -> Result<AclState, AclAdminError>;
+
+    fn set_cancellable(
+        &self,
+        policy: AclPolicy,
+        cancel: &crate::admin::OverrideCancel,
+    ) -> Result<AclState, AclAdminError> {
+        if !cancel.begin_apply() {
+            return Err(AclAdminError::Internal(
+                "ACL policy override was cancelled before it applied".to_string(),
+            ));
+        }
+        self.set(policy)
+    }
+
+    fn reset_cancellable(
+        &self,
+        cancel: &crate::admin::OverrideCancel,
+    ) -> Result<AclState, AclAdminError> {
+        if !cancel.begin_apply() {
+            return Err(AclAdminError::Internal(
+                "ACL policy override was cancelled before it applied".to_string(),
+            ));
+        }
+        self.reset()
+    }
 }

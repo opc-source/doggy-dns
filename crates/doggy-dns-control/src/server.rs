@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::{
     ServerHandler,
@@ -9,6 +10,7 @@ use rmcp::{
 use serde::Serialize;
 
 use crate::ConfigSnapshot;
+use crate::OverrideCancel;
 use crate::PluginSnapshot;
 use crate::cache_control::{CacheAdminError, CacheFlushOutcome, FlushStrategy, RefreshedName};
 use crate::explain_control::{ExplainAdminError, ExplainRequest};
@@ -371,17 +373,15 @@ impl DoggyMcpServer {
         // management runtime here.
         let state = match update {
             Update::Set(directives) => {
-                run_log_task(
-                    move || control.set(&directives),
-                    |message| ErrorData::invalid_params(message, None),
-                )
+                run_override_task("log level", move |cancel| {
+                    control.set_cancellable(&directives, &cancel)
+                })
                 .await?
             }
             Update::Reset => {
-                run_log_task(
-                    move || control.reset(),
-                    |message| ErrorData::internal_error(message, None),
-                )
+                run_override_task("log level", move |cancel| {
+                    control.reset_cancellable(&cancel)
+                })
                 .await?
             }
         };
@@ -407,8 +407,18 @@ impl DoggyMcpServer {
         let update = either_or_reset(args.policy, args.reset, "policy", "policy")?;
         let control = Arc::clone(&self.state.acl_control);
         let state = match update {
-            Update::Set(policy) => run_policy_task("ACL", move || control.set(policy)).await?,
-            Update::Reset => run_policy_task("ACL", move || control.reset()).await?,
+            Update::Set(policy) => {
+                run_override_task("ACL policy", move |cancel| {
+                    control.set_cancellable(policy, &cancel)
+                })
+                .await?
+            }
+            Update::Reset => {
+                run_override_task("ACL policy", move |cancel| {
+                    control.reset_cancellable(&cancel)
+                })
+                .await?
+            }
         };
         json_text(&state)
     }
@@ -431,8 +441,18 @@ impl DoggyMcpServer {
         let update = either_or_reset(args.policy, args.reset, "policy", "policy")?;
         let control = Arc::clone(&self.state.rrl_control);
         let state = match update {
-            Update::Set(policy) => run_policy_task("RRL", move || control.set(policy)).await?,
-            Update::Reset => run_policy_task("RRL", move || control.reset()).await?,
+            Update::Set(policy) => {
+                run_override_task("RRL policy", move |cancel| {
+                    control.set_cancellable(policy, &cancel)
+                })
+                .await?
+            }
+            Update::Reset => {
+                run_override_task("RRL policy", move |cancel| {
+                    control.reset_cancellable(&cancel)
+                })
+                .await?
+            }
         };
         json_text(&state)
     }
@@ -487,7 +507,7 @@ impl DoggyMcpServer {
 
     #[tool(
         name = "explain_query",
-        description = "Explain how a hypothetical DNS query is handled: view, ACL, first matching plugin/zone and SQL cache detail. Read-only by default; resolve=true performs a real admin resolution and may write caches.",
+        description = "Explain how a hypothetical DNS query is handled: view, ACL, first matching plugin/zone and SQL/Nacos cache detail. Read-only by default; resolve=true performs a real admin resolution and may write caches.",
         annotations(
             title = "Explain DNS query handling",
             read_only_hint = false,
@@ -582,34 +602,52 @@ fn ensure_log_outputs(state: &crate::log_control::LogLevelState) -> Result<(), E
     }
 }
 
-async fn run_log_task<F>(
-    task: F,
-    map_error: fn(String) -> ErrorData,
-) -> Result<crate::log_control::LogLevelState, ErrorData>
-where
-    F: FnOnce() -> Result<crate::log_control::LogLevelState, String> + Send + 'static,
-{
-    tokio::task::spawn_blocking(task)
-        .await
-        .map_err(|error| {
-            ErrorData::internal_error(format!("log level task failed: {error}"), None)
-        })?
-        .map_err(map_error)
-}
+/// Upper bound on a policy/log override waiting for its blocking task, above
+/// the runtime's own mutation-writer wait bound so the adapter reports first.
+const OVERRIDE_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Policy replacement touches kernel maps and can block, so run it off the
-/// async worker and map both join failures and policy errors.
-async fn run_policy_task<T, F>(label: &'static str, task: F) -> Result<T, ErrorData>
+/// Policy/log replacement touches kernel maps and can block on a reload
+/// commit's mutation writer, so run it off the async worker and bound the wait.
+async fn run_override_task<T, F>(label: &'static str, task: F) -> Result<T, ErrorData>
 where
     T: Send + 'static,
-    F: FnOnce() -> Result<T, crate::admin::AdminError> + Send + 'static,
+    F: FnOnce(OverrideCancel) -> Result<T, crate::admin::AdminError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(task)
-        .await
-        .map_err(|error| {
-            ErrorData::internal_error(format!("{label} policy task failed: {error}"), None)
-        })?
-        .map_err(admin_error)
+    run_override_task_with_timeout(label, OVERRIDE_TIMEOUT, task).await
+}
+
+async fn run_override_task_with_timeout<T, F>(
+    label: &'static str,
+    timeout: Duration,
+    task: F,
+) -> Result<T, ErrorData>
+where
+    T: Send + 'static,
+    F: FnOnce(OverrideCancel) -> Result<T, crate::admin::AdminError> + Send + 'static,
+{
+    let cancel = OverrideCancel::new();
+    let task_cancel = cancel.clone();
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || task(task_cancel)),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result.map_err(admin_error),
+        Ok(Err(error)) => Err(ErrorData::internal_error(
+            format!("{label} task failed: {error}"),
+            None,
+        )),
+        Err(_) => {
+            let applying = cancel.cancel();
+            let message = if applying {
+                format!("{label} override timed out while being applied; it may still complete")
+            } else {
+                format!("{label} override timed out before it was applied")
+            };
+            Err(ErrorData::internal_error(message, None))
+        }
+    }
 }
 
 // rmcp requires a literal here; keep it in sync with CARGO_PKG_VERSION

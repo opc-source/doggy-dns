@@ -68,6 +68,15 @@ struct KernelShared {
     pending: AtomicBool,
 }
 
+/// Recover the policy guard instead of latching a control-plane failure: a
+/// poisoned lock still holds the last complete policy state.
+fn lock_state(shared: &KernelShared) -> std::sync::MutexGuard<'_, KernelState> {
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Publish a target behind the bypass, rebuilding only the maps it marks
 /// dirty, and release the bypass with the final ACL header once they succeed.
 fn publish_target(maps: &mut KernelMaps, target: &KernelTarget) -> Result<(), String> {
@@ -132,10 +141,7 @@ fn spawn_retry(shared: &Arc<KernelShared>, state: &mut KernelState, version: u64
             tokio::time::sleep(Duration::from_secs(delay)).await;
             let shared = Arc::clone(&shared);
             let result = tokio::task::spawn_blocking(move || {
-                let mut state = match shared.state.lock() {
-                    Ok(state) => state,
-                    Err(_) => return RetryStep::Done,
-                };
+                let mut state = lock_state(&shared);
                 if state.retry_version != Some(version)
                     || shared.generation.load(Ordering::Acquire) != version
                 {
@@ -190,10 +196,7 @@ enum KernelPolicy {
 /// the latest effective policies in `target` and schedules a retry, the same
 /// way a reload publication does; a successful write clears the pending flag.
 fn apply_override(shared: &Arc<KernelShared>, policy: KernelPolicy) -> Result<(), String> {
-    let mut state = shared
-        .state
-        .lock()
-        .map_err(|_| "XDP policy handle poisoned".to_string())?;
+    let mut state = lock_state(shared);
     let version = shared.generation.load(Ordering::Acquire);
     let mut target = match state.target.take() {
         Some(target) => target,
@@ -247,11 +250,7 @@ struct KernelReload(Arc<KernelShared>);
 
 impl KernelPort for KernelReload {
     fn begin_reload(&self) -> Result<(), String> {
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .map_err(|_| "XDP policy handle poisoned".to_string())?;
+        let mut state = lock_state(&self.0);
         state.maps.acl.begin_bypass()?;
         self.0.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -263,11 +262,7 @@ impl KernelPort for KernelReload {
 
     fn finish_reload(&self, update: KernelUpdate) -> Result<(), String> {
         let result = {
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .map_err(|_| "XDP policy handle poisoned".to_string())?;
+            let mut state = lock_state(&self.0);
             let version = self.0.generation.load(Ordering::Acquire);
             // A previous failed publication may still owe the kernel tables,
             // even when this candidate did not change them again.
@@ -343,7 +338,7 @@ impl XdpCachePurge for MapPurger {
         };
         self.0
             .lock()
-            .map_err(|_| "purge handle poisoned".to_string())?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .purge(Some(&filter))
             .map_err(|error| format!("{error:#}"))
     }
@@ -351,7 +346,7 @@ impl XdpCachePurge for MapPurger {
     fn purge_all(&self) -> Result<u64, String> {
         self.0
             .lock()
-            .map_err(|_| "purge handle poisoned".to_string())?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .purge(None)
             .map_err(|error| format!("{error:#}"))
     }

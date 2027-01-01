@@ -33,4 +33,29 @@ pub trait RrlAdmin: Send + Sync {
     /// Restoring the startup policy is infallible for the binary's adapter: that
     /// policy was compiled when the process started.
     fn reset(&self) -> Result<RrlState, RrlAdminError>;
+
+    fn set_cancellable(
+        &self,
+        policy: RrlPolicy,
+        cancel: &crate::admin::OverrideCancel,
+    ) -> Result<RrlState, RrlAdminError> {
+        if !cancel.begin_apply() {
+            return Err(RrlAdminError::Internal(
+                "RRL policy override was cancelled before it applied".to_string(),
+            ));
+        }
+        self.set(policy)
+    }
+
+    fn reset_cancellable(
+        &self,
+        cancel: &crate::admin::OverrideCancel,
+    ) -> Result<RrlState, RrlAdminError> {
+        if !cancel.begin_apply() {
+            return Err(RrlAdminError::Internal(
+                "RRL policy override was cancelled before it applied".to_string(),
+            ));
+        }
+        self.reset()
+    }
 }

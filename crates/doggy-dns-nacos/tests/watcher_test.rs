@@ -121,6 +121,8 @@ fn cached_instance_looks_up_exact_dns_weighted_metadata_value() {
         ("true", true),
         ("false", false),
         ("TRUE", false),
+        (" true", false),
+        ("true ", false),
         ("1", false),
         ("", false),
     ] {
@@ -142,12 +144,20 @@ fn cached_instance_converts_nacos_weights_safely() {
     for (weight, expected) in [
         (1.0, 1000),
         (0.5, 500),
+        (0.0014, 1),
+        (0.0015, 2),
         (0.0004, 1),
+        (f64::MIN_POSITIVE, 1),
+        (2.9996, 3000),
         (0.0, 0),
+        (-0.0, 0),
+        (-0.0001, 0),
         (-1.0, 0),
         (f64::NAN, 0),
         (f64::INFINITY, 0),
+        (f64::NEG_INFINITY, 0),
         (1e9, u32::MAX),
+        (f64::MAX, u32::MAX),
     ] {
         let si = weighted_service_instance("10.0.0.1", weight, &[]);
         let cached = CachedInstance::from_service_instance(&si).expect("valid IPv4");

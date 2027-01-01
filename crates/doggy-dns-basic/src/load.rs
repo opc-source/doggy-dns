@@ -26,6 +26,19 @@ pub enum StartupFile {
     Nacos(Box<Bootstrap>),
 }
 
+/// A local process found a Nacos bootstrap on reload, which is a source change
+/// that requires a restart rather than a candidate validation error.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceChangeRequiresRestart;
+
+impl std::fmt::Display for SourceChangeRequiresRestart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("changing configuration source requires restart")
+    }
+}
+
+impl std::error::Error for SourceChangeRequiresRestart {}
+
 pub fn read_startup(path: impl Into<PathBuf>) -> Result<StartupFile> {
     let path = path.into();
     let raw = std::fs::read_to_string(&path)?;
@@ -61,7 +74,7 @@ pub fn read_startup(path: impl Into<PathBuf>) -> Result<StartupFile> {
 pub fn load_config(path: impl Into<PathBuf>) -> Result<LoadedConfig> {
     match read_startup(path)? {
         StartupFile::Local(loaded) => Ok(*loaded),
-        StartupFile::Nacos(_) => anyhow::bail!("changing configuration source requires restart"),
+        StartupFile::Nacos(_) => Err(anyhow::Error::new(SourceChangeRequiresRestart)),
     }
 }
 

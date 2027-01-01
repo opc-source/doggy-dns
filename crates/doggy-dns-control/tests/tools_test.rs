@@ -13,8 +13,8 @@ use doggy_dns_control::server::{
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{
     AclAction, AclAdmin, AclAdminError, AclDefault, AclPolicy, AclState, CacheAdmin,
-    CacheAdminError, CacheFlushOutcome, FlushStrategy, LogLevelAdmin, LogLevelState, RrlAdmin,
-    RrlPolicy,
+    CacheAdminError, CacheFlushOutcome, FlushStrategy, LogLevelAdmin, LogLevelAdminError,
+    LogLevelState, RrlAdmin, RrlPolicy,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::ErrorCode;
@@ -269,11 +269,11 @@ impl LogLevelAdmin for NoOutputs {
         }
     }
 
-    fn set(&self, _directives: &str) -> Result<LogLevelState, String> {
+    fn set(&self, _directives: &str) -> Result<LogLevelState, LogLevelAdminError> {
         Ok(self.current())
     }
 
-    fn reset(&self) -> Result<LogLevelState, String> {
+    fn reset(&self) -> Result<LogLevelState, LogLevelAdminError> {
         Ok(self.current())
     }
 }
@@ -298,12 +298,12 @@ impl LogLevelAdmin for TrackingNoOutputs {
         }
     }
 
-    fn set(&self, _directives: &str) -> Result<LogLevelState, String> {
+    fn set(&self, _directives: &str) -> Result<LogLevelState, LogLevelAdminError> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(self.current())
     }
 
-    fn reset(&self) -> Result<LogLevelState, String> {
+    fn reset(&self) -> Result<LogLevelState, LogLevelAdminError> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(self.current())
     }

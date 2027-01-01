@@ -1,13 +1,17 @@
 #![allow(clippy::disallowed_methods)]
 
-use doggy_dns_nacos::authority::{CatalogAnswer, NacosAuthority, ServiceCatalog};
+use doggy_dns_nacos::authority::{CatalogAnswer, CatalogPeek, NacosAuthority, ServiceCatalog};
 use doggy_dns_nacos::test_support::{TestCatalog, instances, qname};
-use doggy_dns_nacos::watcher::CachedInstance;
+use doggy_dns_nacos::watcher::{CachedInstance, usable_instances};
 use doggy_dns_plugin::authority::{AuthorityHandler, DEFAULT_VIEW_ID};
+use doggy_dns_plugin::explain::{
+    AuthorityExplain, CacheExplain, ExplainDetail, NacosExplain, ResultExplain,
+};
 use doggy_dns_plugin::response::AuthorityResponse;
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::{LowerName, Name, RData, RecordType};
 use hickory_server::zone_handler::{LookupControlFlow, LookupError, LookupOptions};
+use nacos_sdk::api::naming::ServiceInstance;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -424,19 +428,35 @@ async fn apex_soa_matches_the_record_a_negative_answer_carries() {
 /// consulted.
 struct FakeCatalog {
     answer: CatalogAnswer,
+    peek: CatalogPeek,
     asked: Arc<Mutex<Vec<String>>>,
+    peeked: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeCatalog {
     fn new(answer: CatalogAnswer) -> Arc<Self> {
+        let peek = match &answer {
+            CatalogAnswer::Unavailable => CatalogPeek::Local(CatalogAnswer::Unavailable),
+            _ => CatalogPeek::Cached(answer.clone()),
+        };
+        Self::with_peek(answer, peek)
+    }
+
+    fn with_peek(answer: CatalogAnswer, peek: CatalogPeek) -> Arc<Self> {
         Arc::new(Self {
             answer,
+            peek,
             asked: Arc::new(Mutex::new(Vec::new())),
+            peeked: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
     fn asked(&self) -> Vec<String> {
         self.asked.lock().expect("no poisoned mutex").clone()
+    }
+
+    fn peeked(&self) -> Vec<String> {
+        self.peeked.lock().expect("no poisoned mutex").clone()
     }
 }
 
@@ -447,6 +467,14 @@ impl ServiceCatalog for FakeCatalog {
             .expect("no poisoned mutex")
             .push(service.to_string());
         self.answer.clone()
+    }
+
+    async fn peek(&self, service: &str) -> CatalogPeek {
+        self.peeked
+            .lock()
+            .expect("no poisoned mutex")
+            .push(service.to_string());
+        self.peek.clone()
     }
 }
 
@@ -1004,6 +1032,341 @@ async fn weighted_metadata_does_not_change_non_address_queries() {
         authority.as_ref(),
         &qname("weighted-service.nacos.local."),
         RecordType::MX,
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        LookupControlFlow::Break(Ok(AuthorityResponse::Negative {
+            response_code: ResponseCode::NoError,
+            ..
+        }))
+    ));
+}
+
+async fn explain(
+    authority: &dyn AuthorityHandler,
+    name: &str,
+    record_type: RecordType,
+) -> AuthorityExplain {
+    authority
+        .explain(&qname(name), record_type, DEFAULT_VIEW_ID)
+        .await
+        .expect("authority claims in-zone names")
+}
+
+fn nacos_detail(explain: &AuthorityExplain) -> &NacosExplain {
+    match &explain.detail {
+        ExplainDetail::Nacos(nacos) => nacos,
+        other => panic!("expected nacos detail, got {other:?}"),
+    }
+}
+
+fn cached_hit() -> Option<CacheExplain> {
+    Some(CacheExplain {
+        state: "hit",
+        remaining_ttl_secs: None,
+    })
+}
+
+#[tokio::test]
+async fn explain_reports_a_plain_hit_without_consulting_instances() {
+    let (authority, catalog) = catalog_authority(Some(instances(&["10.9.9.9"])));
+    let authority = authority.into_authority(true);
+
+    let explained = explain(
+        authority.as_ref(),
+        "late-service.nacos.local.",
+        RecordType::A,
+    )
+    .await;
+
+    assert_eq!(explained.matched_zone, Some(zones()[0].clone()));
+    assert_eq!(explained.authoritative, Some(true));
+    assert_eq!(explained.reason, None);
+    let detail = nacos_detail(&explained);
+    assert_eq!(detail.cache, cached_hit());
+    assert_eq!(detail.weighted, Some(false));
+    assert_eq!(
+        detail.result,
+        Some(ResultExplain {
+            status: "NOERROR".into(),
+            aa: true,
+            ra: false,
+        })
+    );
+    assert!(
+        catalog.asked().is_empty(),
+        "explain must not call the query path"
+    );
+    assert_eq!(catalog.peeked(), vec!["late-service".to_string()]);
+}
+
+#[tokio::test]
+async fn explain_reports_weighted_positive_answers() {
+    let answer: Arc<[CachedInstance]> = vec![cached_instance("10.0.1.5", 500, true)].into();
+    let catalog = FakeCatalog::new(CatalogAnswer::Instances(Arc::clone(&answer)));
+    let authority = NacosAuthority::new(catalog, zones(), 6).into_authority(true);
+
+    let explained = explain(
+        authority.as_ref(),
+        "weighted-service.nacos.local.",
+        RecordType::A,
+    )
+    .await;
+
+    assert_eq!(explained.reason, None);
+    let detail = nacos_detail(&explained);
+    assert_eq!(detail.cache, cached_hit());
+    assert_eq!(detail.weighted, Some(true));
+    assert_eq!(
+        detail.result,
+        Some(ResultExplain {
+            status: "NOERROR".into(),
+            aa: true,
+            ra: false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn explain_reports_nodata_for_a_family_the_service_lacks() {
+    let (authority, _catalog) = catalog_authority(Some(instances(&["10.9.9.9"])));
+    let authority = authority.into_authority(true);
+
+    let explained = explain(
+        authority.as_ref(),
+        "late-service.nacos.local.",
+        RecordType::AAAA,
+    )
+    .await;
+
+    assert_eq!(explained.reason, None);
+    let detail = nacos_detail(&explained);
+    assert_eq!(detail.cache, cached_hit());
+    assert_eq!(detail.weighted, None);
+    assert_eq!(
+        detail.result,
+        Some(ResultExplain {
+            status: "NODATA".into(),
+            aa: true,
+            ra: false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn explain_reports_nxdomain_for_an_unknown_service() {
+    let (authority, _catalog) = catalog_authority(None);
+    let authority = authority.into_authority(true);
+
+    let explained = explain(
+        authority.as_ref(),
+        "never-registered.nacos.local.",
+        RecordType::A,
+    )
+    .await;
+
+    assert_eq!(explained.reason, None);
+    let detail = nacos_detail(&explained);
+    assert_eq!(detail.cache, cached_hit());
+    assert_eq!(detail.weighted, None);
+    assert_eq!(
+        detail.result,
+        Some(ResultExplain {
+            status: "NXDOMAIN".into(),
+            aa: true,
+            ra: false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn explain_reports_failure_as_lookup_error() {
+    let (authority, _catalog) = unavailable_catalog_authority();
+    let authority = authority.into_authority(true);
+
+    let explained = explain(
+        authority.as_ref(),
+        "during-outage.nacos.local.",
+        RecordType::A,
+    )
+    .await;
+
+    assert_eq!(explained.reason, Some("lookup_error"));
+    let detail = nacos_detail(&explained);
+    assert_eq!(detail.cache, None);
+    assert_eq!(detail.result, None);
+    assert_eq!(detail.weighted, None);
+}
+
+#[tokio::test]
+async fn explain_cache_miss_does_not_invent_a_verdict() {
+    let catalog = FakeCatalog::with_peek(
+        CatalogAnswer::Instances(instances(&["10.9.9.9"])),
+        CatalogPeek::Miss,
+    );
+    let authority = NacosAuthority::new(catalog.clone(), zones(), 6).into_authority(true);
+
+    let explained = explain(authority.as_ref(), "unseen.nacos.local.", RecordType::A).await;
+
+    assert_eq!(explained.reason, Some("cache_miss"));
+    let detail = nacos_detail(&explained);
+    assert_eq!(
+        detail.cache,
+        Some(CacheExplain {
+            state: "miss",
+            remaining_ttl_secs: None,
+        })
+    );
+    assert_eq!(detail.result, None);
+    assert_eq!(detail.weighted, None);
+    assert!(catalog.asked().is_empty());
+}
+
+#[tokio::test]
+async fn explain_overlay_skips_negatives_and_classes_positives() {
+    let (missing, _catalog) = catalog_authority(None);
+    let overlay = missing.into_authority(false);
+    let explained = explain(overlay.as_ref(), "missing.nacos.local.", RecordType::A).await;
+    assert_eq!(explained.reason, Some("overlay_negative_skip"));
+    assert_eq!(nacos_detail(&explained).result, None);
+
+    let (positive, _catalog) = catalog_authority(Some(instances(&["10.9.9.9"])));
+    let overlay = positive.into_authority(false);
+    let explained = explain(overlay.as_ref(), "late-service.nacos.local.", RecordType::A).await;
+    assert_eq!(explained.reason, None);
+    assert_eq!(
+        nacos_detail(&explained).result,
+        Some(ResultExplain {
+            status: "NOERROR".into(),
+            aa: false,
+            ra: true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn explain_answers_the_zone_apex_locally() {
+    let catalog = FakeCatalog::new(CatalogAnswer::Instances(instances(&["10.9.9.9"])));
+    let authority = NacosAuthority::new(catalog.clone(), zones(), 6).into_authority(true);
+
+    let soa = explain(authority.as_ref(), "nacos.local.", RecordType::SOA).await;
+    assert_eq!(soa.matched_zone, Some(zones()[0].clone()));
+    assert_eq!(soa.reason, None);
+    let detail = nacos_detail(&soa);
+    assert_eq!(detail.cache, None);
+    assert_eq!(detail.weighted, None);
+    assert_eq!(
+        detail.result,
+        Some(ResultExplain {
+            status: "NOERROR".into(),
+            aa: true,
+            ra: false,
+        })
+    );
+
+    let nodata = explain(authority.as_ref(), "nacos.local.", RecordType::A).await;
+    assert_eq!(nodata.reason, None);
+    let detail = nacos_detail(&nodata);
+    assert_eq!(detail.cache, None);
+    assert_eq!(detail.weighted, None);
+    assert_eq!(
+        detail.result,
+        Some(ResultExplain {
+            status: "NODATA".into(),
+            aa: true,
+            ra: false,
+        })
+    );
+    assert!(catalog.asked().is_empty());
+    assert!(catalog.peeked().is_empty());
+}
+
+#[tokio::test]
+async fn explain_returns_none_outside_the_zone() {
+    let (authority, catalog) = catalog_authority(Some(instances(&["10.9.9.9"])));
+    let authority = authority.into_authority(true);
+
+    assert!(
+        authority
+            .explain(&qname("www.google.com."), RecordType::A, DEFAULT_VIEW_ID)
+            .await
+            .is_none()
+    );
+    assert!(catalog.asked().is_empty());
+    assert!(catalog.peeked().is_empty());
+}
+
+fn service_instance_with_weight(ip: &str, weight: f64, weighted: bool) -> ServiceInstance {
+    let mut metadata = std::collections::HashMap::new();
+    if weighted {
+        metadata.insert("dns.weighted".to_string(), "true".to_string());
+    }
+    ServiceInstance {
+        instance_id: None,
+        ip: ip.to_string(),
+        port: 8080,
+        weight,
+        healthy: true,
+        enabled: true,
+        ephemeral: true,
+        cluster_name: None,
+        service_name: None,
+        metadata,
+    }
+}
+
+#[tokio::test]
+async fn weighted_metadata_edge_weights_are_preserved_or_zeroed() {
+    let usable = usable_instances(&[
+        service_instance_with_weight("10.0.1.5", 0.0004, true),
+        service_instance_with_weight("10.0.1.6", 2.5, true),
+        service_instance_with_weight("10.0.1.7", 1e308, true),
+        service_instance_with_weight("10.0.1.8", f64::NAN, true),
+        service_instance_with_weight("10.0.1.9", -3.0, true),
+        service_instance_with_weight("10.0.1.10", f64::MIN_POSITIVE, true),
+    ]);
+    let cache = Arc::new(TestCatalog::new());
+    cache.insert("edge-weighted".to_string(), usable.to_vec());
+    let authority = NacosAuthority::new(cache, zones(), 6).into_authority(true);
+
+    let result = lookup(
+        authority.as_ref(),
+        &qname("edge-weighted.nacos.local."),
+        RecordType::A,
+    )
+    .await;
+
+    match result {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Weighted {
+            answers, weights, ..
+        })) => {
+            assert_eq!(answers.len(), 6);
+            assert_eq!(
+                weights.as_ref(),
+                &[1, 2500, u32::MAX, 0, 0, 1],
+                "fractional, zero-scaled, huge, NaN and negative weights follow the contract"
+            );
+        }
+        other => panic!("expected a weighted answer, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn weighted_metadata_with_only_invalid_weights_answers_nodata() {
+    let usable = usable_instances(&[
+        service_instance_with_weight("10.0.1.8", f64::NAN, true),
+        service_instance_with_weight("10.0.1.9", -3.0, true),
+    ]);
+    let cache = Arc::new(TestCatalog::new());
+    cache.insert("zero-weighted".to_string(), usable.to_vec());
+    let authority = NacosAuthority::new(cache, zones(), 6).into_authority(true);
+
+    let result = lookup(
+        authority.as_ref(),
+        &qname("zero-weighted.nacos.local."),
+        RecordType::A,
     )
     .await;
 

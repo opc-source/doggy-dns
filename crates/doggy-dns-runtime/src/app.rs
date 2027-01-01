@@ -270,13 +270,19 @@ pub(crate) async fn async_main(
     // The probe starts only after the port is bound: startup (and its logs)
     // reads as "serving, probing the roots", never "probing while unbindable".
     let mut live = control_plane::build_live_state(&watchers, sql_store.as_ref(), xdp.enabled());
+    let config_metrics = telemetry.config_metrics();
     if let Some(source) = &mut remote {
-        tasks.lkg = Some(source.start(&mut live));
+        let on_persist_failure = config_metrics.as_ref().map(|metrics| {
+            let metrics = Arc::clone(metrics);
+            Arc::new(move |delta: u64| metrics.record_persist_failures(delta))
+                as crate::remote::PersistFailureRecorder
+        });
+        tasks.lkg = Some(source.start(&mut live, on_persist_failure));
         if let Some(probe) = source.persisted_probe() {
             reload_state.set_persisted_probe(probe);
         }
     }
-    if let Some(metrics) = telemetry.config_metrics() {
+    if let Some(metrics) = config_metrics {
         reload_state.attach_metrics(metrics);
     }
     {

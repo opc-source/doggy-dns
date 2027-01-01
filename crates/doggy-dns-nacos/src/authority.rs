@@ -4,7 +4,10 @@ use crate::mapping::{service_name_from_name, to_dns_records, to_weighted_records
 use crate::watcher::CachedInstance;
 use async_trait::async_trait;
 use doggy_dns_plugin::authority::AuthorityHandler;
-use doggy_dns_plugin::explain::{AuthorityExplain, ExplainDetail};
+use doggy_dns_plugin::explain::{
+    AuthorityExplain, CacheExplain, ExplainDetail, NacosExplain, ResultExplain,
+};
+use doggy_dns_plugin::naming::response_status_name;
 use doggy_dns_plugin::response::{AuthorityResponse, enter_chain};
 use doggy_dns_plugin::zone_scope::ZoneSet;
 use hickory_proto::op::ResponseCode;
@@ -32,6 +35,19 @@ pub enum CatalogAnswer {
     Unavailable,
 }
 
+/// Read-only catalog evidence for `explain`.
+///
+/// `peek` must not touch ledger timestamps, caches, subscriptions or Nacos.
+#[derive(Debug, Clone)]
+pub enum CatalogPeek {
+    /// The decision is backed by a cached snapshot; cache state is `hit`.
+    Cached(CatalogAnswer),
+    /// The catalog decides locally without consulting a cache.
+    Local(CatalogAnswer),
+    /// No local evidence exists; a real lookup would read Nacos (cache miss).
+    Miss,
+}
+
 /// Where the authority reads a service's instances from on every query.
 ///
 /// The authority keeps no second copy, so a deletion the catalog has absorbed
@@ -41,12 +57,30 @@ pub enum CatalogAnswer {
 /// Generic rather than `dyn` to keep the query path inline.
 pub trait ServiceCatalog: Send + Sync {
     fn instances(&self, service: &str) -> impl Future<Output = CatalogAnswer> + Send;
+
+    /// Read-only evidence for [`AuthorityHandler::explain`]; the default has
+    /// none, so an unimplemented catalog reports a cache miss rather than
+    /// risking a side effect.
+    fn peek(&self, _service: &str) -> impl Future<Output = CatalogPeek> + Send {
+        std::future::ready(CatalogPeek::Miss)
+    }
 }
 
 /// Apex data for one configured zone, built once.
 struct ZoneApex {
     soa: Arc<Record>,
     ns: Vec<Record>,
+}
+
+impl ZoneApex {
+    fn decision(&self, rtype: RecordType) -> Decision {
+        match rtype {
+            RecordType::SOA => Decision::Positive(vec![self.soa.as_ref().clone()]),
+            RecordType::NS if !self.ns.is_empty() => Decision::Positive(self.ns.clone()),
+            // The zone exists, so every other apex type is NODATA.
+            _ => Decision::Negative(ResponseCode::NoError, Arc::clone(&self.soa)),
+        }
+    }
 }
 
 /// One answer decision, before the class (AA/RA, SOA attachment) is applied.
@@ -124,12 +158,7 @@ impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
         // `num_labels()` discounts a leading wildcard label, so equal counts
         // are not equality here: `*.zone.` would look like its own apex.
         if name == origin {
-            return match rtype {
-                RecordType::SOA => Decision::Positive(vec![apex.soa.as_ref().clone()]),
-                RecordType::NS if !apex.ns.is_empty() => Decision::Positive(apex.ns.clone()),
-                // The zone exists, so every other apex type is NODATA.
-                _ => Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa)),
-            };
+            return apex.decision(rtype);
         }
 
         let Some(service) = service_name_from_name(name, origin) else {
@@ -139,34 +168,93 @@ impl<C: ServiceCatalog + 'static> NacosAuthority<C> {
         // Every in-zone query reads the catalog, address type or not: without a
         // local copy this is the only way to tell an existing service (NODATA for
         // a type it does not serve) from an unknown one (NXDOMAIN).
-        match self.catalog.instances(&service).await {
+        let answer = self.catalog.instances(&service).await;
+        self.decide_catalog_answer(name, rtype, &apex.soa, answer)
+    }
+
+    fn decide_catalog_answer(
+        &self,
+        name: &LowerName,
+        rtype: RecordType,
+        soa: &Arc<Record>,
+        answer: CatalogAnswer,
+    ) -> Decision {
+        match answer {
             CatalogAnswer::Instances(instances) => {
-                // The service exists, but we only serve address records.
-                if !matches!(rtype, RecordType::A | RecordType::AAAA) {
-                    return Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa));
-                }
-                if instances.iter().any(|instance| instance.weighted) {
-                    let (answers, weights) = to_weighted_records(name, &instances, self.ttl, rtype);
-                    if answers.is_empty() || weights.iter().all(|&weight| weight == 0) {
-                        // The family has no records or every weight is zero.
-                        Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa))
-                    } else {
-                        Decision::Weighted { answers, weights }
-                    }
-                } else {
-                    let records = to_dns_records(name, &instances, self.ttl, rtype);
-                    if records.is_empty() {
-                        // Service exists, but has no address of the requested family.
-                        Decision::Negative(ResponseCode::NoError, Arc::clone(&apex.soa))
-                    } else {
-                        Decision::Positive(records)
-                    }
-                }
+                self.decide_instances(name, rtype, soa, &instances)
             }
-            CatalogAnswer::Unknown => {
-                Decision::Negative(ResponseCode::NXDomain, Arc::clone(&apex.soa))
-            }
+            CatalogAnswer::Unknown => Decision::Negative(ResponseCode::NXDomain, Arc::clone(soa)),
             CatalogAnswer::Unavailable => Decision::Failure,
+        }
+    }
+
+    fn decide_instances(
+        &self,
+        name: &LowerName,
+        rtype: RecordType,
+        soa: &Arc<Record>,
+        instances: &[CachedInstance],
+    ) -> Decision {
+        // The service exists, but we only serve address records.
+        if !matches!(rtype, RecordType::A | RecordType::AAAA) {
+            return Decision::Negative(ResponseCode::NoError, Arc::clone(soa));
+        }
+        if instances.iter().any(|instance| instance.weighted) {
+            let (answers, weights) = to_weighted_records(name, instances, self.ttl, rtype);
+            if answers.is_empty() || weights.iter().all(|&weight| weight == 0) {
+                // The family has no records or every weight is zero.
+                Decision::Negative(ResponseCode::NoError, Arc::clone(soa))
+            } else {
+                Decision::Weighted { answers, weights }
+            }
+        } else {
+            let records = to_dns_records(name, instances, self.ttl, rtype);
+            if records.is_empty() {
+                // Service exists, but has no address of the requested family.
+                Decision::Negative(ResponseCode::NoError, Arc::clone(soa))
+            } else {
+                Decision::Positive(records)
+            }
+        }
+    }
+
+    fn explain_decision(
+        &self,
+        origin: &LowerName,
+        decision: Decision,
+        cache: Option<CacheExplain>,
+        weighted: Option<bool>,
+    ) -> AuthorityExplain {
+        let (result, reason) = match decision {
+            Decision::Skip => (None, None),
+            Decision::Positive(_) | Decision::Weighted { .. } => (
+                Some(ResultExplain {
+                    status: "NOERROR".to_string(),
+                    aa: self.authoritative,
+                    ra: !self.authoritative,
+                }),
+                None,
+            ),
+            Decision::Negative(code, _) if self.authoritative => (
+                Some(ResultExplain {
+                    status: response_status_name(code, false).into_owned(),
+                    aa: true,
+                    ra: false,
+                }),
+                None,
+            ),
+            Decision::Negative(_, _) => (None, Some("overlay_negative_skip")),
+            Decision::Failure => (None, Some("lookup_error")),
+        };
+        AuthorityExplain {
+            matched_zone: Some(origin.clone()),
+            authoritative: Some(self.authoritative),
+            detail: ExplainDetail::Nacos(NacosExplain {
+                cache,
+                result,
+                weighted,
+            }),
+            reason,
         }
     }
 
@@ -232,16 +320,54 @@ impl<C: ServiceCatalog + 'static> AuthorityHandler for NacosAuthority<C> {
     async fn explain(
         &self,
         name: &LowerName,
-        _record_type: RecordType,
+        record_type: RecordType,
         _view: u32,
     ) -> Option<AuthorityExplain> {
         let origin = self.zones.longest_match(name)?;
-        Some(AuthorityExplain {
-            matched_zone: Some(origin.clone()),
-            authoritative: Some(self.authoritative),
-            detail: ExplainDetail::Unsupported,
-            reason: Some("plugin_not_inspectable"),
-        })
+        let apex = self.apexes.get(origin)?;
+        if name == origin {
+            return Some(self.explain_decision(origin, apex.decision(record_type), None, None));
+        }
+        let Some(service) = service_name_from_name(name, origin) else {
+            return Some(self.explain_decision(
+                origin,
+                Decision::Negative(ResponseCode::NXDomain, Arc::clone(&apex.soa)),
+                None,
+                None,
+            ));
+        };
+        let (answer, cache) = match self.catalog.peek(&service).await {
+            CatalogPeek::Miss => {
+                return Some(AuthorityExplain {
+                    matched_zone: Some(origin.clone()),
+                    authoritative: Some(self.authoritative),
+                    detail: ExplainDetail::Nacos(NacosExplain {
+                        cache: Some(CacheExplain {
+                            state: "miss",
+                            remaining_ttl_secs: None,
+                        }),
+                        result: None,
+                        weighted: None,
+                    }),
+                    reason: Some("cache_miss"),
+                });
+            }
+            CatalogPeek::Cached(answer) => (
+                answer,
+                Some(CacheExplain {
+                    state: "hit",
+                    remaining_ttl_secs: None,
+                }),
+            ),
+            CatalogPeek::Local(answer) => (answer, None),
+        };
+        let decision = self.decide_catalog_answer(name, record_type, &apex.soa, answer);
+        let weighted = match &decision {
+            Decision::Weighted { .. } => Some(true),
+            Decision::Positive(_) => Some(false),
+            _ => None,
+        };
+        Some(self.explain_decision(origin, decision, cache, weighted))
     }
 }
 

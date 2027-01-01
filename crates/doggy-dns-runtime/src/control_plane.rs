@@ -4,9 +4,10 @@ use crate::plugins::NacosWatcher;
 use crate::reload_admin::ReloadState;
 use crate::sql_metrics::SqlSnapshotStore;
 use doggy_dns_basic::DoggyDnsConfig;
+use doggy_dns_control::OverrideCancel;
 use doggy_dns_control::acl_control::{AclAdmin, AclAdminError, AclPolicy, AclState};
 use doggy_dns_control::live::LiveState;
-use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelState};
+use doggy_dns_control::log_control::{LogLevelAdmin, LogLevelAdminError, LogLevelState};
 use doggy_dns_control::rrl_control::{RrlAdmin, RrlAdminError, RrlPolicy, RrlState};
 use doggy_dns_core::security::{Acl, AclStatus, Rrl, RrlStatus};
 use doggy_dns_observability::{LogLevelHandle, LogLevels};
@@ -47,14 +48,34 @@ pub(crate) fn acl_admin(acl: Arc<Acl>, reload: Arc<ReloadState>) -> Arc<dyn AclA
 }
 
 /// Serialize one runtime policy change with reload commits and record its
-/// generation impact from the effective-policy difference.
+/// generation impact from the effective-policy difference. The mutation
+/// writer wait is bounded so a long reload commit cannot pin the blocking
+/// thread running this override.
 fn with_override<T, E>(
     reload: &ReloadState,
     field: &'static str,
     active: bool,
+    cancel: Option<&OverrideCancel>,
+    on_error: fn(String) -> E,
     apply: impl FnOnce() -> Result<(T, bool), E>,
 ) -> Result<T, E> {
-    let guard = reload.lock_mutation_blocking();
+    if cancel.is_some_and(OverrideCancel::is_cancelled) {
+        return Err(on_error(format!(
+            "the {field} override was cancelled before it applied"
+        )));
+    }
+    let guard = reload.lock_mutation_blocking().map_err(|_| {
+        on_error(format!(
+            "timed out waiting for the active reload commit before applying the {field} override"
+        ))
+    })?;
+    if let Some(cancel) = cancel
+        && !cancel.begin_apply()
+    {
+        return Err(on_error(format!(
+            "the {field} override was cancelled before it applied"
+        )));
+    }
     let (value, changed) = apply()?;
     reload.set_override_locked(&guard, field, active, changed);
     Ok(value)
@@ -67,30 +88,70 @@ struct CoreAcl {
     reload: Arc<ReloadState>,
 }
 
+impl CoreAcl {
+    fn set_with(
+        &self,
+        policy: AclPolicy,
+        cancel: Option<&OverrideCancel>,
+    ) -> Result<AclState, AclAdminError> {
+        // Same lock order as a reload commit: mutation writer, then policy
+        // writer. A policy that does not compile is the caller's mistake, not
+        // a server failure, so it maps to `invalid_params` on the MCP side.
+        with_override(
+            &self.reload,
+            "acl",
+            true,
+            cancel,
+            AclAdminError::Internal,
+            || {
+                let before = self.acl.status().config;
+                self.acl.set(policy).map_err(AclAdminError::Invalid)?;
+                let changed = self.acl.status().config != before;
+                Ok((self.current(), changed))
+            },
+        )
+    }
+
+    fn reset_with(&self, cancel: Option<&OverrideCancel>) -> Result<AclState, AclAdminError> {
+        with_override(
+            &self.reload,
+            "acl",
+            false,
+            cancel,
+            AclAdminError::Internal,
+            || {
+                let before = self.acl.status().config;
+                self.acl.reset();
+                let changed = self.acl.status().config != before;
+                Ok((self.current(), changed))
+            },
+        )
+    }
+}
+
 impl AclAdmin for CoreAcl {
     fn current(&self) -> AclState {
         to_acl_state(self.acl.status())
     }
 
     fn set(&self, policy: AclPolicy) -> Result<AclState, AclAdminError> {
-        // Same lock order as a reload commit: mutation writer, then policy
-        // writer. A policy that does not compile is the caller's mistake, not
-        // a server failure, so it maps to `invalid_params` on the MCP side.
-        with_override(&self.reload, "acl", true, || {
-            let before = self.acl.status().config;
-            self.acl.set(policy).map_err(AclAdminError::Invalid)?;
-            let changed = self.acl.status().config != before;
-            Ok((self.current(), changed))
-        })
+        self.set_with(policy, None)
     }
 
     fn reset(&self) -> Result<AclState, AclAdminError> {
-        with_override(&self.reload, "acl", false, || {
-            let before = self.acl.status().config;
-            self.acl.reset();
-            let changed = self.acl.status().config != before;
-            Ok((self.current(), changed))
-        })
+        self.reset_with(None)
+    }
+
+    fn set_cancellable(
+        &self,
+        policy: AclPolicy,
+        cancel: &OverrideCancel,
+    ) -> Result<AclState, AclAdminError> {
+        self.set_with(policy, Some(cancel))
+    }
+
+    fn reset_cancellable(&self, cancel: &OverrideCancel) -> Result<AclState, AclAdminError> {
+        self.reset_with(Some(cancel))
     }
 }
 
@@ -105,27 +166,67 @@ struct CoreRrl {
     reload: Arc<ReloadState>,
 }
 
+impl CoreRrl {
+    fn set_with(
+        &self,
+        policy: RrlPolicy,
+        cancel: Option<&OverrideCancel>,
+    ) -> Result<RrlState, RrlAdminError> {
+        with_override(
+            &self.reload,
+            "rrl",
+            true,
+            cancel,
+            RrlAdminError::Internal,
+            || {
+                let before = self.rrl.status().config;
+                self.rrl.set(policy).map_err(RrlAdminError::Invalid)?;
+                let changed = self.rrl.status().config != before;
+                Ok((self.current(), changed))
+            },
+        )
+    }
+
+    fn reset_with(&self, cancel: Option<&OverrideCancel>) -> Result<RrlState, RrlAdminError> {
+        with_override(
+            &self.reload,
+            "rrl",
+            false,
+            cancel,
+            RrlAdminError::Internal,
+            || {
+                let before = self.rrl.status().config;
+                self.rrl.reset();
+                let changed = self.rrl.status().config != before;
+                Ok((self.current(), changed))
+            },
+        )
+    }
+}
+
 impl RrlAdmin for CoreRrl {
     fn current(&self) -> RrlState {
         to_rrl_state(self.rrl.status())
     }
 
     fn set(&self, policy: RrlPolicy) -> Result<RrlState, RrlAdminError> {
-        with_override(&self.reload, "rrl", true, || {
-            let before = self.rrl.status().config;
-            self.rrl.set(policy).map_err(RrlAdminError::Invalid)?;
-            let changed = self.rrl.status().config != before;
-            Ok((self.current(), changed))
-        })
+        self.set_with(policy, None)
     }
 
     fn reset(&self) -> Result<RrlState, RrlAdminError> {
-        with_override(&self.reload, "rrl", false, || {
-            let before = self.rrl.status().config;
-            self.rrl.reset();
-            let changed = self.rrl.status().config != before;
-            Ok((self.current(), changed))
-        })
+        self.reset_with(None)
+    }
+
+    fn set_cancellable(
+        &self,
+        policy: RrlPolicy,
+        cancel: &OverrideCancel,
+    ) -> Result<RrlState, RrlAdminError> {
+        self.set_with(policy, Some(cancel))
+    }
+
+    fn reset_cancellable(&self, cancel: &OverrideCancel) -> Result<RrlState, RrlAdminError> {
+        self.reset_with(Some(cancel))
     }
 }
 
@@ -255,39 +356,93 @@ struct ObservabilityLogs {
     reload: Arc<ReloadState>,
 }
 
+impl ObservabilityLogs {
+    fn set_with(
+        &self,
+        directives: &str,
+        cancel: Option<&OverrideCancel>,
+    ) -> Result<LogLevelState, LogLevelAdminError> {
+        let current = self.handle.current();
+        if current.stdout.is_none() && current.otlp.is_none() {
+            return Err(LogLevelAdminError::Invalid(
+                "no log output is enabled; check the observability.logs settings".to_string(),
+            ));
+        }
+        with_override(
+            &self.reload,
+            "log_level",
+            true,
+            cancel,
+            LogLevelAdminError::Internal,
+            || {
+                let before = to_control(self.handle.current());
+                let state = self
+                    .handle
+                    .set(directives)
+                    .map(to_control)
+                    .map_err(LogLevelAdminError::Invalid)?;
+                let changed = before.stdout != state.stdout || before.otlp != state.otlp;
+                Ok((state, changed))
+            },
+        )
+    }
+
+    fn reset_with(
+        &self,
+        cancel: Option<&OverrideCancel>,
+    ) -> Result<LogLevelState, LogLevelAdminError> {
+        let current = self.handle.current();
+        if current.stdout.is_none() && current.otlp.is_none() {
+            return Err(LogLevelAdminError::Invalid(
+                "no log output is enabled; check the observability.logs settings".to_string(),
+            ));
+        }
+        with_override(
+            &self.reload,
+            "log_level",
+            false,
+            cancel,
+            LogLevelAdminError::Internal,
+            || {
+                let before = to_control(self.handle.current());
+                let state = self
+                    .handle
+                    .reset()
+                    .map(to_control)
+                    .map_err(LogLevelAdminError::Internal)?;
+                let changed = before.stdout != state.stdout || before.otlp != state.otlp;
+                Ok((state, changed))
+            },
+        )
+    }
+}
+
 impl LogLevelAdmin for ObservabilityLogs {
     fn current(&self) -> LogLevelState {
         to_control(self.handle.current())
     }
 
-    fn set(&self, directives: &str) -> Result<LogLevelState, String> {
-        let current = self.handle.current();
-        if current.stdout.is_none() && current.otlp.is_none() {
-            return Err(
-                "no log output is enabled; check the observability.logs settings".to_string(),
-            );
-        }
-        with_override(&self.reload, "log_level", true, || {
-            let before = to_control(self.handle.current());
-            let state = self.handle.set(directives).map(to_control)?;
-            let changed = before.stdout != state.stdout || before.otlp != state.otlp;
-            Ok((state, changed))
-        })
+    fn set(&self, directives: &str) -> Result<LogLevelState, LogLevelAdminError> {
+        self.set_with(directives, None)
     }
 
-    fn reset(&self) -> Result<LogLevelState, String> {
-        let current = self.handle.current();
-        if current.stdout.is_none() && current.otlp.is_none() {
-            return Err(
-                "no log output is enabled; check the observability.logs settings".to_string(),
-            );
-        }
-        with_override(&self.reload, "log_level", false, || {
-            let before = to_control(self.handle.current());
-            let state = self.handle.reset().map(to_control)?;
-            let changed = before.stdout != state.stdout || before.otlp != state.otlp;
-            Ok((state, changed))
-        })
+    fn reset(&self) -> Result<LogLevelState, LogLevelAdminError> {
+        self.reset_with(None)
+    }
+
+    fn set_cancellable(
+        &self,
+        directives: &str,
+        cancel: &OverrideCancel,
+    ) -> Result<LogLevelState, LogLevelAdminError> {
+        self.set_with(directives, Some(cancel))
+    }
+
+    fn reset_cancellable(
+        &self,
+        cancel: &OverrideCancel,
+    ) -> Result<LogLevelState, LogLevelAdminError> {
+        self.reset_with(Some(cancel))
     }
 }
 
@@ -295,5 +450,36 @@ fn to_control(levels: LogLevels) -> LogLevelState {
     LogLevelState {
         stdout: levels.stdout,
         otlp: levels.otlp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doggy_dns_basic::Source;
+    use doggy_dns_control::reload_control::LoadedFrom;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn cancelled_override_is_not_applied_or_generation_bumped() {
+        let reload = ReloadState::new(Source::Local, LoadedFrom::File, None, None);
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&applied);
+        let cancel = OverrideCancel::new();
+        assert!(!cancel.cancel());
+        let result = with_override(
+            &reload,
+            "acl",
+            true,
+            Some(&cancel),
+            AclAdminError::Internal,
+            || {
+                flag.store(true, Ordering::Release);
+                Ok(((), true))
+            },
+        );
+        assert!(result.is_err());
+        assert!(!applied.load(Ordering::Acquire));
+        assert_eq!(reload.generation(), 1);
     }
 }

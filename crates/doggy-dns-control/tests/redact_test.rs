@@ -249,6 +249,66 @@ fn sanitize_error_message_redacts_url_userinfo_and_sensitive_assignments() {
 }
 
 #[test]
+fn sanitize_error_message_redacts_sensitive_keys_wrapped_in_quotes() {
+    let message = sanitize_error_message(
+        r#"invalid request {"password": "secret-json", 'token': 'token-single', "x-auth-token" : "frag-secret", "keep": "visible"} done"#,
+    );
+    assert!(message.contains(r#""password": "***""#), "{message}");
+    assert!(message.contains(r#"'token': '***'"#), "{message}");
+    assert!(
+        message.contains(r#""x-auth-token" : "***""#),
+        "whitespace before the separator is preserved: {message}"
+    );
+    assert!(message.contains(r#""keep": "visible""#), "{message}");
+    assert!(message.contains("done"), "{message}");
+    assert!(!message.contains("secret-json"), "{message}");
+    assert!(!message.contains("token-single"), "{message}");
+    assert!(!message.contains("frag-secret"), "{message}");
+}
+
+#[test]
+fn sanitize_error_message_preserves_escapes_in_quoted_sensitive_values() {
+    let message = sanitize_error_message(
+        r#"bad {"password": "ab\"cd", 'secret': 'x\'y', "note": "keep\"me"} tail"#,
+    );
+    assert!(message.contains(r#""password": "***""#), "{message}");
+    assert!(message.contains(r#"'secret': '***'"#), "{message}");
+    assert!(message.contains(r#""note": "keep\"me""#), "{message}");
+    assert!(message.contains("tail"), "{message}");
+    assert!(!message.contains(r#"ab\"cd"#), "{message}");
+    assert!(!message.contains(r#"x\'y"#), "{message}");
+}
+
+#[test]
+fn sanitize_error_message_keeps_unquoted_sensitive_assignments_redacted() {
+    let message = sanitize_error_message(
+        "password=plain-secret, token: 'quoted-value', authorization: bearer-value, ok=yes",
+    );
+    assert!(message.contains("ok=yes"), "{message}");
+    assert!(!message.contains("plain-secret"), "{message}");
+    assert!(!message.contains("quoted-value"), "{message}");
+    assert!(!message.contains("bearer-value"), "{message}");
+}
+
+#[test]
+fn sanitize_error_message_redacts_triple_quoted_sensitive_values() {
+    let message = sanitize_error_message(
+        r##"bad password = """secret-1""" token = '''secret-2''' note = """keep me""" tail"##,
+    );
+    assert!(message.contains(r##"password = """***""""##), "{message}");
+    assert!(message.contains("token = '''***'''"), "{message}");
+    assert!(message.contains(r##"note = """keep me""""##), "{message}");
+    assert!(message.contains("tail"), "{message}");
+    assert!(!message.contains("secret-1"), "{message}");
+    assert!(!message.contains("secret-2"), "{message}");
+
+    let escaped = sanitize_error_message(r##"password = """abc\qdef""" ok"##);
+    assert!(!escaped.contains("abc"), "{escaped}");
+    assert!(!escaped.contains("def"), "{escaped}");
+    assert!(escaped.contains("ok"), "{escaped}");
+}
+
+#[test]
 fn sanitize_error_message_handles_escaped_quotes_in_sensitive_values() {
     let message = sanitize_error_message(
         r#"failed to parse: password = "ab\"cd" overrides = ok; secret = 'x\'y' tail"#,

@@ -19,8 +19,8 @@ use doggy_dns_control::explain_control::{
 use doggy_dns_control::live::LiveState;
 use doggy_dns_control::state::McpState;
 use doggy_dns_control::{
-    AclAdmin, AclAdminError, AclPolicy, AclState, LogLevelAdmin, LogLevelState, PluginSnapshot,
-    RrlAdmin, RrlAdminError, RrlPolicy, RrlState,
+    AclAdmin, AclAdminError, AclPolicy, AclState, LogLevelAdmin, LogLevelAdminError, LogLevelState,
+    PluginSnapshot, RrlAdmin, RrlAdminError, RrlPolicy, RrlState,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -102,15 +102,17 @@ impl LogLevelAdmin for FakeLogs {
         self.state()
     }
 
-    fn set(&self, directives: &str) -> Result<LogLevelState, String> {
+    fn set(&self, directives: &str) -> Result<LogLevelState, LogLevelAdminError> {
         if directives == "bogus" {
-            return Err("invalid filter directive".to_string());
+            return Err(LogLevelAdminError::Invalid(
+                "invalid filter directive".to_string(),
+            ));
         }
         *self.directives.lock().unwrap() = directives.to_string();
         Ok(self.state())
     }
 
-    fn reset(&self) -> Result<LogLevelState, String> {
+    fn reset(&self) -> Result<LogLevelState, LogLevelAdminError> {
         *self.directives.lock().unwrap() = self.baseline.clone();
         Ok(self.state())
     }

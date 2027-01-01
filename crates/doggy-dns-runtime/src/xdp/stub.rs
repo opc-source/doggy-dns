@@ -45,12 +45,21 @@ impl Xdp {
 }
 
 pub fn init(
-    _config: &DoggyDnsConfig,
+    config: &DoggyDnsConfig,
     _middlewares: &mut Vec<Arc<dyn Middleware>>,
     _views: &ViewCatalog,
     _compiled_acl: &CompiledAcl,
     _compiled_rrl: &CompiledRrl,
 ) -> Xdp {
+    if config.xdp.enabled {
+        #[cfg(not(feature = "xdp"))]
+        tracing::warn!(
+            "xdp.enabled requires a binary built with the `xdp` cargo feature; \
+             continuing without the fast path"
+        );
+        #[cfg(feature = "xdp")]
+        tracing::warn!("xdp.enabled requires Linux; continuing without the fast path");
+    }
     Xdp
 }
 

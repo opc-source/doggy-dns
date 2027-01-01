@@ -99,7 +99,7 @@ impl Factory {
                 handler.clone(),
                 self.dns_handle.clone(),
             ),
-            explain_control: build_explain_admin(handler.clone()),
+            explain_control: build_explain_admin(handler.clone(), self.dns_handle.clone()),
         });
         Snapshot { handler, tools }
     }
@@ -320,6 +320,49 @@ async fn prepare_sql_views(
         })
 }
 
+async fn read_local_config(
+    path: std::path::PathBuf,
+    timeout: Duration,
+) -> Result<LoadedConfig, ReloadError> {
+    let loaded = tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || load_config(path)),
+    )
+    .await
+    .map_err(|_| ReloadError::failed(anyhow::anyhow!("configuration read timed out")))?
+    .map_err(|error| {
+        ReloadError::failed(anyhow::anyhow!("configuration read task failed: {error}"))
+    })?;
+    loaded.map_err(classify_load_error)
+}
+
+/// A file that cannot be read is a source failure; a document that was read
+/// but cannot be parsed, expanded or validated rejects the candidate. Non-UTF-8
+/// content is invalid content, not a read failure (`read_to_string` reports it
+/// as `InvalidData`), so it rejects the candidate too. Keep the messages
+/// generic because parser errors can contain TOML excerpts or expanded
+/// credentials.
+fn classify_load_error(error: anyhow::Error) -> ReloadError {
+    if error
+        .downcast_ref::<doggy_dns_basic::SourceChangeRequiresRestart>()
+        .is_some()
+    {
+        return ReloadError::RestartRequired(anyhow::Error::new(RestartRequired {
+            message: "changing configuration source requires restart".to_string(),
+            reasons: vec!["config.source".to_string()],
+        }));
+    }
+    if let Some(io_error) = error.downcast_ref::<std::io::Error>()
+        && io_error.kind() != std::io::ErrorKind::InvalidData
+    {
+        ReloadError::failed(anyhow::anyhow!("could not read the configuration file"))
+    } else {
+        ReloadError::rejected(anyhow::anyhow!(
+            "could not parse or validate the configuration file"
+        ))
+    }
+}
+
 async fn capture_config_snapshot(raw: String) -> Result<ConfigSnapshot, ReloadError> {
     tokio::task::spawn_blocking(move || ConfigSnapshot::capture(&raw))
         .await
@@ -411,21 +454,7 @@ impl Coordinator {
         let deadline = Deadline::new();
         let path = self.path.clone();
         let read_timeout = deadline.remaining("read")?.min(CONFIG_READ_TIMEOUT);
-        // Parser errors can contain TOML excerpts or expanded credentials.
-        let loaded = tokio::time::timeout(
-            read_timeout,
-            tokio::task::spawn_blocking(move || load_config(path)),
-        )
-        .await
-        .map_err(|_| ReloadError::failed(anyhow::anyhow!("configuration read timed out")))?
-        .map_err(|error| {
-            ReloadError::failed(anyhow::anyhow!("configuration read task failed: {error}"))
-        })?
-        .map_err(|_| {
-            ReloadError::rejected(anyhow::anyhow!(
-                "could not read or validate the configuration file"
-            ))
-        })?;
+        let loaded = read_local_config(path, read_timeout).await?;
         let candidate = self.prepare(loaded, dns, deadline).await?;
         if !self
             .commit(candidate, expected_generation, deadline)
@@ -587,8 +616,8 @@ impl Coordinator {
         // that read and here, the epoch moved and the read is redone under the
         // barrier. Taking the barriers and re-preparing before the mutation
         // guard and policy writers keeps long SQL reads from holding either;
-        // the guards stay through publication so no metadata round can
-        // interleave with the committed catalog.
+        // the guards stay through snapshot and interval publication so no
+        // metadata round can interleave with the committed catalog.
         let mut sql_reload_guards = Vec::with_capacity(sql_views.len());
         let mut committed_views = Vec::with_capacity(sql_views.len());
         for (authority, prepared, epoch) in sql_views {
@@ -599,7 +628,7 @@ impl Coordinator {
                 prepare_sql_views(&authority, &views, deadline).await?
             };
             sql_reload_guards.push(guard);
-            committed_views.push(prepared);
+            committed_views.push((authority, prepared));
         }
         let wait = deadline.remaining("commit")?;
         let _commit_guard =
@@ -677,19 +706,20 @@ impl Coordinator {
         // Publish SQL data first, then the shared catalog and handler snapshot:
         // a request still on the old chain keeps its old view ids while the new
         // catalog takes effect with the data prepared for it.
-        for prepared in committed_views {
-            prepared.commit();
+        for (authority, prepared) in committed_views {
+            let installed = prepared.commit();
+            authority.clear_build_retries(&installed);
         }
         if views_changed {
             self.factory.views.replace_validated(Arc::clone(&views));
         }
-        drop(sql_reload_guards);
         self.runtime.0.store(Arc::new(candidate.snapshot));
         // Only the single management writer adjusts shared scheduling.
         // No candidate changes the running poller before publication.
         for (sql, seconds) in intervals {
             sql.set_refresh_interval_secs(seconds);
         }
+        drop(sql_reload_guards);
         if let Some(kernel) = kernel {
             let (acl_writer, rrl_writer) = writers
                 .as_mut()
@@ -745,28 +775,17 @@ impl Coordinator {
 
     pub(crate) async fn dry_run_local(&self) -> ReloadOutcome {
         let path = self.path.clone();
-        match tokio::time::timeout(
-            CONFIG_READ_TIMEOUT,
-            tokio::task::spawn_blocking(move || load_config(path)),
-        )
-        .await
-        {
-            Ok(Ok(Ok(loaded))) => self.dry_run(loaded),
-            Ok(Ok(Err(_))) => outcome(
-                "failed",
-                self.status.generation(),
-                Some("could not read or validate the configuration file".to_string()),
-            ),
-            Ok(Err(_)) => outcome(
-                "failed",
-                self.status.generation(),
-                Some("configuration read task failed".to_string()),
-            ),
-            Err(_) => outcome(
-                "failed",
-                self.status.generation(),
-                Some("configuration read timed out".to_string()),
-            ),
+        match read_local_config(path, CONFIG_READ_TIMEOUT).await {
+            Ok(loaded) => self.dry_run(loaded),
+            Err(error) => {
+                let mut outcome = outcome(
+                    error.kind(),
+                    self.status.generation(),
+                    Some(error.message()),
+                );
+                outcome.restart_required = error.restart_reasons();
+                outcome
+            }
         }
     }
 

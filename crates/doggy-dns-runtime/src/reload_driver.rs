@@ -281,6 +281,53 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_results_keep_failed_and_rejected_labels() {
+        assert_eq!(dry_run_result("planned"), "planned");
+        assert_eq!(dry_run_result("failed"), "failed");
+        assert_eq!(dry_run_result("rejected"), "rejected");
+        assert_eq!(dry_run_result("unexpected"), "failed");
+    }
+
+    #[test]
+    fn finish_local_reload_records_failed_and_rejected_status() {
+        let state = reload_admin::ReloadState::new(
+            doggy_dns_basic::Source::Local,
+            doggy_dns_control::reload_control::LoadedFrom::File,
+            None,
+            None,
+        );
+        finish_local_reload(
+            &state,
+            Err(reload::ReloadError::failed(anyhow::anyhow!(
+                "could not read the configuration file"
+            ))),
+        );
+        let failed = state.snapshot();
+        assert_eq!(failed.last_result.as_deref(), Some("failed"));
+        assert_eq!(
+            failed.last_error.as_deref(),
+            Some("could not read the configuration file")
+        );
+        assert_eq!(failed.generation, 1);
+        assert!(!failed.in_progress);
+
+        finish_local_reload(
+            &state,
+            Err(reload::ReloadError::rejected(anyhow::anyhow!(
+                "could not parse or validate the configuration file"
+            ))),
+        );
+        let rejected = state.snapshot();
+        assert_eq!(rejected.last_result.as_deref(), Some("rejected"));
+        assert_eq!(
+            rejected.last_error.as_deref(),
+            Some("could not parse or validate the configuration file")
+        );
+        assert_eq!(rejected.generation, 1);
+        assert!(!rejected.in_progress);
+    }
+
+    #[test]
     fn a_periodic_unchanged_poll_keeps_the_last_result() {
         let state = reload_admin::ReloadState::new(
             doggy_dns_basic::Source::Local,

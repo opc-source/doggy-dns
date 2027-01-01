@@ -221,10 +221,9 @@ impl Remote {
 
     pub(crate) fn persisted_probe(
         &self,
-    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool, u64) + Send + Sync>> {
+    ) -> Option<Box<dyn Fn() -> (bool, bool, bool, bool) + Send + Sync>> {
         let writer = self.writer.as_ref()?;
         let persisted = writer.persisted.clone();
-        let failures = writer.failures.clone();
         let status = self.status.subscribe();
         Some(Box::new(move || {
             let status = *status.borrow();
@@ -233,7 +232,6 @@ impl Remote {
                 status.available,
                 status.lkg,
                 status.rejected,
-                failures.load(Ordering::Relaxed),
             )
         }))
     }
@@ -250,8 +248,12 @@ impl Remote {
     }
 
     /// Called only after the DNS sockets have bound. Never re-date a recovered LKG.
-    pub fn start(&mut self, live: &mut LiveState) -> JoinHandle<()> {
-        let (writer, task) = lkg::Writer::start(self.store.clone());
+    pub fn start(
+        &mut self,
+        live: &mut LiveState,
+        on_persist_failure: Option<super::PersistFailureRecorder>,
+    ) -> JoinHandle<()> {
+        let (writer, task) = lkg::Writer::start(self.store.clone(), on_persist_failure);
         let persisted = writer.persisted.clone();
         let status = self.status.subscribe();
         live.register_config(move || {
@@ -368,6 +370,12 @@ impl Remote {
             };
             if observed == self.accepted {
                 break;
+            }
+            // Cheap precheck before compose/prepare: a stale notification must
+            // not construct SQL/recursive pools or subscriptions for a
+            // candidate the remote snapshot has already replaced.
+            if self.read(deadline, "remote precheck").await? != observed {
+                continue;
             }
             let validation_budget = deadline.bounded("remote validation", READ_DEADLINE)?;
             let prepared = async {

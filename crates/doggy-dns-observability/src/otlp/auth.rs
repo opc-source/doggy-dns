@@ -23,23 +23,39 @@ fn resolve_with_env(
     let mut headers = HashMap::with_capacity(config.headers.len() + 1);
 
     if let Some(raw) = env("OTEL_EXPORTER_OTLP_HEADERS").filter(|value| !value.trim().is_empty()) {
-        for pair in raw.split(',') {
+        for (index, pair) in raw.split(',').enumerate() {
             let pair = pair.trim();
             if pair.is_empty() {
                 continue;
             }
-            let (key, value) = pair
-                .split_once('=')
-                .with_context(|| format!("invalid OTEL_EXPORTER_OTLP_HEADERS entry: {pair}"))?;
+            // A malformed entry can itself be a bare credential; report only
+            // its position, never the raw pair.
+            let (key, value) = pair.split_once('=').with_context(|| {
+                format!("invalid OTEL_EXPORTER_OTLP_HEADERS entry at index {index}: missing '='")
+            })?;
             let key = percent_decode(key.trim()).with_context(|| {
-                format!("invalid header name in OTEL_EXPORTER_OTLP_HEADERS: {key}")
+                format!(
+                    "invalid OTEL_EXPORTER_OTLP_HEADERS entry at index {index}: invalid header name"
+                )
             })?;
             anyhow::ensure!(
                 !key.is_empty(),
                 "OTEL_EXPORTER_OTLP_HEADERS contains an empty header name"
             );
+            HeaderName::from_bytes(key.as_bytes()).with_context(|| {
+                format!(
+                    "invalid OTEL_EXPORTER_OTLP_HEADERS entry at index {index}: invalid header name"
+                )
+            })?;
             let value = percent_decode(value.trim()).with_context(|| {
-                format!("invalid header value in OTEL_EXPORTER_OTLP_HEADERS for {key}")
+                format!(
+                    "invalid OTEL_EXPORTER_OTLP_HEADERS entry at index {index}: invalid header value"
+                )
+            })?;
+            HeaderValue::from_str(&value).with_context(|| {
+                format!(
+                    "invalid OTEL_EXPORTER_OTLP_HEADERS entry at index {index}: invalid header value"
+                )
             })?;
             insert_header(&mut headers, &key, value);
         }
@@ -70,10 +86,8 @@ fn resolve_with_env(
     }
 
     for (name, value) in &headers {
-        HeaderName::from_bytes(name.as_bytes())
-            .with_context(|| format!("invalid OTLP header name: {name}"))?;
-        HeaderValue::from_str(value)
-            .with_context(|| format!("invalid OTLP header value for {name}"))?;
+        HeaderName::from_bytes(name.as_bytes()).context("invalid OTLP header name")?;
+        HeaderValue::from_str(value).context("invalid OTLP header value")?;
     }
 
     Ok(headers)
@@ -89,10 +103,8 @@ fn resolve_with_env(
 pub(crate) fn to_header_map(headers: HashMap<String, String>) -> Result<HeaderMap> {
     let mut map = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
-        let name = HeaderName::from_bytes(name.as_bytes())
-            .with_context(|| format!("invalid OTLP header name: {name}"))?;
-        let value = HeaderValue::from_str(&value)
-            .with_context(|| format!("invalid OTLP header value for {name}"))?;
+        let name = HeaderName::from_bytes(name.as_bytes()).context("invalid OTLP header name")?;
+        let value = HeaderValue::from_str(&value).context("invalid OTLP header value")?;
         map.insert(name, value);
     }
     Ok(map)
@@ -299,6 +311,36 @@ mod tests {
                 .to_string()
                 .contains("invalid OTEL_EXPORTER_OTLP_HEADERS")
         );
+    }
+
+    #[test]
+    fn malformed_env_header_entry_reports_index_without_echoing_the_secret() {
+        let config = ObservabilityConfig::default();
+        for raw in [
+            "x-tenant=ok,Authorization Bearer super-secret-token",
+            "x-tenant=ok,Authorization Bearer super-secret-token=",
+            "x-tenant=ok,Authorization Bearer super-secret-token==",
+        ] {
+            let error = resolve_with_env(&config, env_map(&[("OTEL_EXPORTER_OTLP_HEADERS", raw)]))
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("invalid OTEL_EXPORTER_OTLP_HEADERS entry at index 1"),
+                "unexpected error for {raw}: {message}"
+            );
+            assert!(
+                !message.contains("super-secret-token"),
+                "error echoed the secret for {raw}: {message}"
+            );
+            assert!(
+                !message.contains("Authorization Bearer"),
+                "error echoed the raw entry for {raw}: {message}"
+            );
+            assert!(
+                !message.contains("x-tenant=ok"),
+                "error echoed another entry for {raw}: {message}"
+            );
+        }
     }
 
     #[test]

@@ -458,3 +458,50 @@ async fn concurrent_arms_never_exceed_the_limit_or_duplicate_attempts() {
     assert!(state.subscribed.is_empty());
     assert_eq!(state.occupied(), 4);
 }
+
+#[test]
+fn peek_parsed_answer_is_read_only_and_keeps_empty_as_unknown() {
+    let ledger = SubscriptionLedger::with_limit(8);
+    subscribe(&ledger, "svc", 10, true);
+    assert!(ledger.peek_parsed_answer("svc").is_none());
+    assert!(!ledger.lock().parsed.contains_key("svc"));
+
+    let instances = Arc::new(vec![service_instance("10.0.0.1")]);
+    assert!(ledger.parsed_answer("svc", &instances).is_some());
+    let CatalogAnswer::Instances(peeked) = ledger.peek_parsed_answer("svc").expect("memo entry")
+    else {
+        panic!("expected instances");
+    };
+    assert_eq!(peeked[0].ip.to_string(), "10.0.0.1");
+    assert!(ledger.peek_parsed_answer("missing").is_none());
+
+    // A confirmed empty snapshot parses to no usable instance; a lookup maps
+    // that to NXDOMAIN, and the read-only peek must report the same.
+    let empty = Arc::new(vec![service_instance("not-an-ip")]);
+    assert!(ledger.parsed_answer("svc", &empty).is_none());
+    assert!(matches!(
+        ledger.peek_parsed_answer("svc"),
+        Some(CatalogAnswer::Unknown)
+    ));
+}
+
+#[test]
+fn idle_sweep_retires_at_most_the_batch_from_a_large_ledger() {
+    let ledger = SubscriptionLedger::with_limit(2048);
+    for index in 0..512 {
+        subscribe(&ledger, &format!("svc-{index}"), 10, false);
+    }
+    let mut retired = 0usize;
+    for _ in 0..128 {
+        let batch = ledger.take_idle(1000, 50, 8);
+        assert!(
+            batch.len() <= 8,
+            "one sweep tick must stay within its batch"
+        );
+        if batch.is_empty() {
+            break;
+        }
+        retired += batch.len();
+    }
+    assert_eq!(retired, 512, "every idle name is eventually retired");
+}
