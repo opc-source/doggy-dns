@@ -8,10 +8,10 @@
   routing rules without rebuilding SQL data; declaration changes (add, remove
   or rename) prepare affected SQL metadata and snapshot data before
   publication, including rows that already exist without a serial bump, then
-  replace the shared catalog and kernel view tries. A snapshot rebuild still
-  requires forward serial progress ([SQL zones](sql-zones.md)); a rollback or
-  an exact 2^31 difference keeps the served data. A new view whose id would
-  reinterpret a historical id is rejected.
+  replace the shared catalog and kernel view tries. A view-reload snapshot
+  replacement may stay at the same serial but must not go backwards; a rollback
+  or an exact 2^31 difference keeps the served data ([SQL zones](sql-zones.md)).
+  A new view whose id would reinterpret a historical id is rejected.
 - Selection is once per request, from the source address (IPv4-mapped
   normalized), before the ACL gate; longest prefix wins and no match is
   `default`. The in-process refresh passes an explicit view instead.
@@ -25,7 +25,10 @@
   undeclared view. SOA/serial stay per zone.
 - XDP selects from the same catalog and keys the cache per view, so a hit never
   crosses views; an expired entry elects one refresh leader per view, and a
-  purge has no view dimension.
+  purge has no view dimension. A runtime view-map replacement inserts or
+  updates every new rule before deleting stale keys: a client keeps matching
+  an old or new rule instead of an early missing key/default, while stale
+  more-specific old rules can shadow a new rule until old keys are deleted.
 - `flush_cache` `view` is refresh-only (`invalid_params` with `clear`/`all` or
   an unknown name); omitted means `default`, and the outcome echoes it.
 - `dns.view` is on the `dns.request`/`dns.resolve` spans and on the

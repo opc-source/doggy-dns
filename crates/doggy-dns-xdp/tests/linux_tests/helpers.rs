@@ -599,23 +599,22 @@ pub(super) fn tapped_dns_payload(frame: &[u8], source: u16, dest: u16) -> Option
         return None;
     }
     let ip_hdr_len = (ip[0] & 0x0f) as usize * 4;
-    // The XDP reply can carry a few padding bytes past the datagram (the
-    // kernel copies in `COPY_CHUNK` pieces), so trim by the IPv4 total
-    // length rather than by the end of the tapped frame.
+    // The replay stage trims the frame to its datagram length, so a frame
+    // longer than the IPv4 total length still carries padding and is not the
+    // reply shape these tests pin.
     let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    let limit = total_len.min(ip.len());
-    if limit < ip_hdr_len + 8 {
+    if frame.len() != 14 + total_len || total_len < ip_hdr_len + 8 {
         return None;
     }
-    let udp = &ip[ip_hdr_len..limit];
+    let udp = &frame[14 + ip_hdr_len..14 + total_len];
     if udp[..2] != source.to_be_bytes() || udp[2..4] != dest.to_be_bytes() {
         return None;
     }
     Some(&udp[8..])
 }
 
-/// The same for an Ethernet + IPv6 + UDP frame: the trailing bytes past the
-/// datagram are Ethernet padding, so trim by the IPv6 payload length.
+/// The same for an Ethernet + IPv6 + UDP frame. The replay stage trims the
+/// frame to its IPv6 payload length, so trailing bytes mean the trim failed.
 pub(super) fn tapped_dns_payload_v6(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 14 + 40 + 8 {
         return None;
@@ -628,11 +627,10 @@ pub(super) fn tapped_dns_payload_v6(frame: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
-    let limit = (54 + payload_len).min(frame.len());
-    if limit < 54 + 8 {
+    if frame.len() != 54 + payload_len || payload_len < 8 {
         return None;
     }
-    Some(&frame[62..limit])
+    Some(&frame[62..54 + payload_len])
 }
 
 /// Only one XDP program can be bound to `lo` at a time, and ignored tests

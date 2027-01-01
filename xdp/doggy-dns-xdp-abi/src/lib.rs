@@ -712,6 +712,24 @@ pub fn fold16(mut sum: u32) -> u16 {
     if checksum == 0 { 0xFFFF } else { checksum }
 }
 
+/// Incremental IPv4 header checksum update for changed length and fragment
+/// words (RFC 1624 §3); a computed-zero checksum is written as `0xFFFF`.
+#[inline]
+pub fn ipv4_header_checksum(
+    old_checksum: u16,
+    old_tot_len: u16,
+    new_tot_len: u16,
+    old_frag_off: u16,
+    new_frag_off: u16,
+) -> u16 {
+    let sum = (!old_checksum) as u32
+        + (!old_tot_len) as u32
+        + new_tot_len as u32
+        + (!old_frag_off) as u32
+        + new_frag_off as u32;
+    fold16(sum)
+}
+
 #[cfg(test)]
 extern crate std;
 
@@ -720,8 +738,8 @@ mod tests {
     use super::{
         FLAG_NEGATIVE, MAX_QNAME_LABEL_LEN, OPT_RR_LEN, OPT_TYPE, QnameLabel, RRL_CATEGORY_NODATA,
         RRL_CATEGORY_NONE, RRL_CATEGORY_NXDOMAIN, RRL_CATEGORY_POSITIVE, RRL_CATEGORY_REFERRAL,
-        clean_opt_payload, fold16, payload_ends_with_clean_opt, qname_label_step,
-        rrl_category_flag_bits, rrl_category_from_cache_flags, rrl_refill,
+        clean_opt_payload, fold16, ipv4_header_checksum, payload_ends_with_clean_opt,
+        qname_label_step, rrl_category_flag_bits, rrl_category_from_cache_flags, rrl_refill,
     };
 
     fn clean_opt(payload: u16) -> [u8; OPT_RR_LEN] {
@@ -809,6 +827,13 @@ mod tests {
         // all ones, which UDP transmits as 0xFFFF rather than 0.
         assert_eq!(fold16(0), 0xFFFF);
         assert_eq!(fold16(0xFFFF), 0xFFFF);
+    }
+
+    #[test]
+    fn computed_zero_ipv4_header_checksum_is_written_as_all_ones() {
+        // The incremental sum is zero before complementing, so the v4 header
+        // finalizer must still write 0xFFFF through this shared helper.
+        assert_eq!(ipv4_header_checksum(0xFFFF, 0xFFFF, 0, 0xFFFF, 0), 0xFFFF);
     }
 
     #[test]

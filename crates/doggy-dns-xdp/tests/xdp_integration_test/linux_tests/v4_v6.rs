@@ -469,6 +469,11 @@ fn xdp_cache_hit_ipv6_checksum() {
         udp_len,
         "the IPv6 payload length must match the UDP length"
     );
+    assert_eq!(
+        frame.len(),
+        14 + 40 + udp_len,
+        "the replayed frame must be trimmed to its exact IPv6 payload length"
+    );
     let (wire, computed) = ipv6_checksum_status(&frame).expect("checksum a reply frame");
     assert_eq!(
         wire, computed,
@@ -489,6 +494,88 @@ fn xdp_cache_hit_ipv6_checksum() {
 
     let snapshot = wait_for_stats(&stats, |snapshot| snapshot.hit >= 1);
     assert_eq!(snapshot.hit, 1, "checksum hit counter: {snapshot:?}");
+
+    drop(cache);
+    drop(attach);
+    let _ = std::fs::remove_file(pinned_file(&pin));
+}
+
+#[test]
+#[ignore] // Requires root, Linux, and XDP support on lo.
+fn xdp_cache_hit_ipv6_short_tail_is_trimmed() {
+    let port: u16 = 5575;
+    let pin = pin_path("trim6", port);
+    let _ = std::fs::remove_file(pinned_file(&pin));
+
+    let mut attach = attach_lo(&config_for(&pin), port);
+    let mut cache = attach.manager.take_cache();
+
+    let name = Name::from_str("tail6.example.").expect("name");
+    let cached = response_for(&name, ResponseCode::NoError);
+    let (key, value) = fixture_entry(
+        &name,
+        1,
+        1,
+        ResponseCode::NoError,
+        &cached,
+        Some(60),
+        30,
+        now_ktime_ns(),
+    );
+    cache.insert(&key, &value).expect("insert entry");
+
+    let socket = UdpSocket::bind("[::1]:0").expect("bind sender");
+    let client_port = socket.local_addr().expect("sender addr").port();
+    let sniffer = open_lo_sniffer();
+    let query_id: u16 = 0x5E60;
+    let query = query_for(&name, query_id);
+    socket.send_to(&query, ("::1", port)).expect("send query");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut tapped = None;
+    while tokio::time::Instant::now() < deadline {
+        let Some(frame) = recv_tapped_frame(sniffer) else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if frame.len() < 62 || u16::from_be_bytes([frame[12], frame[13]]) != 0x86DD {
+            continue;
+        }
+        let sport = u16::from_be_bytes([frame[54], frame[55]]);
+        let dport = u16::from_be_bytes([frame[56], frame[57]]);
+        if sport == port && dport == client_port {
+            tapped = Some(frame);
+            break;
+        }
+    }
+    // Safety: `sniffer` is a valid open fd returned by `open_lo_sniffer`.
+    unsafe { libc::close(sniffer) };
+    let frame = tapped.expect("the short-tailed IPv6 reply was not seen on the wire");
+
+    let udp_len = u16::from_be_bytes([frame[58], frame[59]]) as usize;
+    assert_eq!(
+        frame.len(),
+        14 + 40 + udp_len,
+        "the short reply must not leave copy-chunk padding on the frame"
+    );
+    assert_eq!(
+        udp_len,
+        8 + cached.len(),
+        "the UDP length must cover exactly the stored reply"
+    );
+    let (wire, computed) = ipv6_checksum_status(&frame).expect("checksum a reply frame");
+    assert_eq!(wire, computed, "the trimmed frame checksum must stay valid");
+
+    let dns = &frame[62..62 + cached.len()];
+    let mut expected = cached;
+    expected[..2].copy_from_slice(&query_id.to_be_bytes());
+    expected[2] = (expected[2] & !0x01) | (query[2] & 0x01);
+    expected[3] = (expected[3] & !0x10) | (query[3] & 0x10);
+    assert_eq!(
+        dns,
+        expected.as_slice(),
+        "the trimmed reply bytes must match"
+    );
 
     drop(cache);
     drop(attach);

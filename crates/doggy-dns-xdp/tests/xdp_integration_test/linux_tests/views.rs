@@ -241,6 +241,91 @@ fn xdp_selects_the_view_from_the_source_address() {
     let _ = std::fs::remove_file(pinned_file(&pin));
 }
 
+#[test]
+#[ignore] // Requires root, Linux, and XDP support on lo.
+fn xdp_view_reload_replaces_rules_without_falling_back_to_default() {
+    let port: u16 = 5596;
+    let pin = pin_path("views-reload", port);
+    let _ = std::fs::remove_file(pinned_file(&pin));
+    let views = ViewCatalog::compile(&[
+        ViewConfig {
+            name: "metro".into(),
+            match_clients: vec!["127.0.1.0/24".into()],
+        },
+        ViewConfig {
+            name: "city".into(),
+            match_clients: vec!["127.0.1.2/32".into()],
+        },
+    ])
+    .expect("compile initial view catalog");
+    let metro = views.id("metro").expect("metro view id");
+    let city = views.id("city").expect("city view id");
+    let next = ViewCatalog::compile(&[
+        ViewConfig {
+            name: "capital".into(),
+            match_clients: vec!["127.0.1.0/24".into()],
+        },
+        ViewConfig {
+            name: "city".into(),
+            match_clients: vec!["127.0.1.9/32".into()],
+        },
+    ])
+    .expect("compile replacement view catalog");
+    let capital = next.id("capital").expect("capital view id");
+    assert_eq!(
+        next.id("city"),
+        Some(city),
+        "view ids follow the name, not the rule"
+    );
+
+    let mut attach = attach_lo_with_views(&config_for(&pin), port, &views);
+    let mut cache = attach.manager.take_cache();
+    let mut kernel_views = attach.manager.take_views();
+
+    let name = Name::from_str("reload-view.example.").expect("name");
+    let default_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 11));
+    let metro_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 12));
+    let city_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 13));
+    let capital_reply = positive_response(&name, Ipv4Addr::new(192, 0, 2, 14));
+    let now = now_ktime_ns();
+    for (view, reply) in [
+        (0, &default_reply),
+        (metro, &metro_reply),
+        (city, &city_reply),
+        (capital, &capital_reply),
+    ] {
+        let (key, value) = fixture_entry_with_view(&name, 1, 1, view, reply, Some(60), 30, now);
+        cache.insert(&key, &value).expect("insert view entry");
+    }
+
+    kernel_views
+        .apply(&next)
+        .expect("replace the kernel view tries");
+
+    let ask = |source: &str, id: u16, reply: &[u8]| {
+        let socket = UdpSocket::bind((source, 0)).expect("bind source");
+        socket
+            .send_to(&query_for(&name, id), ("127.0.0.1", port))
+            .expect("send query");
+        let mut expected = reply.to_vec();
+        expected[..2].copy_from_slice(&id.to_be_bytes());
+        let actual = recv_datagram(&socket).expect("view reply");
+        assert_eq!(
+            actual, expected,
+            "source {source} must replay the view selected by the reloaded rules"
+        );
+    };
+    ask("127.0.0.1", 0x8101, &default_reply);
+    ask("127.0.1.3", 0x8102, &capital_reply);
+    ask("127.0.1.2", 0x8103, &capital_reply);
+    ask("127.0.1.9", 0x8104, &city_reply);
+
+    drop(kernel_views);
+    drop(cache);
+    drop(attach);
+    let _ = std::fs::remove_file(pinned_file(&pin));
+}
+
 /// A runtime ACL rebuild replaces only the ACL maps; the two view tries are
 /// seeded once at attach, so a `set_acl` in between must not change which
 /// entry a source's view selects. A cleared or reordered trie would miss

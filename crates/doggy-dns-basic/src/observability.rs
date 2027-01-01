@@ -46,7 +46,8 @@ pub struct ObservabilityConfig {
     /// OTLP base URL, e.g. `http://127.0.0.1:5080/api/default`. Do not append
     /// `/v1/logs` here; use the signal-specific `endpoint` for a full URL.
     pub endpoint: String,
-    /// Defaults to `doggy-dns`, then `OTEL_SERVICE_NAME`.
+    /// Unset falls back to `OTEL_SERVICE_NAME`, then resource attributes, then
+    /// `doggy-dns`.
     pub service_name: Option<String>,
     /// Mapped to the `deployment.environment.name` resource attribute.
     pub environment: Option<String>,

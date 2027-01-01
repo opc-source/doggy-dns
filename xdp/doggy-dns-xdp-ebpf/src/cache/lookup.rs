@@ -442,6 +442,16 @@ pub(crate) fn resize_and_replay(
         patch_replayed_opt(dns, end, opt_offset, replay.client_payload)?;
     }
 
+    // The copy loop writes whole COPY_CHUNK pieces, so the frame can hold up
+    // to a chunk of bytes past the reply. Trim that padding so the transmitted
+    // frame ends at the length its IP and UDP headers publish.
+    let padding = frame_dns_len - replay.resp_len;
+    if padding != 0 {
+        if unsafe { bpf_xdp_adjust_tail(ctx.ctx, -(padding as i32)) } != 0 {
+            return Err(());
+        }
+    }
+
     let outcome = match (replay.negative, replay.stale) {
         (true, true) => Outcome::StaleNegativeHit,
         (true, false) => Outcome::NegativeHit,

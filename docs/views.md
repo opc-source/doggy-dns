@@ -129,6 +129,11 @@ unavailable, the packet goes to userspace.
 `CacheKey.view_id` isolates hits and refresh leases by view. The rule cap
 limits the userspace scan, but a large IPv6 catalog can still exhaust the
 kernel tries. A failed seed leaves XDP off and userspace serving all queries.
+A runtime reload replaces the tries behind the ACL bypass, inserting or
+updating every new rule before deleting stale keys: a client keeps matching
+an old or new rule instead of an early missing key that selects `default`,
+while stale more-specific old rules can shadow a new rule until old keys are
+deleted.
 
 ## Control plane
 
