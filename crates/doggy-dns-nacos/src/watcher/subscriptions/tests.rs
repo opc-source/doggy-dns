@@ -486,6 +486,37 @@ fn peek_parsed_answer_is_read_only_and_keeps_empty_as_unknown() {
 }
 
 #[test]
+fn peek_parsed_answer_requires_a_confirmed_ledger_entry() {
+    let ledger = SubscriptionLedger::with_limit(8);
+    subscribe(&ledger, "unconfirmed", 10, false);
+    let empty = Arc::new(Vec::<ServiceInstance>::new());
+    assert!(ledger.parsed_answer("unconfirmed", &empty).is_none());
+    assert!(
+        ledger.peek_parsed_answer("unconfirmed").is_none(),
+        "an unconfirmed empty memo has no NXDOMAIN verdict"
+    );
+
+    let instances = Arc::new(vec![service_instance("10.0.0.1")]);
+    assert!(
+        ledger.parsed_answer("unconfirmed", &instances).is_some(),
+        "the memo is populated while the ledger entry is unconfirmed"
+    );
+    assert!(
+        ledger.peek_parsed_answer("unconfirmed").is_none(),
+        "an unconfirmed positive memo is not cached evidence"
+    );
+
+    ledger.confirm("unconfirmed");
+    let CatalogAnswer::Instances(peeked) = ledger
+        .peek_parsed_answer("unconfirmed")
+        .expect("confirmed memo is evidence")
+    else {
+        panic!("expected instances");
+    };
+    assert_eq!(peeked[0].ip.to_string(), "10.0.0.1");
+}
+
+#[test]
 fn idle_sweep_retires_at_most_the_batch_from_a_large_ledger() {
     let ledger = SubscriptionLedger::with_limit(2048);
     for index in 0..512 {

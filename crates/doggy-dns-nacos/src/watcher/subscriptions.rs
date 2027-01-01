@@ -101,6 +101,15 @@ impl LedgerState {
         self.subscribed.contains_key(service) || self.in_flight.contains_key(service)
     }
 
+    /// Whether a cache or server answer confirmed this name while it is
+    /// subscribed or still registering.
+    fn is_confirmed(&self, service: &str) -> bool {
+        self.subscribed
+            .get(service)
+            .is_some_and(|entry| entry.confirmed)
+            || self.in_flight.get(service).copied().unwrap_or(false)
+    }
+
     /// Whether a new attempt for this name is already accounted for.
     fn blocks_arm(&self, service: &str) -> bool {
         self.subscribed.contains_key(service)
@@ -293,6 +302,9 @@ impl SubscriptionLedger {
     /// [`Self::parsed_answer`] which may populate the memo.
     pub(crate) fn peek_parsed_answer(&self, service: &str) -> Option<CatalogAnswer> {
         let state = self.read();
+        if !state.is_confirmed(service) {
+            return None;
+        }
         state.parsed.get(service).map(|entry| {
             if entry.usable.is_empty() {
                 CatalogAnswer::Unknown

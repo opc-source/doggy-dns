@@ -430,104 +430,144 @@ fn snapshot_rebuild_allows_the_same_serial_but_rejects_rollback_and_2_pow_31() {
     assert!(snapshot_serial_allowed(0, u32::MAX, 0));
 }
 
-#[tokio::test]
-async fn keep_snapshot_rebuilds_a_due_retry_at_the_served_serial() -> anyhow::Result<()> {
-    use super::Inner;
-    use crate::source::GenericSource;
-    use doggy_dns_basic::view::ViewCatalog;
-    use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
-    use doggy_dns_plugin::response::AuthorityResponse;
-    use hickory_proto::rr::rdata::A;
-    use hickory_proto::rr::{RData, RecordType};
-    use hickory_server::zone_handler::LookupControlFlow;
-    use sqlx::sqlite::SqliteConnectOptions;
-    use sqlx::{Connection, Executor, Sqlite, SqliteConnection};
-    use std::net::Ipv4Addr;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::time::Duration;
+struct SnapshotFixture {
+    path: std::path::PathBuf,
+    url: String,
+    writer: sqlx::SqliteConnection,
+    rrset_id: i64,
+    origin: LowerName,
+    query_name: LowerName,
+    authority: super::Inner<sqlx::Sqlite>,
+}
 
-    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "doggy-sql-snapshot-retry-{}-{}.db",
-        std::process::id(),
-        NEXT_DB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_file(&path);
-    let url = format!("sqlite://{}", path.display());
-    let options = SqliteConnectOptions::from_str(&url)?.create_if_missing(true);
-    let mut writer = SqliteConnection::connect_with(&options).await?;
-    writer.execute(include_str!("../../../schema.sql")).await?;
-    let zone_id: i64 = sqlx::query(
-        "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, \
-         soa_expire, soa_minimum, soa_ttl, load_mode) \
-         VALUES ('example.test.', 'ns.test.', 'admin.test.', 1, 3600, 600, 86400, 60, 60, 'snapshot')",
-    )
-    .execute(&mut writer)
-    .await?
-    .last_insert_rowid();
-    sqlx::query(
-        "INSERT INTO names (zone_id, view, name, is_cut, weighted) \
-         VALUES (?1, 'default', 'www.example.test.', 0, 0)",
-    )
-    .bind(zone_id)
-    .execute(&mut writer)
-    .await?;
-    let rrset_id: i64 = sqlx::query(
-        "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
-         VALUES (?1, 'default', 'www.example.test.', 1, 60)",
-    )
-    .bind(zone_id)
-    .execute(&mut writer)
-    .await?
-    .last_insert_rowid();
-    let first = crate::rdata::encode(&RData::A(A(Ipv4Addr::new(192, 0, 2, 1))))?;
-    sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata, weight) VALUES (?1, 0, ?2, 1)")
-        .bind(rrset_id)
-        .bind(first)
+impl SnapshotFixture {
+    async fn new(label: &str, ip: std::net::Ipv4Addr) -> anyhow::Result<Self> {
+        use super::Inner;
+        use crate::source::GenericSource;
+        use doggy_dns_basic::view::ViewCatalog;
+        use hickory_proto::rr::RData;
+        use hickory_proto::rr::rdata::A;
+        use sqlx::sqlite::SqliteConnectOptions;
+        use sqlx::{Connection, Executor, Sqlite, SqliteConnection};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "doggy-sql-{label}-{}-{}.db",
+            std::process::id(),
+            NEXT_DB.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let options = SqliteConnectOptions::from_str(&url)?.create_if_missing(true);
+        let mut writer = SqliteConnection::connect_with(&options).await?;
+        writer.execute(include_str!("../../../schema.sql")).await?;
+        let zone_id: i64 = sqlx::query(
+            "INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, \
+             soa_expire, soa_minimum, soa_ttl, load_mode) \
+             VALUES ('example.test.', 'ns.test.', 'admin.test.', 1, 3600, 600, 86400, 60, 60, 'snapshot')",
+        )
+        .execute(&mut writer)
+        .await?
+        .last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO names (zone_id, view, name, is_cut, weighted) \
+             VALUES (?1, 'default', 'www.example.test.', 0, 0)",
+        )
+        .bind(zone_id)
         .execute(&mut writer)
         .await?;
+        let rrset_id: i64 = sqlx::query(
+            "INSERT INTO rrsets (zone_id, view, name, record_type, ttl) \
+             VALUES (?1, 'default', 'www.example.test.', 1, 60)",
+        )
+        .bind(zone_id)
+        .execute(&mut writer)
+        .await?
+        .last_insert_rowid();
+        let first = crate::rdata::encode(&RData::A(A(ip)))?;
+        sqlx::query("INSERT INTO records (rrset_id, ordinal, rdata, weight) VALUES (?1, 0, ?2, 1)")
+            .bind(rrset_id)
+            .bind(first)
+            .execute(&mut writer)
+            .await?;
 
-    let origin = LowerName::from(Name::from_str("example.test.").expect("origin"));
-    let query_name = LowerName::from(Name::from_str("www.example.test.").expect("query name"));
-    let views = Arc::new(ViewCatalog::empty());
-    let source = GenericSource::<Sqlite>::connect(&url, 1, Default::default(), views.clone())?;
-    let authority = Inner::build(
-        Arc::new(source),
-        vec![],
-        Default::default(),
-        views,
-        Default::default(),
-        true,
-    )
-    .await?;
-    async fn served_ip(
-        authority: &Inner<sqlx::Sqlite>,
-        origin: &LowerName,
-        query_name: &LowerName,
-    ) -> Ipv4Addr {
-        let handler = authority.handler(origin).expect("snapshot handler");
-        match handler
-            .lookup(
-                query_name,
-                RecordType::A,
-                None,
-                Default::default(),
-                DEFAULT_VIEW_ID,
-            )
-            .await
-        {
-            LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
-                match answers.first().map(|record| &record.data) {
-                    Some(RData::A(address)) => address.0,
-                    other => panic!("expected one A record, got {other:?}"),
-                }
-            }
-            _ => panic!("expected a positive answer"),
-        }
+        let origin = LowerName::from(Name::from_str("example.test.").expect("origin"));
+        let query_name = LowerName::from(Name::from_str("www.example.test.").expect("query name"));
+        let views = Arc::new(ViewCatalog::empty());
+        let source = GenericSource::<Sqlite>::connect(&url, 1, Default::default(), views.clone())?;
+        let authority = Inner::build(
+            Arc::new(source),
+            vec![],
+            Default::default(),
+            views,
+            Default::default(),
+            true,
+        )
+        .await?;
+        Ok(Self {
+            path,
+            url,
+            writer,
+            rrset_id,
+            origin,
+            query_name,
+            authority,
+        })
     }
+}
+
+async fn snapshot_served_ip(
+    authority: &super::Inner<sqlx::Sqlite>,
+    origin: &LowerName,
+    query_name: &LowerName,
+) -> std::net::Ipv4Addr {
+    use doggy_dns_plugin::authority::DEFAULT_VIEW_ID;
+    use doggy_dns_plugin::response::AuthorityResponse;
+    use hickory_proto::rr::{RData, RecordType};
+    use hickory_server::zone_handler::LookupControlFlow;
+
+    let handler = authority.handler(origin).expect("snapshot handler");
+    match handler
+        .lookup(
+            query_name,
+            RecordType::A,
+            None,
+            Default::default(),
+            DEFAULT_VIEW_ID,
+        )
+        .await
+    {
+        LookupControlFlow::Break(Ok(AuthorityResponse::Answer { answers, .. })) => {
+            match answers.first().map(|record| &record.data) {
+                Some(RData::A(address)) => address.0,
+                other => panic!("expected one A record, got {other:?}"),
+            }
+        }
+        _ => panic!("expected a positive answer"),
+    }
+}
+
+#[tokio::test]
+async fn keep_snapshot_rebuilds_a_due_retry_at_the_served_serial() -> anyhow::Result<()> {
+    use hickory_proto::rr::RData;
+    use hickory_proto::rr::rdata::A;
+    use sqlx::{Connection, SqliteConnection};
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    let SnapshotFixture {
+        path,
+        url,
+        mut writer,
+        rrset_id,
+        origin,
+        query_name,
+        authority,
+    } = SnapshotFixture::new("snapshot-retry", Ipv4Addr::new(192, 0, 2, 1)).await?;
     assert_eq!(
-        served_ip(&authority, &origin, &query_name).await,
+        snapshot_served_ip(&authority, &origin, &query_name).await,
         Ipv4Addr::new(192, 0, 2, 1)
     );
 
@@ -546,7 +586,7 @@ async fn keep_snapshot_rebuilds_a_due_retry_at_the_served_serial() -> anyhow::Re
     let mut conn = SqliteConnection::connect(&url).await?;
     authority.refresh_metadata(&mut conn).await?;
     assert_eq!(
-        served_ip(&authority, &origin, &query_name).await,
+        snapshot_served_ip(&authority, &origin, &query_name).await,
         Ipv4Addr::new(192, 0, 2, 1),
         "the backoff holds the retry"
     );
@@ -559,7 +599,7 @@ async fn keep_snapshot_rebuilds_a_due_retry_at_the_served_serial() -> anyhow::Re
         .await?;
     authority.refresh_metadata(&mut conn).await?;
     assert_eq!(
-        served_ip(&authority, &origin, &query_name).await,
+        snapshot_served_ip(&authority, &origin, &query_name).await,
         Ipv4Addr::new(192, 0, 2, 1),
         "a rollback while a retry is pending must keep the snapshot and retry state"
     );
@@ -567,16 +607,93 @@ async fn keep_snapshot_rebuilds_a_due_retry_at_the_served_serial() -> anyhow::Re
         authority.build_retries.retry_state(&origin, 1).0,
         "the rejected build must not clear the pending retry"
     );
+    assert!(
+        !authority.build_retries.retry_due(),
+        "a rollback must re-arm the backoff instead of retrying every poll"
+    );
     sqlx::query("UPDATE zones SET soa_serial = 1 WHERE name = 'example.test.'")
         .execute(&mut conn)
         .await?;
     authority.refresh_metadata(&mut conn).await?;
     assert_eq!(
-        served_ip(&authority, &origin, &query_name).await,
+        snapshot_served_ip(&authority, &origin, &query_name).await,
+        Ipv4Addr::new(192, 0, 2, 1),
+        "the re-armed backoff still holds the retry after the serial returns"
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    authority.refresh_metadata(&mut conn).await?;
+    assert_eq!(
+        snapshot_served_ip(&authority, &origin, &query_name).await,
         Ipv4Addr::new(192, 0, 2, 2),
         "the due retry rebuilds and installs the repaired snapshot once the serial returns"
     );
     conn.close().await?;
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_serial_retry_rejected_by_rollback_keeps_the_pending_retry() -> anyhow::Result<()> {
+    use super::PendingBuild;
+    use hickory_proto::rr::RData;
+    use hickory_proto::rr::rdata::A;
+    use sqlx::{Connection, SqliteConnection};
+    use std::net::Ipv4Addr;
+
+    let SnapshotFixture {
+        path,
+        url,
+        mut writer,
+        rrset_id,
+        origin,
+        query_name,
+        authority,
+    } = SnapshotFixture::new("rollback-build", Ipv4Addr::new(192, 0, 2, 1)).await?;
+    let previous = authority.handler(&origin).expect("snapshot handler");
+    let generation = previous
+        .as_snapshot()
+        .expect("snapshot handler")
+        .generation();
+    authority.build_retries.record_build_retry(&origin, 1);
+
+    // The metadata phase queued a same-serial retry at serial 1, then a writer
+    // rolled the serial back before this build's own read transaction.
+    let repaired = crate::rdata::encode(&RData::A(A(Ipv4Addr::new(192, 0, 2, 2))))?;
+    sqlx::query("UPDATE records SET rdata = ?1 WHERE rrset_id = ?2")
+        .bind(repaired)
+        .bind(rrset_id)
+        .execute(&mut writer)
+        .await?;
+    sqlx::query("UPDATE zones SET soa_serial = 0 WHERE name = 'example.test.'")
+        .execute(&mut writer)
+        .await?;
+
+    let mut conn = SqliteConnection::connect(&url).await?;
+    let mut reclaim_shares = false;
+    let outcome = authority
+        .build_snapshot(
+            &mut conn,
+            PendingBuild {
+                origin: origin.clone(),
+                previous: Some(previous),
+                previous_generation: Some(generation),
+                serial: 1,
+            },
+            &mut reclaim_shares,
+        )
+        .await;
+    assert!(
+        matches!(outcome, BuildOutcome::Permanent),
+        "a same-serial retry rejected by a rollback must keep its retry backoff"
+    );
+    assert_eq!(
+        snapshot_served_ip(&authority, &origin, &query_name).await,
+        Ipv4Addr::new(192, 0, 2, 1)
+    );
+    conn.close().await?;
+    writer.close().await?;
     let _ = std::fs::remove_file(&path);
     Ok(())
 }

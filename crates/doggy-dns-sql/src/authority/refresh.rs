@@ -28,11 +28,11 @@ struct PendingBuild {
 }
 
 /// What one build left to do. `Settled` installed the snapshot, removed the
-/// handler, or had nothing to do; `Permanent` hit zone data this source cannot
-/// represent, so the old handler stays and the serial's backoff applies;
-/// `Retry` could not install because of a publish race and needs the next poll
-/// without a failure backoff; `Failed` could not finish for this zone, or for
-/// the connection the remaining builds would use.
+/// handler, or had nothing to do; `Permanent` keeps the old handler and the
+/// serial's backoff applies (unrepresentable data, or a rejected same-serial
+/// retry); `Retry` could not install because of a publish race and needs the
+/// next poll without a failure backoff; `Failed` could not finish for this
+/// zone, or for the connection the remaining builds would use.
 enum BuildOutcome {
     Settled,
     Permanent,
@@ -517,9 +517,18 @@ sql_read_impl!(
                         // A rollback or 2^31 mismatch would read a serial the install
                         // guard rejects; leave the entry pending until the row returns
                         // to the served serial instead of clearing it on that rejection.
-                        if order == crate::lazy::SerialOrder::Same && retry_allowed {
-                            let serial = handler.serial();
-                            self.queue_build(round, origin, Some(handler), serial);
+                        if order == crate::lazy::SerialOrder::Same {
+                            if retry_allowed {
+                                let serial = handler.serial();
+                                self.queue_build(round, origin, Some(handler), serial);
+                            }
+                        } else if retry_allowed {
+                            // The metadata serial is rolled back or incomparable,
+                            // so this round cannot build; re-arm the backoff or
+                            // `retry_due` would run a round every poll until it
+                            // returns to the served serial.
+                            self.build_retries
+                                .record_build_retry(origin, handler.serial());
                         }
                     } else {
                         // No failed build at this serial: an entry left by an earlier
@@ -649,7 +658,14 @@ sql_read_impl!(
                             new = serial,
                             "snapshot serial did not advance; keeping the previous snapshot"
                         );
-                        return BuildOutcome::Settled;
+                        // Only a same-serial retry has pending state to keep; a
+                        // normal rebuild at an advanced serial was not queued
+                        // from a retry entry, so it settles without re-arming.
+                        return if pending.serial == previous.serial() {
+                            BuildOutcome::Permanent
+                        } else {
+                            BuildOutcome::Settled
+                        };
                     }
                     // Installing a snapshot is serialized with a view reload, and
                     // a declaration change since the build started makes its rows
